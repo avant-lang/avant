@@ -1,0 +1,194 @@
+// Regression tests covering bounds-check and for-in walk-mark elision across
+// transitive opaque calls and field defaults, range-loop and iterator-loop
+// continuation inside nested loop headers, receiver capture lowering in
+// inherent and external methods, capturing lambdas in class and generic class
+// field defaults, and concurrent temp-dir creation.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Bounds check must not be elided across a 0-arg helper or class field
+  // default that transitively calls gc.collect().
+  t.test("bounds-check-preserved-across-transitive-opaque-call", () {
+    p_fn = "${dir}/bounds_transitive_fn.av"
+    _ = fs.write(p_fn, "import std.gc\n\nfn trigger {\n  gc.collect()\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    trigger()\n    puts(xs[i])\n    i += 1\n  }\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_fn]) {
+      t.check_eq(dump_res.status, 0, "dump bounds_transitive_fn succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("check.bounds"), "0-arg helper calling gc.collect() preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump bounds_transitive_fn")
+    }
+    if run_res = process.output(compiler, ["run", p_fn]) {
+      t.check_eq(run_res.status, 0, "bounds_transitive_fn runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "bounds_transitive_fn prints 10, 20, 30")
+    } else _ {
+      t.fail("failed to run bounds_transitive_fn")
+    }
+
+    p_def = "${dir}/bounds_transitive_field_default.av"
+    _ = fs.write(p_def, "import std.gc\n\nfn run_gc: Int {\n  gc.collect()\n  1\n}\n\nclass Trigger {\n  pub v: Int = run_gc()\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    _ = Trigger.new()\n    puts(xs[i])\n    i += 1\n  }\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_def]) {
+      t.check_eq(dump_res.status, 0, "dump bounds_transitive_field_default succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("check.bounds"), "class field default calling gc.collect() preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump bounds_transitive_field_default")
+    }
+    if run_res = process.output(compiler, ["run", p_def]) {
+      t.check_eq(run_res.status, 0, "bounds_transitive_field_default runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "bounds_transitive_field_default prints 10, 20, 30")
+    } else _ {
+      t.fail("failed to run bounds_transitive_field_default")
+    }
+    nil
+  })
+
+  // 2. For-in walk mark must not be elided across transitive opaque calls,
+  // class field defaults, or combined hook + pure helper calls.
+  t.test("walk-mark-preserved-across-transitive-opaque-and-hooks", () {
+    p_fn = "${dir}/walk_transitive_fn.av"
+    _ = fs.write(p_fn, "import std.gc\n\nfn trigger {\n  gc.collect()\n}\n\nfn main {\n  xs = [10, 20, 30]\n  sum = 0\n  for x in xs {\n    trigger()\n    sum += x\n  }\n  puts(sum)\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_fn]) {
+      t.check_eq(dump_res.status, 0, "dump walk_transitive_fn succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("avant_array_walk_begin"), "for-in calling 0-arg gc.collect() helper preserves walk mark")
+    } else _ {
+      t.fail("failed to dump walk_transitive_fn")
+    }
+    if run_res = process.output(compiler, ["run", p_fn]) {
+      t.check_eq(run_res.status, 0, "walk_transitive_fn runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "60", "walk_transitive_fn prints 60")
+    } else _ {
+      t.fail("failed to run walk_transitive_fn")
+    }
+
+    p_def = "${dir}/walk_transitive_field_default.av"
+    _ = fs.write(p_def, "import std.gc\n\nfn run_gc: Int {\n  gc.collect()\n  1\n}\n\nclass Trigger {\n  pub v: Int = run_gc()\n}\n\nfn main {\n  xs = [10, 20, 30]\n  sum = 0\n  for x in xs {\n    _ = Trigger.new()\n    sum += x\n  }\n  puts(sum)\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_def]) {
+      t.check_eq(dump_res.status, 0, "dump walk_transitive_field_default succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("avant_array_walk_begin"), "for-in constructing class with gc.collect() field default preserves walk mark")
+    } else _ {
+      t.fail("failed to dump walk_transitive_field_default")
+    }
+    if run_res = process.output(compiler, ["run", p_def]) {
+      t.check_eq(run_res.status, 0, "walk_transitive_field_default runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "60", "walk_transitive_field_default prints 60")
+    } else _ {
+      t.fail("failed to run walk_transitive_field_default")
+    }
+
+    p_hook = "${dir}/walk_hook_plus_pure_helper.av"
+    _ = fs.write(p_hook, "class Item {\n  pub xs: Array(Item)\n\n  pub fn initialize(self.xs) {}\n\n  pub fn to_s: String {\n    self.xs.reverse()\n    \"x\"\n  }\n}\n\nfn pure_one: Int {\n  1\n}\n\nfn main {\n  xs: Array(Item) = []\n  xs.push(Item.new(xs))\n  xs.push(Item.new(xs))\n  sum = 0\n  for x in xs {\n    _ = \"\${x}\"\n    sum += pure_one()\n  }\n  puts(sum)\n}\n")
+    if res = process.output(compiler, ["run", p_hook]) {
+      t.check(res.status > 0 && res.status < 128, "for-in with reordering to_s hook and pure helper must trap concurrent walk reorder (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("while a walk of it"), "for-in hook + pure helper trap reports concurrent walk reorder: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run walk_hook_plus_pure_helper")
+    }
+
+    p_pure = "${dir}/walk_pure_helper_ok.av"
+    _ = fs.write(p_pure, "fn pure_one: Int {\n  1\n}\n\nfn main {\n  xs = [10, 20, 30]\n  sum = 0\n  for x in xs {\n    sum += x + pure_one()\n  }\n  puts(sum)\n}\n")
+    if res = process.output(compiler, ["run", p_pure]) {
+      t.check_eq(res.status, 0, "pure for-in with pure helper compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "63", "pure for-in produces 63")
+    } else _ {
+      t.fail("failed to run walk_pure_helper_ok")
+    }
+    nil
+  })
+
+  // 3. continue inside a nested for-in or while header inside a range for-loop
+  // must advance the outer range cursor instead of looping forever.
+  t.test("range-for-continue-in-nested-loop-header", () {
+    p_for = "${dir}/range_continue_nested_for.av"
+    _ = fs.write(p_for, "class Counter {\n  pub n: Int = 0\n}\n\nfn get_xs(i: Int, c: Counter): Array(Int)? {\n  c.n += 1\n  if c.n > 10 {\n    panic(\"infinite loop\")\n  }\n  if i == 1 {\n    return nil\n  }\n  [i + 1, i + 2]\n}\n\nfn main {\n  c = Counter.new()\n  sum = 0\n  for i in 0..3 {\n    for x in (get_xs(i, c) ?? continue) {\n      sum += x\n    }\n  }\n  puts(\"\${c.n},\${sum}\")\n}\n")
+    if res = process.output(compiler, ["run", p_for]) {
+      t.check_eq(res.status, 0, "range for with continue in nested for header terminates cleanly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "3,10", "range for visits 0, 1 (skipped), 2 with calls=3 and sum=10")
+    } else _ {
+      t.fail("failed to run range_continue_nested_for")
+    }
+
+    p_while = "${dir}/range_continue_nested_while.av"
+    _ = fs.write(p_while, "class Counter {\n  pub n: Int = 0\n}\n\nfn get_flag(i: Int, c: Counter): Bool? {\n  c.n += 1\n  if c.n > 10 {\n    panic(\"infinite loop\")\n  }\n  if i == 1 {\n    return nil\n  }\n  false\n}\n\nfn main {\n  c = Counter.new()\n  visited = 0\n  for i in 0..3 {\n    while (get_flag(i, c) ?? continue) {\n      visited += 100\n    }\n    visited += i + 1\n  }\n  puts(\"\${c.n},\${visited}\")\n}\n")
+    if res = process.output(compiler, ["run", p_while]) {
+      t.check_eq(res.status, 0, "range for with continue in nested while header terminates cleanly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "3,4", "range for with nested while visits i=0,1,2 with calls=3 and visited=4")
+    } else _ {
+      t.fail("failed to run range_continue_nested_while")
+    }
+    nil
+  })
+
+  // 4. continue inside a nested for-in header inside an iterator for-loop
+  // must advance the outer iterator instead of looping forever.
+  t.test("iterator-for-continue-in-nested-for-header", () {
+    p = "${dir}/iter_for_continue_nested_header.av"
+    _ = fs.write(p, "fn main {\n  s = \"a\\n\\nb\\n\"\n  sum = 0\n  iters = 0\n  for line in s.lines() {\n    iters += 1\n    if iters > 10 {\n      panic(\"infinite loop\")\n    }\n    for y in (if line.size == 0 {\n      continue\n    } else {\n      [1, 2]\n    }) {\n      sum += y\n    }\n  }\n  puts(\"\${iters},\${sum}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "iterator for with continue in nested for header compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "3,6", "three lines (one empty skipped) contribute 6 total")
+    } else _ {
+      t.fail("failed to run iter_for_continue_nested_header")
+    }
+    nil
+  })
+
+  // 5. Inherent class and struct methods capture self cleanly across single
+  // and nested lambdas; external methods copying their receiver into a local
+  // also lower cleanly, while direct external receiver capture is refused.
+  t.test("method-receiver-captured-by-lambda", () {
+    p_ok = "${dir}/recv_capture_ok.av"
+    _ = fs.write(p_ok, "class Box {\n  pub x: Int\n\n  pub fn initialize(self.x) {}\n\n  pub fn make_getter: fn(): Int {\n    () {\n      self.x\n    }\n  }\n\n  pub fn make_nested_getter: fn(): fn(): Int {\n    () {\n      () {\n        self.x + 1\n      }\n    }\n  }\n}\n\nstruct Point {\n  pub x: Int\n\n  pub fn make_getter: fn(): Int {\n    () {\n      self.x * 2\n    }\n  }\n\n  pub fn make_nested_getter: fn(): fn(): Int {\n    () {\n      () {\n        self.x * 2 + 1\n      }\n    }\n  }\n}\n\npub fn (me: Box) ext_getter: fn(): Int {\n  b = me\n  () {\n    b.x + 10\n  }\n}\n\nfn main {\n  b = Box.new(21)\n  g1 = b.make_getter()\n  g2 = b.make_nested_getter()()\n  pt = Point { x: 15 }\n  g3 = pt.make_getter()\n  g4 = pt.make_nested_getter()()\n  g5 = b.ext_getter()\n  puts(\"\${g1()},\${g2()},\${g3()},\${g4()},\${g5()}\")\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p_ok]) {
+      t.check_eq(res.status, 0, "inherent class/struct and copied external receiver lambdas compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "21,22,30,31,31", "receiver capture lambdas return 21,22,30,31,31")
+    } else _ {
+      t.fail("failed to run recv_capture_ok")
+    }
+
+    p_bad = "${dir}/recv_capture_ext_refused.av"
+    _ = fs.write(p_bad, "class Box {\n  pub x: Int\n\n  pub fn initialize(self.x) {}\n}\n\npub fn (me: Box) make_getter: fn(): Int {\n  () {\n    me.x\n  }\n}\n\nfn main {\n  puts(Box.new(1).make_getter()())\n}\n")
+    if res = process.output(compiler, ["check", p_bad]) {
+      t.check(res.status > 0 && res.status < 128, "direct external receiver capture in lambda is refused (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("a lambda cannot capture the receiver me of an external method"), "external receiver capture emits clear diagnostic: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check recv_capture_ext_refused")
+    }
+    nil
+  })
+
+  // 6. Capturing lambdas inside non-generic and generic class field defaults
+  // (read-only, mutable, stored closure, and for-loop capture) lower cleanly.
+  t.test("capturing-lambdas-in-class-and-generic-field-defaults", () {
+    p = "${dir}/class_field_default_capturing_lambdas.av"
+    _ = fs.write(p, "class LocalDefaults {\n  pub ro: Int = if true {\n    base = 10\n    f = () {\n      base + 5\n    }\n    f()\n  } else {\n    0\n  }\n\n  pub mut_v: Int = if true {\n    acc = 1\n    f = () {\n      acc += 4\n      acc\n    }\n    f()\n  } else {\n    0\n  }\n\n  pub stored: fn(): Int = if true {\n    k = 7\n    () {\n      k * 3\n    }\n  } else {\n    () {\n      0\n    }\n  }\n\n  pub looped: Int = if true {\n    sum = 0\n    for x in [1, 2, 3, 4] {\n      f = () {\n        sum += x\n      }\n      f()\n    }\n    sum\n  } else {\n    0\n  }\n}\n\nclass GenericDefaults(T) {\n  pub seed: T\n\n  pub ro: Int = if true {\n    base = 20\n    f = () {\n      base + 2\n    }\n    f()\n  } else {\n    0\n  }\n\n  pub mut_v: Int = if true {\n    acc = 3\n    f = () {\n      acc += 6\n      acc\n    }\n    f()\n  } else {\n    0\n  }\n\n  pub stored: fn(): Int = if true {\n    k = 4\n    () {\n      k * 5\n    }\n  } else {\n    () {\n      0\n    }\n  }\n\n  pub looped: Int = if true {\n    sum = 0\n    for x in [2, 4, 6] {\n      f = () {\n        sum += x\n      }\n      f()\n    }\n    sum\n  } else {\n    0\n  }\n\n  pub fn initialize(self.seed) {}\n}\n\nfn main {\n  a = LocalDefaults.new()\n  g = GenericDefaults(Int).new(99)\n  puts(\"\${a.ro},\${a.mut_v},\${a.stored()},\${a.looped}|\${g.seed},\${g.ro},\${g.mut_v},\${g.stored()},\${g.looped}\")\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p]) {
+      t.check_eq(res.status, 0, "capturing lambdas in class and generic class field defaults compile and run under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "15,5,21,10|99,22,9,20,12", "field default capturing lambdas produce expected values")
+    } else _ {
+      t.fail("failed to run class_field_default_capturing_lambdas")
+    }
+    nil
+  })
+
+  // 7. Concurrent temp-dir creation and cleanup across spawned tasks completes
+  // cleanly without races.
+  t.test("concurrent-temp-dir-creation-across-spawn", () {
+    p = "${dir}/mt_temp_dir.av"
+    _ = fs.write(p, "import std.fs\n\nfn work(id: Int): Int {\n  base = fs.temp_dir()\n  sub = \"\${base}/worker_\${id}\"\n  _ = fs.make_dir(sub)\n  f = \"\${sub}/data.txt\"\n  _ = fs.write(f, \"ok\")\n  n = if s = fs.read(f) {\n    s.size\n  } else _ {\n    0\n  }\n  _ = fs.delete(f)\n  _ = fs.remove_dir(sub)\n  n\n}\n\nfn main {\n  h0 = spawn {\n    work(0)\n  }\n  h1 = spawn {\n    work(1)\n  }\n  h2 = spawn {\n    work(2)\n  }\n  h3 = spawn {\n    work(3)\n  }\n  h4 = spawn {\n    work(4)\n  }\n  h5 = spawn {\n    work(5)\n  }\n  h6 = spawn {\n    work(6)\n  }\n  h7 = spawn {\n    work(7)\n  }\n  total = (h0.join() ?? 0) + (h1.join() ?? 0) + (h2.join() ?? 0) + (h3.join() ?? 0) + (h4.join() ?? 0) + (h5.join() ?? 0) + (h6.join() ?? 0) + (h7.join() ?? 0)\n  puts(total)\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "concurrent temp-dir creation across spawned tasks exits 0: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "16", "all 8 spawned tasks read back 2-byte files for total 16")
+    } else _ {
+      t.fail("failed to run mt_temp_dir")
+    }
+    nil
+  })
+
+  t.finish()
+}

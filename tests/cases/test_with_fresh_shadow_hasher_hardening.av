@@ -1,0 +1,223 @@
+// Regression tests covering Mutex.with fresh-local shadowing and pruning
+// (switch arms, if/else-if bindings, else guards, expression bodies,
+// loop-carried non-fresh propagation, and Array.new builder blocks),
+// shadowed switch-arm JoinHandle re-spawn detachment and value-switch
+// pending registration, and Hasher escape refusals across C fun signatures,
+// generic methods, inferred array literals, Array.map, lambda annotations
+// and inferred returns, optional nil-join, and generic interface arguments.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Shadowing a fresh local in a switch case inside Mutex.with must not allow returning the guarded value.
+  t.test("mutex-with-fresh-shadow-switch-case-rejected", () {
+    p = "${dir}/with_shadow_switch.av"
+    _ = fs.write(p, "import std.sync\n\nclass State {\n  pub arr: Array(Int) = [1, 2]\n}\n\nfn main {\n  m = sync.Mutex(State).new(State.new())\n  leaked = m.with (g) {\n    out = [0]\n    u: Array(Int) | Int = g.arr\n    switch u {\n      case out: Array(Int) {\n        out\n      }\n      case Int {\n        out\n      }\n    }\n  }\n  _ = leaked\n}\n")
+    t.rejects(p, "sync.Mutex.with's value cannot be Array(Int)")
+    nil
+  })
+
+  // 2a. Shadowing a fresh local in an if-binding inside Mutex.with must not allow returning a non-fresh value.
+  t.test("mutex-with-fresh-shadow-if-bind-rejected", () {
+    p = "${dir}/with_shadow_if_bind.av"
+    _ = fs.write(p, "import std.sync\n\nclass State {\n  pub n: Int = 1\n}\n\nfn make_opt: Array(Int)? {\n  [1, 2]\n}\n\nfn main {\n  m = sync.Mutex(State).new(State.new())\n  leaked = m.with (g): Array(Int) {\n    _ = g.n\n    if out = make_opt() {\n      return out\n    }\n    out = [0]\n    out\n  }\n  _ = leaked\n}\n")
+    t.rejects(p, "sync.Mutex.with's value cannot be Array(Int)")
+    nil
+  })
+
+  // 2b. Shadowing a fresh local in an else-if binding inside Mutex.with must not allow returning a non-fresh value.
+  t.test("mutex-with-fresh-shadow-else-if-bind-rejected", () {
+    p = "${dir}/with_shadow_else_if_bind.av"
+    _ = fs.write(p, "import std.sync\n\nclass State {\n  pub n: Int = 1\n}\n\nfn make_opt: Array(Int)? {\n  [1, 2]\n}\n\nfn main {\n  m = sync.Mutex(State).new(State.new())\n  leaked = m.with (g): Array(Int) {\n    _ = g.n\n    if false {\n      return [0]\n    } else if out = make_opt() {\n      return out\n    }\n    out = [0]\n    out\n  }\n  _ = leaked\n}\n")
+    t.rejects(p, "sync.Mutex.with's value cannot be Array(Int)")
+    nil
+  })
+
+  // 2c. Shadowing a fresh local in an else-guard binding inside Mutex.with must not allow returning a non-fresh value.
+  t.test("mutex-with-fresh-shadow-else-guard-rejected", () {
+    p = "${dir}/with_shadow_else_guard.av"
+    _ = fs.write(p, "import std.sync\n\nclass MyErr: Error {\n  pub arr: Array(Int) = [1, 2]\n\n  pub fn message: String {\n    \"err\"\n  }\n}\n\nclass State {\n  pub n: Int = 1\n}\n\nfn make_res: Int | MyErr {\n  MyErr.new()\n}\n\nfn main {\n  m = sync.Mutex(State).new(State.new())\n  leaked = m.with (g): MyErr {\n    _ = g.n\n    _ = make_res() else out {\n      return out\n    }\n    out = MyErr.new()\n    out\n  }\n  _ = leaked\n}\n")
+    t.rejects(p, "sync.Mutex.with's value cannot be MyErr")
+    nil
+  })
+
+  // 3. Reassigning a fresh local to a non-fresh value inside a nested switch expression must prune freshness.
+  t.test("mutex-with-prune-expr-body-reassign-rejected", () {
+    p = "${dir}/with_prune_expr_reassign.av"
+    _ = fs.write(p, "import std.sync\n\nclass State {\n  pub n: Int = 1\n}\n\nfn make_arr: Array(Int) {\n  [1, 2]\n}\n\nfn main {\n  m = sync.Mutex(State).new(State.new())\n  leaked = m.with (g) {\n    _ = g.n\n    out = [0]\n    _ = switch 1 {\n      case 1 {\n        out = make_arr()\n        1\n      }\n      else {\n        0\n      }\n    }\n    out\n  }\n  _ = leaked\n}\n")
+    t.rejects(p, "sync.Mutex.with's value cannot be Array(Int)")
+    nil
+  })
+
+  // 4. Loop-carried non-fresh propagation across iterations must prune dependent locals.
+  t.test("mutex-with-prune-loop-carried-rejected", () {
+    p = "${dir}/with_prune_loop_carried.av"
+    _ = fs.write(p, "import std.sync\n\nclass State {\n  pub n: Int = 1\n}\n\nfn make_arr: Array(Int) {\n  [1, 2]\n}\n\nfn main {\n  m = sync.Mutex(State).new(State.new())\n  leaked = m.with (g) {\n    _ = g.n\n    a = [0]\n    b = [[0]]\n    i = 0\n    while i < 2 {\n      b = [a]\n      a = make_arr()\n      i += 1\n    }\n    b\n  }\n  _ = leaked\n}\n")
+    t.rejects(p, "sync.Mutex.with's value cannot be Array(Array(Int))")
+    nil
+  })
+
+  // 5. Mutating an outer fresh local inside an Array.new builder block in Mutex.with must prune freshness.
+  t.test("mutex-with-array-new-mutates-fresh-rejected", () {
+    p = "${dir}/with_array_new_mutate.av"
+    _ = fs.write(p, "import std.sync\n\nclass State {\n  pub n: Int = 1\n}\n\nfn make_arr: Array(Int) {\n  [1, 2]\n}\n\nfn main {\n  m = sync.Mutex(State).new(State.new())\n  leaked = m.with (g) {\n    _ = g.n\n    out = [0]\n    Array(Array(Int)).new(1, (i) {\n      _ = i\n      out = make_arr()\n      out\n    })\n  }\n  _ = leaked\n}\n")
+    t.rejects(p, "sync.Mutex.with's value cannot be Array(Array(Int))")
+    nil
+  })
+
+  // 6. Re-spawning into a shadowed switch-arm JoinHandle must not attach pending captures to the outer handle.
+  t.test("spawn-shadow-switch-stmt-respawn-detached-rejected", () {
+    p = "${dir}/spawn_shadow_switch_stmt_respawn.av"
+    _ = fs.write(p, "fn main {\n  ys = [1, 2]\n  t = spawn {\n    1\n  }\n  u: JoinHandle(Int) | Int = spawn {\n    2\n  }\n  switch u {\n    case t: JoinHandle(Int) {\n      t = spawn {\n        ys[0]\n      }\n      _ = t\n    }\n    case Int {}\n  }\n  _ = t.join()\n  ys.push(99)\n}\n")
+    t.rejects(p, "cannot mutate ys")
+    nil
+  })
+
+  // 7. Re-spawning into a shadowed value-switch-arm JoinHandle must not attach pending captures to the outer handle.
+  t.test("spawn-shadow-switch-value-respawn-detached-rejected", () {
+    p = "${dir}/spawn_shadow_switch_value_respawn.av"
+    _ = fs.write(p, "fn main {\n  ys = [1, 2]\n  t = spawn {\n    1\n  }\n  u: JoinHandle(Int) | Int = spawn {\n    2\n  }\n  v = switch u {\n    case t: JoinHandle(Int) {\n      t = spawn {\n        ys[0]\n      }\n      _ = t\n      1\n    }\n    case Int {\n      0\n    }\n  }\n  _ = v\n  _ = t.join()\n  ys.push(99)\n}\n")
+    t.rejects(p, "cannot mutate ys")
+    nil
+  })
+
+  // 8a. C lib fun with Hasher parameter is rejected.
+  t.test("hasher-c-fun-param-rejected", () {
+    p = "${dir}/hasher_c_fun_param.av"
+    _ = fs.write(p, "lib c {\n  fun bad_take(h: Hasher)\n}\n\nfn main {}\n")
+    t.rejects(p, "a fun signature cannot hold a Hasher")
+    nil
+  })
+
+  // 8b. C lib fun with Hasher return type is rejected.
+  t.test("hasher-c-fun-return-rejected", () {
+    p = "${dir}/hasher_c_fun_return.av"
+    _ = fs.write(p, "lib c {\n  fun bad_make: Hasher\n}\n\nfn main {}\n")
+    t.rejects(p, "a fun signature cannot hold a Hasher")
+    nil
+  })
+
+  // 9. Generic method instantiated with Hasher is rejected.
+  t.test("hasher-generic-method-instantiation-rejected", () {
+    p = "${dir}/hasher_generic_method.av"
+    _ = fs.write(p, "class Box {\n  pub fn id(x: T): T {\n    x\n  }\n}\n\nclass Key {\n  pub n: Int = 1\n\n  pub fn equals(o: Key): Bool {\n    self.n == o.n\n  }\n\n  pub fn hash(h: Hasher) {\n    b = Box.new()\n    _ = b.id(h)\n    h.add(self.n)\n  }\n}\n\nfn main {}\n")
+    t.rejects(p, "a type argument cannot hold a Hasher")
+    nil
+  })
+
+  // 10. Inferred array literal containing Hasher is rejected.
+  t.test("hasher-inferred-array-literal-rejected", () {
+    p = "${dir}/hasher_array_literal.av"
+    _ = fs.write(p, "class Key {\n  pub n: Int = 1\n\n  pub fn equals(o: Key): Bool {\n    self.n == o.n\n  }\n\n  pub fn hash(h: Hasher) {\n    xs = [h]\n    _ = xs\n    h.add(self.n)\n  }\n}\n\nfn main {}\n")
+    t.rejects(p, "an Array cannot hold a Hasher")
+    nil
+  })
+
+  // 11. Inlined Array.map returning Hasher is rejected.
+  t.test("hasher-array-map-return-rejected", () {
+    p = "${dir}/hasher_array_map.av"
+    _ = fs.write(p, "class Key {\n  pub n: Int = 1\n\n  pub fn equals(o: Key): Bool {\n    self.n == o.n\n  }\n\n  pub fn hash(h: Hasher) {\n    xs = [1].map (x) {\n      _ = x\n      h\n    }\n    _ = xs\n    h.add(self.n)\n  }\n}\n\nfn main {}\n")
+    t.rejects(p, "an Array cannot hold a Hasher")
+    nil
+  })
+
+  // 12a. Free lambda with Hasher parameter annotation is rejected.
+  t.test("hasher-lambda-free-param-rejected", () {
+    p = "${dir}/hasher_lambda_free_param.av"
+    _ = fs.write(p, "fn main {\n  f = (x: Hasher) {\n    _ = x\n    1\n  }\n  _ = f\n}\n")
+    t.rejects(p, "a function type cannot hold a Hasher")
+    nil
+  })
+
+  // 12b. Lambda checked against an expected function type with Hasher parameter annotation is rejected.
+  t.test("hasher-lambda-against-param-rejected", () {
+    p = "${dir}/hasher_lambda_against_param.av"
+    _ = fs.write(p, "fn apply(f: fn(Int): Int): Int {\n  _ = f\n  0\n}\n\nfn main {\n  _ = apply((x: Hasher) {\n    _ = x\n    1\n  })\n}\n")
+    t.rejects(p, "a function type cannot hold a Hasher")
+    nil
+  })
+
+  // 13. Conditional synthesizing Hasher? via nil-join is rejected.
+  t.test("hasher-nil-join-optional-rejected", () {
+    p = "${dir}/hasher_nil_join.av"
+    _ = fs.write(p, "class Key {\n  pub n: Int = 1\n\n  pub fn equals(o: Key): Bool {\n    self.n == o.n\n  }\n\n  pub fn hash(h: Hasher) {\n    flag = self.n > 0\n    opt = if flag {\n      h\n    } else {\n      nil\n    }\n    _ = opt\n    h.add(self.n)\n  }\n}\n\nfn main {}\n")
+    t.rejects(p, "an optional cannot hold a Hasher")
+    nil
+  })
+
+  // 14. Lambda whose inferred return type is Hasher is rejected.
+  t.test("hasher-lambda-against-inferred-return-rejected", () {
+    p = "${dir}/hasher_lambda_inferred_ret.av"
+    _ = fs.write(p, "fn main {\n  f = (x: Hasher) {\n    x\n  }\n  _ = f\n}\n")
+    t.rejects(p, "cannot hold a Hasher")
+    nil
+  })
+
+  // 15. Generic interface implementation with Hasher type argument is rejected.
+  t.test("hasher-generic-interface-arg-rejected", () {
+    p = "${dir}/hasher_iface_arg.av"
+    _ = fs.write(p, "interface Tag(T) {\n  fn id: Int\n}\n\nclass Bad: Tag(Hasher) {\n  pub fn id: Int {\n    1\n  }\n}\n\nfn main {}\n")
+    t.rejects(p, "a type argument cannot hold a Hasher")
+    nil
+  })
+
+  // 16a. Positive control: valid fresh local returned from Mutex.with compiles and runs.
+  t.test("positive-mutex-with-fresh-local", () {
+    p = "${dir}/pos_with_fresh_local.av"
+    _ = fs.write(p, "import std.sync\n\nclass State {\n  pub n: Int = 7\n}\n\nfn main {\n  m = sync.Mutex(State).new(State.new())\n  res = m.with (g) {\n    out = [g.n, g.n + 1]\n    out\n  }\n  puts(res.size)\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "valid fresh local returned from Mutex.with compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "2", "valid fresh local returned from Mutex.with has expected size")
+    } else _ {
+      t.fail("failed to run pos_with_fresh_local test")
+    }
+    nil
+  })
+
+  // 16b. Positive control: valid Array.new fresh return from Mutex.with compiles and runs.
+  t.test("positive-mutex-with-array-new-fresh", () {
+    p = "${dir}/pos_with_array_new.av"
+    _ = fs.write(p, "import std.sync\n\nclass State {\n  pub base: Int = 10\n}\n\nfn main {\n  m = sync.Mutex(State).new(State.new())\n  res = m.with (g) {\n    Array(Int).new(3, (i) {\n      g.base + i\n    })\n  }\n  puts(res[2])\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "valid Array.new fresh return from Mutex.with compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "12", "valid Array.new fresh return from Mutex.with has expected element")
+    } else _ {
+      t.fail("failed to run pos_with_array_new test")
+    }
+    nil
+  })
+
+  // 16c. Positive control: valid hash method using Hasher compiles and runs.
+  t.test("positive-hash-method-valid", () {
+    p = "${dir}/pos_hash_valid.av"
+    _ = fs.write(p, "struct Key {\n  pub n: Int\n\n  pub fn equals(o: Key): Bool {\n    self.n == o.n\n  }\n\n  pub fn hash(h: Hasher) {\n    h.add(self.n)\n  }\n}\n\nfn main {\n  m = Hash(Key, Int).new()\n  m[Key { n: 5 }] = 42\n  if v = m.get(Key { n: 5 }) {\n    puts(v)\n  }\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "valid hash method compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "42", "valid hash method works in Hash")
+    } else _ {
+      t.fail("failed to run pos_hash_valid test")
+    }
+    nil
+  })
+
+  // 16d. Positive control: valid switch arm with non-shadowed JoinHandle joined properly compiles and runs.
+  t.test("positive-switch-arm-non-shadowed-join", () {
+    p = "${dir}/pos_switch_join.av"
+    _ = fs.write(p, "fn main {\n  ys = [1, 2]\n  h = spawn {\n    ys[0]\n  }\n  u: Int | String = 1\n  switch u {\n    case n: Int {\n      _ = n\n      _ = h.join()\n      ys.push(3)\n    }\n    case String {\n      _ = h.join()\n    }\n  }\n  puts(ys.size)\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "valid switch arm joining non-shadowed JoinHandle compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "3", "valid switch arm joining non-shadowed JoinHandle produces expected size")
+    } else _ {
+      t.fail("failed to run pos_switch_join test")
+    }
+    nil
+  })
+
+  t.finish()
+}

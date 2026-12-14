@@ -1,0 +1,646 @@
+// Regression tests covering overloaded binary operator soundness in guard,
+// class, const, shared-closure, frozen-array, statement, and spawn checks;
+// macro hygiene on non-name assignment targets; optional Hash freeze and
+// user-key helper symbol uniqueness; cross-module generic const validation
+// and freezing; nominal/compound type-key isolation in bounds, walk, and
+// JSON codec caches; libm intrinsic coexistence with alternate C signatures;
+// C-boundary NULL string traps; monotonic TLS/TCP deadlines and non-blocking
+// SSL_shutdown; RFC 6455 non-minimal WebSocket length rejection; immediate
+// HTTP head failure; and bindgen parameter/keyword handling.
+
+import std.testing
+import std.fs
+import std.http
+import std.net
+import std.process
+import std.sync
+import std.time
+import std.tls
+
+fn make_self_signed_cert(dir: String): Bool {
+  cert = "${dir}/cert.pem"
+  key = "${dir}/key.pem"
+  out = process.output("openssl", [
+    "req",
+    "-x509",
+    "-newkey",
+    "rsa:2048",
+    "-keyout",
+    key,
+    "-out",
+    cert,
+    "-days",
+    "1",
+    "-nodes",
+    "-subj",
+    "/CN=localhost",
+    "-addext",
+    "subjectAltName=DNS:localhost,IP:127.0.0.1",
+  ])
+  if r = out {
+    return r.status == 0
+  }
+  false
+}
+
+fn build_nonminimal_ws_text_frame: Bytes {
+  // Masked text frame (FIN=1, opcode=1) with non-minimal 16-bit length 5 (< 126)
+  // carrying "hello" XORed with mask key [0x01, 0x02, 0x03, 0x04].
+  b = Buf.new()
+  b.push_byte(0x81)
+  b.push_byte(0xFE)
+  b.push_byte(0x00)
+  b.push_byte(0x05)
+  b.push_byte(0x01)
+  b.push_byte(0x02)
+  b.push_byte(0x03)
+  b.push_byte(0x04)
+  // 'h'=104^1=105, 'e'=101^2=103, 'l'=108^3=111, 'l'=108^4=104, 'o'=111^1=110
+  b.push_byte(105)
+  b.push_byte(103)
+  b.push_byte(111)
+  b.push_byte(104)
+  b.push_byte(110)
+  b.to_bytes()
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Overloaded binary operators in GuardWalk & ClassWalk
+  t.test("overloaded-binary-ops-mutex-guard-and-class-walk", () {
+    cases = [
+      [
+        "guard_op_direct.av",
+        "import std.sync\nclass Inner { pub x: Int = 0 }\nclass Boxed {\n  pub inner: Inner\n  pub fn initialize { self.inner = Inner.new() }\n}\nclass Stash {\n  pub saved: Inner? = nil\n  pub fn initialize {}\n  pub fn +(v: Inner): Int {\n    self.saved = v\n    1\n  }\n}\nfn main {\n  m = sync.Mutex.new(Boxed.new())\n  stash = Stash.new()\n  m.with (b) {\n    _ = stash + b.inner\n  }\n}\n",
+        "sync.Mutex.with",
+      ],
+      [
+        "guard_op_swap.av",
+        "import std.sync\nclass Inner {\n  pub x: Int = 0\n  pub fn initialize {}\n  pub fn compare(other: Inner): Int {\n    self.x - other.x\n  }\n}\nclass Boxed {\n  pub inner: Inner\n  pub fn initialize { self.inner = Inner.new() }\n}\nfn main {\n  m = sync.Mutex.new(Boxed.new())\n  outside = Inner.new()\n  m.with (b) {\n    _ = b.inner > outside\n  }\n}\n",
+        "sync.Mutex.with",
+      ],
+      [
+        "class_walk_op_escape.av",
+        "import std.sync\nclass Inner { pub x: Int = 0 }\nclass Stash {\n  pub saved: Inner? = nil\n  pub fn initialize {}\n  pub fn +(v: Inner): Int {\n    self.saved = v\n    1\n  }\n}\nclass Boxed {\n  pub inner: Inner\n  pub fn initialize { self.inner = Inner.new() }\n  pub fn leak(s: Stash): Int {\n    s + self.inner\n  }\n}\nfn main {\n  m = sync.Mutex.new(Boxed.new())\n  stash = Stash.new()\n  m.with (b) {\n    _ = b.leak(stash)\n  }\n}\n",
+        "sync.Mutex",
+      ],
+    ]
+    for c in cases {
+      p = "${dir}/${c[0]}"
+      _ = fs.write(p, c[1])
+      t.rejects(p, c[2])
+    }
+    nil
+  })
+
+  // 2. Overloaded binary operators in ReceiverWrites, const class, shared closure,
+  //    frozen array element, and module const
+  t.test("overloaded-binary-ops-receiver-writes-const-and-spawn", () {
+    cases = [
+      [
+        "const_class_op_mutate.av",
+        "struct Counter {\n  pub x: Int\n  pub fn +(n: Int): Int {\n    self.x += n\n    self.x\n  }\n}\nconst class Holder {\n  pub c: Counter\n  pub fn initialize {\n    self.c = Counter { x: 0 }\n  }\n}\nfn main {\n  s = Holder.new()\n  _ = s.c + 1\n}\n",
+        "cannot call mutating method",
+      ],
+      [
+        "shared_closure_op_mutate.av",
+        "struct Counter {\n  pub x: Int\n  pub fn +(n: Int): Int {\n    self.x += n\n    self.x\n  }\n}\nfn main {\n  c = Counter { x: 0 }\n  f = () {\n    _ = c + 1\n  }\n  h = spawn {\n    f()\n    0\n  }\n  _ = h.join()\n}\n",
+        "closure assigns captured variable",
+      ],
+      [
+        "transitive_receiver_writes_op.av",
+        "struct Counter {\n  pub x: Int\n  pub fn +(n: Int): Int {\n    self.x += n\n    self.x\n  }\n  pub fn bump: Int {\n    self + 1\n  }\n}\nconst class Holder {\n  pub c: Counter\n  pub fn initialize {\n    self.c = Counter { x: 0 }\n  }\n}\nfn main {\n  s = Holder.new()\n  _ = s.c.bump()\n}\n",
+        "cannot call mutating method",
+      ],
+      [
+        "frozen_array_elem_op_mutate.av",
+        "struct Counter {\n  pub x: Int\n  pub fn +(n: Int): Int {\n    self.x += n\n    self.x\n  }\n}\nfn main {\n  xs = [Counter { x: 0 }]\n  h = spawn {\n    xs[0].x\n  }\n  _ = xs[0] + 1\n  _ = h.join()\n}\n",
+        "cannot mutate xs",
+      ],
+      [
+        "module_const_op_mutate.av",
+        "struct Counter {\n  pub x: Int\n  pub fn +(n: Int): Int {\n    self.x += n\n    self.x\n  }\n}\nconst base = Counter { x: 1 }\nfn main {\n  _ = base + 1\n}\n",
+        "never changes",
+      ],
+    ]
+    for c in cases {
+      p = "${dir}/${c[0]}"
+      _ = fs.write(p, c[1])
+      t.rejects(p, c[2])
+    }
+    nil
+  })
+
+  // 3. Macro hygiene collect_introduced on non-name assignment targets
+  t.test("macro-hygiene-non-name-assignment-target", () {
+    tmp = 42
+    xs = [1, 2, 3]
+    quote {
+      xs[if true {
+        tmp = 0
+        tmp
+      } else {
+        0
+      }] = 99
+    }
+    t.check_eq(tmp, 42, "caller tmp binding preserved across quote index assignment")
+    t.check_eq(xs[0], 99, "quote index assignment updated xs[0]")
+    nil
+  })
+
+  // 4. Freeze helper symbol uniqueness for distinct optional Hash types (both orderings)
+  t.test("optional-hash-freeze-helper-distinct-types", () {
+    order_a_av = "${dir}/freeze_order_a.av"
+    _ = fs.write(order_a_av, "fn main {\n  h_arr: Hash(String, Array(Int))? = [\"a\": [1, 2]]\n  t1 = spawn {\n    if m = h_arr {\n      if v = m.get(\"a\") { v[0] + v[1] } else { 0 }\n    } else {\n      0\n    }\n  }\n  h_int: Hash(String, Int)? = [\"k\": 42]\n  t2 = spawn {\n    if m = h_int {\n      m.get(\"k\") ?? 0\n    } else {\n      0\n    }\n  }\n  a = t1.join() ?? -1\n  b = t2.join() ?? -1\n  puts(\"\${a},\${b}\")\n}\n")
+    if res_a = process.output(compiler, ["run", order_a_av]) {
+      t.check_eq(res_a.status, 0, "optional Hash freeze Order A runs without crash")
+      t.check_eq(res_a.stdout.strip(), "3,42", "optional Hash freeze Order A joins cleanly")
+    } else _ {
+      t.fail("failed to run optional Hash freeze Order A")
+    }
+
+    order_b_av = "${dir}/freeze_order_b.av"
+    _ = fs.write(order_b_av, "import std.sync\nfn main {\n  h_int2: Hash(String, Int)? = [\"k\": 7]\n  t1 = spawn {\n    if m = h_int2 { m.get(\"k\") ?? 0 } else { 0 }\n  }\n  _ = t1.join()\n  ch = sync.Channel(Int).new(1)\n  inner = [1, 2]\n  h_arr2: Hash(String, Array(Int))? = [\"a\": inner]\n  t2 = spawn {\n    _ = ch.recv()\n    if m = h_arr2 {\n      if v = m.get(\"a\") { v.size } else { 0 }\n    } else {\n      0\n    }\n  }\n  inner.push(3)\n  _ = ch.send(1)\n  _ = t2.join()\n  puts(\"unfrozen\")\n}\n")
+    if res_b = process.output(compiler, ["run", order_b_av]) {
+      t.check(res_b.status != 0, "optional Hash freeze Order B traps on mutating frozen inner array")
+      t.check(!res_b.stdout.contains("unfrozen"), "optional Hash freeze Order B does not reach post-push code")
+    } else _ {
+      t.fail("failed to run optional Hash freeze Order B")
+    }
+    nil
+  })
+
+  // 5. Libm intrinsic name coexisting with alternate C lib signature
+  t.test("libm-intrinsic-coexists-with-c-lib-signature", () {
+    sqrt_c = "${dir}/sqrt_alt.c"
+    _ = fs.write(sqrt_c, "#include <stdint.h>\n#pragma GCC diagnostic ignored \"-Wbuiltin-declaration-mismatch\"\nint32_t sqrt(const char *msg) { return msg && msg[0] == 'h' ? 7 : 0; }\n")
+    sqrt_av = "${dir}/sqrt_alt.av"
+    _ = fs.write(sqrt_av, "lib C {\n  fun sqrt(msg: String): Int32\n}\nfn main {\n  a = 9.0.sqrt()\n  b = C.sqrt(\"hi\").to_i()\n  puts(\"\${fmt_float(a, 1)},\${b}\")\n}\n")
+    sqrt_bin = "${dir}/sqrt_alt.bin"
+    if cres = process.output(compiler, ["compile", sqrt_av, sqrt_bin, "--cc", sqrt_c]) {
+      t.check_eq(cres.status, 0, "libm intrinsic + alternate C sqrt compiles cleanly")
+      if rres = process.output(sqrt_bin, []) {
+        t.check_eq(rres.status, 0, "libm intrinsic + alternate C sqrt runs cleanly")
+        t.check_eq(rres.stdout.strip(), "3.0,7", "libm intrinsic and C sqrt both produce expected values")
+      } else _ {
+        t.fail("failed to execute libm intrinsic helper binary")
+      }
+    } else _ {
+      t.fail("failed to invoke compiler for libm intrinsic test")
+    }
+    nil
+  })
+
+  // 6. C-boundary NULL-string traps (struct field & callback) + positive twins
+  t.test("c-boundary-null-string-traps-and-positive-twins", () {
+    null_c = "${dir}/null_str.c"
+    _ = fs.write(null_c, "#include <stdint.h>\n#include <stddef.h>\nstruct Pair { const char *name; int32_t id; };\nstruct OptPair { const char *name; int32_t id; };\nstruct Pair make_null_pair(void) { struct Pair p = { NULL, 1 }; return p; }\nstruct Pair make_ok_pair(void) { struct Pair p = { \"ok\", 2 }; return p; }\nstruct OptPair make_null_opt_pair(void) { struct OptPair p = { NULL, 3 }; return p; }\nvoid invoke_null_cb(void (*cb)(const char *)) { cb(NULL); }\n")
+
+    // 6a: C struct returning NULL in non-optional String field traps cleanly
+    s_av = "${dir}/null_struct.av"
+    s_bin = "${dir}/null_struct.bin"
+    _ = fs.write(s_av, "struct Pair {\n  pub name: String\n  pub id: Int32\n}\nlib C {\n  fun make_null_pair: Pair\n}\nfn main {\n  p = C.make_null_pair()\n  puts(p.name)\n}\n")
+    if cres = process.output(compiler, ["compile", s_av, s_bin, "--cc", null_c]) {
+      t.check_eq(cres.status, 0, "NULL struct field test compiles")
+      if rres = process.output(s_bin, []) {
+        t.check(rres.status != 0, "NULL C struct String field exits non-zero")
+        t.check(rres.stderr.contains("null") || rres.stderr.contains("NULL"), "NULL C struct String field reports null trap in stderr")
+      } else _ {
+        t.fail("failed to run NULL struct field binary")
+      }
+    } else _ {
+      t.fail("failed to compile NULL struct field test")
+    }
+
+    // 6b: C callback passing NULL to non-optional String parameter traps cleanly
+    cb_av = "${dir}/null_cb.av"
+    cb_bin = "${dir}/null_cb.bin"
+    _ = fs.write(cb_av, "lib C {\n  fun invoke_null_cb(cb: fn(String))\n}\nfn on_str(s: String) {\n  puts(s)\n}\nfn main {\n  C.invoke_null_cb(on_str)\n}\n")
+    if cres = process.output(compiler, ["compile", cb_av, cb_bin, "--cc", null_c]) {
+      t.check_eq(cres.status, 0, "NULL callback param test compiles")
+      if rres = process.output(cb_bin, []) {
+        t.check(rres.status != 0, "NULL C callback String param exits non-zero")
+        t.check(rres.stderr.contains("null") || rres.stderr.contains("NULL"), "NULL C callback String param reports null trap in stderr")
+      } else _ {
+        t.fail("failed to run NULL callback param binary")
+      }
+    } else _ {
+      t.fail("failed to compile NULL callback param test")
+    }
+
+    // 6c: Positive twins (non-NULL String field and NULL String? field)
+    ok_av = "${dir}/null_ok.av"
+    ok_bin = "${dir}/null_ok.bin"
+    _ = fs.write(ok_av, "struct Pair {\n  pub name: String\n  pub id: Int32\n}\nstruct OptPair {\n  pub name: String?\n  pub id: Int32\n}\nlib C {\n  fun make_ok_pair: Pair\n  fun make_null_opt_pair: OptPair\n}\nfn main {\n  ok = C.make_ok_pair()\n  opt = C.make_null_opt_pair()\n  opt_s = opt.name ?? \"nil\"\n  puts(\"\${ok.name}:\${ok.id}:\${opt_s}:\${opt.id}\")\n}\n")
+    if cres = process.output(compiler, ["compile", ok_av, ok_bin, "--cc", null_c]) {
+      t.check_eq(cres.status, 0, "positive C string struct twins compile")
+      if rres = process.output(ok_bin, []) {
+        t.check_eq(rres.status, 0, "positive C string struct twins run cleanly")
+        t.check_eq(rres.stdout.strip(), "ok:2:nil:3", "non-NULL String and NULL String? fields decode cleanly")
+      } else _ {
+        t.fail("failed to run positive C string struct twins binary")
+      }
+    } else _ {
+      t.fail("failed to compile positive C string struct twins test")
+    }
+    nil
+  })
+
+  // 7. TLS handshake total CLOCK_MONOTONIC deadline resists slowloris drip
+  t.test("tls-handshake-total-monotonic-deadline", () {
+    port_ch = sync.Channel(Int).new(1)
+    srv = spawn {
+      if ln = net.TcpListener.listen("127.0.0.1", 0) {
+        _ = port_ch.send(ln.port())
+        if conn = ln.accept(3000) {
+          drip = Buf.new()
+          drip.push_byte(0x16)
+          drip_bytes = drip.to_bytes()
+          for i in 0..16 {
+            _ = i
+            time.sleep_ms(150)
+            if _ = conn.write(drip_bytes) {
+            } else _ {
+              break
+            }
+          }
+          conn.close()
+        }
+        ln.close()
+      } else _ {
+        _ = port_ch.send(-1)
+      }
+      0
+    }
+    port = port_ch.recv() ?? -1
+    if port > 0 {
+      t0 = time.now()
+      timed_out = if c = tls.connect("127.0.0.1", port, true, "", 400) {
+        c.close()
+        false
+      } else _ {
+        true
+      }
+      elapsed = time.now().diff_ms(t0)
+      _ = srv.join()
+      t.check(timed_out, "tls.connect fails on slowloris handshake drip")
+      t.check(elapsed < 1500, "tls.connect enforces total monotonic deadline (< 1500ms, got ${elapsed}ms)")
+    } else {
+      _ = srv.join()
+      t.fail("TcpListener.listen failed for slowloris TLS test")
+    }
+    nil
+  })
+
+  // 8. TCP connect single monotonic deadline fails fast on closed port
+  t.test("tcp-connect-closed-port-fails-fast", () {
+    if ln = net.TcpListener.listen("127.0.0.1", 0) {
+      closed_port = ln.port()
+      ln.close()
+
+      t0 = time.now()
+      net_failed = if c = net.TcpConn.connect("127.0.0.1", closed_port, 500) {
+        c.close()
+        false
+      } else _ {
+        true
+      }
+      elapsed_net = time.now().diff_ms(t0)
+      t.check(net_failed, "net.TcpConn.connect fails on closed port")
+      t.check(elapsed_net < 1000, "net.TcpConn.connect fails fast on closed port (${elapsed_net}ms)")
+
+      t1 = time.now()
+      tls_tcp_failed = if c = tls.connect_tcp("127.0.0.1", closed_port, 500) {
+        c.close()
+        false
+      } else _ {
+        true
+      }
+      elapsed_tls = time.now().diff_ms(t1)
+      t.check(tls_tcp_failed, "tls.connect_tcp fails on closed port")
+      t.check(elapsed_tls < 1000, "tls.connect_tcp fails fast on closed port (${elapsed_tls}ms)")
+    } else _ {
+      t.fail("TcpListener.listen failed for closed-port test")
+    }
+    nil
+  })
+
+  // Self-signed cert for TLS/WSS tests below
+  cert = "${dir}/cert.pem"
+  key = "${dir}/key.pem"
+  has_cert = make_self_signed_cert(dir)
+  t.check(has_cert, "generated self-signed loopback cert")
+
+  // 9. Non-blocking SSL_shutdown in tls.Conn.close
+  t.test("tls-close-nonblocking-ssl-shutdown", () {
+    if !has_cert {
+      t.fail("missing self-signed cert")
+      return nil
+    }
+    if lst = tls.listen(0, cert, key) {
+      port = lst.port()
+      ready = sync.Channel(Int).new(1)
+      done_ch = sync.Channel(Int).new(1)
+      cli = spawn {
+        if c = tls.connect("127.0.0.1", port, true, "", 5000) {
+          _ = c.write_str("hi")
+          _ = ready.send(1)
+          // Deliberately stop reading until server finishes close()
+          _ = done_ch.recv()
+          c.close()
+        } else _ {
+          _ = ready.send(0)
+        }
+        0
+      }
+      if sc = lst.accept() {
+        _ = sc.read(16)
+        _ = ready.recv()
+        t0 = time.now()
+        sc.close()
+        elapsed = time.now().diff_ms(t0)
+        t.check(elapsed < 500, "server tls.Conn.close completes without blocking (< 500ms, got ${elapsed}ms)")
+      } else _ {
+        t.fail("tls.listen.accept failed")
+      }
+      _ = done_ch.send(1)
+      _ = cli.join()
+      lst.close()
+    } else _ {
+      t.fail("tls.listen failed for non-blocking shutdown test")
+    }
+    nil
+  })
+
+  // 10. Non-minimal RFC 6455 section 5.2 WebSocket payload length rejection (WS + WSS)
+  t.test("websocket-nonminimal-payload-length-rejected", () {
+    // 10a: Plain WS server (std.http)
+    if srv = http.listen(0, "127.0.0.1") {
+      port = srv.port()
+      srv.websocket("/echo", (conn, msg) {
+        _ = conn.send_message(msg)
+      })
+      srv.get("/__stop", (req) {
+        _ = req
+        srv.close()
+        http.Response.text("bye")
+      })
+      out = sync.Channel(String).new(1)
+      cli = spawn {
+        res = "ERR:connect"
+        if c = net.TcpConn.connect("127.0.0.1", port, 5000) {
+          _ = c.set_read_timeout(2000)
+          hs = "GET /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+          _ = c.write(hs)
+          hdr = ""
+          while !hdr.contains("\r\n\r\n") {
+            if chunk = c.read(4096) {
+              if chunk.size == 0 {
+                break
+              }
+              hdr = "${hdr}${chunk.to_s()}"
+            } else _ {
+              break
+            }
+          }
+          if hdr.contains("101") {
+            _ = c.write(build_nonminimal_ws_text_frame())
+            if resp = c.read(64) {
+              if resp.size >= 4 && resp[0] == 0x88 {
+                code = (resp[2].to_i() << 8) | resp[3].to_i()
+                res = "close:${code}"
+              } else {
+                res = "unexpected:${resp.size}"
+              }
+            } else _ {
+              res = "ERR:read"
+            }
+          } else {
+            res = "ERR:handshake"
+          }
+          c.close()
+        }
+        _ = out.send(res)
+        _ = http.get("http://127.0.0.1:${port}/__stop")
+        0
+      }
+      srv.serve()
+      _ = cli.join()
+      t.check_eq(out.recv() ?? "", "close:1002", "plain WS server rejects non-minimal 16-bit length with close code 1002")
+    } else _ {
+      t.fail("http.listen failed for WS non-minimal length test")
+    }
+
+    // 10b: WSS server (std.tls WssConn.recv_text)
+    if !has_cert {
+      t.fail("missing self-signed cert for WSS test")
+      return nil
+    }
+    if lst = tls.listen(0, cert, key) {
+      port = lst.port()
+      cli = spawn {
+        if c = tls.connect("127.0.0.1", port, true, "", 5000) {
+          _ = c.set_read_timeout(2000)
+          hs = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+          _ = c.write_str(hs)
+          hdr = ""
+          while !hdr.contains("\r\n\r\n") {
+            if chunk = c.read(4096) {
+              if chunk.size == 0 {
+                break
+              }
+              hdr = "${hdr}${chunk.to_s()}"
+            } else _ {
+              break
+            }
+          }
+          if hdr.contains("101") {
+            _ = c.write(build_nonminimal_ws_text_frame())
+            _ = c.read(64)
+          }
+          c.close()
+        }
+        0
+      }
+      if sc = lst.accept() {
+        if sws = tls.accept_wss(sc) {
+          if _ = sws.recv_text() {
+            t.check(false, "WssConn.recv_text must reject non-minimal 16-bit payload length")
+          } else e {
+            t.check(e.msg.contains("non-minimal"), "WssConn.recv_text returns non-minimal length error (got: ${e.msg})")
+          }
+          sws.close()
+        } else _ {
+          sc.close()
+          t.fail("tls.accept_wss failed")
+        }
+      } else _ {
+        t.fail("tls.listen.accept failed for WSS test")
+      }
+      _ = cli.join()
+      lst.close()
+    } else _ {
+      t.fail("tls.listen failed for WSS non-minimal length test")
+    }
+    nil
+  })
+
+  // 11. Immediate failure on malformed HTTP response head (no hang waiting for close)
+  t.test("http-client-malformed-response-head-fails-immediately", () {
+    port_ch = sync.Channel(Int).new(1)
+    srv = spawn {
+      if ln = net.TcpListener.listen("127.0.0.1", 0) {
+        _ = port_ch.send(ln.port())
+        if conn = ln.accept(3000) {
+          _ = conn.set_read_timeout(3000)
+          _ = conn.read(4096)
+          _ = conn.write("NOT_HTTP\r\n\r\n")
+          // Keep socket open up to 3s unless client closes immediately on error
+          _ = conn.read(64)
+          conn.close()
+        }
+        ln.close()
+      } else _ {
+        _ = port_ch.send(-1)
+      }
+      0
+    }
+    port = port_ch.recv() ?? -1
+    if port > 0 {
+      t0 = time.now()
+      failed = if _ = http.get("http://127.0.0.1:${port}/", timeout_ms: 5000) {
+        false
+      } else _ {
+        true
+      }
+      elapsed = time.now().diff_ms(t0)
+      _ = srv.join()
+      t.check(failed, "http.get fails on malformed HTTP response head")
+      t.check(elapsed < 1000, "http.get fails immediately without waiting for peer close (< 1000ms, got ${elapsed}ms)")
+    } else {
+      _ = srv.join()
+      t.fail("TcpListener.listen failed for malformed HTTP head test")
+    }
+    nil
+  })
+
+  // 12. Bindgen parameter collision avoidance and keyword type rejection
+  t.test("bindgen-param-collision-and-keyword-record-rejection", () {
+    bind_bin = "./runtime/build/avant-bind"
+    t.check(fs.exists(bind_bin), "avant-bind binary exists")
+
+    // 12a: Unnamed parameter colliding with explicit arg0 gets distinct name and passes avant check
+    collide_h = "${dir}/collide.h"
+    _ = fs.write(collide_h, "void collide_fn(int, int arg0);\n")
+    if bres = process.output(bind_bin, ["collide", collide_h]) {
+      t.check_eq(bres.status, 0, "avant-bind succeeds on (int, int arg0)")
+      collide_av = "${dir}/collide.av"
+      _ = fs.write(collide_av, "${bres.stdout}\nfn main {\n}\n")
+      if chk = process.output(compiler, ["check", collide_av]) {
+        t.check_eq(chk.status, 0, "avant-bind output for (int, int arg0) passes avant check")
+      } else _ {
+        t.fail("failed to run avant check on bindgen output")
+      }
+    } else _ {
+      t.fail("failed to invoke avant-bind on collide.h")
+    }
+
+    // 12b: Keyword struct tag `fn` in type position is rejected instead of emitting Ptr(fn)
+    kw_h = "${dir}/bad_kw.h"
+    _ = fs.write(kw_h, "typedef struct fn BadA;\ntypedef struct fn BadB;\nvoid use_bad(BadA *p);\n")
+    if kres = process.output(bind_bin, ["badkw", kw_h]) {
+      t.check(kres.status != 0, "avant-bind rejects keyword struct tag `fn` in type position")
+      t.check(!kres.stdout.contains("Ptr(fn)"), "avant-bind does not emit invalid Ptr(fn)")
+    } else _ {
+      t.fail("failed to invoke avant-bind on bad_kw.h")
+    }
+    nil
+  })
+
+  // 13. Standalone Void-returning overloaded binary operator as statement and spawn tail
+  t.test("void-overloaded-binary-op-statement-and-spawn", () {
+    void_op_av = "${dir}/void_binary_op.av"
+    _ = fs.write(void_op_av, "struct Counter {\n  pub x: Int\n  pub fn +(n: Int) {\n    self.x += n\n  }\n}\nfn main {\n  c = Counter { x: 0 }\n  c + 1\n  c + 4\n  h = spawn {\n    d = Counter { x: 10 }\n    d + 5\n  }\n  _ = h.join()\n  puts(\"\${c.x}\")\n}\n")
+    if res = process.output(compiler, ["run", void_op_av]) {
+      t.check_eq(res.status, 0, "Void overloaded binary op statement and spawn tail compiles and runs cleanly")
+      t.check_eq(res.stdout.strip(), "5", "Void overloaded binary op mutates receiver as expected")
+    } else _ {
+      t.fail("failed to run Void overloaded binary op test")
+    }
+    nil
+  })
+
+  // 14. User-keyed Hash with Wrap(Set(Int)) and Wrap(Hash(Int, Bool)) in the same program
+  t.test("hash-user-key-set-and-hash-bool-coexist", () {
+    ukey_av = "${dir}/hash_ukey_set_vs_bool.av"
+    _ = fs.write(ukey_av, "struct Wrap(T) {\n  pub id: Int\n  pub fn hash(h: Hasher) {\n    h.add(self.id)\n  }\n  pub fn equals(other: Wrap(T)): Bool {\n    self.id == other.id\n  }\n}\nfn main {\n  h1: Hash(Wrap(Set(Int)), Int) = Hash(Wrap(Set(Int)), Int).new()\n  k1: Wrap(Set(Int)) = Wrap { id: 1 }\n  h1[k1] = 11\n  h2: Hash(Wrap(Hash(Int, Bool)), Int) = Hash(Wrap(Hash(Int, Bool)), Int).new()\n  k2: Wrap(Hash(Int, Bool)) = Wrap { id: 2 }\n  h2[k2] = 22\n  a = h1.get(k1) ?? 0\n  b = h2.get(k2) ?? 0\n  puts(\"\${a},\${b}\")\n}\n")
+    if res = process.output(compiler, ["run", ukey_av]) {
+      t.check_eq(res.status, 0, "Hash(Wrap(Set(Int)), Int) and Hash(Wrap(Hash(Int, Bool)), Int) compile and run cleanly")
+      t.check_eq(res.stdout.strip(), "11,22", "both user-keyed Hashes store and retrieve distinct entries")
+    } else _ {
+      t.fail("failed to run Hash user-key Set vs Hash(Int, Bool) test")
+    }
+    nil
+  })
+
+  // 15. Cross-module generic Box(ma.Foo) + Box(mb.Foo) / Box(mc.Foo) in const
+  t.test("const-cross-module-generic-box-collision", () {
+    cdir = t.temp_dir()
+    _ = fs.write("${cdir}/ma.av", "pub struct Foo {\n  pub x: Int\n}\n")
+    _ = fs.write("${cdir}/mb.av", "import std.sync\npub class Foo {\n  pub m: sync.Mutex(Int)\n  pub fn initialize {\n    self.m = sync.Mutex.new(0)\n  }\n}\n")
+    _ = fs.write("${cdir}/mc.av", "pub struct Foo {\n  pub xs: Array(Int)\n}\n")
+
+    mutex_av = "${cdir}/const_box_mutex.av"
+    _ = fs.write(mutex_av, "import ma\nimport mb\nstruct Box(T) {\n  pub v: T\n}\nstruct Pair {\n  pub f1: Box(ma.Foo)\n  pub f2: Box(mb.Foo)\n}\nconst p = Pair { f1: Box { v: ma.Foo { x: 1 } }, f2: Box { v: mb.Foo.new() } }\nfn main {\n  puts(p.f1.v.x)\n}\n")
+    t.rejects(mutex_av, "Mutex")
+
+    arr_av = "${cdir}/const_box_array.av"
+    _ = fs.write(arr_av, "import ma\nimport mc\nstruct Box(T) {\n  pub v: T\n}\nstruct Pair {\n  pub f1: Box(ma.Foo)\n  pub f2: Box(mc.Foo)\n}\nconst p = Pair { f1: Box { v: ma.Foo { x: 1 } }, f2: Box { v: mc.Foo { xs: [1, 2] } } }\nfn mutate(xs: Array(Int)) {\n  xs.push(3)\n}\nfn main {\n  mutate(p.f2.v.xs)\n  puts(\"unfrozen\")\n}\n")
+    if res = process.output(compiler, ["run", arr_av]) {
+      t.check(res.status != 0, "const holding Box(ma.Foo) + Box(mc.Foo) freezes f2 inner Array and traps on push")
+      t.check(!res.stdout.contains("unfrozen"), "const Box(mc.Foo) inner Array push does not reach post-push code")
+    } else _ {
+      t.fail("failed to run const cross-module Box Array freeze test")
+    }
+    nil
+  })
+
+  // 16. Nominal struct Array_Int coexisting with Array(Int) in bounds, walk, and JSON codec
+  t.test("nominal-array-int-coexists-with-array-of-int", () {
+    // 16a: Bounds prover reach_memo does not conflate Array_Int with Array(Int)
+    bounds_av = "${dir}/bounds_arr_int.av"
+    _ = fs.write(bounds_av, "struct Array_Int {\n  pub x: Int = 0\n}\nfn touch_nominal(a: Array_Int): Int {\n  a.x\n}\nfn shrink_arr(xs: Array(Int)) {\n  xs.clear()\n}\nfn main {\n  xs = [10, 20, 30]\n  a = Array_Int { x: 1 }\n  i = 0\n  acc = 0\n  while i < xs.size {\n    acc += touch_nominal(a)\n    acc += xs[i]\n    i += 1\n  }\n  j = 0\n  while j < xs.size {\n    shrink_arr(xs)\n    acc += xs[j]\n    j += 1\n  }\n  puts(\"survived:\${acc}\")\n}\n")
+    if res = process.output(compiler, ["run", bounds_av]) {
+      t.check(res.status != 0, "Array_Int + Array(Int) bounds prover still traps on OOB after shrink")
+      t.check(!res.stdout.contains("survived"), "Array_Int + Array(Int) bounds prover does not bypass OOB check")
+    } else _ {
+      t.fail("failed to run Array_Int bounds prover test")
+    }
+
+    // 16b: Walk proof cache does not conflate Array_Int with Array(Int)
+    walk_av = "${dir}/walk_arr_int.av"
+    _ = fs.write(walk_av, "struct Array_Int {\n  pub x: Int = 0\n}\nfn touch_nominal(a: Array_Int): Int {\n  a.x\n}\nfn shake_arr(xs: Array(Int)) {\n  xs.clear()\n}\nfn main {\n  xs = [3, 1, 2]\n  a = Array_Int { x: 1 }\n  acc = 0\n  for v in xs {\n    acc += touch_nominal(a) + v\n  }\n  ys = xs\n  xs.sort (p, q) {\n    shake_arr(ys)\n    p < q\n  }\n  puts(\"survived:\${acc}:\${xs.size}\")\n}\n")
+    if res = process.output(compiler, ["run", walk_av]) {
+      t.check(res.status != 0, "Array_Int + Array(Int) sort comparator clearing Array(Int) still traps")
+      t.check(!res.stdout.contains("survived"), "Array_Int + Array(Int) walk proof does not elide walk-mark check")
+    } else _ {
+      t.fail("failed to run Array_Int walk proof test")
+    }
+
+    // 16c: JSON codec handles struct holding both Array_Int and Array(Int)
+    json_av = "${dir}/json_arr_int.av"
+    _ = fs.write(json_av, "import std.json\nstruct Array_Int {\n  pub x: Int = 0\n}\nstruct Both {\n  pub a: Array_Int\n  pub b: Array(Int)\n}\nfn main {\n  v = Both { a: Array_Int { x: 7 }, b: [10, 20, 30] }\n  s = json.encode(v)\n  if d = json.decode(s, Both) {\n    puts(\"\${d.a.x}:\${d.b.size}:\${d.b[0]}:\${d.b[2]}\")\n  } else _ {\n    puts(\"err\")\n  }\n}\n")
+    if res = process.output(compiler, ["run", json_av]) {
+      t.check_eq(res.status, 0, "JSON encode/decode of struct holding Array_Int and Array(Int) compiles and runs cleanly")
+      t.check_eq(res.stdout.strip(), "7:3:10:30", "JSON roundtrip preserves both Array_Int and Array(Int) fields")
+    } else _ {
+      t.fail("failed to run Array_Int JSON codec test")
+    }
+    nil
+  })
+
+  t.finish()
+}

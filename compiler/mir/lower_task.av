@@ -144,6 +144,18 @@ pub fn (lw: MirLower) handle_layout(t: Ty, loc: Location): Int {
   if known >= 0 {
     return known
   }
+  if !t.is_void() && lw.ty_reaches_busy(t) {
+    // A task handle is held by reference (`ref %task_handle(...)`, 1 word),
+    // so noting it empty breaks a cycle with a busy enclosing aggregate;
+    // fill_handle_layout completes its fields once busy layouts finish.
+    ef: Array(Int) = []
+    en: Array(String) = []
+    id = lw.lw_b.note_layout(name, mlk_record, ef, en)
+    lw.lw_pend_hd_id.push(id)
+    lw.lw_pend_hd_ty.push(t)
+    lw.lw_pend_hd_loc.push(loc)
+    return id
+  }
   fields: Array(Int) = []
   names: Array(String) = []
   fields.push(mt_u64)
@@ -160,6 +172,27 @@ pub fn (lw: MirLower) handle_layout(t: Ty, loc: Location): Int {
     return -1
   }
   lw.lw_b.note_layout(name, mlk_record, fields, names)
+}
+
+// Completes a deferred task handle layout once all enclosing busy layouts
+// have been noted.
+pub fn (lw: MirLower) fill_handle_layout(id: Int, t: Ty, loc: Location) {
+  fields: Array(Int) = []
+  names: Array(String) = []
+  fields.push(mt_u64)
+  names.push("task")
+  fields.push(mt_str)
+  names.push("what")
+  fields.push(mt_str)
+  names.push("site")
+  if !t.is_void() {
+    fields.push(lw.field_mty(t, loc))
+    names.push("value")
+  }
+  if lw.failed() {
+    return
+  }
+  lw.lw_m.types.set_fields(id, fields, names)
 }
 
 // ---- spawn and join
@@ -220,9 +253,14 @@ pub fn (lw: MirLower) each_array_capture(e: Expr, c: Int, base: Int, freeze: Boo
     t = e.cap_tys[i]
     if mir_freezes(t) {
       lw.at(e.loc)
-      v = lw.tmp(ts.layouts[l].fields[base + i], b.rv_use(b.copy(b.field(b.deref(b.pl(c)), base + i))))
+      ft = ts.layouts[l].fields[base + i]
+      v = lw.tmp(ft, b.rv_use(b.copy(b.field(b.deref(b.pl(c)), base + i))))
       if freeze {
-        lw.freeze_array(v, t, e.loc)
+        vh = lw.hold(v, ft)
+        lw.freeze_array(b.copy_local(vh), t, e.loc)
+        if mir_collection_has_nested_composite(t) {
+          lw.freeze_collection_composites(b.copy_local(vh), t, e.loc)
+        }
       } else {
         lw.thaw_array(v, t, e.loc)
       }
@@ -316,10 +354,6 @@ pub fn (lw: MirLower) task_fails(e: Expr): Bool {
   false
 }
 
-pub fn mir_is_channel(t: Ty): Bool {
-  t.is_class() && t.mod_name == "std.sync" && (t.origin == "Channel" || t.name == "Channel")
-}
-
 // `<enclosing>#spawnN#fail(_1: ref)`: what the runtime runs on the worker
 // when the block trapped (runtime/avant_task.c run_job): each captured
 // Array thawed, as the block's normal end does (thaw_captures), and each captured Channel closed, as `close` does (lock, closed,
@@ -373,7 +407,10 @@ pub fn (lw: MirLower) lower_fail_thunk(e: Expr, sym: String, l: Int) {
 pub fn (lw: MirLower) lower_join(e: Expr, recv: Expr): MOperand {
   b = lw.lw_b
   h0 = lw.lower_expr(recv)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() {
+      return b.copy_local(b.temp(lw.ety(e)))
+    }
     return b.c_i32(0)
   }
   if rt = recv.ty, rt.is_join(), vt = rt.inner {
@@ -483,15 +520,33 @@ pub fn (lw: MirLower) lower_parallel(e: Expr, recv: Expr): MOperand {
     return zero
   }
   a0 = lw.lower_expr(recv)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() {
+      return b.copy_local(b.temp(oty))
+    }
     return zero
   }
   lw.at(e.loc)
   a = b.temp(aty)
   b.assign(b.pl(a), b.rv_use(a0))
+  // Freeze the input array before reading its size and allocating the
+  // output buffer and task context so a finalizer running at any of
+  // those allocation safepoints cannot shrink or clear `a`.
+  rt = ty_int()
+  if t0 = recv.ty {
+    rt = t0
+  }
+  lw.freeze_array(b.copy_local(a), rt, e.loc)
+  if mir_collection_has_nested_composite(rt) {
+    lw.freeze_collection_composites(b.copy_local(a), rt, e.loc)
+  }
+  if lw.failed() {
+    return zero
+  }
+  lw.at(e.loc)
   n = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(a)), 1))))
   n64 = lw.tmp(mt_u64, b.rv_cast(lw.dup(n), mt_u64))
-  bytes = lw.tmp(mt_u64, b.rv_bin(mop_mul, n64, lw.elem_size(oty)))
+  bytes = lw.checked_alloc_bytes(n64, oty, e.loc)
   d = b.temp(b.types.ref_to(lw.elems_of(oty)))
   b.call(d, "avant_alloc", [bytes, lw.buf_tid(oty)])
   out = lw.tmp(oty, b.rv_use(lw.array_header(oty, d, lw.dup(n))))
@@ -507,13 +562,8 @@ pub fn (lw: MirLower) lower_parallel(e: Expr, recv: Expr): MOperand {
   if lw.failed() {
     return zero
   }
-  // The input and the captured arrays are frozen while the bodies
-  // run: a body may reach them through an alias or a call.
-  rt = ty_int()
-  if t0 = recv.ty {
-    rt = t0
-  }
-  lw.freeze_array(b.copy_local(a), rt, e.loc)
+  // Captured arrays are frozen while the bodies run: a body may reach
+  // them through an alias or a call.
   lw.freeze_captures(e, c, 2)
   if lw.failed() {
     return zero
@@ -606,9 +656,17 @@ pub fn mir_expr_try(e: Expr): Bool {
   if k == ex_lambda {
     return false
   }
-  if k == ex_call && (e.callee == "spawn" || e.callee == "parallel") {
+  if k == ex_call && e.resolved.size == 0 && (e.callee == "spawn" || e.callee == "parallel") {
     if own = e.block {
-      return mir_opt_try(e.receiver)
+      if mir_opt_try(e.receiver) {
+        return true
+      }
+      for a in e.args {
+        if mir_expr_try(a) {
+          return true
+        }
+      }
+      return false
     }
   }
   if mir_opt_try(e.inner) || mir_opt_try(e.receiver) || mir_opt_try(e.left) || mir_opt_try(e.right) || mir_opt_try(e.object) || mir_opt_try(e.cond) || mir_opt_try(e.size_expr) {
@@ -710,6 +768,15 @@ pub fn (lw: MirLower) task_boxes_expr(e: Expr, names: Array(String), tys: Array(
     }
     return
   }
+  if e.kind == ex_call && e.resolved.size == 0 && (e.callee == "spawn" || e.callee == "parallel") {
+    if own = e.block {
+      lw.task_boxes_opt(e.receiver, names, tys)
+      for arg in e.args {
+        lw.task_boxes_expr(arg, names, tys)
+      }
+      return
+    }
+  }
   lw.task_boxes_opt(e.inner, names, tys)
   lw.task_boxes_opt(e.receiver, names, tys)
   lw.task_boxes_opt(e.left, names, tys)
@@ -795,20 +862,26 @@ pub fn (lw: MirLower) load_captures(e: Expr, c: Int, l: Int, base: Int) {
 // emit_parallel_thunk, emit_mutex_with: the last value is not a counted
 // statement).
 pub fn (lw: MirLower) task_value(bl: Block, want: Ty): MOperand? {
+  ready = lw.box_ready_copy()
   mark = lw.lw_ffi.pins.size
   got = lw.task_value_in(bl, want)
   if lw.lw_ffi.pins.size == mark || lw.failed() {
+    lw.lw_cl.box_ready = ready
     return got
   }
   // The block's deferred blocks run once its value is computed.
   if v = got, !want.is_void() && lw.open_now() {
     ty = lw.ty_at(want, bl.loc, "a block's value")
     if lw.failed() {
+      lw.lw_cl.box_ready = ready
       return nil
     }
-    return lw.scope_value(v, ty, mark)
+    res = lw.scope_value(v, ty, mark)
+    lw.lw_cl.box_ready = ready
+    return res
   }
   lw.scope_end(mark)
+  lw.lw_cl.box_ready = ready
   got
 }
 
@@ -824,6 +897,9 @@ pub fn (lw: MirLower) task_value_in(bl: Block, want: Ty): MOperand? {
     return lw.lam_value(bl, want, mty, -1, -1)
   }
   if bl.body.size == 0 {
+    if want.is_void() || (want.is_union() && want.includes_void()) {
+      return nil
+    }
     lw.refuse(bl.loc, "an empty block")
     return nil
   }
@@ -839,9 +915,39 @@ pub fn (lw: MirLower) task_value_in(bl: Block, want: Ty): MOperand? {
     return nil
   }
   last = bl.body[bl.body.size - 1]
-  if x = last.expr, last.kind == st_expr {
-    v = lw.lower_expr(x)
+  if last.kind == st_if && last.tail_value && !want.is_void() {
+    mty = lw.ty_at(want, last.loc, "a block's value")
     if lw.failed() {
+      return nil
+    }
+    dest = lw.lw_b.temp(mty)
+    lw.lower_if_general(last, 1, dest, want)
+    if lw.failed() || !lw.open_now() {
+      return nil
+    }
+    return lw.lw_b.copy_local(dest)
+  }
+  if x = last.expr, last.kind == st_expr {
+    if xt = x.ty, xt.is_void() && x.kind == ex_switch && !want.is_void() {
+      lw.lower_stmt(last)
+      if lw.failed() {
+        return nil
+      }
+      if lw.open_now() {
+        if want.is_union() && want.includes_void() {
+          v = lw.coerce(lw.lw_b.c_i32(0), ty_void(), want, last.loc)
+          if lw.failed() {
+            return nil
+          }
+          return v
+        }
+        lw.at(last.loc)
+        lw.lw_b.unreachable()
+      }
+      return nil
+    }
+    v = lw.lower_expr(x)
+    if lw.failed() || !lw.open_now() {
       return nil
     }
     if xt = x.ty, !want.is_void() {
@@ -850,6 +956,10 @@ pub fn (lw: MirLower) task_value_in(bl: Block, want: Ty): MOperand? {
     return v
   }
   lw.lower_stmt(last)
+  if !lw.failed() && lw.open_now() && !want.is_void() && !(want.is_union() && want.includes_void()) {
+    lw.at(last.loc)
+    lw.lw_b.unreachable()
+  }
   nil
 }
 
@@ -908,6 +1018,13 @@ pub fn (lw: MirLower) lower_typed_spawn(t: MirTask, vt: Ty) {
     } else if lw.open_now() && vt.is_void() {
       lw.at(e.loc)
       b.ret()
+    } else if lw.open_now() && vt.is_union() && vt.includes_void() {
+      v = lw.coerce(b.c_i32(0), ty_void(), vt, e.loc)
+      if !lw.failed() {
+        lw.at(e.loc)
+        b.assign(b.pl(0), b.rv_use(v))
+        b.ret()
+      }
     }
     lw.finish_at(e.loc)
     b.end_fn()
@@ -1022,6 +1139,13 @@ pub fn (lw: MirLower) lower_par_thunk(t: MirTask) {
         lw.at(e.loc)
         b.assign(b.pl(0), b.rv_use(got0))
         b.ret()
+      } else if lw.open_now() && want.is_union() && want.includes_void() {
+        v0 = lw.coerce(b.c_i32(0), ty_void(), want, e.loc)
+        if !lw.failed() {
+          lw.at(e.loc)
+          b.assign(b.pl(0), b.rv_use(v0))
+          b.ret()
+        }
       }
       lw.finish_at(e.loc)
       b.end_fn()
@@ -1031,7 +1155,12 @@ pub fn (lw: MirLower) lower_par_thunk(t: MirTask) {
       lw.lower_par_store(t, l, wm)
       return
     }
-    if got = lw.task_value(bl, want), lw.open_now() {
+    val: MOperand? = lw.task_value(bl, want)
+    if _ = val {
+    } else if !lw.failed() && lw.open_now() && want.is_union() && want.includes_void() {
+      val = lw.coerce(b.c_i32(0), ty_void(), want, e.loc)
+    }
+    if got = val, !lw.failed() && lw.open_now() {
       lw.at(e.loc)
       ot = lw.elem_of(oty)
       r = lw.tmp(ot, b.rv_use(got))
@@ -1106,8 +1235,15 @@ pub fn (lw: MirLower) lower_mutex_with(e: Expr, recv: Expr, rt: Ty, bl: Block): 
     lw.refuse(e.loc, "this sync.Mutex.with")
     return zero
   }
+  vt = ty_void()
+  if t = e.ty {
+    vt = t
+  }
   o = lw.lower_expr(recv)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() && !vt.is_void() {
+      return b.copy_local(b.temp(lw.ety(e)))
+    }
     return zero
   }
   lw.at(e.loc)
@@ -1192,10 +1328,6 @@ pub fn (lw: MirLower) lower_mutex_with(e: Expr, recv: Expr, rt: Ty, bl: Block): 
   lw.lw_ffi.with_gate[h] = gi
   lw.lw_ffi.pins.push(-2 - h)
   lw.lw_ffi.pin_depth.push(lw.lw_heads.size)
-  vt = ty_void()
-  if t = e.ty {
-    vt = t
-  }
   got: MOperand? = nil
   if bl.body.size > 0 {
     got = lw.task_value(bl, vt)
@@ -1212,6 +1344,9 @@ pub fn (lw: MirLower) lower_mutex_with(e: Expr, recv: Expr, rt: Ty, bl: Block): 
     if out >= 0 {
       b.at(done)
       return b.copy_local(out)
+    }
+    if !vt.is_void() {
+      return b.copy_local(b.temp(lw.ety(e)))
     }
     return zero
   }
@@ -1294,7 +1429,13 @@ pub fn (lw: MirLower) lower_task_call(e: Expr): MOperand? {
     if e.resolved == "sync.Callback.from_ptr" && e.args.size == 1 {
       if cb_ty = recv.ty, cb_ty.ty_args.size == 1 {
         p_op = lw.lower_expr(e.args[0])
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
+          if !lw.failed() {
+            ret_mty0 = lw.ty_at(cb_ty.ty_args[0], e.loc, "sync.Callback.from_ptr result")
+            if !lw.failed() && ret_mty0 != mt_void {
+              return b.copy_local(b.temp(ret_mty0))
+            }
+          }
           return b.c_i32(0)
         }
         cb_mty = lw.ty_at(cb_ty, e.loc, "sync.Callback.from_ptr")
@@ -1337,6 +1478,9 @@ pub fn (lw: MirLower) lower_task_call(e: Expr): MOperand? {
     }
     return nil
   }
+  if e.resolved.size > 0 {
+    return nil
+  }
   if c == "spawn" {
     if bl2 = e.block {
       return lw.lower_spawn(e)
@@ -1345,7 +1489,7 @@ pub fn (lw: MirLower) lower_task_call(e: Expr): MOperand? {
   }
   if c == "avant_callback_pin" && e.args.size == 1 {
     o = lw.lower_expr(e.args[0])
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return b.c_i32(0)
     }
     lw.at(e.loc)
@@ -1355,7 +1499,7 @@ pub fn (lw: MirLower) lower_task_call(e: Expr): MOperand? {
   }
   if c == "avant_callback_unpin" && e.args.size == 1 {
     o = lw.lower_expr(e.args[0])
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return b.c_i32(0)
     }
     lw.at(e.loc)
@@ -1365,7 +1509,10 @@ pub fn (lw: MirLower) lower_task_call(e: Expr): MOperand? {
   }
   if c == "avant_callback_ptr" && e.args.size == 1 {
     o = lw.lower_expr(e.args[0])
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.copy_local(b.temp(mt_ptr))
+      }
       return b.c_i32(0)
     }
     lw.at(e.loc)
@@ -1380,7 +1527,10 @@ pub fn (lw: MirLower) lower_task_call(e: Expr): MOperand? {
   if c == "avant_gate_poisoned" && e.args.size == 1 {
     // Whether the gate is poisoned (Mutex.poisoned): a Bool.
     p0 = lw.place_of(e.args[0])
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.c_bool(false)
+      }
       return b.c_i32(0)
     }
     if p0.proj.size != 2 || p0.proj[0].kind != mpk_deref || p0.proj[1].kind != mpk_field {
@@ -1394,8 +1544,17 @@ pub fn (lw: MirLower) lower_task_call(e: Expr): MOperand? {
   }
   if c == "avant_gate_wait_timeout" && e.args.size == 2 {
     p1 = lw.place_of(e.args[0])
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.c_bool(false)
+      }
+      return b.c_i32(0)
+    }
     ms = lw.lower_expr(e.args[1])
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.c_bool(false)
+      }
       return b.c_i32(0)
     }
     if p1.proj.size != 2 || p1.proj[0].kind != mpk_deref || p1.proj[1].kind != mpk_field {
@@ -1413,7 +1572,7 @@ pub fn (lw: MirLower) lower_task_call(e: Expr): MOperand? {
     // The gate field's object and offset (the checker allows only a
     // field, whose place is its holder's local, a deref and the field).
     p = lw.place_of(e.args[0])
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return b.c_i32(0)
     }
     if p.proj.size != 2 || p.proj[0].kind != mpk_deref || p.proj[1].kind != mpk_field {

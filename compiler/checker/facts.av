@@ -510,7 +510,7 @@ pub fn (checker_self: Checker) bound_anchor_of(e: Expr): Int {
   if e.kind == ex_field {
     return checker_self.next_stamp()
   }
-  if e.kind == ex_name {
+  if e.kind == ex_name && !e.implicit_field {
     got = checker_self.sv_get(e.ident)
     if got.size > 0 {
       return checker_self.sv_stamp_of(e.ident)
@@ -529,19 +529,39 @@ pub fn (checker_self: Checker) bound_anchor_of(e: Expr): Int {
   0
 }
 
+pub fn (checker_self: Checker) is_builtin_size(e: Expr): Bool {
+  if e.kind != ex_field || e.method_call || e.ident != "size" {
+    return false
+  }
+  if obj = e.object {
+    ot_opt: Ty? = if t = obj.ty {
+      t
+    } else if obj.kind == ex_name && !obj.implicit_field {
+      checker_self.lookup(obj.ident)
+    } else {
+      nil
+    }
+    if ot = ot_opt {
+      return ot.is_array() || ot.is_string() || ot.is_bytes() || ot.is_buf() || ot.is_hash() || ot.is_carray()
+    }
+  }
+  false
+}
+
 pub fn (checker_self: Checker) bound_cont_of(e: Expr): String {
-  if e.kind == ex_field {
-    if e.ident == "size" {
-      if obj = e.object, obj.kind == ex_name {
-        if obj.implicit_field {
-          return ""
-        }
-        return obj.ident
+  if checker_self.is_builtin_size(e) {
+    if obj = e.object, obj.kind == ex_name {
+      if obj.implicit_field {
+        return ""
       }
+      return obj.ident
     }
     return ""
   }
-  if e.kind == ex_name {
+  if e.kind == ex_field {
+    return ""
+  }
+  if e.kind == ex_name && !e.implicit_field {
     got = checker_self.sv_get(e.ident)
     if got.size > 0 {
       return got
@@ -564,7 +584,7 @@ pub fn (checker_self: Checker) bound_delta_of(e: Expr): Int {
   if e.kind == ex_field {
     return 0
   }
-  if e.kind == ex_name {
+  if e.kind == ex_name && !e.implicit_field {
     got = checker_self.sv_get(e.ident)
     if got.size > 0 {
       return 0
@@ -604,12 +624,10 @@ pub fn (checker_self: Checker) value_is_nonneg(val: Expr, selfname: String): Boo
   if val.kind == ex_int {
     return true
   }
-  if val.kind == ex_field {
-    if val.ident == "size" {
-      return true
-    }
+  if checker_self.is_builtin_size(val) {
+    return true
   }
-  if val.kind == ex_name {
+  if val.kind == ex_name && !val.implicit_field {
     return checker_self.nn_has(val.ident)
   }
   if val.kind == ex_binary {
@@ -618,7 +636,7 @@ pub fn (checker_self: Checker) value_is_nonneg(val: Expr, selfname: String): Boo
         lok = false
         if l.kind == ex_int {
           lok = true
-        } else if l.kind == ex_name {
+        } else if l.kind == ex_name && !l.implicit_field {
           if checker_self.nn_has(l.ident) {
             lok = true
           }
@@ -626,7 +644,7 @@ pub fn (checker_self: Checker) value_is_nonneg(val: Expr, selfname: String): Boo
         rok = false
         if r.kind == ex_int {
           rok = true
-        } else if r.kind == ex_name {
+        } else if r.kind == ex_name && !r.implicit_field {
           if checker_self.nn_has(r.ident) {
             rok = true
           }
@@ -642,7 +660,7 @@ pub fn (checker_self: Checker) value_is_nonneg(val: Expr, selfname: String): Boo
         lok = false
         if l.kind == ex_int {
           lok = true
-        } else if l.kind == ex_name {
+        } else if l.kind == ex_name && !l.implicit_field {
           if checker_self.nn_has(l.ident) {
             lok = true
           }
@@ -653,7 +671,7 @@ pub fn (checker_self: Checker) value_is_nonneg(val: Expr, selfname: String): Boo
         rok = false
         if r.kind == ex_int {
           rok = true
-        } else if r.kind == ex_name {
+        } else if r.kind == ex_name && !r.implicit_field {
           if checker_self.nn_has(r.ident) {
             rok = true
           }
@@ -673,7 +691,7 @@ pub fn (checker_self: Checker) value_is_nonneg(val: Expr, selfname: String): Boo
 
 pub fn (checker_self: Checker) fact_after_stmt(stmt: Stmt) {
   if stmt.kind == st_assign {
-    if t = stmt.target, t.kind == ex_name {
+    if t = stmt.target, t.kind == ex_name && !t.implicit_field {
       v = t.ident
       checker_self.kill_facts_for(v)
       if stmt.op != tk_eq {
@@ -700,17 +718,24 @@ pub fn (checker_self: Checker) fact_after_stmt(stmt: Stmt) {
           checker_self.nn_remove(v)
         }
         sv_done = false
-        if val.kind == ex_field {
-          if val.ident == "size" {
-            if obj = val.object, obj.kind == ex_name {
-              checker_self.sv_put(v, obj.ident, checker_self.next_stamp())
-              sv_done = true
-            }
+        if checker_self.is_builtin_size(val) {
+          if obj = val.object, obj.kind == ex_name && !obj.implicit_field {
+            checker_self.sv_put(v, obj.ident, checker_self.next_stamp())
+            sv_done = true
           }
         }
         if val.kind == ex_array_new {
           if sz = val.size_expr {
-            if sz.kind == ex_name {
+            init_assigned: Array(String) = []
+            for el in val.elems {
+              checker_self.cap_collect_assigned_expr(el, init_assigned)
+            }
+            if b = val.block {
+              for bst in b.body {
+                checker_self.cap_collect_assigned_stmt(bst, init_assigned)
+              }
+            }
+            if sz.kind == ex_name && !sz.implicit_field && !init_assigned.has(sz.ident) {
               st = checker_self.next_stamp()
               checker_self.sv_put(sz.ident, v, st)
               checker_self.cs_put(v, sz.ident, 0, st)
@@ -718,14 +743,14 @@ pub fn (checker_self: Checker) fact_after_stmt(stmt: Stmt) {
             } else if sz.kind == ex_binary {
               if sz.op == tk_plus || sz.op == tk_minus {
                 if sl2 = sz.left, sr2 = sz.right {
-                  if sl2.kind == ex_name && checker_self.lit_small(sr2) {
+                  if sl2.kind == ex_name && !sl2.implicit_field && !init_assigned.has(sl2.ident) && checker_self.lit_small(sr2) {
                     d = sr2.int_bits.to_i()
                     if sz.op == tk_minus {
                       d = -d
                     }
                     checker_self.cs_put(v, sl2.ident, d, checker_self.next_stamp())
                   }
-                  if sr2.kind == ex_name && checker_self.lit_small(sl2) && sz.op == tk_plus {
+                  if sr2.kind == ex_name && !sr2.implicit_field && !init_assigned.has(sr2.ident) && checker_self.lit_small(sl2) && sz.op == tk_plus {
                     checker_self.cs_put(v, sr2.ident, sl2.int_bits.to_i(), checker_self.next_stamp())
                   }
                 }
@@ -884,7 +909,7 @@ pub fn (checker_self: Checker) step_is_nonneg(v: Expr): Bool {
   if v.kind == ex_int {
     return true
   }
-  if v.kind == ex_name {
+  if v.kind == ex_name && !v.implicit_field {
     return checker_self.nn_has(v.ident)
   }
   false
@@ -953,6 +978,11 @@ pub fn (checker_self: Checker) deep_ivar_ok_rest(s: Stmt, ivar: String): Bool {
 }
 
 pub fn (checker_self: Checker) deep_ivar_ok_expr(e: Expr, ivar: String): Bool {
+  if e.kind == ex_unary && e.op == tk_amp {
+    if inner = e.inner, inner.kind == ex_name && inner.ident == ivar {
+      return false
+    }
+  }
   if inner = e.inner, !checker_self.deep_ivar_ok_expr(inner, ivar) {
     return false
   }
@@ -1046,12 +1076,12 @@ pub fn (checker_self: Checker) collect_cond_nn(e: Expr, into: Array(String)) {
       return
     }
     if e.op == 47 {
-      if l = e.left, r = e.right, l.kind == ex_name && r.kind == ex_int && r.int_bits == 0 {
+      if l = e.left, r = e.right, l.kind == ex_name && !l.implicit_field && r.kind == ex_int && r.int_bits == 0 {
         into.push(l.ident)
       }
     }
     if e.op == tk_less_eq {
-      if l = e.left, r = e.right, r.kind == ex_name && l.kind == ex_int && l.int_bits == 0 {
+      if l = e.left, r = e.right, r.kind == ex_name && !r.implicit_field && l.kind == ex_int && l.int_bits == 0 {
         into.push(r.ident)
       }
     }
@@ -1077,7 +1107,7 @@ pub fn (checker_self: Checker) fact_from_cond(e: Expr, body: Array(Stmt), nnl: A
   is_le = false
   switch e.op {
     case tk_less {
-      if l = e.left, l.kind == ex_name {
+      if l = e.left, l.kind == ex_name && !l.implicit_field {
         ivar = l.ident
         if r = e.right {
           bound = r
@@ -1086,7 +1116,7 @@ pub fn (checker_self: Checker) fact_from_cond(e: Expr, body: Array(Stmt), nnl: A
     }
     case tk_less_eq {
       is_le = true
-      if l = e.left, l.kind == ex_name {
+      if l = e.left, l.kind == ex_name && !l.implicit_field {
         ivar = l.ident
         if r = e.right {
           bound = r
@@ -1094,7 +1124,7 @@ pub fn (checker_self: Checker) fact_from_cond(e: Expr, body: Array(Stmt), nnl: A
       }
     }
     case 47 {
-      if r = e.right, r.kind == ex_name {
+      if r = e.right, r.kind == ex_name && !r.implicit_field {
         ivar = r.ident
         if l = e.left {
           bound = l
@@ -1103,7 +1133,7 @@ pub fn (checker_self: Checker) fact_from_cond(e: Expr, body: Array(Stmt), nnl: A
     }
     case 48 {
       is_le = true
-      if r = e.right, r.kind == ex_name {
+      if r = e.right, r.kind == ex_name && !r.implicit_field {
         ivar = r.ident
         if l = e.left {
           bound = l
@@ -1185,9 +1215,22 @@ pub fn (checker_self: Checker) fact_from_cond(e: Expr, body: Array(Stmt), nnl: A
 }
 
 pub fn (checker_self: Checker) push_loop_facts(cond: Expr, body: Array(Stmt)) {
+  saved = checker_self.facts.fact_var.size
   nnl: Array(String) = []
   checker_self.collect_cond_nn(cond, nnl)
   checker_self.fact_from_cond(cond, body, nnl)
+  cond_assigned: Array(String) = []
+  checker_self.cap_collect_assigned_expr(cond, cond_assigned)
+  for name in cond_assigned {
+    checker_self.kill_facts_for(name)
+  }
+  for fi in saved..checker_self.facts.fact_var.size {
+    if checker_self.facts.fact_live[fi] == 1 && checker_self.facts.fact_cont[fi].size > 0 {
+      if checker_self.expr_shrinks(cond, checker_self.facts.fact_cont[fi], checker_self.facts.fact_cty[fi]) {
+        checker_self.facts.fact_live[fi] = 2
+      }
+    }
+  }
 }
 
 pub fn (checker_self: Checker) pop_loop_facts(saved: Int) {
@@ -1416,14 +1459,14 @@ pub fn (checker_self: Checker) expr_nonneg(e: Expr): Bool {
   if e.kind == ex_int {
     return true
   }
-  if e.kind == ex_name {
+  if e.kind == ex_name && !e.implicit_field {
     return checker_self.nn_proven(e.ident)
   }
   if checker_self.is_sqrt_toi(e) {
     return checker_self.sqrt_src_nonneg(e)
   }
   if e.kind == ex_field {
-    return e.ident == "size"
+    return checker_self.is_builtin_size(e)
   }
   if e.kind == ex_binary {
     if e.op == tk_star || e.op == tk_plus {
@@ -1446,7 +1489,7 @@ pub fn (checker_self: Checker) cap_of_expr(e: Expr): Int {
     }
     return -1
   }
-  if e.kind == ex_name {
+  if e.kind == ex_name && !e.implicit_field {
     return checker_self.cap_of(e.ident)
   }
   if checker_self.is_sqrt_toi(e) && checker_self.sqrt_src_nonneg(e) {
@@ -1454,7 +1497,7 @@ pub fn (checker_self: Checker) cap_of_expr(e: Expr): Int {
     return 3037000499
   }
   if e.kind == ex_field {
-    if e.ident == "size" {
+    if checker_self.is_builtin_size(e) {
       return 2147483647
     }
     return -1
@@ -1476,6 +1519,9 @@ pub fn (checker_self: Checker) cap_of_expr(e: Expr): Int {
         return cl + cr
       }
       if e.op == tk_star {
+        if !checker_self.expr_nonneg(l) || !checker_self.expr_nonneg(r) {
+          return -1
+        }
         cr = checker_self.cap_of_expr(r)
         if cr < 0 {
           return -1
@@ -1516,15 +1562,24 @@ pub fn (checker_self: Checker) flip_cmp(op: Int): Int {
 }
 
 pub fn (checker_self: Checker) push_guard_facts(e: Expr) {
+  checker_self.push_guard_facts_inner(e)
+  cond_assigned: Array(String) = []
+  checker_self.cap_collect_assigned_expr(e, cond_assigned)
+  for name in cond_assigned {
+    checker_self.cap_kill_guards(name)
+  }
+}
+
+pub fn (checker_self: Checker) push_guard_facts_inner(e: Expr) {
   if e.kind != ex_binary {
     return
   }
   if e.op == tk_amp_amp {
     if l = e.left {
-      checker_self.push_guard_facts(l)
+      checker_self.push_guard_facts_inner(l)
     }
     if r = e.right {
-      checker_self.push_guard_facts(r)
+      checker_self.push_guard_facts_inner(r)
     }
     return
   }
@@ -1533,10 +1588,10 @@ pub fn (checker_self: Checker) push_guard_facts(e: Expr) {
   bound: Expr? = nil
   flipped = false
   if l = e.left, r = e.right {
-    if l.kind == ex_name {
+    if l.kind == ex_name && !l.implicit_field {
       v = l.ident
       bound = r
-    } else if r.kind == ex_name {
+    } else if r.kind == ex_name && !r.implicit_field {
       v = r.ident
       bound = l
       flipped = true
@@ -1602,6 +1657,18 @@ pub fn (checker_self: Checker) push_guard_facts(e: Expr) {
 // The largest value of ty a cap test allows (Int is 64-bit; the caps
 // are non-negative Int bounds).
 pub fn (checker_self: Checker) cap_max(ty: Ty): Int {
+  if ty.c_scalar == cs_int8 {
+    return 127
+  }
+  if ty.c_scalar == cs_uint8 {
+    return 255
+  }
+  if ty.c_scalar == cs_int16 {
+    return 32767
+  }
+  if ty.c_scalar == cs_uint16 {
+    return 65535
+  }
   if ty.is_int32() {
     return 2147483647
   }
@@ -1639,13 +1706,15 @@ pub fn (checker_self: Checker) cap_pair_proven(op: Int, cl: Int, cr: Int, ty: Ty
     return checker_self.cap_prod_ok(cl, cr, ty)
   }
   if op == tk_minus {
-    if ty.is_unsigned() {
+    if ty.is_unsigned() || ty.c_scalar == cs_uint8 || ty.c_scalar == cs_uint16 {
       return false
     }
-    if cl > 2147483647 {
+    m = checker_self.cap_max(ty)
+    lim = if m < 2147483647 { m } else { 2147483647 }
+    if cl > lim {
       return false
     }
-    if cr > 2147483647 {
+    if cr > lim {
       return false
     }
     return true
@@ -1690,7 +1759,7 @@ pub fn (checker_self: Checker) divisor_proven(r: Expr): Bool {
   if r.kind == ex_int {
     return r.int_bits != 0
   }
-  if r.kind == ex_name {
+  if r.kind == ex_name && !r.implicit_field {
     if checker_self.gpos_has(r.ident) {
       return true
     }
@@ -1703,6 +1772,7 @@ pub fn (checker_self: Checker) divisor_proven(r: Expr): Bool {
 
 pub fn (checker_self: Checker) cap_after_assign(v: String, op: Int, val: Expr) {
   old_cap = checker_self.cap_of(v)
+  old_nn = checker_self.nn_proven(v)
   checker_self.cap_kill_guards(v)
   if op == tk_eq {
     if checker_self.is_sqrt_toi(val) && checker_self.sqrt_src_nonneg(val) {
@@ -1751,7 +1821,7 @@ pub fn (checker_self: Checker) cap_after_assign(v: String, op: Int, val: Expr) {
   }
   if op == tk_star_eq {
     cv2 = checker_self.cap_of_expr(val)
-    if old_cap >= 0 && cv2 >= 0 {
+    if old_nn && checker_self.expr_nonneg(val) && old_cap >= 0 && cv2 >= 0 {
       if old_cap == 0 || cv2 == 0 {
         checker_self.cap_put(v, 0)
       } else if old_cap > 9223372036854775807 / cv2 {
@@ -1800,6 +1870,11 @@ pub fn (checker_self: Checker) cap_collect_assigned_stmt(s: Stmt, into: Array(St
 }
 
 pub fn (checker_self: Checker) cap_collect_assigned_expr(e: Expr, into: Array(String)) {
+  if e.kind == ex_unary && e.op == tk_amp {
+    if inner = e.inner, inner.kind == ex_name && !inner.implicit_field && !into.has(inner.ident) {
+      into.push(inner.ident)
+    }
+  }
   if b = e.block {
     for stmt in b.body {
       checker_self.cap_collect_assigned_stmt(stmt, into)
@@ -1843,13 +1918,18 @@ pub fn (checker_self: Checker) cap_collect_assigned_expr(e: Expr, into: Array(St
   if c = e.cond {
     checker_self.cap_collect_assigned_expr(c, into)
   }
+  for part in e.parts {
+    if pe = part.expr {
+      checker_self.cap_collect_assigned_expr(pe, into)
+    }
+  }
 }
 
 pub fn (checker_self: Checker) step_is_nonneg_inv(v: Expr, assigned: Array(String)): Bool {
   if v.kind == ex_int {
     return true
   }
-  if v.kind == ex_name {
+  if v.kind == ex_name && !v.implicit_field {
     return !assigned.has(v.ident) && checker_self.nn_has(v.ident)
   }
   false
@@ -1918,6 +1998,11 @@ pub fn (checker_self: Checker) deep_ivar_inv_rest(s: Stmt, ivar: String, assigne
 }
 
 pub fn (checker_self: Checker) deep_ivar_inv_expr(e: Expr, ivar: String, assigned: Array(String)): Bool {
+  if e.kind == ex_unary && e.op == tk_amp {
+    if inner = e.inner, inner.kind == ex_name && inner.ident == ivar {
+      return false
+    }
+  }
   if inner = e.inner, !checker_self.deep_ivar_inv_expr(inner, ivar, assigned) {
     return false
   }
@@ -1990,6 +2075,37 @@ pub fn (checker_self: Checker) body_ivar_inv_ok(body: Array(Stmt), ivar: String,
   true
 }
 
+pub fn (checker_self: Checker) cap_kill_assigned_in_loop(cond: Expr?, body: Array(Stmt)) {
+  names: Array(String) = []
+  cond_names: Array(String) = []
+  if c = cond {
+    checker_self.cap_collect_assigned_expr(c, cond_names)
+    for name in cond_names {
+      names.push(name)
+    }
+  }
+  for stmt in body {
+    checker_self.cap_collect_assigned_stmt(stmt, names)
+  }
+  keep_nn: Array(String) = []
+  for name in names {
+    if !cond_names.has(name) && checker_self.nn_has(name) && checker_self.body_ivar_inv_ok(body, name, names) {
+      keep_nn.push(name)
+    }
+  }
+  for name in names {
+    checker_self.kill_facts_for(name)
+    checker_self.cap_kill_guards(name)
+    checker_self.cap_remove(name)
+    if !keep_nn.has(name) {
+      checker_self.nn_remove(name)
+    }
+    checker_self.sv_remove_var(name)
+    checker_self.bv_remove_var(name)
+    checker_self.cs_remove_var(name)
+  }
+}
+
 pub fn (checker_self: Checker) cap_kill_assigned_in(body: Array(Stmt)) {
   names: Array(String) = []
   for stmt in body {
@@ -2002,6 +2118,8 @@ pub fn (checker_self: Checker) cap_kill_assigned_in(body: Array(Stmt)) {
     }
   }
   for name in names {
+    checker_self.kill_facts_for(name)
+    checker_self.cap_kill_guards(name)
     checker_self.cap_remove(name)
     if !keep_nn.has(name) {
       checker_self.nn_remove(name)
@@ -2009,6 +2127,31 @@ pub fn (checker_self: Checker) cap_kill_assigned_in(body: Array(Stmt)) {
     checker_self.sv_remove_var(name)
     checker_self.bv_remove_var(name)
     checker_self.cs_remove_var(name)
+  }
+}
+
+pub fn (checker_self: Checker) cap_kill_defers_in(body: Array(Stmt)) {
+  for stmt in body {
+    if stmt.kind == st_defer {
+      if e = stmt.expr {
+        names: Array(String) = []
+        checker_self.cap_collect_assigned_expr(e, names)
+        for name in names {
+          checker_self.kill_facts_for(name)
+          checker_self.cap_kill_guards(name)
+          checker_self.cap_remove(name)
+          checker_self.nn_remove(name)
+          checker_self.sv_remove_var(name)
+          checker_self.bv_remove_var(name)
+          checker_self.cs_remove_var(name)
+        }
+      }
+      checker_self.cap_kill_assigned_in(stmt.body)
+    } else {
+      checker_self.cap_kill_defers_in(stmt.then_body)
+      checker_self.cap_kill_defers_in(stmt.else_body)
+      checker_self.cap_kill_defers_in(stmt.body)
+    }
   }
 }
 
@@ -2044,6 +2187,11 @@ pub fn (checker_self: Checker) cap_kill_captures_rest(s: Stmt) {
 }
 
 pub fn (checker_self: Checker) cap_kill_captures_expr(e: Expr) {
+  if e.kind == ex_unary && e.op == tk_amp {
+    if inner = e.inner, inner.kind == ex_name && !inner.implicit_field {
+      checker_self.forget_facts(inner.ident)
+    }
+  }
   for cap_name in e.cap_names {
     checker_self.cap_remove(cap_name)
     checker_self.cap_kill_guards(cap_name)
@@ -2124,7 +2272,7 @@ pub fn (checker_self: Checker) reaches(t: Ty, cty: Ty): Bool {
   if t.is_integer() || t.is_float() || t.is_bool() || t.is_string() || t.is_bytes() || t.is_void() || t.is_nil() || t.is_enum() {
     return false
   }
-  key = "${mangle_ty(t)} ${mangle_ty(cty)}"
+  key = "${canon_ty_key(t)} ${canon_ty_key(cty)}"
   if got = checker_self.facts.reach_memo.get(key) {
     return got
   }
@@ -2156,12 +2304,1303 @@ pub fn plain_array_method(name: String): Bool {
   name == "push" || name == "size" || name == "reserve" || name == "fill" || name == "each" || name == "any" || name == "all" || name == "get" || name == "parallel"
 }
 
+fn opaque_safe_builtin(name: String): Bool {
+  name == "assert" || name == "panic" || name == "exit" || name == "min" || name == "max" || name == "abs"
+}
+
+fn opaque_takes_block_builtin(name: String): Bool {
+  name == "each" || name == "any" || name == "all" || name == "sort" || name == "sorted" || name == "parallel" || name == "find" || name == "index_of" || name == "min_by" || name == "max_by" || name == "delete_if" || name == "map" || name == "select" || name == "reject" || name == "reduce" || name == "flat_map" || name == "sort_by" || name == "with" || name == "try_with"
+}
+
+fn opaque_is_hook(name: String): Bool {
+  name == "==" || name == "!=" || name == "<" || name == "<=" || name == ">" || name == ">=" || name == "hash" || name == "compare" || name == "to_s" || name == "next" || name == "equals" || name == "__avant_error_text"
+}
+
+// Builtin methods on Array, Hash, Set, or composites that may implicitly invoke
+// element/key hooks (`==`, `equals`, `hash`, `compare`, `to_s`) or print via `to_s`.
+pub fn is_implicit_hook_builtin(name: String): Bool {
+  name == "contains" || name == "index_of" || name == "last_index_of" || name == "binary_search" || name == "sort" || name == "sorted" || name == "sort_by" || name == "shuffle" || name == "shuffled" || name == "min" || name == "max" || name == "to_s" || name == "get" || name == "get_or" || name == "has" || name == "inc" || name == "delete" || name == "add" || name == "unique" || name == "puts" || name == "print" || name == "eputs" || name == "eprint" || name == "clone"
+}
+
+pub fn (checker_self: Checker) find_fn_by_emit(resolved: String): Function? {
+  if idx = checker_self.fn_index.get(resolved) {
+    if idx > 0 && idx < checker_self.functions.size {
+      sig = checker_self.functions[idx]
+      if !sig.node.generic && sig.node.emit_name == resolved {
+        return sig.node
+      }
+    }
+  }
+  if midx = checker_self.method_index.get(resolved) {
+    if midx >= 0 && midx < checker_self.methods.size {
+      msig = checker_self.methods[midx]
+      if !msig.node.generic && msig.node.emit_name == resolved {
+        return msig.node
+      }
+    }
+  }
+  for i in 1..checker_self.functions.size {
+    sig = checker_self.functions[i]
+    if !sig.node.generic && sig.node.emit_name == resolved {
+      return sig.node
+    }
+  }
+  for msig in checker_self.methods {
+    if !msig.node.generic && msig.node.emit_name == resolved {
+      return msig.node
+    }
+  }
+  for pf in checker_self.pending {
+    if !pf.generic && pf.emit_name == resolved {
+      return pf
+    }
+  }
+  nil
+}
+
+pub fn (checker_self: Checker) class_ctor_name(cdef: ClassDef): String {
+  if _ = checker_self.resolver.collide.get(cdef.name) {
+    return "${mod_emit_prefix(cdef.mod_name)}__${cdef.name}__new"
+  }
+  "${cdef.name}__new"
+}
+
+pub fn (checker_self: Checker) find_class_by_ctor(ctor: String): ClassDef? {
+  for cdef in checker_self.program.classes {
+    if cdef.type_params.size == 0 && checker_self.class_ctor_name(cdef) == ctor {
+      return cdef
+    }
+  }
+  nil
+}
+
+pub fn (checker_self: Checker) opaque_is_mod_last_name(name: String): Bool {
+  if checker_self.last_names.has(name) {
+    return true
+  }
+  suffix = ".${name}"
+  for info in checker_self.program.mods {
+    if info.name.ends_with(suffix) {
+      return true
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) opaque_has_const(name: String): Bool {
+  for cd in checker_self.program.consts {
+    if cd.name == name {
+      return true
+    }
+  }
+  false
+}
+
+fn (checker_self: Checker) opaque_type_may_be_fn(tn: TypeName, type_params: Array(String)): Bool {
+  if tn.fn_type || tn.members.size > 0 {
+    return true
+  }
+  if tn.name.size == 0 {
+    return false
+  }
+  for tp in type_params {
+    if tp == tn.name {
+      return true
+    }
+  }
+  names = Set(String).new()
+  names.add(tn.name)
+  depth = 0
+  while depth < 16 {
+    changed = false
+    for al in checker_self.program.aliases {
+      if names.has(al.name) {
+        if al.target.fn_type || al.target.members.size > 0 {
+          return true
+        }
+        for tp in type_params {
+          if tp == al.target.name {
+            return true
+          }
+        }
+        if al.target.name.size > 0 && !names.has(al.target.name) {
+          names.add(al.target.name)
+          changed = true
+        }
+      }
+    }
+    if !changed {
+      break
+    }
+    depth += 1
+  }
+  false
+}
+
+pub fn (checker_self: Checker) opaque_has_fn_field(field_name: String): Bool {
+  for cdef in checker_self.program.classes {
+    for fld in cdef.fields {
+      if fld.name == field_name && checker_self.opaque_type_may_be_fn(fld.type, cdef.type_params) {
+        return true
+      }
+    }
+  }
+  for sdef in checker_self.program.structs {
+    for fld in sdef.fields {
+      if fld.name == field_name && checker_self.opaque_type_may_be_fn(fld.type, sdef.type_params) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) opaque_alias_targets(name: String): Set(String) {
+  names = Set(String).new()
+  names.add(name)
+  depth = 0
+  while depth < 16 {
+    changed = false
+    for al in checker_self.program.aliases {
+      if names.has(al.name) && al.target.name.size > 0 && !names.has(al.target.name) {
+        names.add(al.target.name)
+        changed = true
+      }
+    }
+    if !changed {
+      break
+    }
+    depth += 1
+  }
+  names
+}
+
+fn opaque_collect_locals_stmts(body: Array(Stmt), locals: Set(String)) {
+  for st in body {
+    opaque_collect_locals_stmt(st, locals)
+  }
+}
+
+fn opaque_collect_locals_stmt(s: Stmt, locals: Set(String)) {
+  if s.kind == st_assign {
+    if t = s.target, t.kind == ex_name {
+      locals.add(t.ident)
+    }
+  }
+  if s.bind.size > 0 {
+    locals.add(s.bind)
+  }
+  if s.else_bind.size > 0 {
+    locals.add(s.else_bind)
+  }
+  if x_expr = s.expr {
+    opaque_collect_locals_expr(x_expr, locals)
+  }
+  if x_target = s.target {
+    opaque_collect_locals_expr(x_target, locals)
+  }
+  if x_value = s.value {
+    opaque_collect_locals_expr(x_value, locals)
+  }
+  if x_cond = s.cond {
+    opaque_collect_locals_expr(x_cond, locals)
+  }
+  opaque_collect_locals_stmts(s.pre, locals)
+  opaque_collect_locals_stmts(s.then_body, locals)
+  opaque_collect_locals_stmts(s.else_body, locals)
+  opaque_collect_locals_stmts(s.body, locals)
+}
+
+fn opaque_collect_locals_expr(e: Expr, locals: Set(String)) {
+  if x_left = e.left {
+    opaque_collect_locals_expr(x_left, locals)
+  }
+  if x_right = e.right {
+    opaque_collect_locals_expr(x_right, locals)
+  }
+  if x_object = e.object {
+    opaque_collect_locals_expr(x_object, locals)
+  }
+  if x_cond = e.cond {
+    opaque_collect_locals_expr(x_cond, locals)
+  }
+  if x_receiver = e.receiver {
+    opaque_collect_locals_expr(x_receiver, locals)
+  }
+  if x_inner = e.inner {
+    opaque_collect_locals_expr(x_inner, locals)
+  }
+  if x_size_expr = e.size_expr {
+    opaque_collect_locals_expr(x_size_expr, locals)
+  }
+  if x_splice = e.splice {
+    opaque_collect_locals_expr(x_splice, locals)
+  }
+  for a in e.args {
+    opaque_collect_locals_expr(a, locals)
+  }
+  for x in e.elems {
+    opaque_collect_locals_expr(x, locals)
+  }
+  for f in e.field_exprs {
+    opaque_collect_locals_expr(f, locals)
+  }
+  for pt in e.parts {
+    if pe = pt.expr {
+      opaque_collect_locals_expr(pe, locals)
+    }
+  }
+  for cs in e.cases {
+    for lb in cs.labels {
+      if lb.bind.size > 0 {
+        locals.add(lb.bind)
+      }
+      for bname in lb.binds {
+        if bname.size > 0 {
+          locals.add(bname)
+        }
+      }
+    }
+    opaque_collect_locals_stmts(cs.body, locals)
+  }
+  if expr_is_else_guard(e) && e.ident.size > 0 {
+    locals.add(e.ident)
+  }
+  opaque_collect_locals_stmts(e.else_body, locals)
+  if e.kind != ex_lambda {
+    if bl = e.block {
+      for bp in bl.params {
+        locals.add(bp)
+      }
+      opaque_collect_locals_stmts(bl.body, locals)
+    }
+  }
+}
+
+pub fn (checker_self: Checker) opaque_scan_fn_body(body: Array(Stmt), owner: String, params: Array(Param), visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
+  locals = Set(String).new()
+  opaque_collect_locals_stmts(body, locals)
+  checker_self.opaque_scan_stmts(body, owner, params, locals, visiting, saw_unchecked)
+}
+
+pub fn (checker_self: Checker) opaque_scan_lambda_block(bl: Block, owner: String, params: Array(Param), locals: Set(String), visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
+  lam_locals = Set(String).new()
+  for name in locals {
+    lam_locals.add(name)
+  }
+  for bp in bl.params {
+    lam_locals.add(bp)
+  }
+  opaque_collect_locals_stmts(bl.body, lam_locals)
+  checker_self.opaque_scan_stmts(bl.body, owner, params, lam_locals, visiting, saw_unchecked)
+}
+
+pub fn (checker_self: Checker) opaque_scan_param_defaults(params: Array(Param), owner: String, pkey: String, visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
+  if visiting.has(pkey) {
+    return false
+  }
+  visiting.add(pkey)
+  prev_params: Array(Param) = []
+  for p in params {
+    if def = p.default {
+      def_locals = Set(String).new()
+      opaque_collect_locals_expr(def, def_locals)
+      if checker_self.opaque_scan_expr(def, owner, prev_params, def_locals, visiting, saw_unchecked) {
+        return true
+      }
+    }
+    prev_params.push(p)
+  }
+  false
+}
+
+pub fn (checker_self: Checker) opaque_struct_calls(sdef: StructDef, visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
+  skey = "@struct:${sdef.mod_name}::${sdef.name}"
+  if visiting.has(skey) {
+    return false
+  }
+  visiting.add(skey)
+  no_params: Array(Param) = []
+  for fld in sdef.fields {
+    if def = fld.default {
+      def_locals = Set(String).new()
+      opaque_collect_locals_expr(def, def_locals)
+      if checker_self.opaque_scan_expr(def, "", no_params, def_locals, visiting, saw_unchecked) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+// Whether an owner name matches a filter in opaque-call reachability scans.
+// Instantiated generic types carry mangled names (`Box__Int`, `mod__Box__Int`,
+// `Box__Int__g1`), whereas generic templates and external methods carry the
+// base type name (`Box`), so matching checks both directions.
+pub fn opaque_owner_matches(owner: String, filter: String): Bool {
+  if filter.size == 0 || filter == "@iface" || owner == filter {
+    return true
+  }
+  if owner.size == 0 {
+    return false
+  }
+  if owner.starts_with("${filter}__") || owner.ends_with("__${filter}") || owner.contains("__${filter}__") {
+    return true
+  }
+  filter.starts_with("${owner}__") || filter.ends_with("__${owner}") || filter.contains("__${owner}__")
+}
+
+pub fn (checker_self: Checker) opaque_class_calls(cdef: ClassDef, scan_init_defaults: Bool, visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
+  scan_tag = if scan_init_defaults { "1" } else { "0" }
+  ckey = "@class:${scan_tag}:${cdef.mod_name}::${cdef.name}"
+  if visiting.has(ckey) {
+    return false
+  }
+  visiting.add(ckey)
+  no_params: Array(Param) = []
+  for fld in cdef.fields {
+    if def = fld.default {
+      def_locals = Set(String).new()
+      opaque_collect_locals_expr(def, def_locals)
+      if checker_self.opaque_scan_expr(def, "", no_params, def_locals, visiting, saw_unchecked) {
+        return true
+      }
+    }
+  }
+  for msig in checker_self.methods {
+    m = msig.node
+    if m.name == "initialize" && !m.type_method && opaque_owner_matches(m.owner, cdef.name) && (m.owner_mod == cdef.mod_name || m.mod_name == cdef.mod_name) {
+      if scan_init_defaults {
+        pkey = "@ipdef:${m.mod_name}::${m.owner}::${m.name}::${m.ol_index}"
+        if checker_self.opaque_scan_param_defaults(m.params, m.owner, pkey, visiting, saw_unchecked) {
+          return true
+        }
+      }
+      if m.generic {
+        saw_unchecked[0] = true
+        gkey = "@gen:${m.mod_name}::${m.owner}::${m.name}::${m.ol_index}"
+        if !visiting.has(gkey) {
+          visiting.add(gkey)
+          if checker_self.opaque_scan_fn_body(m.body, m.owner, m.params, visiting, saw_unchecked) {
+            return true
+          }
+        }
+      } else if m.emit_name.size > 0 {
+        if checker_self.callee_calls_opaque_rec(m.emit_name, visiting, saw_unchecked) {
+          return true
+        }
+      }
+    }
+  }
+  if cdef.type_params.size > 0 {
+    for mi, m in cdef.methods {
+      if m.name == "initialize" && !m.type_method {
+        if scan_init_defaults {
+          pkey = "@ipdef_gcls:${cdef.mod_name}:${cdef.name}.${m.name}:${mi}"
+          if checker_self.opaque_scan_param_defaults(m.params, cdef.name, pkey, visiting, saw_unchecked) {
+            return true
+          }
+        }
+        saw_unchecked[0] = true
+        gkey = "@gcls:${cdef.mod_name}:${cdef.name}.${m.name}:${mi}"
+        if !visiting.has(gkey) {
+          visiting.add(gkey)
+          if checker_self.opaque_scan_fn_body(m.body, cdef.name, m.params, visiting, saw_unchecked) {
+            return true
+          }
+        }
+      }
+    }
+  }
+  false
+}
+
+fn opaque_is_json_builtin_type(name: String): Bool {
+  name == "Int" || name == "Bool" || name == "String" || name == "Nil" || name == "Int8" || name == "Int16" || name == "Int32" || name == "Int64" || name == "UInt8" || name == "UInt16" || name == "UInt32" || name == "UInt64" || name == "Float32" || name == "Float64" || name == "Array" || name == "Hash" || name == "Set" || name == "JsonValue" || name == "JsonError"
+}
+
+pub fn (checker_self: Checker) opaque_class_field_defaults(cdef: ClassDef, visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
+  cdkey = "@json_class:${cdef.mod_name}::${cdef.name}"
+  if visiting.has(cdkey) {
+    return false
+  }
+  visiting.add(cdkey)
+  no_params: Array(Param) = []
+  for fld in cdef.fields {
+    if def = fld.default {
+      def_locals = Set(String).new()
+      opaque_collect_locals_expr(def, def_locals)
+      if checker_self.opaque_scan_expr(def, "", no_params, def_locals, visiting, saw_unchecked) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) opaque_scan_json_type_name(tname: String, visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
+  if tname.size == 0 || opaque_is_json_builtin_type(tname) {
+    return false
+  }
+  jkey = "@json_type:${tname}"
+  if visiting.has(jkey) {
+    return false
+  }
+  visiting.add(jkey)
+  targets = checker_self.opaque_alias_targets(tname)
+  matched = false
+  for al in checker_self.program.aliases {
+    if targets.has(al.name) {
+      matched = true
+      if checker_self.opaque_scan_json_typename(al.target, visiting, saw_unchecked) {
+        return true
+      }
+    }
+  }
+  for sdef in checker_self.program.structs {
+    if targets.has(sdef.name) {
+      matched = true
+      if checker_self.opaque_struct_calls(sdef, visiting, saw_unchecked) {
+        return true
+      }
+      for fld in sdef.fields {
+        if checker_self.opaque_scan_json_typename(fld.type, visiting, saw_unchecked) {
+          return true
+        }
+      }
+    }
+  }
+  for cdef in checker_self.program.classes {
+    if targets.has(cdef.name) {
+      matched = true
+      if checker_self.opaque_class_field_defaults(cdef, visiting, saw_unchecked) {
+        return true
+      }
+      for fld in cdef.fields {
+        if checker_self.opaque_scan_json_typename(fld.type, visiting, saw_unchecked) {
+          return true
+        }
+      }
+    }
+  }
+  if !matched {
+    // Unresolved name (e.g. a generic type parameter `T` in `json.decode(s, T)`):
+    // conservatively scan all struct and class field defaults in the program.
+    for sdef in checker_self.program.structs {
+      if checker_self.opaque_struct_calls(sdef, visiting, saw_unchecked) {
+        return true
+      }
+    }
+    for cdef in checker_self.program.classes {
+      if checker_self.opaque_class_field_defaults(cdef, visiting, saw_unchecked) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) opaque_scan_json_typename(tn: TypeName, visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
+  if tn.name.size > 0 && checker_self.opaque_scan_json_type_name(tn.name, visiting, saw_unchecked) {
+    return true
+  }
+  for ta in tn.args {
+    if checker_self.opaque_scan_json_typename(ta, visiting, saw_unchecked) {
+      return true
+    }
+  }
+  for mem in tn.members {
+    if checker_self.opaque_scan_json_typename(mem, visiting, saw_unchecked) {
+      return true
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) opaque_scan_json_type_expr(e: Expr, visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
+  if e.kind == ex_name {
+    if e.ident.size > 0 && checker_self.opaque_scan_json_type_name(e.ident, visiting, saw_unchecked) {
+      return true
+    }
+    for ta in e.type_args {
+      if checker_self.opaque_scan_json_typename(ta, visiting, saw_unchecked) {
+        return true
+      }
+    }
+  } else if e.kind == ex_field {
+    if e.ident.size > 0 && checker_self.opaque_scan_json_type_name(e.ident, visiting, saw_unchecked) {
+      return true
+    }
+  } else if e.kind == ex_call {
+    if e.callee.size > 0 && checker_self.opaque_scan_json_type_name(e.callee, visiting, saw_unchecked) {
+      return true
+    }
+    for a in e.args {
+      if checker_self.opaque_scan_json_type_expr(a, visiting, saw_unchecked) {
+        return true
+      }
+    }
+    for ta in e.type_args {
+      if checker_self.opaque_scan_json_typename(ta, visiting, saw_unchecked) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) opaque_named_fns(name: String, visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
+  if k = checker_self.fns_named.get(name) {
+    for idx in checker_self.fn_lists[k] {
+      sig = checker_self.functions[idx]
+      pkey = "@fpdef:${sig.node.mod_name}::${sig.node.name}::${sig.node.ol_index}"
+      if checker_self.opaque_scan_param_defaults(sig.node.params, sig.node.owner, pkey, visiting, saw_unchecked) {
+        return true
+      }
+      if sig.node.generic {
+        saw_unchecked[0] = true
+        gkey = "@gen:${sig.node.mod_name}::${sig.node.name}::${sig.node.ol_index}"
+        if !visiting.has(gkey) {
+          visiting.add(gkey)
+          if checker_self.opaque_scan_fn_body(sig.node.body, sig.node.owner, sig.node.params, visiting, saw_unchecked) {
+            return true
+          }
+        }
+      } else if sig.node.emit_name.size > 0 {
+        if checker_self.callee_calls_opaque_rec(sig.node.emit_name, visiting, saw_unchecked) {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) opaque_has_iface_default(name: String): Bool {
+  for idef in checker_self.program.interfaces {
+    for m in idef.methods {
+      if m.has_body && (m.name == name || (m.shown_name.size > 0 && m.shown_name == name)) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) opaque_has_generic_type_method(name: String): Bool {
+  for cdef in checker_self.program.classes {
+    if cdef.type_params.size > 0 {
+      for m in cdef.methods {
+        if m.name == name || (m.shown_name.size > 0 && m.shown_name == name) {
+          return true
+        }
+      }
+    }
+  }
+  for sdef in checker_self.program.structs {
+    if sdef.type_params.size > 0 {
+      for m in sdef.methods {
+        if m.name == name || (m.shown_name.size > 0 && m.shown_name == name) {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) opaque_named_methods(name: String, owner_filter: String, visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
+  if k = checker_self.methods_named.get(name) {
+    for idx in checker_self.method_lists[k] {
+      msig = checker_self.methods[idx]
+      if !opaque_owner_matches(msig.node.owner, owner_filter) {
+        continue
+      }
+      pkey = "@mpdef:${msig.node.mod_name}::${msig.node.owner}::${msig.node.name}::${msig.node.ol_index}"
+      if checker_self.opaque_scan_param_defaults(msig.node.params, msig.node.owner, pkey, visiting, saw_unchecked) {
+        return true
+      }
+      if msig.node.generic {
+        saw_unchecked[0] = true
+        gkey = "@gen:${msig.node.mod_name}::${msig.node.owner}::${msig.node.name}::${msig.node.ol_index}"
+        if !visiting.has(gkey) {
+          visiting.add(gkey)
+          if checker_self.opaque_scan_fn_body(msig.node.body, msig.node.owner, msig.node.params, visiting, saw_unchecked) {
+            return true
+          }
+        }
+      } else if msig.node.emit_name.size > 0 {
+        if checker_self.callee_calls_opaque_rec(msig.node.emit_name, visiting, saw_unchecked) {
+          return true
+        }
+      }
+    }
+  }
+  // Uninstantiated interface default methods live only on `program.interfaces`
+  // until a concrete type adopts them; scan their AST bodies conservatively.
+  for idef in checker_self.program.interfaces {
+    for mi, m in idef.methods {
+      if m.has_body && (m.name == name || (m.shown_name.size > 0 && m.shown_name == name)) {
+        pkey = "@ipdef_iface:${idef.mod_name}:${idef.name}.${m.name}:${mi}"
+        if checker_self.opaque_scan_param_defaults(m.params, "@iface", pkey, visiting, saw_unchecked) {
+          return true
+        }
+        saw_unchecked[0] = true
+        ikey = "@iface:${idef.mod_name}:${idef.name}.${m.name}:${mi}"
+        if !visiting.has(ikey) {
+          visiting.add(ikey)
+          if checker_self.opaque_scan_fn_body(m.body, "@iface", m.params, visiting, saw_unchecked) {
+            return true
+          }
+        }
+      }
+    }
+  }
+  // Uninstantiated generic classes, structs, and enums keep their inherent
+  // methods on `program.classes` / `program.structs` until first instantiation;
+  // scan their AST bodies conservatively.
+  for cdef in checker_self.program.classes {
+    if cdef.type_params.size > 0 {
+      if !opaque_owner_matches(cdef.name, owner_filter) {
+        continue
+      }
+      for mi, m in cdef.methods {
+        if m.name == name || (m.shown_name.size > 0 && m.shown_name == name) {
+          pkey = "@ipdef_gcls:${cdef.mod_name}:${cdef.name}.${m.name}:${mi}"
+          if checker_self.opaque_scan_param_defaults(m.params, cdef.name, pkey, visiting, saw_unchecked) {
+            return true
+          }
+          saw_unchecked[0] = true
+          gkey = "@gcls:${cdef.mod_name}:${cdef.name}.${m.name}:${mi}"
+          if !visiting.has(gkey) {
+            visiting.add(gkey)
+            if checker_self.opaque_scan_fn_body(m.body, cdef.name, m.params, visiting, saw_unchecked) {
+              return true
+            }
+          }
+        }
+      }
+    }
+  }
+  for sdef in checker_self.program.structs {
+    if sdef.type_params.size > 0 {
+      if !opaque_owner_matches(sdef.name, owner_filter) {
+        continue
+      }
+      for mi, m in sdef.methods {
+        if m.name == name || (m.shown_name.size > 0 && m.shown_name == name) {
+          pkey = "@ipdef_gstr:${sdef.mod_name}:${sdef.name}.${m.name}:${mi}"
+          if checker_self.opaque_scan_param_defaults(m.params, sdef.name, pkey, visiting, saw_unchecked) {
+            return true
+          }
+          saw_unchecked[0] = true
+          gkey = "@gstr:${sdef.mod_name}:${sdef.name}.${m.name}:${mi}"
+          if !visiting.has(gkey) {
+            visiting.add(gkey)
+            if checker_self.opaque_scan_fn_body(m.body, sdef.name, m.params, visiting, saw_unchecked) {
+              return true
+            }
+          }
+        }
+      }
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) any_hook_calls_opaque_rec(visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
+  if got = checker_self.facts.reach_memo.get("@opaque_hooks") {
+    return got
+  }
+  if visiting.has("@opaque_hooks") {
+    return false
+  }
+  visiting.add("@opaque_hooks")
+  for msig in checker_self.methods {
+    m = msig.node
+    if opaque_is_hook(m.name) || opaque_is_hook(m.shown_name) {
+      pkey = "@mpdef:${m.mod_name}::${m.owner}::${m.name}::${m.ol_index}"
+      if checker_self.opaque_scan_param_defaults(m.params, m.owner, pkey, visiting, saw_unchecked) {
+        checker_self.facts.reach_memo["@opaque_hooks"] = true
+        return true
+      }
+      if m.generic {
+        saw_unchecked[0] = true
+        gkey = "@gen:${m.mod_name}::${m.owner}::${m.name}::${m.ol_index}"
+        if !visiting.has(gkey) {
+          visiting.add(gkey)
+          if checker_self.opaque_scan_fn_body(m.body, m.owner, m.params, visiting, saw_unchecked) {
+            checker_self.facts.reach_memo["@opaque_hooks"] = true
+            return true
+          }
+        }
+      } else if m.emit_name.size > 0 {
+        if checker_self.callee_calls_opaque_rec(m.emit_name, visiting, saw_unchecked) {
+          checker_self.facts.reach_memo["@opaque_hooks"] = true
+          return true
+        }
+      }
+    }
+  }
+  for pf in checker_self.pending {
+    if pf.owner.size > 0 && !pf.generic && pf.emit_name.size > 0 && (opaque_is_hook(pf.name) || opaque_is_hook(pf.shown_name)) {
+      pkey = "@ppdef:${pf.emit_name}"
+      if checker_self.opaque_scan_param_defaults(pf.params, pf.owner, pkey, visiting, saw_unchecked) {
+        checker_self.facts.reach_memo["@opaque_hooks"] = true
+        return true
+      }
+      if checker_self.callee_calls_opaque_rec(pf.emit_name, visiting, saw_unchecked) {
+        checker_self.facts.reach_memo["@opaque_hooks"] = true
+        return true
+      }
+    }
+  }
+  for idef in checker_self.program.interfaces {
+    for mi, m in idef.methods {
+      if m.has_body && (opaque_is_hook(m.name) || opaque_is_hook(m.shown_name)) {
+        pkey = "@ipdef_iface:${idef.mod_name}:${idef.name}.${m.name}:${mi}"
+        if checker_self.opaque_scan_param_defaults(m.params, "@iface", pkey, visiting, saw_unchecked) {
+          checker_self.facts.reach_memo["@opaque_hooks"] = true
+          return true
+        }
+        saw_unchecked[0] = true
+        ikey = "@iface:${idef.mod_name}:${idef.name}.${m.name}:${mi}"
+        if !visiting.has(ikey) {
+          visiting.add(ikey)
+          if checker_self.opaque_scan_fn_body(m.body, "@iface", m.params, visiting, saw_unchecked) {
+            checker_self.facts.reach_memo["@opaque_hooks"] = true
+            return true
+          }
+        }
+      }
+    }
+  }
+  for cdef in checker_self.program.classes {
+    if cdef.type_params.size > 0 {
+      for mi, m in cdef.methods {
+        if opaque_is_hook(m.name) || opaque_is_hook(m.shown_name) {
+          pkey = "@ipdef_gcls:${cdef.mod_name}:${cdef.name}.${m.name}:${mi}"
+          if checker_self.opaque_scan_param_defaults(m.params, cdef.name, pkey, visiting, saw_unchecked) {
+            checker_self.facts.reach_memo["@opaque_hooks"] = true
+            return true
+          }
+          saw_unchecked[0] = true
+          gkey = "@gcls:${cdef.mod_name}:${cdef.name}.${m.name}:${mi}"
+          if !visiting.has(gkey) {
+            visiting.add(gkey)
+            if checker_self.opaque_scan_fn_body(m.body, cdef.name, m.params, visiting, saw_unchecked) {
+              checker_self.facts.reach_memo["@opaque_hooks"] = true
+              return true
+            }
+          }
+        }
+      }
+    }
+  }
+  for sdef in checker_self.program.structs {
+    if sdef.type_params.size > 0 {
+      for mi, m in sdef.methods {
+        if opaque_is_hook(m.name) || opaque_is_hook(m.shown_name) {
+          pkey = "@ipdef_gstr:${sdef.mod_name}:${sdef.name}.${m.name}:${mi}"
+          if checker_self.opaque_scan_param_defaults(m.params, sdef.name, pkey, visiting, saw_unchecked) {
+            checker_self.facts.reach_memo["@opaque_hooks"] = true
+            return true
+          }
+          saw_unchecked[0] = true
+          gkey = "@gstr:${sdef.mod_name}:${sdef.name}.${m.name}:${mi}"
+          if !visiting.has(gkey) {
+            visiting.add(gkey)
+            if checker_self.opaque_scan_fn_body(m.body, sdef.name, m.params, visiting, saw_unchecked) {
+              checker_self.facts.reach_memo["@opaque_hooks"] = true
+              return true
+            }
+          }
+        }
+      }
+    }
+  }
+  false
+}
+
+// Whether any user hook method (`==`, `!=`, `<`, `<=`, `>`, `>=`, `hash`,
+// `compare`, `to_s`, `next`, `equals`) in the program transitively invokes an
+// opaque call (indirect call, C library call, or `gc.collect()`).
+pub fn (checker_self: Checker) any_hook_calls_opaque: Bool {
+  if got = checker_self.facts.reach_memo.get("@opaque_hooks") {
+    return got
+  }
+  visiting = Set(String).new()
+  saw_unchecked = [false]
+  r = checker_self.any_hook_calls_opaque_rec(visiting, saw_unchecked)
+  if r || !saw_unchecked[0] {
+    checker_self.facts.reach_memo["@opaque_hooks"] = r
+  }
+  r
+}
+
+pub fn (checker_self: Checker) opaque_scan_stmts(body: Array(Stmt), owner: String, params: Array(Param), locals: Set(String), visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
+  for st in body {
+    if checker_self.opaque_scan_stmt(st, owner, params, locals, visiting, saw_unchecked) {
+      return true
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) opaque_scan_stmt(s: Stmt, owner: String, params: Array(Param), locals: Set(String), visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
+  if s.kind == st_hold {
+    return true
+  }
+  if s.kind == st_assign && s.op != tk_eq {
+    unchecked_assign = if x_t = s.target { x_t.ty.is_nil() } else { true }
+    if unchecked_assign {
+      saw_unchecked[0] = true
+      binop = compound_binop(s.op)
+      if binop != 0 {
+        opname = binary_op_method_name(binop)
+        if opname.size > 0 && (checker_self.methods_named.has(opname) || checker_self.opaque_has_iface_default(opname) || checker_self.opaque_has_generic_type_method(opname)) {
+          if checker_self.opaque_named_methods(opname, "", visiting, saw_unchecked) {
+            return true
+          }
+        }
+      }
+    }
+  }
+  if x_expr = s.expr, checker_self.opaque_scan_expr(x_expr, owner, params, locals, visiting, saw_unchecked) {
+    return true
+  }
+  if x_target = s.target, checker_self.opaque_scan_expr(x_target, owner, params, locals, visiting, saw_unchecked) {
+    return true
+  }
+  if x_value = s.value, checker_self.opaque_scan_expr(x_value, owner, params, locals, visiting, saw_unchecked) {
+    return true
+  }
+  if x_cond = s.cond, checker_self.opaque_scan_expr(x_cond, owner, params, locals, visiting, saw_unchecked) {
+    return true
+  }
+  if checker_self.opaque_scan_stmts(s.pre, owner, params, locals, visiting, saw_unchecked) {
+    return true
+  }
+  if checker_self.opaque_scan_stmts(s.then_body, owner, params, locals, visiting, saw_unchecked) {
+    return true
+  }
+  if checker_self.opaque_scan_stmts(s.else_body, owner, params, locals, visiting, saw_unchecked) {
+    return true
+  }
+  if checker_self.opaque_scan_stmts(s.body, owner, params, locals, visiting, saw_unchecked) {
+    return true
+  }
+  false
+}
+
+pub fn (checker_self: Checker) opaque_scan_expr(e: Expr, owner: String, params: Array(Param), locals: Set(String), visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
+  k = e.kind
+  if e.indirect || e.lib_name.size > 0 || e.callee == "#gc.collect" || e.callee == "#gc.finalize" {
+    return true
+  }
+  if e.ty.is_nil() {
+    saw_unchecked[0] = true
+  }
+  // Implicit hook forms (both checked and unchecked): interpolation, Hash/Set
+  // literals, Hash indexing, composite comparisons, and Array/Hash/Set hook
+  // builtins.
+  if k == ex_interp {
+    for pt in e.parts {
+      if _ = pt.expr {
+        if checker_self.any_hook_calls_opaque_rec(visiting, saw_unchecked) {
+          return true
+        }
+        break
+      }
+    }
+  } else if k == ex_hash_lit {
+    if e.elems.size > 0 && checker_self.any_hook_calls_opaque_rec(visiting, saw_unchecked) {
+      return true
+    }
+  } else if k == ex_array {
+    if e.elems.size > 0 {
+      is_set_or_unchecked = if et = e.ty { et.is_set() } else { true }
+      if is_set_or_unchecked && checker_self.any_hook_calls_opaque_rec(visiting, saw_unchecked) {
+        return true
+      }
+    }
+  } else if k == ex_index && e.resolved.size == 0 {
+    if l = e.left, lt = l.ty, lt.is_hash() {
+      if checker_self.any_hook_calls_opaque_rec(visiting, saw_unchecked) {
+        return true
+      }
+    }
+  } else if k == ex_binary && e.resolved.size == 0 {
+    if e.op == tk_eq_eq || e.op == tk_not_eq || e.op == tk_less || e.op == tk_less_eq || e.op == tk_greater || e.op == tk_greater_eq {
+      if l = e.left, lt = l.ty, lt.is_struct() || lt.is_array() || lt.is_union() || lt.is_hash() || lt.is_set() {
+        if checker_self.any_hook_calls_opaque_rec(visiting, saw_unchecked) {
+          return true
+        }
+      }
+    }
+  } else if (k == ex_call || (k == ex_field && e.method_call)) && e.resolved.size == 0 {
+    bname = if k == ex_field { e.ident } else { e.callee }
+    if is_implicit_hook_builtin(bname) && checker_self.any_hook_calls_opaque_rec(visiting, saw_unchecked) {
+      return true
+    }
+    recv = if k == ex_field { e.object } else { e.receiver }
+    if r = recv, rt = r.ty {
+      if (k == ex_call && (bname == "with" || bname == "try_with") && checker_self.is_mutex_ty(rt)) || (bname == "join" && rt.is_join()) {
+        return true
+      }
+      if rt.is_hash() || rt.is_set() || (rt.is_array() && !plain_array_method(bname)) {
+        if checker_self.any_hook_calls_opaque_rec(visiting, saw_unchecked) {
+          return true
+        }
+      }
+    }
+  }
+  if e.resolved.size > 0 && k != ex_lambda && k != ex_const_ref {
+    if checker_self.callee_calls_opaque_rec(e.resolved, visiting, saw_unchecked) {
+      return true
+    }
+  } else if e.ty.is_nil() {
+    // Body not yet type-checked: fall back to conservative syntactic checks.
+    if k == ex_call {
+      if e.callee.size == 0 {
+        return true
+      }
+      if r = e.receiver {
+        if (r.kind == ex_name || r.kind == ex_field) && checker_self.lib_names.has(r.ident) {
+          return true
+        }
+        if (e.callee == "collect" || e.callee == "finalize") && (r.kind == ex_name || r.kind == ex_field) && r.ident == "gc" {
+          return true
+        }
+        if (e.callee == "sort_by" && e.block.is_nil() && e.args.size == 0) || e.callee == "shuffle" || e.callee == "shuffled" {
+          return true
+        }
+        if e.callee == "with" || e.callee == "try_with" || e.callee == "join" {
+          return true
+        }
+        if e.block.is_nil() && opaque_takes_block_builtin(e.callee) && e.args.size > 0 {
+          la = e.args[e.args.size - 1]
+          if la.kind == ex_lambda {
+            if bl = la.block, checker_self.opaque_scan_lambda_block(bl, owner, params, locals, visiting, saw_unchecked) {
+              return true
+            }
+          } else {
+            return true
+          }
+        }
+        if e.callee == "new" {
+          if e.block.is_nil() && e.args.size >= 2 {
+            a1 = e.args[1]
+            if a1.kind == ex_lambda {
+              if bl = a1.block, checker_self.opaque_scan_lambda_block(bl, owner, params, locals, visiting, saw_unchecked) {
+                return true
+              }
+            } else if r.kind == ex_name && r.ident == "Array" {
+              return true
+            }
+          }
+          cname = ""
+          if r.kind == ex_name || r.kind == ex_field {
+            cname = r.ident
+          } else if r.kind == ex_call {
+            cname = r.callee
+          }
+          if cname.size > 0 {
+            cnames = checker_self.opaque_alias_targets(cname)
+            for cdef in checker_self.program.classes {
+              if cnames.has(cdef.name) {
+                if checker_self.opaque_class_calls(cdef, true, visiting, saw_unchecked) {
+                  return true
+                }
+              }
+            }
+          }
+          if checker_self.opaque_named_methods("new", "", visiting, saw_unchecked) {
+            return true
+          }
+          if checker_self.opaque_has_fn_field("new") {
+            return true
+          }
+          if r.kind == ex_name && checker_self.known_mods.has(r.ident) {
+            if checker_self.opaque_named_fns("new", visiting, saw_unchecked) {
+              return true
+            }
+            if _ = checker_self.const_at(r.ident, "new") {
+              return true
+            }
+          } else if (r.kind == ex_name && checker_self.opaque_is_mod_last_name(r.ident)) || r.kind == ex_field {
+            if checker_self.opaque_named_fns("new", visiting, saw_unchecked) {
+              return true
+            }
+            if checker_self.opaque_has_const("new") {
+              return true
+            }
+          }
+        } else {
+          if e.callee == "decode" && ((r.kind == ex_name && (r.ident == "json" || r.ident == "std.json")) || (r.kind == ex_field && r.ident == "json")) {
+            if checker_self.any_hook_calls_opaque_rec(visiting, saw_unchecked) {
+              return true
+            }
+            if e.args.size >= 2 {
+              if checker_self.opaque_scan_json_type_expr(e.args[1], visiting, saw_unchecked) {
+                return true
+              }
+            }
+          }
+          if checker_self.opaque_named_methods(e.callee, "", visiting, saw_unchecked) {
+            return true
+          }
+          if checker_self.opaque_has_fn_field(e.callee) {
+            return true
+          }
+          if r.kind == ex_name && checker_self.known_mods.has(r.ident) {
+            if checker_self.opaque_named_fns(e.callee, visiting, saw_unchecked) {
+              return true
+            }
+            if _ = checker_self.const_at(r.ident, e.callee) {
+              return true
+            }
+          } else if (r.kind == ex_name && checker_self.opaque_is_mod_last_name(r.ident)) || r.kind == ex_field {
+            if checker_self.opaque_named_fns(e.callee, visiting, saw_unchecked) {
+              return true
+            }
+            if checker_self.opaque_has_const(e.callee) {
+              return true
+            }
+          }
+        }
+      } else {
+        if locals.has(e.callee) {
+          return true
+        }
+        for p in params {
+          if p.name == e.callee {
+            return true
+          }
+        }
+        if checker_self.opaque_has_const(e.callee) {
+          return true
+        }
+        has_fn = checker_self.fns_named.has(e.callee)
+        has_m = owner.size > 0 && (checker_self.methods_named.has(e.callee) || checker_self.opaque_has_iface_default(e.callee) || checker_self.opaque_has_generic_type_method(e.callee))
+        if !has_fn && !has_m && !opaque_safe_builtin(e.callee) {
+          return true
+        }
+        if has_fn && checker_self.opaque_named_fns(e.callee, visiting, saw_unchecked) {
+          return true
+        }
+        if has_m && checker_self.opaque_named_methods(e.callee, owner, visiting, saw_unchecked) {
+          return true
+        }
+      }
+    } else if k == ex_field {
+      if e.ident == "join" {
+        if _ = e.object {
+          return true
+        }
+      }
+      if is_implicit_hook_builtin(e.ident) && checker_self.any_hook_calls_opaque_rec(visiting, saw_unchecked) {
+        return true
+      }
+      if checker_self.methods_named.has(e.ident) || checker_self.opaque_has_iface_default(e.ident) || checker_self.opaque_has_generic_type_method(e.ident) {
+        if checker_self.opaque_named_methods(e.ident, "", visiting, saw_unchecked) {
+          return true
+        }
+      }
+      if checker_self.fns_named.has(e.ident) {
+        if checker_self.opaque_named_fns(e.ident, visiting, saw_unchecked) {
+          return true
+        }
+      }
+    } else if k == ex_name {
+      if owner.size > 0 && (checker_self.methods_named.has(e.ident) || checker_self.opaque_has_iface_default(e.ident) || checker_self.opaque_has_generic_type_method(e.ident)) {
+        if checker_self.opaque_named_methods(e.ident, owner, visiting, saw_unchecked) {
+          return true
+        }
+      }
+      if !locals.has(e.ident) && checker_self.fns_named.has(e.ident) {
+        if checker_self.opaque_named_fns(e.ident, visiting, saw_unchecked) {
+          return true
+        }
+      }
+    } else if k == ex_struct {
+      if e.type_name.size > 0 {
+        snames = checker_self.opaque_alias_targets(e.type_name)
+        for sdef in checker_self.program.structs {
+          if snames.has(sdef.name) {
+            if checker_self.opaque_struct_calls(sdef, visiting, saw_unchecked) {
+              return true
+            }
+          }
+        }
+      }
+    } else if k == ex_binary {
+      if checker_self.any_hook_calls_opaque_rec(visiting, saw_unchecked) {
+        return true
+      }
+      opname = binary_op_method_name(e.op)
+      if opname.size > 0 && (checker_self.methods_named.has(opname) || checker_self.opaque_has_iface_default(opname) || checker_self.opaque_has_generic_type_method(opname)) {
+        if checker_self.opaque_named_methods(opname, "", visiting, saw_unchecked) {
+          return true
+        }
+      }
+      if e.op == tk_not_eq && (checker_self.methods_named.has("==") || checker_self.opaque_has_iface_default("==") || checker_self.opaque_has_generic_type_method("==")) {
+        if checker_self.opaque_named_methods("==", "", visiting, saw_unchecked) {
+          return true
+        }
+      }
+      if (e.op == tk_less || e.op == tk_less_eq || e.op == tk_greater || e.op == tk_greater_eq) && (checker_self.methods_named.has("compare") || checker_self.opaque_has_iface_default("compare") || checker_self.opaque_has_generic_type_method("compare")) {
+        if checker_self.opaque_named_methods("compare", "", visiting, saw_unchecked) {
+          return true
+        }
+      }
+    } else if k == ex_unary {
+      if checker_self.any_hook_calls_opaque_rec(visiting, saw_unchecked) {
+        return true
+      }
+      opname = fn_op_name(e.op)
+      if opname.size > 0 && (checker_self.methods_named.has(opname) || checker_self.opaque_has_iface_default(opname) || checker_self.opaque_has_generic_type_method(opname)) {
+        if checker_self.opaque_named_methods(opname, "", visiting, saw_unchecked) {
+          return true
+        }
+      }
+    } else if k == ex_index {
+      if checker_self.any_hook_calls_opaque_rec(visiting, saw_unchecked) {
+        return true
+      }
+      if checker_self.methods_named.has("[]") || checker_self.opaque_has_iface_default("[]") || checker_self.opaque_has_generic_type_method("[]") {
+        if checker_self.opaque_named_methods("[]", "", visiting, saw_unchecked) {
+          return true
+        }
+      }
+      if checker_self.methods_named.has("[]=") || checker_self.opaque_has_iface_default("[]=") || checker_self.opaque_has_generic_type_method("[]=") {
+        if checker_self.opaque_named_methods("[]=", "", visiting, saw_unchecked) {
+          return true
+        }
+      }
+    }
+  }
+  if x_left = e.left, checker_self.opaque_scan_expr(x_left, owner, params, locals, visiting, saw_unchecked) {
+    return true
+  }
+  if x_right = e.right, checker_self.opaque_scan_expr(x_right, owner, params, locals, visiting, saw_unchecked) {
+    return true
+  }
+  if x_object = e.object, checker_self.opaque_scan_expr(x_object, owner, params, locals, visiting, saw_unchecked) {
+    return true
+  }
+  if x_cond = e.cond, checker_self.opaque_scan_expr(x_cond, owner, params, locals, visiting, saw_unchecked) {
+    return true
+  }
+  if x_receiver = e.receiver, checker_self.opaque_scan_expr(x_receiver, owner, params, locals, visiting, saw_unchecked) {
+    return true
+  }
+  if x_inner = e.inner, checker_self.opaque_scan_expr(x_inner, owner, params, locals, visiting, saw_unchecked) {
+    return true
+  }
+  if x_size_expr = e.size_expr, checker_self.opaque_scan_expr(x_size_expr, owner, params, locals, visiting, saw_unchecked) {
+    return true
+  }
+  if x_splice = e.splice, checker_self.opaque_scan_expr(x_splice, owner, params, locals, visiting, saw_unchecked) {
+    return true
+  }
+  for a in e.args {
+    if checker_self.opaque_scan_expr(a, owner, params, locals, visiting, saw_unchecked) {
+      return true
+    }
+  }
+  for x in e.elems {
+    if checker_self.opaque_scan_expr(x, owner, params, locals, visiting, saw_unchecked) {
+      return true
+    }
+  }
+  for f in e.field_exprs {
+    if checker_self.opaque_scan_expr(f, owner, params, locals, visiting, saw_unchecked) {
+      return true
+    }
+  }
+  for pt in e.parts {
+    if pe = pt.expr, checker_self.opaque_scan_expr(pe, owner, params, locals, visiting, saw_unchecked) {
+      return true
+    }
+  }
+  for cs in e.cases {
+    if checker_self.opaque_scan_stmts(cs.body, owner, params, locals, visiting, saw_unchecked) {
+      return true
+    }
+  }
+  if checker_self.opaque_scan_stmts(e.else_body, owner, params, locals, visiting, saw_unchecked) {
+    return true
+  }
+  if k != ex_lambda {
+    if bl = e.block {
+      if checker_self.opaque_scan_stmts(bl.body, owner, params, locals, visiting, saw_unchecked) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) callee_calls_opaque_rec(resolved: String, visiting: Set(String), saw_unchecked: Array(Bool)): Bool {
+  if resolved == "#adt_ctor" || resolved == "carray.to_s" || resolved == "ptr.as" {
+    return false
+  }
+  memo_key = "@opaque:${resolved}"
+  if got = checker_self.facts.reach_memo.get(memo_key) {
+    return got
+  }
+  if visiting.has(resolved) {
+    return false
+  }
+  visiting.add(resolved)
+  if resolved.ends_with("__new") {
+    if cdef = checker_self.find_class_by_ctor(resolved) {
+      if checker_self.opaque_class_calls(cdef, false, visiting, saw_unchecked) {
+        checker_self.facts.reach_memo[memo_key] = true
+        return true
+      }
+      return false
+    }
+    return true
+  }
+  if f = checker_self.find_fn_by_emit(resolved) {
+    if checker_self.opaque_scan_fn_body(f.body, f.owner, f.params, visiting, saw_unchecked) {
+      checker_self.facts.reach_memo[memo_key] = true
+      return true
+    }
+    return false
+  }
+  true
+}
+
+// Whether a resolved Avant function or constructor (`T__new`, including field
+// defaults) transitively invokes an opaque call (indirect function-value call,
+// C library call, or `gc.collect()`), which could run a callback or finalizer
+// that mutates containers reachable from outside the call's arguments.
+pub fn (checker_self: Checker) callee_calls_opaque(resolved: String): Bool {
+  if resolved == "#adt_ctor" || resolved == "carray.to_s" || resolved == "ptr.as" {
+    return false
+  }
+  memo_key = "@opaque:${resolved}"
+  if got = checker_self.facts.reach_memo.get(memo_key) {
+    return got
+  }
+  visiting = Set(String).new()
+  saw_unchecked = [false]
+  r = checker_self.callee_calls_opaque_rec(resolved, visiting, saw_unchecked)
+  if r || !saw_unchecked[0] {
+    checker_self.facts.reach_memo[memo_key] = r
+  }
+  r
+}
+
 // Whether evaluating e itself (its operands aside) may shrink the
 // container c of type cty.
 pub fn (checker_self: Checker) node_shrinks(e: Expr, c: String, cty: Ty): Bool {
   k = e.kind
   if k == ex_call || (k == ex_field && e.method_call) {
-    if e.indirect {
+    if e.indirect || e.lib_name.size > 0 || e.callee == "#gc.collect" || e.callee == "#gc.finalize" {
       return true
     }
     name = e.callee
@@ -2173,6 +3612,9 @@ pub fn (checker_self: Checker) node_shrinks(e: Expr, c: String, cty: Ty): Bool {
     if r = recv {
       if rt = r.ty {
         if e.resolved.size == 0 {
+          if (k == ex_call && (name == "with" || name == "try_with") && checker_self.is_mutex_ty(rt)) || (name == "join" && rt.is_join()) {
+            return true
+          }
           if rt.is_array() {
             if array_verb_has(name, av_shrinks) {
               return checker_self.expr_root_name(r) == c || rt.same_as(cty)
@@ -2181,6 +3623,9 @@ pub fn (checker_self: Checker) node_shrinks(e: Expr, c: String, cty: Ty): Bool {
               return false
             }
             // The elements' own `equals`, `compare` or `to_s` may run.
+            if checker_self.any_hook_calls_opaque() {
+              return true
+            }
             if i = rt.inner {
               return checker_self.reaches(i, cty)
             }
@@ -2197,12 +3642,30 @@ pub fn (checker_self: Checker) node_shrinks(e: Expr, c: String, cty: Ty): Bool {
           }
           if rt.is_hash() {
             // The keys' own `hash` and `equals` may run.
+            if checker_self.any_hook_calls_opaque() {
+              return true
+            }
             if key = rt.key {
               if checker_self.reaches(key, cty) {
                 return true
               }
             }
             return checker_self.args_reach(e, cty)
+          }
+          if rt.is_set() {
+            // The elements' own `hash`, `equals` or `to_s` may run.
+            if checker_self.any_hook_calls_opaque() {
+              return true
+            }
+            if key = rt.key {
+              if checker_self.reaches(key, cty) {
+                return true
+              }
+            }
+            return checker_self.args_reach(e, cty)
+          }
+          if is_implicit_hook_builtin(name) && checker_self.any_hook_calls_opaque() {
+            return true
           }
         }
         if checker_self.reaches(rt, cty) {
@@ -2212,23 +3675,41 @@ pub fn (checker_self: Checker) node_shrinks(e: Expr, c: String, cty: Ty): Bool {
         return true
       }
     }
-    return checker_self.args_reach(e, cty)
+    if checker_self.args_reach(e, cty) {
+      return true
+    }
+    if e.resolved.size > 0 && checker_self.callee_calls_opaque(e.resolved) {
+      return true
+    }
+    return false
+  }
+  if k == ex_name && e.resolved.size > 0 {
+    return checker_self.callee_calls_opaque(e.resolved)
   }
   if k == ex_binary || k == ex_unary || k == ex_index {
     user = e.resolved.size > 0 || e.op_form != 0
+    implicit_hook = false
     if k == ex_binary && (e.op == tk_eq_eq || e.op == tk_not_eq || e.op == tk_less || e.op == tk_less_eq || e.op == tk_greater || e.op == tk_greater_eq) {
-      // A struct, array or optional compares its parts, each by its own
-      // `equals` or `compare`.
-      if l = e.left, lt = l.ty, lt.is_struct() || lt.is_array() || lt.is_union() {
+      // A struct, array, optional, hash or set compares its parts, each by its
+      // own `equals` or `compare`.
+      if l = e.left, lt = l.ty, lt.is_struct() || lt.is_array() || lt.is_union() || lt.is_hash() || lt.is_set() {
         user = true
+        implicit_hook = true
       }
     }
     if k == ex_index {
       if l = e.left, lt = l.ty, lt.is_hash() {
         user = true
+        implicit_hook = true
       }
     }
+    if implicit_hook && checker_self.any_hook_calls_opaque() {
+      return true
+    }
     if user {
+      if e.resolved.size > 0 && checker_self.callee_calls_opaque(e.resolved) {
+        return true
+      }
       if l = e.left, checker_self.expr_reaches(l, cty) {
         return true
       }
@@ -2243,18 +3724,38 @@ pub fn (checker_self: Checker) node_shrinks(e: Expr, c: String, cty: Ty): Bool {
   }
   if k == ex_interp {
     for part in e.parts {
-      if inner = part.expr, checker_self.expr_reaches(inner, cty) {
-        return true
+      if inner = part.expr {
+        if checker_self.any_hook_calls_opaque() {
+          return true
+        }
+        if checker_self.expr_reaches(inner, cty) {
+          return true
+        }
       }
     }
     return false
   }
-  if k == ex_hash_new {
+  if k == ex_hash_lit {
     // A literal's keys are hashed.
+    if e.elems.size > 0 && checker_self.any_hook_calls_opaque() {
+      return true
+    }
     if t = e.ty, key = t.key {
       return checker_self.reaches(key, cty)
     }
     return e.elems.size > 0
+  }
+  if k == ex_array {
+    if t = e.ty, t.is_set() {
+      // A Set literal's elements are hashed.
+      if e.elems.size > 0 && checker_self.any_hook_calls_opaque() {
+        return true
+      }
+      if key = t.key {
+        return checker_self.reaches(key, cty)
+      }
+      return e.elems.size > 0
+    }
   }
   false
 }
@@ -2335,6 +3836,9 @@ pub fn (checker_self: Checker) expr_shrinks(e: Expr, c: String, cty: Ty): Bool {
 // facts, itself). An assignment to c in the set-up (`for x in xs` holds xs
 // in a name of its own) comes before the loop's facts: their own end.
 pub fn (checker_self: Checker) stmt_own_shrinks(s: Stmt, c: String, cty: Ty): Bool {
+  if s.kind == st_hold {
+    return true
+  }
   if e = s.expr, checker_self.expr_shrinks(e, c, cty) {
     return true
   }
@@ -2350,6 +3854,13 @@ pub fn (checker_self: Checker) stmt_own_shrinks(s: Stmt, c: String, cty: Ty): Bo
   for st in s.pre {
     if checker_self.stmt_own_shrinks(st, c, cty) {
       return true
+    }
+  }
+  if s.kind == st_defer {
+    for st in s.body {
+      if checker_self.stmt_shrinks(st, c, cty) {
+        return true
+      }
     }
   }
   false
@@ -2469,6 +3980,9 @@ pub fn (checker_self: Checker) shrinks_after_stmt(s: Stmt, mark: Int) {
 // each is a call (its receiver and arguments are read before it runs),
 // false when another node or a statement of a block or an arm may.
 pub fn (checker_self: Checker) stmt_shrink_calls(s: Stmt, c: String, cty: Ty, calls: Array(Expr)): Bool {
+  if s.kind == st_hold {
+    return false
+  }
   ok = true
   if e = s.expr, !checker_self.shrink_calls_of(e, c, cty, calls) {
     ok = false
@@ -2485,6 +3999,13 @@ pub fn (checker_self: Checker) stmt_shrink_calls(s: Stmt, c: String, cty: Ty, ca
   for st in s.pre {
     if checker_self.stmt_own_shrinks(st, c, cty) {
       ok = false
+    }
+  }
+  if s.kind == st_defer {
+    for st in s.body {
+      if checker_self.stmt_shrinks(st, c, cty) {
+        ok = false
+      }
     }
   }
   ok
@@ -2648,6 +4169,42 @@ pub fn (checker_self: Checker) lambda_writes(names: Array(String)) {
   }
 }
 
+pub fn (checker_self: Checker) stmt_mentions(s: Stmt, names: Array(String)): Bool {
+  if e = s.expr, checker_self.expr_mentions(e, names) {
+    return true
+  }
+  if c = s.cond, checker_self.expr_mentions(c, names) {
+    return true
+  }
+  if t = s.target, checker_self.expr_mentions(t, names) {
+    return true
+  }
+  if v = s.value, checker_self.expr_mentions(v, names) {
+    return true
+  }
+  for st in s.then_body {
+    if checker_self.stmt_mentions(st, names) {
+      return true
+    }
+  }
+  for st in s.else_body {
+    if checker_self.stmt_mentions(st, names) {
+      return true
+    }
+  }
+  for st in s.body {
+    if checker_self.stmt_mentions(st, names) {
+      return true
+    }
+  }
+  for st in s.pre {
+    if checker_self.stmt_mentions(st, names) {
+      return true
+    }
+  }
+  false
+}
+
 pub fn (checker_self: Checker) expr_mentions(e: Expr, names: Array(String)): Bool {
   if e.kind == ex_name && names.has(e.ident) {
     return true
@@ -2672,11 +4229,51 @@ pub fn (checker_self: Checker) expr_mentions(e: Expr, names: Array(String)): Boo
       return true
     }
   }
+  for elem in e.elems {
+    if checker_self.expr_mentions(elem, names) {
+      return true
+    }
+  }
+  for field_expr in e.field_exprs {
+    if checker_self.expr_mentions(field_expr, names) {
+      return true
+    }
+  }
+  if sz = e.size_expr, checker_self.expr_mentions(sz, names) {
+    return true
+  }
+  if c = e.cond, checker_self.expr_mentions(c, names) {
+    return true
+  }
+  if b = e.block {
+    for st in b.body {
+      if checker_self.stmt_mentions(st, names) {
+        return true
+      }
+    }
+  }
+  for cs in e.cases {
+    for st in cs.body {
+      if checker_self.stmt_mentions(st, names) {
+        return true
+      }
+    }
+  }
+  for st in e.else_body {
+    if checker_self.stmt_mentions(st, names) {
+      return true
+    }
+  }
+  for part in e.parts {
+    if pe = part.expr, checker_self.expr_mentions(pe, names) {
+      return true
+    }
+  }
   false
 }
 
 pub fn (checker_self: Checker) sweep_expr(e: Expr, names: Array(String)) {
-  if e.proven && checker_self.expr_mentions(e, names) {
+  if e.proven {
     e.proven = false
   }
   if inner = e.inner {
@@ -2731,12 +4328,7 @@ pub fn (checker_self: Checker) sweep_expr(e: Expr, names: Array(String)) {
 
 pub fn (checker_self: Checker) sweep_proofs(s: Stmt, names: Array(String)) {
   if s.proven {
-    if t = s.target, checker_self.expr_mentions(t, names) {
-      s.proven = false
-    }
-    if v = s.value, checker_self.expr_mentions(v, names) {
-      s.proven = false
-    }
+    s.proven = false
   }
   if e = s.expr {
     checker_self.sweep_expr(e, names)
@@ -2793,9 +4385,9 @@ pub fn (checker_self: Checker) facts_name(name: String): Bool {
 // (a switch arm, a value block, a value branch, an else guard's body): its
 // facts end, as they would there, and none is made.
 pub fn (checker_self: Checker) forget_assigned(s: Stmt) {
-  if s.kind == st_assign {
-    if t = s.target, t.kind == ex_name {
-      checker_self.forget_facts(t.ident)
-    }
+  assigned: Array(String) = []
+  checker_self.cap_collect_assigned_stmt(s, assigned)
+  for name in assigned {
+    checker_self.forget_facts(name)
   }
 }

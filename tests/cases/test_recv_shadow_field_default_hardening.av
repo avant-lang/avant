@@ -1,0 +1,193 @@
+// Regression tests covering zero-argument receiver method shadowing across
+// module last-name qualification, array builtin function arguments, type alias
+// value targets, deferred call arguments, and std.gc.hold expression/statement
+// forms; class field default lowering for spawn, Array.parallel, and lambdas;
+// and multi-threaded coverage report and lcov generation.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. A zero-arg receiver method whose name matches the last segment of an
+  // imported module must not be silently rewritten to that module.
+  t.test("qualify-last-name-zero-arg-receiver-method", () {
+    sub = "${dir}/qual_last_method_shadow"
+    _ = fs.make_dir(sub)
+    _ = fs.make_dir("${sub}/sub")
+    _ = fs.write("${sub}/sub/m.av", "pub fn val: Int {\n  99\n}\n")
+    bare_p = "${sub}/bare.av"
+    _ = fs.write(bare_p, "import sub.m\n\nclass Helper {\n  pub fn val: Int {\n    42\n  }\n}\n\nclass Holder {\n  pub h: Helper\n\n  pub fn initialize(self.h) {}\n\n  pub fn m: Helper {\n    self.h\n  }\n\n  pub fn run: Int {\n    m.val()\n  }\n}\n\nfn main {\n  puts(Holder.new(Helper.new()).run())\n}\n")
+    if res = process.output(compiler, ["check", bare_p]) {
+      t.check(res.status > 0 && res.status < 128, "bare zero-arg method m shadowing import sub.m must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("write m()"), "bare zero-arg method m suggests write m() instead of calling sub.m.val(): ${res.stderr}")
+    } else _ {
+      t.fail("failed to check qual_last_method_shadow bare")
+    }
+    call_p = "${sub}/call.av"
+    _ = fs.write(call_p, "import sub.m\n\nclass Helper {\n  pub fn val: Int {\n    42\n  }\n}\n\nclass Holder {\n  pub h: Helper\n\n  pub fn initialize(self.h) {}\n\n  pub fn m: Helper {\n    self.h\n  }\n\n  pub fn run: Int {\n    m().val()\n  }\n}\n\nfn main {\n  puts(Holder.new(Helper.new()).run())\n}\n")
+    if res = process.output(compiler, ["run", call_p]) {
+      t.check_eq(res.status, 0, "m().val() compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42", "m().val() resolves to receiver method returning 42")
+    } else _ {
+      t.fail("failed to run qual_last_method_shadow call")
+    }
+    nil
+  })
+
+  // 2. A zero-arg receiver method whose name matches a top-level function must
+  // not be silently rewritten into a predicate lambda by array builtins.
+  t.test("fn-arg-block-zero-arg-receiver-method", () {
+    bare_p = "${dir}/fn_arg_block_method_bare.av"
+    _ = fs.write(bare_p, "fn target(x: Int): Bool {\n  x == 2\n}\n\nclass Holder {\n  pub fn target: Int {\n    3\n  }\n\n  pub fn run: Int {\n    xs = [1, 2, 3]\n    xs.index_of(target) ?? -1\n  }\n}\n\nfn main {\n  puts(Holder.new().run())\n}\n")
+    if res = process.output(compiler, ["check", bare_p]) {
+      t.check(res.status > 0 && res.status < 128, "xs.index_of(target) with zero-arg method target must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("write target()"), "bare zero-arg method target suggests write target() instead of binding top-level fn target: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check fn_arg_block_method_bare")
+    }
+    call_p = "${dir}/fn_arg_block_method_call.av"
+    _ = fs.write(call_p, "fn target(x: Int): Bool {\n  x == 2\n}\n\nclass Holder {\n  pub fn target: Int {\n    3\n  }\n\n  pub fn run: Int {\n    xs = [1, 2, 3]\n    xs.index_of(target()) ?? -1\n  }\n}\n\nfn main {\n  puts(Holder.new().run())\n}\n")
+    if res = process.output(compiler, ["run", call_p]) {
+      t.check_eq(res.status, 0, "xs.index_of(target()) compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2", "xs.index_of(target()) finds 3 at index 2")
+    } else _ {
+      t.fail("failed to run fn_arg_block_method_call")
+    }
+    nil
+  })
+
+  // 3. A zero-arg receiver method whose name shadows a type alias must not
+  // resolve to the aliased type when accessed as a receiver.
+  t.test("alias-value-target-zero-arg-receiver-method", () {
+    bare_p = "${dir}/alias_value_method_bare.av"
+    _ = fs.write(bare_p, "class RealBox {\n  pub fn self.val: Int {\n    99\n  }\n}\n\ntype Alias = RealBox\n\nclass Helper {\n  pub fn val: Int {\n    42\n  }\n}\n\nclass Holder {\n  pub h: Helper\n\n  pub fn initialize(self.h) {}\n\n  pub fn Alias: Helper {\n    self.h\n  }\n\n  pub fn run: Int {\n    Alias.val()\n  }\n}\n\nfn main {\n  puts(Holder.new(Helper.new()).run())\n}\n")
+    if res = process.output(compiler, ["check", bare_p]) {
+      t.check(res.status > 0 && res.status < 128, "bare zero-arg method Alias shadowing type alias must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("write Alias()"), "bare zero-arg method Alias suggests write Alias() instead of resolving type Alias: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check alias_value_method_bare")
+    }
+    call_p = "${dir}/alias_value_method_call.av"
+    _ = fs.write(call_p, "class RealBox {\n  pub fn self.val: Int {\n    99\n  }\n}\n\ntype Alias = RealBox\n\nclass Helper {\n  pub fn val: Int {\n    42\n  }\n}\n\nclass Holder {\n  pub h: Helper\n\n  pub fn initialize(self.h) {}\n\n  pub fn Alias: Helper {\n    self.h\n  }\n\n  pub fn run: Int {\n    Alias().val()\n  }\n}\n\nfn main {\n  puts(Holder.new(Helper.new()).run())\n}\n")
+    if res = process.output(compiler, ["run", call_p]) {
+      t.check_eq(res.status, 0, "Alias().val() compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42", "Alias().val() resolves to receiver method returning 42")
+    } else _ {
+      t.fail("failed to run alias_value_method_call")
+    }
+    nil
+  })
+
+  // 4. A zero-arg receiver method passed bare to an overloaded function must
+  // not be treated as a deferred top-level function argument.
+  t.test("arg-is-deferred-zero-arg-receiver-method", () {
+    bare_p = "${dir}/arg_deferred_method_bare.av"
+    _ = fs.write(bare_p, "fn probe(x: Int): Int {\n  x + 10\n}\n\nfn apply(x: Int): Int {\n  x * 2\n}\n\nfn apply(f: fn(Int): Int): Int {\n  f(5)\n}\n\nclass Holder {\n  pub fn probe: Int {\n    7\n  }\n\n  pub fn run: Int {\n    apply(probe)\n  }\n}\n\nfn main {\n  puts(Holder.new().run())\n}\n")
+    if res = process.output(compiler, ["check", bare_p]) {
+      t.check(res.status > 0 && res.status < 128, "apply(probe) with zero-arg method probe must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("write probe()"), "bare zero-arg method probe suggests write probe() instead of deferring to top-level fn probe: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check arg_deferred_method_bare")
+    }
+    call_p = "${dir}/arg_deferred_method_call.av"
+    _ = fs.write(call_p, "fn probe(x: Int): Int {\n  x + 10\n}\n\nfn apply(x: Int): Int {\n  x * 2\n}\n\nfn apply(f: fn(Int): Int): Int {\n  f(5)\n}\n\nclass Holder {\n  pub fn probe: Int {\n    7\n  }\n\n  pub fn run: Int {\n    apply(probe())\n  }\n}\n\nfn main {\n  puts(Holder.new().run())\n}\n")
+    if res = process.output(compiler, ["run", call_p]) {
+      t.check_eq(res.status, 0, "apply(probe()) compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "14", "apply(probe()) calls Int overload and returns 14")
+    } else _ {
+      t.fail("failed to run arg_deferred_method_call")
+    }
+    nil
+  })
+
+  // 5. Expression-form gc.hold { ... } inside a class with a zero-arg gc
+  // method must be rejected as a stray block rather than invoking std.gc.hold.
+  t.test("gc-hold-expr-zero-arg-receiver-method", () {
+    p = "${dir}/gc_hold_expr_method_shadow.av"
+    _ = fs.write(p, "import std.gc\n\nclass MyGc {\n  pub fn hold: Int {\n    7\n  }\n}\n\nclass Holder {\n  pub fn gc: MyGc {\n    MyGc.new()\n  }\n\n  pub fn run: Int {\n    x = gc.hold {\n      42\n    }\n    x\n  }\n}\n\nfn main {\n  puts(Holder.new().run())\n}\n")
+    if res = process.output(compiler, ["check", p]) {
+      t.check(res.status > 0 && res.status < 128, "expression-form gc.hold { 42 } shadowed by zero-arg gc method must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("hold does not take a block"), "expression-form gc.hold reports stray block when gc is a zero-arg receiver method: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check gc_hold_expr_method_shadow")
+    }
+    nil
+  })
+
+  // 6. Statement-form gc.hold { ... } inside a class with a zero-arg gc method
+  // must be rejected as shadowed rather than invoking std.gc.hold.
+  t.test("gc-hold-stmt-zero-arg-receiver-method", () {
+    p = "${dir}/gc_hold_stmt_method_shadow.av"
+    _ = fs.write(p, "import std.gc\n\nclass MyGc {\n  pub fn hold: Int {\n    7\n  }\n}\n\nclass Holder {\n  pub fn gc: MyGc {\n    MyGc.new()\n  }\n\n  pub fn run: Int {\n    gc.hold {\n      _ = 1 + 2\n    }\n    1\n  }\n}\n\nfn main {\n  puts(Holder.new().run())\n}\n")
+    if res = process.output(compiler, ["check", p]) {
+      t.check(res.status > 0 && res.status < 128, "statement-form gc.hold { ... } shadowed by zero-arg gc method must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("gc.hold: gc names a local or a field here, not std.gc"), "statement-form gc.hold reports shadowed gc when gc is a zero-arg receiver method: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check gc_hold_stmt_method_shadow")
+    }
+    nil
+  })
+
+  // 7. Class field defaults containing spawn, Array.parallel, and lambdas must
+  // pre-walk and lower cleanly under AVANT_VERIFY=1.
+  t.test("class-field-default-spawn-parallel-lambda", () {
+    p_spawn = "${dir}/class_field_default_spawn.av"
+    _ = fs.write(p_spawn, "class WithSpawn {\n  pub v: Int = if true {\n    h = spawn {\n      7\n    }\n    if n = h.join() {\n      n\n    } else _ {\n      0\n    }\n  } else {\n    0\n  }\n}\n\nfn main {\n  puts(WithSpawn.new().v)\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p_spawn]) {
+      t.check_eq(res.status, 0, "class field default with spawn compiles and runs under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "7", "WithSpawn produces 7")
+    } else _ {
+      t.fail("failed to run class_field_default_spawn")
+    }
+    p_par = "${dir}/class_field_default_parallel.av"
+    _ = fs.write(p_par, "class WithParallel {\n  pub xs: Array(Int) = [1, 2, 3].parallel((x) {\n    x * 2\n  })\n}\n\nfn main {\n  b = WithParallel.new()\n  puts(\"\${b.xs[0]},\${b.xs[1]},\${b.xs[2]}\")\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p_par]) {
+      t.check_eq(res.status, 0, "class field default with Array.parallel compiles and runs under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2,4,6", "WithParallel produces 2,4,6")
+    } else _ {
+      t.fail("failed to run class_field_default_parallel")
+    }
+    p_lam = "${dir}/class_field_default_lambda.av"
+    _ = fs.write(p_lam, "fn apply(f: fn(Int): Int): Int {\n  f(5)\n}\n\nclass WithLambdaA {\n  pub v: Int = apply((x: Int) {\n    x + 1\n  })\n}\n\nclass WithLambdaB {\n  pub v: Int = apply((x: Int) {\n    x + 2\n  })\n}\n\nfn main {\n  puts(\"\${WithLambdaA.new().v},\${WithLambdaB.new().v}\")\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p_lam]) {
+      t.check_eq(res.status, 0, "class field defaults with lambdas across multiple classes compile and run under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "6,7", "WithLambdaA and WithLambdaB produce 6,7")
+    } else _ {
+      t.fail("failed to run class_field_default_lambda")
+    }
+    nil
+  })
+
+  // 8. Multi-threaded spawn program compiled with coverage writes lcov and
+  // prints its coverage report cleanly while worker threads execute.
+  t.test("coverage-multithreaded-spawn-report-and-lcov", () {
+    p = "${dir}/cov_mt_spawn.av"
+    bin_p = "${dir}/cov_mt_spawn.bin"
+    lcov_p = "${dir}/cov_mt_spawn.lcov"
+    _ = fs.write(p, "fn work(n: Int): Int {\n  acc = 0\n  i = 0\n  while i < n {\n    acc += i\n    i += 1\n  }\n  acc\n}\n\nfn main {\n  h1 = spawn {\n    work(2000)\n  }\n  h2 = spawn {\n    work(2000)\n  }\n  _ = spawn {\n    _ = work(50000)\n  }\n  a = h1.join() ?? 0\n  b = h2.join() ?? 0\n  puts(\"\${a},\${b}\")\n}\n")
+    if cres = process.output("/usr/bin/env", ["AVANT_COVERAGE=1", compiler, "compile", p, bin_p]) {
+      t.check_eq(cres.status, 0, "coverage compile succeeds: ${cres.stderr}")
+      if rres = process.output("/usr/bin/env", ["AVANT_COVERAGE_LCOV=${lcov_p}", "AVANT_COVERAGE_REPORT=1", bin_p]) {
+        t.check_eq(rres.status, 0, "multi-threaded coverage binary exits 0 cleanly: ${rres.stderr}")
+        t.check(rres.stdout.contains("1999000,1999000"), "multi-threaded coverage binary prints joined spawn results: ${rres.stdout}")
+        if lcov = fs.read(lcov_p) {
+          t.check(lcov.contains("FNDA:") && lcov.contains("DA:"), "lcov output contains function and line hit counts")
+        } else _ {
+          t.fail("failed to read generated lcov file")
+        }
+      } else _ {
+        t.fail("failed to run cov_mt_spawn")
+      }
+    } else _ {
+      t.fail("failed to compile cov_mt_spawn")
+    }
+    nil
+  })
+
+  t.finish()
+}

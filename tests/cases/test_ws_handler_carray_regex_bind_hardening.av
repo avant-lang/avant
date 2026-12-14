@@ -1,0 +1,472 @@
+// Regression tests covering WebSocket fallback handler isolation and capture
+// freezing, HTTP handler capture copying and struct mutation refusals, generic
+// nominal type substitution and cross-module type identity, inline C-array
+// freezing and cyclic const-class graphs across spawn, PCRE2 UTF/UCP option
+// blocking, bounded TLS/WSS close write timeouts, SQLite 32-bit range guards,
+// HTTP Unix socket mode validation, and bindgen function typedefs, built-in
+// type-name collision guards, and struct enum-pointer fields.
+
+import std.fs
+import std.http
+import std.process
+import std.regex
+import std.sqlite
+import std.sync
+import std.testing
+import std.time
+import std.tls
+
+fn make_self_signed_cert(dir: String): Bool {
+  cert = "${dir}/cert.pem"
+  key = "${dir}/key.pem"
+  out = process.output("openssl", [
+    "req",
+    "-x509",
+    "-newkey",
+    "rsa:2048",
+    "-keyout",
+    key,
+    "-out",
+    cert,
+    "-days",
+    "1",
+    "-nodes",
+    "-subj",
+    "/CN=localhost",
+    "-addext",
+    "subjectAltName=DNS:localhost,IP:127.0.0.1",
+  ])
+  if r = out {
+    return r.status == 0
+  }
+  false
+}
+
+fn make_chunk(n: Int): String {
+  b = Buf.new(n)
+  block = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  while b.size + block.size <= n {
+    b.push_str(block)
+  }
+  while b.size < n {
+    b.push_str("A")
+  }
+  b.to_s()
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+  cert = "${dir}/cert.pem"
+  key = "${dir}/key.pem"
+  t.check(make_self_signed_cert(dir), "generated self-signed test cert")
+
+  // 1. WebSocket fallback handler isolation & freezing.
+  t.test("ws-fallback-handler-isolation-and-freeze", () {
+    p_fb = "${dir}/ws_fallback_mut_class.av"
+    _ = fs.write(p_fb, "import std.http\n\nclass Box {\n  pub v: Int = 1\n}\n\nfn main {\n  if srv = http.listen(0) {\n    box = Box.new()\n    srv.websocket_fallback((ws, msg) {\n      _ = ws\n      _ = msg\n      _ = box.v\n    })\n  }\n}\n")
+    t.rejects(p_fb, "cannot capture box")
+
+    p_open_fb = "${dir}/ws_open_fallback_mut_class.av"
+    _ = fs.write(p_open_fb, "import std.http\n\nclass Box {\n  pub v: Int = 1\n}\n\nfn main {\n  if srv = http.listen(0) {\n    box = Box.new()\n    srv.websocket_open_fallback((ws, req) {\n      _ = ws\n      _ = req\n      _ = box.v\n    })\n  }\n}\n")
+    t.rejects(p_open_fb, "cannot capture box")
+
+    p_close_fb = "${dir}/ws_close_fallback_mut_class.av"
+    _ = fs.write(p_close_fb, "import std.http\n\nclass Box {\n  pub v: Int = 1\n}\n\nfn main {\n  if srv = http.listen(0) {\n    box = Box.new()\n    srv.websocket_close_fallback((ws, code, reason) {\n      _ = ws\n      _ = code\n      _ = reason\n      _ = box.v\n    })\n  }\n}\n")
+    t.rejects(p_close_fb, "cannot capture box")
+
+    p_freeze = "${dir}/ws_fallback_array_freeze.av"
+    _ = fs.write(p_freeze, "import std.http\n\nfn main {\n  if srv = http.listen(0) {\n    xs = [1, 2]\n    srv.websocket_fallback((ws, msg) {\n      _ = ws\n      _ = msg\n      _ = xs.size\n    })\n    xs.push(3)\n  }\n}\n")
+    t.rejects(p_freeze, "cannot mutate xs")
+    nil
+  })
+
+  // 2. Inline HTTP Server handler lambda capture copying & struct mutation refusal.
+  t.test("http-handler-lambda-capture-copy-and-mutation-refusal", () {
+    p_field = "${dir}/handler_mut_struct_field.av"
+    _ = fs.write(p_field, "import std.http\n\nstruct Counter {\n  pub x: Int\n}\n\nfn main {\n  if srv = http.listen(0) {\n    c = Counter { x: 1 }\n    srv.get(\"/\", (req) {\n      _ = req\n      c.x += 1\n      http.Response.text(\"\${c.x}\")\n    })\n  }\n}\n")
+    t.rejects(p_field, "an HTTP handler cannot assign to c")
+
+    p_method = "${dir}/handler_mut_struct_method.av"
+    _ = fs.write(p_method, "import std.http\n\nstruct Counter {\n  pub x: Int\n\n  pub fn bump {\n    self.x += 1\n  }\n}\n\nfn main {\n  if srv = http.listen(0) {\n    c = Counter { x: 1 }\n    srv.get(\"/\", (req) {\n      _ = req\n      c.bump()\n      http.Response.text(\"\${c.x}\")\n    })\n  }\n}\n")
+    t.rejects(p_method, "cannot mutate captured variable c")
+
+    p_op = "${dir}/handler_mut_struct_op.av"
+    _ = fs.write(p_op, "import std.http\n\nstruct Counter {\n  pub x: Int\n\n  pub fn +(n: Int): Int {\n    self.x += n\n    self.x\n  }\n}\n\nfn main {\n  if srv = http.listen(0) {\n    c = Counter { x: 1 }\n    srv.get(\"/\", (req) {\n      _ = req\n      v = c + 1\n      http.Response.text(\"\${v}\")\n    })\n  }\n}\n")
+    t.rejects(p_op, "cannot mutate captured variable c")
+
+    p_copy = "${dir}/handler_copy_caps_isolation.av"
+    _ = fs.write(p_copy, "import std.http\nimport std.sync\n\nfn main {\n  port_ch = sync.Channel(Int).new(1)\n  closer_ch = sync.Channel(http.ServerCloser).new(1)\n  h = spawn {\n    if srv = http.listen(0, host: \"127.0.0.1\") {\n      x = 1\n      srv.get(\"/\", (req) {\n        _ = req\n        http.Response.text(\"\${x}\", 200)\n      })\n      x = 2\n      _ = port_ch.send(srv.port())\n      _ = closer_ch.send(srv.closer())\n      srv.serve()\n      x\n    } else _ {\n      _ = port_ch.send(0)\n      0\n    }\n  }\n  p = port_ch.recv(3000) ?? 0\n  body = \"\"\n  if p > 0 {\n    if resp = http.get(\"http://127.0.0.1:\${p}/\", timeout_ms: 2000) {\n      body = resp.body_text() ?? \"\"\n    }\n  }\n  if c = closer_ch.recv(2000) {\n    c.close()\n  }\n  outer_x = h.join()\n  puts(\"\${body}:\${outer_x}\")\n}\n")
+    if res = process.output(compiler, ["run", p_copy]) {
+      t.check_eq(res.status, 0, "HTTP handler copy_caps isolation program compiles and runs")
+      t.check_eq(res.stdout.strip(), "1:2", "outer reassignment does not mutate HTTP handler captured snapshot")
+    } else _ {
+      t.fail("failed to run HTTP handler copy_caps isolation test")
+    }
+    nil
+  })
+
+  // 3. Generic nominal substitution & cross-module interface/generic identity.
+  t.test("generic-nominal-subst-and-cross-module-type-identity", () {
+    p_subst = "${dir}/generic_nominal_subst.av"
+    _ = fs.write(p_subst, "struct Box(T) {\n  pub val: T\n}\n\nfn apply(b: Box(T), f: fn(Box(T)): Int): Int {\n  f(b)\n}\n\nfn main {\n  puts(\"\${apply(Box(Int) { val: 42 }, (x) { x.val })}\")\n}\n")
+    if res = process.output(compiler, ["run", p_subst]) {
+      t.check_eq(res.status, 0, "generic nominal substitution into callback parameter compiles and runs")
+      t.check_eq(res.stdout.strip(), "42", "apply returns 42 from substituted Box(Int) callback")
+    } else _ {
+      t.fail("failed to run generic nominal substitution test")
+    }
+
+    cm_dir = "${dir}/cross_mod_types"
+    _ = fs.make_dir(cm_dir)
+    _ = fs.write("${cm_dir}/mod_a.av", "pub interface Tag {\n  fn id: Int\n}\n\npub class AImpl: Tag {\n  pub fn id: Int {\n    1\n  }\n}\n\npub struct Box(T) {\n  pub val: T\n}\n")
+    _ = fs.write("${cm_dir}/mod_b.av", "pub interface Tag {\n  fn id: Int\n}\n\npub struct Box(T) {\n  pub val: T\n}\n")
+
+    p_iface = "${cm_dir}/main_iface.av"
+    _ = fs.write(p_iface, "import mod_a\nimport mod_b\n\nfn need_b(x: T: mod_b.Tag): Int {\n  x.id()\n}\n\nfn pass_a(x: T: mod_a.Tag): Int {\n  need_b(x)\n}\n\nfn main {\n  _ = pass_a(mod_a.AImpl.new())\n}\n")
+    if chk = process.output(compiler, ["check", p_iface]) {
+      combined = "${chk.stdout}\n${chk.stderr}"
+      t.check(chk.status != 0 && combined.contains("does not implement"), "cross-module mod_a.Tag is rejected where mod_b.Tag is expected")
+    } else _ {
+      t.fail("failed to run avant check for cross-module interface test")
+    }
+
+    p_box_unify = "${cm_dir}/main_box_unify.av"
+    _ = fs.write(p_box_unify, "import mod_a\nimport mod_b\n\nfn need_b_box(x: mod_b.Box(T)): Int {\n  _ = x\n  1\n}\n\nfn main {\n  _ = need_b_box(mod_a.Box(Int) { val: 7 })\n}\n")
+    if chk = process.output(compiler, ["check", p_box_unify]) {
+      combined = "${chk.stdout}\n${chk.stderr}"
+      t.check(chk.status != 0 && (combined.contains("cannot infer") || combined.contains("expected")), "cross-module mod_a.Box(Int) does not unify with mod_b.Box(T)")
+    } else _ {
+      t.fail("failed to run avant check for cross-module generic unification test")
+    }
+
+    p_box_sig_bad = "${cm_dir}/main_box_sig_bad.av"
+    _ = fs.write(p_box_sig_bad, "import mod_a\nimport mod_b\n\ninterface Consumer {\n  fn accept(x: mod_b.Box(T)): Int\n}\n\nclass BadConsumer: Consumer {\n  pub fn accept(x: mod_a.Box(U)): Int {\n    _ = x\n    1\n  }\n}\n\nfn run_c(c: C: Consumer): Int {\n  c.accept(mod_b.Box(Int) { val: 5 })\n}\n\nfn main {\n  _ = run_c(BadConsumer.new())\n}\n")
+    if chk = process.output(compiler, ["check", p_box_sig_bad]) {
+      combined = "${chk.stdout}\n${chk.stderr}"
+      t.check(chk.status != 0 && combined.contains("does not implement"), "cross-module mod_a.Box(U) method signature does not satisfy mod_b.Box(T) interface")
+    } else _ {
+      t.fail("failed to run avant check for cross-module interface signature refusal test")
+    }
+
+    p_box_sig_good = "${cm_dir}/main_box_sig_good.av"
+    _ = fs.write(p_box_sig_good, "import mod_a\n\ninterface Consumer {\n  fn accept(x: mod_a.Box(T)): Int\n}\n\nclass GoodConsumer: Consumer {\n  pub fn accept(x: mod_a.Box(U)): Int {\n    _ = x\n    1\n  }\n}\n\nfn run_c(c: C: Consumer): Int {\n  c.accept(mod_a.Box(Int) { val: 5 })\n}\n\nfn main {\n  puts(\"\${run_c(GoodConsumer.new())}\")\n}\n")
+    if res = process.output(compiler, ["run", p_box_sig_good]) {
+      t.check_eq(res.status, 0, "same-module mod_a.Box(U) satisfies mod_a.Box(T) interface signature")
+      t.check_eq(res.stdout.strip(), "1", "same-module generic interface witness runs and returns 1")
+    } else _ {
+      t.fail("failed to run same-module generic interface signature test")
+    }
+    nil
+  })
+
+  // 4. Inline C-array freezing & cyclic const class freeze across spawn.
+  t.test("inline-carray-freeze-and-cyclic-const-class", () {
+    p_carray = "${dir}/carray_freeze_trap.av"
+    _ = fs.write(p_carray, "struct Holder {\n  pub tag: Int\n  pub items: Array(Int)?[2]\n}\n\nfn main {\n  a = [1, 2, 3]\n  h = Holder { tag: 1 }\n  h.items[0] = a\n  hnd = spawn {\n    if arr = h.items[0] {\n      arr.size\n    } else {\n      0\n    }\n  }\n  _ = hnd.join()\n  a.push(4)\n}\n")
+    if res = process.output(compiler, ["run", p_carray]) {
+      t.check(res.status != 0, "mutating Array stored inside inline C-array after spawn traps")
+      combined = "${res.stdout}\n${res.stderr}"
+      t.check(combined.contains("running task reads") || combined.contains("constant holds"), "inline C-array freeze trap reports frozen array error")
+    } else _ {
+      t.fail("failed to run inline C-array freeze trap test")
+    }
+
+    p_cyclic_ok = "${dir}/cyclic_const_class_carray_ok.av"
+    _ = fs.write(p_cyclic_ok, "const class Node {\n  pub vals: Array(Int)\n  pub children: Node?[2]\n\n  pub fn initialize(self.vals) {\n    self.children[0] = self\n  }\n}\n\nfn main {\n  n = Node.new([10, 20])\n  hnd = spawn {\n    n.vals.size\n  }\n  puts(\"\${hnd.join()}\")\n}\n")
+    if res = process.output(compiler, ["run", p_cyclic_ok]) {
+      t.check_eq(res.status, 0, "cyclic const class with inline C-array self-reference spawns without stack overflow")
+      t.check_eq(res.stdout.strip(), "2", "spawned task reading cyclic const class vals returns 2")
+    } else _ {
+      t.fail("failed to run cyclic const class inline C-array test")
+    }
+
+    p_cyclic_trap = "${dir}/cyclic_const_class_carray_trap.av"
+    _ = fs.write(p_cyclic_trap, "const class Node {\n  pub vals: Array(Int)\n  pub children: Node?[2]\n\n  pub fn initialize(self.vals) {\n    self.children[0] = self\n  }\n}\n\nfn main {\n  a = [10, 20]\n  n = Node.new(a)\n  hnd = spawn {\n    n.vals.size\n  }\n  _ = hnd.join()\n  a.push(30)\n}\n")
+    if res = process.output(compiler, ["run", p_cyclic_trap]) {
+      t.check(res.status != 0, "cyclic const class vals array is frozen after spawn")
+      combined = "${res.stdout}\n${res.stderr}"
+      t.check(combined.contains("running task reads") || combined.contains("constant holds"), "cyclic const class freeze trap reports frozen array error")
+    } else _ {
+      t.fail("failed to run cyclic const class freeze trap test")
+    }
+    nil
+  })
+
+  // 5. PCRE2 PCRE2_NEVER_UTF and PCRE2_NEVER_UCP option blocking.
+  t.test("regex-pcre2-never-utf-and-never-ucp", () {
+    switch regex.Regex.compile("(*UTF)a") {
+      case regex.RegexError {
+        t.check(true, "(*UTF) pattern rejected with RegexError")
+      }
+      case r: regex.Regex {
+        r.close()
+        t.fail("(*UTF) pattern unexpectedly compiled")
+      }
+    }
+
+    switch regex.Regex.compile("(*UTF8)") {
+      case regex.RegexError {
+        t.check(true, "(*UTF8) pattern rejected with RegexError")
+      }
+      case r: regex.Regex {
+        r.close()
+        t.fail("(*UTF8) pattern unexpectedly compiled")
+      }
+    }
+
+    switch regex.Regex.compile("(*UCP)\\w") {
+      case regex.RegexError {
+        t.check(true, "(*UCP) pattern rejected with RegexError")
+      }
+      case r: regex.Regex {
+        r.close()
+        t.fail("(*UCP) pattern unexpectedly compiled")
+      }
+    }
+
+    switch regex.Regex.compile("\\w+") {
+      case regex.RegexError {
+        t.fail("ordinary regex \\w+ failed to compile")
+      }
+      case r: regex.Regex {
+        if m = r.find("hello") {
+          t.check_eq(m.group(0) ?? "", "hello", "ordinary regex still matches normally")
+        } else {
+          t.fail("ordinary regex did not match hello")
+        }
+        r.close()
+      }
+    }
+    nil
+  })
+
+  // 6. TLS write timeout tracking & WssConn.close bounded write timeout.
+  t.test("tls-wss-bounded-write-timeouts", () {
+    port_ch = sync.Channel(Int).new(1)
+    done_ch = sync.Channel(Int).new(1)
+    srv_h = spawn {
+      if tlst = tls.listen(0, cert, key) {
+        _ = port_ch.send(tlst.port())
+        if sc = tlst.accept() {
+          if wss = tls.accept_wss(sc, timeout_ms: 3000) {
+            // Stop reading so the client's send buffer fills and close() must hit its write timeout.
+            _ = done_ch.recv(5000)
+            wss.close()
+          } else _ {
+            sc.close()
+          }
+        }
+        tlst.close()
+      } else _ {
+        _ = port_ch.send(0)
+      }
+      0
+    }
+
+    port = port_ch.recv(3000) ?? 0
+    t.check(port > 0, "TLS listener bound for WssConn bounded close timeout test")
+    if port > 0 {
+      if wss = tls.wss_connect("wss://127.0.0.1:${port}/ws", insecure: true, timeout_ms: 3000) {
+        // Verify set_write_timeout validation and large-value clamping.
+        switch wss.set_write_timeout(-1) {
+          case tls.TlsError {
+            t.check(true, "set_write_timeout(-1) returns TlsError")
+          }
+          case Void {
+            t.fail("set_write_timeout(-1) unexpectedly succeeded")
+          }
+        }
+        switch wss.set_write_timeout(9223372036854775807) {
+          case e: tls.TlsError {
+            t.fail("set_write_timeout(Int.max) failed: ${e.message()}")
+          }
+          case Void {
+            t.check(true, "set_write_timeout(Int.max) succeeds without overflow")
+          }
+        }
+
+        // Fill TCP/TLS send buffer with a short write timeout so subsequent writes block.
+        _ = wss.set_write_timeout(100)
+        chunk = make_chunk(65536)
+        filled = false
+        i = 0
+        while i < 256 {
+          switch wss.send_text(chunk) {
+            case tls.TlsError {
+              filled = true
+              break
+            }
+            case Void {
+              i += 1
+            }
+          }
+        }
+        t.check(filled, "filled loopback WSS send buffer against stalled peer")
+
+        // Reset write timeout to 0 (unbounded) and confirm WssConn.close() still finishes promptly.
+        _ = wss.set_write_timeout(0)
+        t0 = time.now().unix_ms()
+        wss.close()
+        elapsed = time.now().unix_ms() - t0
+        t.check(elapsed < 2500, "WssConn.close() completed promptly (${elapsed}ms) with bounded write timeout")
+      } else e {
+        t.fail("tls.wss_connect failed: ${e.message()}")
+      }
+    }
+    _ = done_ch.send(1)
+    _ = srv_h.join()
+    nil
+  })
+
+  // 7. SQLite 32-bit clamping/range guards & HTTP listen_unix mode validation.
+  t.test("sqlite-32bit-range-guards-and-http-unix-mode", () {
+    if db = sqlite.open(":memory:") {
+      switch db.busy_timeout(9223372036854775807) {
+        case e: sqlite.SqliteError {
+          t.fail("db.busy_timeout(Int.max) failed: ${e.message()}")
+        }
+        case Void {
+          t.check(true, "db.busy_timeout(Int.max) succeeds without trapping")
+        }
+      }
+
+      switch db.busy_timeout(-1) {
+        case e: sqlite.SqliteError {
+          t.fail("db.busy_timeout(-1) failed: ${e.message()}")
+        }
+        case Void {
+          t.check(true, "db.busy_timeout(-1) succeeds without trapping")
+        }
+      }
+
+      if stmt = db.prepare("SELECT ?1") {
+        switch stmt.bind_int(4294967297, 1) {
+          case sqlite.SqliteError {
+            t.check(true, "stmt.bind_int((1 << 32) | 1, 1) returns SqliteError")
+          }
+          case Void {
+            t.fail("stmt.bind_int((1 << 32) | 1, 1) unexpectedly bound param 1")
+          }
+        }
+
+        switch stmt.bind_int(1, 77) {
+          case e: sqlite.SqliteError {
+            t.fail("stmt.bind_int(1, 77) failed: ${e.message()}")
+          }
+          case Void {
+            switch stmt.step() {
+              case e: sqlite.SqliteError {
+                t.fail("stmt.step() failed: ${e.message()}")
+              }
+              case has_row: Bool {
+                t.check(has_row, "stmt.step() produced a row")
+                t.check_eq(stmt.col_int(0), 77, "stmt.col_int(0) returns 77")
+                t.check_eq(stmt.col_int(4294967296), 0, "stmt.col_int(1 << 32) returns 0 instead of reading col 0")
+                t.check(stmt.is_null(4294967296), "stmt.is_null(1 << 32) returns true instead of reading col 0")
+                t.check(!stmt.is_null(0), "stmt.is_null(0) returns false for bound integer")
+              }
+            }
+          }
+        }
+        _ = stmt.close()
+      } else e {
+        t.fail("db.prepare failed: ${e.message()}")
+      }
+      _ = db.close()
+    } else e {
+      t.fail("sqlite.open(:memory:) failed: ${e.message()}")
+    }
+
+    sock_path = "${dir}/bad_mode.sock"
+    switch http.listen_unix(sock_path, mode: 4294967807) {
+      case http.HttpError {
+        t.check(true, "http.listen_unix rejects mode > 0o7777 with HttpError")
+      }
+      case srv: http.Server {
+        srv.close()
+        t.fail("http.listen_unix unexpectedly accepted mode > 0o7777")
+      }
+    }
+    nil
+  })
+
+  // 8. Bindgen function typedefs, built-in type-name collisions, and struct enum-pointer fields.
+  t.test("bindgen-function-typedef-builtin-collision-and-enum-field-ptr", () {
+    bind_bin = "./runtime/build/avant-bind"
+    t.check(fs.exists(bind_bin), "avant-bind binary exists")
+
+    // 8a. Function declared via C function typedef and by-value struct via typedef.
+    fnty_ok_h = "${dir}/fn_typedef_ok.h"
+    _ = fs.write(fnty_ok_h, "typedef int binop_t(int a, int b);\nbinop_t my_add;\n")
+    if bres = process.output(bind_bin, ["fntyok", fnty_ok_h]) {
+      t.check_eq(bres.status, 0, "avant-bind succeeds on C function typedef header")
+      out = bres.stdout
+      t.check(!out.contains("fun my_add(): Int32"), "avant-bind does not drop parameters on typedef-declared function")
+      t.check(out.contains("fun my_add(a: Int32, b: Int32): Int32") || out.contains("fun my_add(arg0: Int32, arg1: Int32): Int32"), "avant-bind emits both Int32 parameters for typedef-declared my_add")
+
+      fnty_av = "${dir}/fn_typedef_ok.av"
+      _ = fs.write(fnty_av, "${out}\nfn main {\n}\n")
+      if chk = process.output(compiler, ["check", fnty_av]) {
+        t.check_eq(chk.status, 0, "avant-bind function typedef output passes avant check")
+      } else _ {
+        t.fail("failed to run avant check on bindgen function typedef output")
+      }
+    } else _ {
+      t.fail("failed to invoke avant-bind on fn_typedef_ok.h")
+    }
+
+    fnty_bad_h = "${dir}/fn_typedef_bad.h"
+    _ = fs.write(fnty_bad_h, "struct S {\n  int v;\n};\ntypedef void fn_t(struct S s);\nfn_t bad_f;\n")
+    if bres = process.output(bind_bin, ["fntybad", fnty_bad_h]) {
+      combined = "${bres.stdout}\n${bres.stderr}"
+      t.check(bres.status != 0 && combined.contains("by value is not supported"), "avant-bind rejects by-value struct function declared via typedef")
+    } else _ {
+      t.fail("failed to invoke avant-bind on fn_typedef_bad.h")
+    }
+
+    // 8b. Built-in Avant type-name collision guard.
+    builtin_h = "${dir}/builtin_collision.h"
+    _ = fs.write(builtin_h, "struct string {\n  int x;\n};\nenum int_t {\n  A = 1\n};\nint ok_fn(int n);\n")
+    if bres = process.output(bind_bin, ["bcol", builtin_h]) {
+      t.check_eq(bres.status, 0, "avant-bind succeeds on built-in type-name collision header")
+      out = bres.stdout
+      t.check(!out.contains("struct String"), "avant-bind does not emit colliding struct String")
+      t.check(!out.contains("enum Int"), "avant-bind does not emit colliding enum Int")
+
+      builtin_av = "${dir}/builtin_collision.av"
+      _ = fs.write(builtin_av, "${out}\nfn main {\n}\n")
+      if chk = process.output(compiler, ["check", builtin_av]) {
+        t.check_eq(chk.status, 0, "avant-bind built-in collision output passes avant check")
+      } else _ {
+        t.fail("failed to run avant check on bindgen built-in collision output")
+      }
+    } else _ {
+      t.fail("failed to invoke avant-bind on builtin_collision.h")
+    }
+
+    // 8c. Struct field with enum pointer emits Ptr(Int32)? / Ptr(UInt32)? instead of skipping struct.
+    ep_h = "${dir}/struct_enum_ptr.h"
+    _ = fs.write(ep_h, "enum color {\n  RED = 1,\n  GREEN = 2\n};\nstruct brush {\n  enum color *p;\n};\n")
+    if bres = process.output(bind_bin, ["enumfield", ep_h]) {
+      t.check_eq(bres.status, 0, "avant-bind succeeds on struct with enum pointer field")
+      out = bres.stdout
+      t.check(out.contains("struct Brush"), "avant-bind emits struct Brush instead of skipping it")
+      t.check(out.contains("p: Ptr(Int32)") || out.contains("p: Ptr(UInt32)"), "avant-bind emits scalar Ptr(Int32)/Ptr(UInt32) for enum color *p field")
+
+      ep_av = "${dir}/struct_enum_ptr.av"
+      _ = fs.write(ep_av, "${out}\nfn main {\n}\n")
+      if chk = process.output(compiler, ["check", ep_av]) {
+        t.check_eq(chk.status, 0, "avant-bind struct enum-pointer output passes avant check")
+      } else _ {
+        t.fail("failed to run avant check on bindgen struct enum-pointer output")
+      }
+    } else _ {
+      t.fail("failed to invoke avant-bind on struct_enum_ptr.h")
+    }
+    nil
+  })
+
+  t.finish()
+}

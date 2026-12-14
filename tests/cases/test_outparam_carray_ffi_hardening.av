@@ -1,0 +1,260 @@
+// Regression tests covering C out-parameter (&x) soundness across prover
+// bounds/divisor facts, read-only loop variables, spawn/shared-closure/const
+// isolation, Mutex guard and consume walks, and default parameter expressions;
+// ADT .to_s in interpolation and direct calls; inline C array (T[N]) checks in
+// C fun struct validation and mutable-reference aliasing; post-snapshot
+// blocking struct pinning; inline C array string flattening, pinning, and
+// round-trip decoding across C fun boundaries; and bindgen topological ordering
+// for forward-declared outer structs containing nested inner structs.
+
+import std.testing
+import std.fs
+import std.process
+
+// Extract the first local token `_N` appearing immediately after `needle`
+// inside `line`, or "" if not found.
+fn extract_local_after(line: String, needle: String): String {
+  if pos = line.index_of(needle) {
+    start = pos + needle.size
+    if start >= line.size || line[start] != 95 {
+      return ""
+    }
+    end = start + 1
+    while end < line.size && line[end] >= 48 && line[end] <= 57 {
+      end += 1
+    }
+    if end > start + 1 {
+      return line[start..end]
+    }
+  }
+  ""
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. C out-parameter (&x) invalidates prover bounds/divisor facts & rejects
+  //    read-only for-loop variables.
+  t.test("outparam-invalidates-prover-facts-and-rejects-for-vars", () {
+    helper_c = "${dir}/outparam_helper.c"
+    _ = fs.write(helper_c, "#include <stdint.h>\nint64_t set_val(int64_t *p, int64_t v) {\n  *p = v;\n  return 0;\n}\n")
+
+    prover_av = "${dir}/outparam_prover.av"
+    prover_bin = "${dir}/outparam_prover.bin"
+    _ = fs.write(prover_av, "lib C {\n  fun set_val(p: Ptr(Int), v: Int): Int\n}\nfn main {\n  h1 = spawn {\n    xs = [10, 20, 30]\n    i = 0\n    out = 0\n    if i < xs.size {\n      _ = C.set_val(&i, 999)\n      out = xs[i]\n    }\n    out\n  }\n  r1 = if _ = h1.join() { 0 } else _ { 1 }\n\n  h2 = spawn {\n    xs = [10, 20, 30]\n    i = 0\n    out = 0\n    while i < xs.size {\n      _ = C.set_val(&i, 999)\n      out += xs[i]\n      i += 1\n    }\n    out\n  }\n  r2 = if _ = h2.join() { 0 } else _ { 1 }\n\n  h3 = spawn {\n    d = 2\n    out = 0\n    if d > 0 {\n      _ = C.set_val(&d, 0)\n      out = 10 / d\n    }\n    out\n  }\n  r3 = if _ = h3.join() { 0 } else _ { 1 }\n\n  puts(\"\${r1},\${r2},\${r3}\")\n}\n")
+
+    if cres = process.output(compiler, ["compile", prover_av, prover_bin, "--cc", helper_c]) {
+      t.check_eq(cres.status, 0, "out-parameter prover bounds/divisor test compiles cleanly")
+      if rres = process.output(prover_bin, []) {
+        t.check_eq(rres.status, 0, "out-parameter prover bounds/divisor binary runs cleanly")
+        t.check_eq(rres.stdout.strip(), "1,1,1", "all three &x out-parameter cases (if-bounds, while-bounds, div-by-zero) trap cleanly")
+      } else _ {
+        t.fail("failed to run out-parameter prover bounds/divisor binary")
+      }
+    } else _ {
+      t.fail("failed to compile out-parameter prover bounds/divisor test")
+    }
+
+    for_var_av = "${dir}/outparam_for_var.av"
+    _ = fs.write(for_var_av, "lib C {\n  fun set_val(p: Ptr(Int), v: Int): Int\n}\nfn main {\n  for i in 0..3 {\n    _ = C.set_val(&i, 99)\n  }\n}\n")
+    t.rejects(for_var_av, "read-only loop or block variable")
+    nil
+  })
+
+  // 2. C out-parameter (&x) concurrency, isolation, guard, and default-param refusals.
+  t.test("outparam-concurrency-guard-and-default-param-refusals", () {
+    cases = [
+      [
+        "outparam_shared_lambda_spawn.av",
+        "lib C {\n  fun set_val(p: Ptr(Int), v: Int): Int\n}\nfn main {\n  x = 0\n  f = () {\n    _ = C.set_val(&x, 5)\n  }\n  h = spawn {\n    f()\n    0\n  }\n  _ = h.join()\n}\n",
+        "closure assigns captured variable",
+      ],
+      [
+        "outparam_shared_lambda_const_class.av",
+        "lib C {\n  fun set_val(p: Ptr(Int), v: Int): Int\n}\nconst class CallbackBox {\n  pub cb: fn()\n  pub fn initialize(self.cb) {}\n}\nfn main {\n  x = 0\n  f = () {\n    _ = C.set_val(&x, 5)\n  }\n  box = CallbackBox.new(f)\n  h = spawn {\n    box.cb()\n    0\n  }\n  _ = h.join()\n}\n",
+        "closure assigns captured variable",
+      ],
+      [
+        "outparam_spawn_outer_local.av",
+        "lib C {\n  fun set_val(p: Ptr(Int), v: Int): Int\n}\nfn main {\n  x = 0\n  h = spawn {\n    _ = C.set_val(&x, 5)\n    0\n  }\n  _ = h.join()\n}\n",
+        "spawn cannot assign to x",
+      ],
+      [
+        "outparam_mutex_with_guard.av",
+        "import std.sync\nlib C {\n  fun set_ptr(p: Ptr(Ptr(Void)?)): Int\n}\nfn main {\n  m = sync.Mutex(Ptr(Void)?).new(nil)\n  m.with (p) {\n    _ = C.set_ptr(&p)\n  }\n}\n",
+        "this value stored into the guarded value",
+      ],
+      [
+        "outparam_mutex_consume_guard.av",
+        "import std.sync\nlib C {\n  fun set_ptr(p: Ptr(Ptr(Void)?)): Int\n}\nfn main {\n  p: Ptr(Void)? = nil\n  _ = C.set_ptr(&p)\n  m = sync.Mutex.new(p)\n  _ = m\n}\n",
+        "every value p holds must be new",
+      ],
+      [
+        "outparam_default_param.av",
+        "lib C {\n  fun set_val(p: Ptr(Int), v: Int): Int\n}\nfn f(a: Int, b: Int = C.set_val(&a, 1)): Int {\n  a + b\n}\nfn main {\n  _ = f(1)\n}\n",
+        "the default of b assigns to the earlier parameter a",
+      ],
+    ]
+    for c in cases {
+      p = "${dir}/${c[0]}"
+      _ = fs.write(p, c[1])
+      t.rejects(p, c[2])
+    }
+    nil
+  })
+
+  // 3. ADT .to_s support in interpolation and explicit calls.
+  t.test("adt-to-s-property-and-call", () {
+    adt_av = "${dir}/adt_to_s.av"
+    _ = fs.write(adt_av, "enum Shape {\n  circle(Int)\n  point\n}\nfn main {\n  s = Shape.circle(5)\n  p = Shape.point\n  puts(\"\${s.to_s()}:\${p.to_s()}\")\n}\n")
+    if res = process.output(compiler, ["run", adt_av]) {
+      t.check_eq(res.status, 0, "ADT .to_s() compiles and runs cleanly")
+      t.check_eq(res.stdout.strip(), "circle:point", "ADT .to_s() formats payload and unit variant names")
+    } else _ {
+      t.fail("failed to run ADT .to_s test")
+    }
+    nil
+  })
+
+  // 4. Inline C array (T[N]) checks in C fun struct validation and mutable-ref aliasing.
+  t.test("carray-c-fun-struct-validation-and-mutable-ref-aliasing", () {
+    cases = [
+      [
+        "carray_tagged_union_c_fun.av",
+        "struct BadUnionArr {\n  pub items: Int?[2]\n}\nlib C {\n  fun take_bad(x: BadUnionArr): Int\n}\nfn main {\n}\n",
+        "tagged union cannot cross a C fun boundary",
+      ],
+      [
+        "carray_opt_adt_c_fun.av",
+        "enum MyAdt {\n  one(Int)\n  none\n}\nstruct BadOptAdtArr {\n  pub items: MyAdt?[2]\n}\nlib C {\n  fun take_bad(x: BadOptAdtArr): Int\n}\nfn main {\n}\n",
+        "tagged union cannot cross a C fun boundary",
+      ],
+      [
+        "carray_mutable_ref_array_new.av",
+        "struct BoxArr {\n  pub xs: Array(Int)?[2]\n}\nfn main {\n  b = BoxArr {}\n  b.xs[0] = [1]\n  arr = Array(BoxArr).new(3, b)\n  _ = arr\n}\n",
+        "would put the same object in every element",
+      ],
+      [
+        "carray_mutable_ref_array_fill.av",
+        "struct BoxArr {\n  pub xs: Array(Int)?[2]\n}\nfn main {\n  b = BoxArr {}\n  b.xs[0] = [1]\n  arr = [BoxArr {}]\n  arr.fill(b)\n}\n",
+        "would put the same object in every element",
+      ],
+    ]
+    for c in cases {
+      p = "${dir}/${c[0]}"
+      _ = fs.write(p, c[1])
+      t.rejects(p, c[2])
+    }
+    nil
+  })
+
+  // 5. Post-snapshot blocking struct pinning in MIR.
+  t.test("post-snapshot-blocking-struct-pinning-mir", () {
+    snap_av = "${dir}/blocking_snap.av"
+    _ = fs.write(snap_av, "struct Holder {\n  pub arr: Array(Int)\n}\nlib C {\n  fun blocking inspect(h: Holder, tag: Int): Int\n}\nfn main {\n  h = Holder { arr: [1, 2, 3] }\n  _ = C.inspect(h, switch true {\n    case true {\n      h = Holder { arr: [4] }\n      1\n    }\n    else { 0 }\n  })\n}\n")
+    if res = process.output(compiler, ["dump", snap_av]) {
+      t.check_eq(res.status, 0, "blocking struct snapshot MIR dump succeeds")
+      lines = res.stdout.split("\n")
+      inspect_arg = ""
+      pin_local = ""
+      h_local = ""
+      for line in lines {
+        if line.contains(" (h): ") {
+          h_local = extract_local_after(line, "let ")
+        }
+        if line.contains("call inspect(copy ") {
+          inspect_arg = extract_local_after(line, "call inspect(copy ")
+        }
+        if line.contains("call avant_blocking_pin(copy ") {
+          pin_local = extract_local_after(line, "call avant_blocking_pin(copy ")
+        }
+      }
+      t.check(inspect_arg.size > 0, "MIR contains call inspect(copy _N, ...)")
+      t.check(pin_local.size > 0, "MIR contains call avant_blocking_pin(copy _M, ...)")
+      t.check(h_local.size > 0 && h_local != inspect_arg, "call inspect receives snapshotted local distinct from overwritten h")
+      pin_src = ""
+      pin_prefix = "  ${pin_local} = copy "
+      call_src = ""
+      call_prefix = "  ${inspect_arg} = copy "
+      for line in lines {
+        if line.starts_with(pin_prefix) {
+          pin_src = extract_local_after(line, pin_prefix)
+        }
+        if line.starts_with(call_prefix) {
+          call_src = extract_local_after(line, call_prefix)
+        }
+      }
+      t.check(pin_src.size > 0 && pin_src != h_local && (pin_src == inspect_arg || pin_src == call_src), "avant_blocking_pin pins the snapshotted struct passed to inspect, not the overwritten h")
+    } else _ {
+      t.fail("failed to dump MIR for blocking struct snapshot test")
+    }
+    nil
+  })
+
+  // 6. Inline C array (String?[2]) fields in structs across C fun boundaries:
+  //    MIR pinning + flattening and end-to-end --cc C round-trip.
+  t.test("carray-string-struct-c-boundary-pin-flatten-and-roundtrip", () {
+    batch_c = "${dir}/batch_helper.c"
+    _ = fs.write(batch_c, "#include <stdint.h>\n#include <stddef.h>\n#include <string.h>\nstruct Batch {\n  const char *names[2];\n};\nint64_t read_batch(struct Batch b) {\n  if (b.names[0] == NULL || b.names[1] != NULL) {\n    return 0;\n  }\n  if (strlen(b.names[0]) != 3 || strcmp(b.names[0], \"bcd\") != 0) {\n    return 0;\n  }\n  return 1;\n}\nstruct Batch make_batch(void) {\n  struct Batch b;\n  b.names[0] = \"xyz\";\n  b.names[1] = NULL;\n  return b;\n}\n")
+
+    batch_av = "${dir}/batch_carray.av"
+    batch_bin = "${dir}/batch_carray.bin"
+    _ = fs.write(batch_av, "struct Batch {\n  pub names: String?[2]\n}\nlib C {\n  fun blocking read_batch(b: Batch): Int\n  fun make_batch: Batch\n}\nfn main {\n  s = \"abcdef\"\n  b = Batch {}\n  b.names[0] = s[1..4]\n  ok = C.read_batch(b)\n  out = C.make_batch()\n  s0 = out.names[0] ?? \"nil\"\n  s1 = out.names[1] ?? \"nil\"\n  puts(\"\${ok}:\${s0}:\${s1}\")\n}\n")
+
+    if dres = process.output(compiler, ["dump", batch_av]) {
+      t.check_eq(dres.status, 0, "Batch String?[2] MIR dump succeeds")
+      t.check(dres.stdout.contains("avant_blocking_pin"), "MIR emits avant_blocking_pin for String?[2] inline array elements")
+      t.check(dres.stdout.contains("avant_str_c_arg") || dres.stdout.contains("avant_str_flat"), "MIR emits string flattening helper for String?[2] inline array elements")
+    } else _ {
+      t.fail("failed to dump MIR for Batch String?[2] test")
+    }
+
+    if cres = process.output(compiler, ["compile", batch_av, batch_bin, "--cc", batch_c]) {
+      t.check_eq(cres.status, 0, "Batch String?[2] C helper test compiles cleanly")
+      if rres = process.output(batch_bin, []) {
+        t.check_eq(rres.status, 0, "Batch String?[2] C helper test runs cleanly")
+        t.check_eq(rres.stdout.strip(), "1:xyz:nil", "sliced String view is NUL-terminated for C and returned Batch decodes cleanly")
+      } else _ {
+        t.fail("failed to run Batch String?[2] binary")
+      }
+    } else _ {
+      t.fail("failed to compile Batch String?[2] test")
+    }
+    nil
+  })
+
+  // 7. Bindgen forward-declared outer struct before nested inner struct.
+  t.test("bindgen-forward-declared-outer-before-nested-inner-struct", () {
+    bind_bin = "./runtime/build/avant-bind"
+    t.check(fs.exists(bind_bin), "avant-bind binary exists")
+
+    fwd_h = "${dir}/fwd_nested.h"
+    _ = fs.write(fwd_h, "struct Outer;\nstruct Inner {\n  int x;\n};\nstruct Outer {\n  struct Inner inner_val;\n  int y;\n};\nvoid take_outer(struct Outer *o);\n")
+
+    if bres = process.output(bind_bin, ["fwdnested", fwd_h]) {
+      t.check_eq(bres.status, 0, "avant-bind succeeds on forward-declared Outer before nested Inner")
+      out = bres.stdout
+      inner_pos = out.index_of("struct Inner")
+      outer_pos = out.index_of("struct Outer")
+      t.check(inner_pos.is_some(), "avant-bind emits struct Inner")
+      t.check(outer_pos.is_some(), "avant-bind emits struct Outer")
+      if ip = inner_pos, op = outer_pos {
+        t.check(ip < op, "avant-bind emits struct Inner before struct Outer in dependency order")
+      }
+      fwd_av = "${dir}/fwd_nested.av"
+      _ = fs.write(fwd_av, "${out}\nfn main {\n}\n")
+      if chk = process.output(compiler, ["check", fwd_av]) {
+        t.check_eq(chk.status, 0, "avant-bind output for forward-declared Outer + Inner passes avant check")
+      } else _ {
+        t.fail("failed to run avant check on bindgen output")
+      }
+    } else _ {
+      t.fail("failed to invoke avant-bind on fwd_nested.h")
+    }
+    nil
+  })
+
+  t.finish()
+}

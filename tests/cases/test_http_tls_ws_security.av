@@ -1,0 +1,1087 @@
+import std.gc
+import std.http
+import std.net
+import std.process
+import std.sync
+import std.testing
+import std.tls
+import std.ws
+
+lib http_limit_ffi {
+  fun avant_http_set_limit(srv: Ptr(Void), name: String, which: Int, a: Int, b: Int): String?
+  fun avant_http_listen(host: String, port: Int, max_body: Int, loops: Int, max_message: Int): Ptr(Void)
+  fun avant_http_close(srv: Ptr(Void)): Int
+}
+
+fn make_self_signed_cert(dir: String): Bool {
+  cert = "${dir}/cert.pem"
+  key = "${dir}/key.pem"
+  out = process.output("openssl", [
+    "req",
+    "-x509",
+    "-newkey",
+    "rsa:2048",
+    "-keyout",
+    key,
+    "-out",
+    cert,
+    "-days",
+    "1",
+    "-nodes",
+    "-subj",
+    "/CN=localhost",
+    "-addext",
+    "subjectAltName=DNS:localhost,IP:127.0.0.1",
+  ])
+  if r = out {
+    return r.status == 0
+  }
+  false
+}
+
+fn with_nul(prefix: String, suffix: String): String {
+  b = Buf.new()
+  b.push_str(prefix)
+  b.push_byte(0)
+  b.push_str(suffix)
+  b.to_s()
+}
+
+fn repeat_char(ch: Int, count: Int): String {
+  b = Buf.new(count)
+  for i in 0..count {
+    b.push_byte(ch)
+  }
+  b.to_s()
+}
+
+fn read_all_tcp(conn: net.TcpConn): String {
+  buf = Buf.new()
+  while true {
+    if n = conn.read_into(buf, 4096) {
+      if n == 0 {
+        break
+      }
+    } else _ {
+      break
+    }
+  }
+  buf.to_s()
+}
+
+fn read_until_header_end(conn: net.TcpConn): String {
+  buf = Buf.new()
+  while buf.size < 65536 {
+    if n = conn.read_into(buf, 4096) {
+      if n == 0 {
+        break
+      }
+      s = buf.to_s()
+      if s.contains("\r\n\r\n") {
+        return s
+      }
+    } else _ {
+      break
+    }
+  }
+  buf.to_s()
+}
+
+fn read_until_tls_header_end(conn: tls.Conn): String {
+  buf = Buf.new()
+  while buf.size < 65536 {
+    if n = conn.read_into(buf, 4096) {
+      if n == 0 {
+        break
+      }
+      s = buf.to_s()
+      if s.contains("\r\n\r\n") {
+        return s
+      }
+    } else _ {
+      break
+    }
+  }
+  buf.to_s()
+}
+
+fn bytes_from_ints(xs: Array(Int)): Bytes {
+  b = Buf.new(xs.size)
+  for v in xs {
+    b.push_byte(v)
+  }
+  b.to_bytes()
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  dir = t.temp_dir()
+  cert = "${dir}/cert.pem"
+  key = "${dir}/key.pem"
+  t.check(make_self_signed_cert(dir), "generated self-signed test cert")
+
+  // ---------------------------------------------------------------------------
+  // 1. HTTP Server hardening
+  // ---------------------------------------------------------------------------
+
+  t.test("HTTP server HEAD suppression, WS upgrade with Content-Length, streaming body, and keep-alive", () {
+    port_ch = sync.Channel(Int).new(1)
+    closer_ch = sync.Channel(http.ServerCloser).new(1)
+    handle = spawn {
+      if srv = http.listen(0, host: "127.0.0.1") {
+        srv.route("HEAD", "/head", (req) {
+          http.Response.text("hello-head-body", 200)
+        })
+        srv.post("/stream", (req) {
+          http.Response.text("${req.body().size}", 200)
+        })
+        srv.get("/ka1", (req) {
+          http.Response.text("first-ok", 200)
+        })
+        srv.get("/ka2", (req) {
+          http.Response.text("second-ok", 200)
+        })
+        srv.websocket("/ws", (conn, msg) {
+          _ = conn.send_text(msg.text() ?? "")
+        })
+        port_ch.send(srv.port())
+        closer_ch.send(srv.closer())
+        srv.serve()
+      } else _ {
+        port_ch.send(0)
+      }
+      0
+    }
+
+    port = port_ch.recv() ?? 0
+    t.check(port > 0, "http server bound")
+    if port > 0 {
+      // HEAD response suppresses body bytes on wire while preserving Content-Length > 0
+      if conn = net.TcpConn.connect("127.0.0.1", port) {
+        _ = conn.write("HEAD /head HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        raw = read_all_tcp(conn)
+        conn.close()
+        t.check(raw.contains("HTTP/1.1 200 OK\r\n"), "HEAD returns 200 OK")
+        t.check(raw.contains("Content-Length: 15\r\n"), "HEAD preserves Content-Length > 0")
+        if sep = raw.index_of("\r\n\r\n") {
+          wire_body = raw[(sep + 4)..]
+          t.check_eq(wire_body.size, 0, "HEAD suppresses body bytes on wire")
+        } else {
+          t.check(false, "HEAD response missing header terminator")
+        }
+      } else _ {
+        t.check(false, "TCP connect for HEAD failed")
+      }
+
+      // WebSocket upgrade with Content-Length: 5 rejected with 400
+      if conn = net.TcpConn.connect("127.0.0.1", port) {
+        ws_req = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nContent-Length: 5\r\n\r\nhello"
+        _ = conn.write(ws_req)
+        raw = read_all_tcp(conn)
+        conn.close()
+        t.check(raw.starts_with("HTTP/1.1 400 "), "WS upgrade with Content-Length rejected with 400")
+      } else _ {
+        t.check(false, "TCP connect for WS upgrade with CL failed")
+      }
+
+      // Streaming a 16 KiB+ (20 KiB) request body in small chunks completes cleanly
+      if conn = net.TcpConn.connect("127.0.0.1", port) {
+        chunk = repeat_char(65, 512)
+        total_len = 512 * 40
+        _ = conn.write("POST /stream HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${total_len}\r\nConnection: close\r\n\r\n")
+        for i in 0..40 {
+          _ = conn.write(chunk)
+        }
+        raw = read_all_tcp(conn)
+        conn.close()
+        t.check(raw.contains("HTTP/1.1 200 OK\r\n"), "streamed 20 KiB body returns 200 OK")
+        t.check(raw.ends_with("\r\n\r\n20480"), "streamed 20 KiB body received complete byte count")
+      } else _ {
+        t.check(false, "TCP connect for streaming body failed")
+      }
+
+      // Two sequential requests on a single keep-alive TCP connection
+      if conn = net.TcpConn.connect("127.0.0.1", port) {
+        _ = conn.set_read_timeout(2000)
+        _ = conn.write("GET /ka1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n")
+        r1 = read_until_header_end(conn)
+        if !r1.contains("first-ok") {
+          if more = conn.read(64) {
+            r1 = "${r1}${String.from_utf8(more) ?? ""}"
+          }
+        }
+        t.check(r1.contains("first-ok"), "first keep-alive request succeeded")
+        _ = conn.write("GET /ka2 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        r2 = read_all_tcp(conn)
+        conn.close()
+        t.check(r2.contains("second-ok"), "second request on same keep-alive connection succeeded")
+      } else _ {
+        t.check(false, "TCP connect for keep-alive failed")
+      }
+
+      if closer = closer_ch.recv() {
+        closer.close()
+      }
+    }
+    _ = handle.join()
+    nil
+  })
+
+  t.test("HTTP server argument validation, embedded NULs, and set_limit GC safety", () {
+    // Negative max_body rejected
+    if s = http.listen(0, host: "127.0.0.1", max_body: -1) {
+      s.close()
+      t.check(false, "http.listen with max_body: -1 must fail")
+    } else e {
+      t.check(e.message.size > 0, "http.listen with max_body: -1 rejected")
+    }
+
+    // Embedded NULs rejected in listen, listen_unix, get_unix
+    nul_host = with_nul("127.0.0.1", "x")
+    if s = http.listen(0, host: nul_host) {
+      s.close()
+      t.check(false, "http.listen with embedded NUL host must fail")
+    } else e {
+      t.check(e.message.size > 0, "http.listen with embedded NUL host rejected")
+    }
+
+    nul_sock = with_nul("${dir}/a", "b")
+    if s = http.listen_unix(nul_sock) {
+      s.close()
+      t.check(false, "http.listen_unix with embedded NUL path must fail")
+    } else e {
+      t.check(e.message.size > 0, "http.listen_unix with embedded NUL path rejected")
+    }
+
+    if _ = http.get_unix(nul_sock, "/") {
+      t.check(false, "http.get_unix with embedded NUL path must fail")
+    } else e {
+      t.check(e.message.size > 0, "http.get_unix with embedded NUL path rejected")
+    }
+
+    // Overlong Unix socket path rejected cleanly
+    long_sock = "${dir}/${repeat_char(120, 140)}.sock"
+    if _ = http.get_unix(long_sock, "/") {
+      t.check(false, "http.get_unix with overlong path must fail")
+    } else e {
+      t.check(e.message.size > 0, "http.get_unix with overlong path rejected")
+    }
+
+    // set_limit error message is a GC-tagged String that survives gc.collect()
+    raw_srv = http_limit_ffi.avant_http_listen("127.0.0.1", 0, 1048576, 1, 1048576)
+    err_opt = http_limit_ffi.avant_http_set_limit(raw_srv, "head_timeout", 1, -1, 0)
+    _ = http_limit_ffi.avant_http_close(raw_srv)
+    if msg = err_opt {
+      // Allocate garbage and trigger multiple GC cycles while holding msg
+      for i in 0..3 {
+        _ = repeat_char(66 + i, 4096)
+        gc.collect()
+      }
+      t.check(msg.contains("http.Server.head_timeout(-1)"), "set_limit error string survives gc.collect()")
+    } else {
+      t.check(false, "avant_http_set_limit(-1) should return error string")
+    }
+    nil
+  })
+
+  t.test("HTTP get_unix with dynamically built path under gc.collect()", () {
+    sock_path = "${dir}/unix_gc_test.sock"
+    ready_ch = sync.Channel(Int).new(1)
+    closer_ch = sync.Channel(http.ServerCloser).new(1)
+    srv_h = spawn {
+      if srv = http.listen_unix(sock_path) {
+        srv.get("/ping", (req) {
+          http.Response.text("unix-pong", 200)
+        })
+        ready_ch.send(1)
+        closer_ch.send(srv.closer())
+        srv.serve()
+      } else _ {
+        ready_ch.send(0)
+      }
+      0
+    }
+
+    ok = ready_ch.recv() ?? 0
+    t.check_eq(ok, 1, "unix HTTP server bound")
+    if ok == 1 {
+      stop_ch = sync.Channel(Int).new(1)
+      gc_h = spawn {
+        for i in 0..20 {
+          if _ = stop_ch.try_recv() {
+            break
+          }
+          _ = repeat_char(97, 2048)
+          gc.collect()
+        }
+        0
+      }
+
+      for i in 0..5 {
+        // Dynamically build the socket path each iteration so it lives on the GC heap
+        b = Buf.new()
+        b.push_str(dir)
+        b.push_str("/unix_gc_test.sock")
+        dyn_path = b.to_s()
+        gc.collect()
+        if resp = http.get_unix(dyn_path, "/ping") {
+          t.check_eq(resp.status, 200, "get_unix under GC status (${i})")
+          t.check_eq(resp.body_text() ?? "", "unix-pong", "get_unix under GC body (${i})")
+        } else e {
+          t.check(false, "get_unix under GC failed: ${e.message}")
+        }
+      }
+
+      stop_ch.send(1)
+      _ = gc_h.join()
+      if closer = closer_ch.recv() {
+        closer.close()
+      }
+    }
+    _ = srv_h.join()
+    nil
+  })
+
+  // ---------------------------------------------------------------------------
+  // 2. HTTP Client hardening
+  // ---------------------------------------------------------------------------
+
+  t.test("HTTP client filters managed Transfer-Encoding and handles chunked trailers on keep-alive", () {
+    // 2a. User-supplied Transfer-Encoding header is stripped as managed header
+    if lst = net.TcpListener.listen("127.0.0.1", 0) {
+      port = lst.port()
+      res_ch = sync.Channel(String).new(1)
+      cli_h = spawn {
+        if resp = http.request("POST", "http://127.0.0.1:${port}/te", "abc", ["Transfer-Encoding": "chunked", "X-Custom": "kept"], false, 2000) {
+          _ = res_ch.send("OK:${resp.status}")
+        } else e {
+          _ = res_ch.send("ERR:${e.message}")
+        }
+        0
+      }
+
+      captured = ""
+      if c = lst.accept(3000) {
+        _ = c.set_read_timeout(2000)
+        captured = read_until_header_end(c)
+        _ = c.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+        c.close()
+      }
+      _ = cli_h.join()
+      lst.close()
+
+      t.check_eq(res_ch.recv() ?? "", "OK:200", "POST with managed TE header succeeded")
+      t.check(!captured.to_ascii_lower().contains("transfer-encoding:"), "user-supplied Transfer-Encoding stripped from client request")
+      t.check(captured.contains("X-Custom: kept\r\n"), "non-managed custom header preserved")
+      t.check(captured.contains("Content-Length: 3\r\n"), "client emits accurate Content-Length")
+    } else _ {
+      t.check(false, "TcpListener for managed TE test failed")
+    }
+
+    // 2b. Keep-alive server sending chunked response with trailers completes without hanging
+    if lst2 = net.TcpListener.listen("127.0.0.1", 0) {
+      port2 = lst2.port()
+      done_ch = sync.Channel(Int).new(1)
+      res_ch2 = sync.Channel(String).new(1)
+      cli_h2 = spawn {
+        if resp = http.get("http://127.0.0.1:${port2}/chunked", false, 2000) {
+          _ = res_ch2.send("${resp.status}:${resp.body_text() ?? ""}")
+        } else e {
+          _ = res_ch2.send("ERR:${e.message}")
+        }
+        done_ch.send(1)
+        0
+      }
+
+      if c = lst2.accept(3000) {
+        _ = c.set_read_timeout(2000)
+        _ = read_until_header_end(c)
+        _ = c.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: sig123\r\n\r\n")
+        // Keep socket open until client finishes reading and signals done
+        _ = done_ch.recv(2000)
+        c.close()
+      }
+      _ = cli_h2.join()
+      lst2.close()
+
+      t.check_eq(res_ch2.recv() ?? "", "200:hello world", "chunked response with trailers on keep-alive decoded cleanly")
+    } else _ {
+      t.check(false, "TcpListener for chunked trailer test failed")
+    }
+    nil
+  })
+
+  t.test("HTTP redirect URL resolution handles dot-segments, query, and #fragment", () {
+    port_ch = sync.Channel(Int).new(1)
+    closer_ch = sync.Channel(http.ServerCloser).new(1)
+    handle = spawn {
+      if srv = http.listen(0, host: "127.0.0.1") {
+        srv.get("/a/b/start", (req) {
+          http.Response.empty(302).header("Location", "../c/./target?k=1#frag")
+        })
+        srv.get("/a/c/target", (req) {
+          http.Response.text("${req.path}|${req.query() ?? ""}", 200)
+        })
+        srv.get("/a/b/qstart", (req) {
+          q = req.query() ?? ""
+          if q == "old=0" {
+            return http.Response.empty(302).header("Location", "?only=query#ign")
+          }
+          http.Response.text("q:${q}", 200)
+        })
+        port_ch.send(srv.port())
+        closer_ch.send(srv.closer())
+        srv.serve()
+      } else _ {
+        port_ch.send(0)
+      }
+      0
+    }
+
+    port = port_ch.recv() ?? 0
+    t.check(port > 0, "redirect server bound")
+    if port > 0 {
+      if r1 = http.get("http://127.0.0.1:${port}/a/b/start") {
+        t.check_eq(r1.status, 200, "dot-segment redirect returns 200")
+        t.check_eq(r1.body_text() ?? "", "/a/c/target|k=1", "dot-segments resolved, query kept, #fragment stripped")
+      } else e {
+        t.check(false, "dot-segment redirect failed: ${e.message}")
+      }
+
+      if r2 = http.get("http://127.0.0.1:${port}/a/b/qstart?old=0") {
+        t.check_eq(r2.status, 200, "query-only redirect returns 200")
+        t.check_eq(r2.body_text() ?? "", "q:only=query", "query-only Location replaces query and strips #fragment")
+      } else e {
+        t.check(false, "query-only redirect failed: ${e.message}")
+      }
+
+      if closer = closer_ch.recv() {
+        closer.close()
+      }
+    }
+    _ = handle.join()
+    nil
+  })
+
+  // ---------------------------------------------------------------------------
+  // 3. HTTPS & TLS hardening
+  // ---------------------------------------------------------------------------
+
+  t.test("TLS STARTTLS empty host and embedded NUL rejection", () {
+    // Embedded NUL in cert path rejected by tls.listen
+    if l = tls.listen(0, with_nul(cert, "x"), key) {
+      l.close()
+      t.check(false, "tls.listen with embedded NUL cert path must fail")
+    } else e {
+      t.check(e.message().size > 0, "tls.listen with embedded NUL cert path rejected")
+    }
+
+    if lst = tls.listen(0, cert, key) {
+      port = lst.port()
+
+      // Embedded NUL in TLS host and CA path rejected
+      if c = tls.connect(with_nul("127.0.0.1", "x"), port, false, cert) {
+        c.close()
+        t.check(false, "tls.connect with embedded NUL host must fail")
+      } else e {
+        t.check(e.message().size > 0, "tls.connect with embedded NUL host rejected")
+      }
+
+      if c = tls.connect("127.0.0.1", port, false, with_nul(cert, "x")) {
+        c.close()
+        t.check(false, "tls.connect with embedded NUL ca_file must fail")
+      } else e {
+        t.check(e.message().size > 0, "tls.connect with embedded NUL ca_file rejected")
+      }
+
+      // tls.starttls(conn, "", insecure: false) rejects empty host
+      st_ch = sync.Channel(String).new(1)
+      cli_h = spawn {
+        if c = tls.connect_tcp("127.0.0.1", port) {
+          switch c.starttls("", false, cert) {
+            case err: tls.TlsError {
+              _ = st_ch.send("REJECTED:${err.message()}")
+            }
+            else {
+              _ = st_ch.send("UNEXPECTED_OK")
+            }
+          }
+          c.close()
+        } else _ {
+          _ = st_ch.send("CONNECT_ERR")
+        }
+        0
+      }
+      if sc = lst.accept_plain() {
+        _ = sc.read(16)
+        sc.close()
+      }
+      _ = cli_h.join()
+      got_st = st_ch.recv() ?? ""
+      t.check(got_st.starts_with("REJECTED:"), "starttls rejects empty host when insecure=false")
+      lst.close()
+    } else _ {
+      t.check(false, "tls.listen failed")
+    }
+    nil
+  })
+
+  t.test("serve_https_conn rejects HTTP request smuggling and malformed header vectors", () {
+    ctl_val = Buf.new()
+    ctl_val.push_str("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Ctl: a")
+    ctl_val.push_byte(1)
+    ctl_val.push_str("b\r\n\r\n")
+
+    vectors = [
+      "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+      "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello",
+      "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+      "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Bare: a\nb\r\n\r\n",
+      "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-BareCR: a\rb\r\n\r\n",
+      "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Foo : bar\r\n\r\n",
+      "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nColonLessHeader\r\n\r\n",
+      "GET / HTTP/1.10\r\nHost: 127.0.0.1\r\n\r\n",
+      "GET / HTTP/1.1\r\nX-No-Host: 1\r\n\r\n",
+      "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nhost: 127.0.0.1\r\n\r\n",
+      ctl_val.to_s(),
+      "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\nhello",
+      "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+    ]
+    labels = [
+      "CL+TE conflict",
+      "duplicate Content-Length",
+      "duplicate Transfer-Encoding",
+      "bare LF in header",
+      "bare CR in header",
+      "whitespace before colon",
+      "colon-less header line",
+      "HTTP/1.10 version",
+      "missing Host on HTTP/1.1",
+      "duplicate Host + host",
+      "CTL in header value",
+      "CONNECT with Content-Length",
+      "CONNECT with Transfer-Encoding",
+    ]
+
+    if lst = tls.listen(0, cert, key) {
+      port = lst.port()
+      cli_h = spawn {
+        for v in vectors {
+          if c = tls.connect("127.0.0.1", port, false, cert) {
+            _ = c.write_str(v)
+            _ = c.read(64)
+            c.close()
+          }
+        }
+        0
+      }
+
+      for i in 0..vectors.size {
+        if sc = lst.accept() {
+          handler_called = false
+          res = tls.serve_https_conn(sc, (req: tls.HttpsRequest) {
+            handler_called = true
+            tls.HttpsReply { status: 200, content_type: "text/plain", body: "ok".bytes }
+          })
+          sc.close()
+          switch res {
+            case err: tls.TlsError {
+              t.check(!handler_called && err.message().size > 0, "serve_https_conn rejected ${labels[i]}")
+            }
+            else {
+              t.check(false, "serve_https_conn must reject ${labels[i]}")
+            }
+          }
+        } else _ {
+          t.check(false, "tls.accept failed for ${labels[i]}")
+        }
+      }
+
+      _ = cli_h.join()
+      lst.close()
+    } else _ {
+      t.check(false, "tls.listen for smuggling vectors failed")
+    }
+    nil
+  })
+
+  t.test("HttpsReply rejects CRLF in content_type and out-of-range status codes", () {
+    bad_statuses = [200, 199, 600]
+    bad_ctypes = ["text/plain\r\nX-Injected: 1", "text/plain", "text/plain"]
+    bad_labels = ["CRLF in content_type", "status 199 below 200", "status 600 above 599"]
+
+    if lst = tls.listen(0, cert, key) {
+      port = lst.port()
+      cli_h = spawn {
+        for i in 0..bad_statuses.size {
+          if c = tls.connect("127.0.0.1", port, false, cert) {
+            _ = c.write_str("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            _ = c.read(64)
+            c.close()
+          }
+        }
+        0
+      }
+
+      for i in 0..bad_statuses.size {
+        if sc = lst.accept() {
+          st = bad_statuses[i]
+          ct = bad_ctypes[i]
+          res = tls.serve_https_conn(sc, (req: tls.HttpsRequest) {
+            tls.HttpsReply { status: st, content_type: ct, body: "x".bytes }
+          })
+          sc.close()
+          switch res {
+            case err: tls.TlsError {
+              t.check(err.message().size > 0, "HttpsReply rejected ${bad_labels[i]}")
+            }
+            else {
+              t.check(false, "HttpsReply must reject ${bad_labels[i]}")
+            }
+          }
+        } else _ {
+          t.check(false, "tls.accept failed for HttpsReply ${bad_labels[i]}")
+        }
+      }
+
+      _ = cli_h.join()
+      lst.close()
+    } else _ {
+      t.check(false, "tls.listen for HttpsReply test failed")
+    }
+    nil
+  })
+
+  t.test("https_request skips chunked decode on HEAD/204/304, caps 1xx interims, and rejects malformed response headers", () {
+    if lst = tls.listen(0, cert, key) {
+      port = lst.port()
+      interims = Buf.new()
+      for i in 0..17 {
+        interims.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+      }
+      interims.push_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+      too_many_1xx = interims.to_s()
+
+      raw_responses = [
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n",
+        too_many_1xx,
+        "HTTP/1.1 200 OK\r\nX-Bad : val\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nColonLessRespHeader\r\nContent-Length: 0\r\n\r\n",
+      ]
+
+      out_ch = sync.Channel(String).new(6)
+      cli_h = spawn {
+        // 1. HEAD with Transfer-Encoding: chunked skips chunked decode
+        if r = tls.https_request("HEAD", "https://127.0.0.1:${port}/h", "".bytes, [:], false, cert, 3000) {
+          _ = out_ch.send("OK:${r.status}:${r.body.size}")
+        } else e {
+          _ = out_ch.send("ERR:${e.message()}")
+        }
+        // 2. 204 with Transfer-Encoding: chunked skips chunked decode
+        if r = tls.https_get("https://127.0.0.1:${port}/204", false, cert, 3000) {
+          _ = out_ch.send("OK:${r.status}:${r.body.size}")
+        } else e {
+          _ = out_ch.send("ERR:${e.message()}")
+        }
+        // 3. 304 with Transfer-Encoding: chunked skips chunked decode
+        if r = tls.https_get("https://127.0.0.1:${port}/304", false, cert, 3000) {
+          _ = out_ch.send("OK:${r.status}:${r.body.size}")
+        } else e {
+          _ = out_ch.send("ERR:${e.message()}")
+        }
+        // 4. >16 1xx interim responses rejected
+        if _ = tls.https_get("https://127.0.0.1:${port}/1xx", false, cert, 3000) {
+          _ = out_ch.send("UNEXPECTED_OK")
+        } else e {
+          _ = out_ch.send("ERR:${e.message()}")
+        }
+        // 5. Whitespace before colon in response header rejected
+        if _ = tls.https_get("https://127.0.0.1:${port}/ws-colon", false, cert, 3000) {
+          _ = out_ch.send("UNEXPECTED_OK")
+        } else e {
+          _ = out_ch.send("ERR:${e.message()}")
+        }
+        // 6. Colon-less response header rejected
+        if _ = tls.https_get("https://127.0.0.1:${port}/no-colon", false, cert, 3000) {
+          _ = out_ch.send("UNEXPECTED_OK")
+        } else e {
+          _ = out_ch.send("ERR:${e.message()}")
+        }
+        0
+      }
+
+      for raw_resp in raw_responses {
+        if sc = lst.accept() {
+          _ = read_until_tls_header_end(sc)
+          _ = sc.write_str(raw_resp)
+          sc.close()
+        }
+      }
+
+      _ = cli_h.join()
+      lst.close()
+
+      t.check_eq(out_ch.recv() ?? "", "OK:200:0", "HTTPS HEAD skips chunked decode")
+      t.check_eq(out_ch.recv() ?? "", "OK:204:0", "HTTPS 204 skips chunked decode")
+      t.check_eq(out_ch.recv() ?? "", "OK:304:0", "HTTPS 304 skips chunked decode")
+      r4 = out_ch.recv() ?? ""
+      t.check(r4.contains("1xx"), "HTTPS >16 1xx interim responses rejected")
+      r5 = out_ch.recv() ?? ""
+      t.check(r5.starts_with("ERR:"), "HTTPS response header with whitespace before colon rejected")
+      r6 = out_ch.recv() ?? ""
+      t.check(r6.starts_with("ERR:"), "HTTPS colon-less response header rejected")
+    } else _ {
+      t.check(false, "tls.listen for https_request tests failed")
+    }
+    nil
+  })
+
+  // ---------------------------------------------------------------------------
+  // 4. WebSocket Server & Client + WSS hardening
+  // ---------------------------------------------------------------------------
+
+  t.test("WS server sliced String send/close under GC, 500-frame burst, and client managed header filtering", () {
+    port_ch = sync.Channel(Int).new(1)
+    closer_ch = sync.Channel(http.ServerCloser).new(1)
+    hdr_ch = sync.Channel(String).new(1)
+    burst_counts = sync.Mutex(Hash(Int, Int)).new(Hash(Int, Int).new())
+
+    handle = spawn {
+      if srv = http.listen(0, host: "127.0.0.1") {
+        // Sliced / non-inline String send & close under gc.collect()
+        srv.websocket("/ws-gc", (conn, msg) {
+          big = "XXXX${repeat_char(122, 48)}YYYY"
+          sliced_msg = big[4..52]
+          gc.collect()
+          _ = conn.send_text(sliced_msg)
+          reason_src = "PPPPclose-reason-long-non-inline-slice-payloadQQQQ"
+          sliced_reason = reason_src[4..46]
+          gc.collect()
+          _ = conn.close(1000, sliced_reason)
+        })
+
+        // 500+ small frame burst
+        srv.websocket("/ws-burst", (conn, msg) {
+          txt = msg.text() ?? ""
+          cid = conn.id()
+          if txt == "END" {
+            n = burst_counts.with (m) { m.get(cid) ?? 0 }
+            _ = conn.send_text("done:${n}")
+          } else {
+            burst_counts.with (m) {
+              m[cid] = (m.get(cid) ?? 0) + 1
+            }
+          }
+        })
+
+        // Managed handshake header filtering check
+        srv.websocket_open("/ws-hdr", (conn, req) {
+          k = req.header("Sec-WebSocket-Key") ?? ""
+          u = req.header("Upgrade") ?? ""
+          a = req.header("X-Allowed") ?? ""
+          _ = hdr_ch.send("${u}|${a}|${k != "AAAAAAAAAAAAAAAAAAAAAA=="}")
+        })
+        srv.websocket("/ws-hdr", (conn, msg) {
+          _ = conn.send_text("hdr-ok")
+        })
+
+        port_ch.send(srv.port())
+        closer_ch.send(srv.closer())
+        srv.serve()
+      } else _ {
+        port_ch.send(0)
+      }
+      0
+    }
+
+    port = port_ch.recv() ?? 0
+    t.check(port > 0, "ws server bound")
+    if port > 0 {
+      // 4a. Sliced String send & close under GC
+      if client = ws.connect("ws://127.0.0.1:${port}/ws-gc") {
+        _ = client.send_text("go")
+        if reply = client.recv(2000) {
+          t.check_eq(reply.text() ?? "", repeat_char(122, 48), "WS sliced String send survived gc.collect()")
+        } else _ {
+          t.check(false, "WS gc recv failed")
+        }
+        // Wait for server close frame
+        switch client.recv(2000) {
+          case ws.WsClosed {
+            t.check_eq(client.close_code(), 1000, "WS sliced String close delivered code 1000")
+          }
+          else {
+            t.check(false, "expected WsClosed after server close")
+          }
+        }
+        client.close()
+      } else e {
+        t.check(false, "ws.connect /ws-gc failed: ${e.message}")
+      }
+
+      // 4b. Burst of 500 small frames
+      if client = ws.connect("ws://127.0.0.1:${port}/ws-burst") {
+        for i in 0..500 {
+          _ = client.send_text("m${i}")
+        }
+        _ = client.send_text("END")
+        if reply = client.recv(5000) {
+          t.check_eq(reply.text() ?? "", "done:500", "WS 500-frame burst completed cleanly")
+        } else _ {
+          t.check(false, "WS burst recv failed")
+        }
+        client.close()
+      } else e {
+        t.check(false, "ws.connect /ws-burst failed: ${e.message}")
+      }
+
+      // 4c. Client filters managed handshake headers (Sec-WebSocket-Key, Upgrade)
+      if client = ws.connect(
+        "ws://127.0.0.1:${port}/ws-hdr",
+        headers: [
+          http.Header { name: "Sec-WebSocket-Key", value: "AAAAAAAAAAAAAAAAAAAAAA==" },
+          http.Header { name: "Upgrade", value: "evil" },
+          http.Header { name: "X-Allowed", value: "yes" },
+        ]
+      ) {
+        _ = client.send_text("hi")
+        if reply = client.recv(2000) {
+          t.check_eq(reply.text() ?? "", "hdr-ok", "WS handshake succeeded despite forged managed headers")
+        } else _ {
+          t.check(false, "WS hdr recv failed")
+        }
+        client.close()
+        t.check_eq(hdr_ch.recv(2000) ?? "", "websocket|yes|true", "WS client filtered Sec-WebSocket-Key and Upgrade")
+      } else e {
+        t.check(false, "ws.connect /ws-hdr failed: ${e.message}")
+      }
+
+      if closer = closer_ch.recv() {
+        closer.close()
+      }
+    }
+    _ = handle.join()
+    nil
+  })
+
+  t.test("WSS frame validation: unmasked, RSV, fragmented control, invalid UTF-8, and close code 1012", () {
+    // Raw client->server frames after WSS HTTP upgrade
+    frames = [
+      // 1. Unmasked client text frame ("hi")
+      bytes_from_ints([0x81, 0x02, 0x68, 0x69]),
+      // 2. Non-zero RSV1 bit (0xC1 = FIN | RSV1 | text), masked, 0 len
+      bytes_from_ints([0xC1, 0x80, 0x01, 0x02, 0x03, 0x04]),
+      // 3. Fragmented control frame (FIN=0, opcode=0x9 Ping), masked, 0 len
+      bytes_from_ints([0x09, 0x80, 0x01, 0x02, 0x03, 0x04]),
+      // 4. Invalid UTF-8 text frame (masked with [0,0,0,0], payload 0xFF 0xFE)
+      bytes_from_ints([0x81, 0x82, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFE]),
+      // 5. Valid IANA close code 1012 (0x03, 0xF4 = Service Restart), masked with [0,0,0,0]
+      bytes_from_ints([0x88, 0x82, 0x00, 0x00, 0x00, 0x00, 0x03, 0xF4]),
+    ]
+    expected_substrings = [
+      "masking",
+      "RSV",
+      "control",
+      "UTF-8",
+      "wss peer closed connection",
+    ]
+    case_labels = [
+      "unmasked client frame rejected",
+      "non-zero RSV bits rejected",
+      "fragmented control frame rejected",
+      "invalid UTF-8 text frame rejected",
+      "IANA close code 1012 accepted",
+    ]
+
+    if lst = tls.listen(0, cert, key) {
+      port = lst.port()
+      cli_h = spawn {
+        upgrade = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        for frame in frames {
+          if c = tls.connect("127.0.0.1", port, false, cert) {
+            _ = c.write_str(upgrade)
+            _ = read_until_tls_header_end(c)
+            _ = c.write(frame)
+            _ = c.read(64)
+            c.close()
+          }
+        }
+        0
+      }
+
+      for i in 0..frames.size {
+        if sc = lst.accept() {
+          if sws = tls.accept_wss(sc) {
+            if _ = sws.recv_text() {
+              t.check(false, "WSS recv_text must return error/close for ${case_labels[i]}")
+            } else e {
+              t.check(e.message().contains(expected_substrings[i]), "WSS ${case_labels[i]} (got: ${e.message()})")
+            }
+            sws.close()
+          } else e {
+            sc.close()
+            t.check(false, "accept_wss failed for ${case_labels[i]}: ${e.message()}")
+          }
+        } else _ {
+          t.check(false, "tls.accept failed for ${case_labels[i]}")
+        }
+      }
+
+      _ = cli_h.join()
+      lst.close()
+    } else _ {
+      t.check(false, "tls.listen for WSS validation failed")
+    }
+    nil
+  })
+
+  t.test("TLS negative timeout rejection, duplicate Sec-WebSocket-Version rejection, and connect timeout restoration", () {
+    if lst = tls.listen(0, cert, key) {
+      port = lst.port()
+      connect_ch = sync.Channel(String).new(1)
+      cli_h = spawn {
+        // 1. Client connection for negative timeout_ms validation on server helpers
+        if c1 = tls.connect("127.0.0.1", port, false, cert) {
+          _ = c1.read(16)
+          c1.close()
+        }
+        // 2. Client sending duplicate/conflicting Sec-WebSocket-Version headers
+        if c2 = tls.connect("127.0.0.1", port, false, cert) {
+          bad_ver_req = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Version: 8\r\n\r\n"
+          _ = c2.write_str(bad_ver_req)
+          _ = c2.read(64)
+          c2.close()
+        }
+        // 3. tls.connect with explicit timeout_ms restores timeouts and stays usable
+        if c3 = tls.connect("127.0.0.1", port, false, cert, 500) {
+          if _ = c3.write_str("ping") {
+            if reply = c3.read(16) {
+              _ = connect_ch.send("OK:${String.from_utf8(reply) ?? ""}")
+            } else e {
+              _ = connect_ch.send("READ_ERR:${e.message()}")
+            }
+          } else e {
+            _ = connect_ch.send("WRITE_ERR:${e.message()}")
+          }
+          c3.close()
+        } else e {
+          _ = connect_ch.send("CONN_ERR:${e.message()}")
+        }
+        0
+      }
+
+      // 1. serve_https_conn and accept_wss reject timeout_ms: -1
+      if sc1 = lst.accept() {
+        res_https = tls.serve_https_conn(
+          sc1,
+          (req: tls.HttpsRequest) {
+            tls.HttpsReply { status: 200, content_type: "text/plain", body: "ok".bytes }
+          },
+          4194304,
+          -1
+        )
+        switch res_https {
+          case err: tls.TlsError {
+            t.check(err.message().contains("timeout"), "serve_https_conn rejected timeout_ms: -1")
+          }
+          else {
+            t.check(false, "serve_https_conn must reject timeout_ms: -1")
+          }
+        }
+        if sws = tls.accept_wss(sc1, -1) {
+          sws.close()
+          t.check(false, "accept_wss must reject timeout_ms: -1")
+        } else e {
+          t.check(e.message().contains("timeout"), "accept_wss rejected timeout_ms: -1")
+        }
+        sc1.close()
+      } else _ {
+        t.check(false, "tls.accept failed for negative timeout validation")
+      }
+
+      // 2. accept_wss rejects duplicate/conflicting Sec-WebSocket-Version: 13 + 8
+      if sc2 = lst.accept() {
+        if sws = tls.accept_wss(sc2) {
+          sws.close()
+          t.check(false, "accept_wss must reject duplicate/conflicting Sec-WebSocket-Version")
+        } else e {
+          t.check(e.message().size > 0, "accept_wss rejected duplicate/conflicting Sec-WebSocket-Version")
+        }
+        sc2.close()
+      } else _ {
+        t.check(false, "tls.accept failed for duplicate Sec-WebSocket-Version test")
+      }
+
+      // 3. Server echo for tls.connect(..., timeout_ms: 500)
+      if sc3 = lst.accept() {
+        if req = sc3.read(16) {
+          if (String.from_utf8(req) ?? "") == "ping" {
+            _ = sc3.write_str("pong")
+          }
+        }
+        sc3.close()
+      } else _ {
+        t.check(false, "tls.accept failed for connect timeout restoration test")
+      }
+
+      _ = cli_h.join()
+      lst.close()
+      t.check_eq(connect_ch.recv() ?? "", "OK:pong", "tls.connect(..., timeout_ms: 500) restored timeouts and completed I/O")
+    } else _ {
+      t.check(false, "tls.listen for TLS timeout/WSS version tests failed")
+    }
+    nil
+  })
+
+  // ---------------------------------------------------------------------------
+  // 5. Networking hardening
+  // ---------------------------------------------------------------------------
+
+  t.test("TcpConn.read_exact(100_000_000) returns EOF cleanly and TcpListener.accept(50) times out", () {
+    // 5a. read_exact(100_000_000) on peer that immediately closes returns EOF without allocating 100 MB
+    if lst = net.TcpListener.listen("127.0.0.1", 0) {
+      port = lst.port()
+      eof_ch = sync.Channel(String).new(1)
+      cli_h = spawn {
+        if conn = net.TcpConn.connect("127.0.0.1", port) {
+          if _ = conn.read_exact(100_000_000) {
+            _ = eof_ch.send("UNEXPECTED_OK")
+          } else e {
+            _ = eof_ch.send("EOF:${e.message()}")
+          }
+          conn.close()
+        } else _ {
+          _ = eof_ch.send("CONNECT_ERR")
+        }
+        0
+      }
+      if c = lst.accept(2000) {
+        c.close()
+      }
+      _ = cli_h.join()
+      lst.close()
+      got_eof = eof_ch.recv() ?? ""
+      t.check(got_eof.starts_with("EOF:"), "read_exact(100_000_000) returned EOF cleanly without OOM")
+    } else _ {
+      t.check(false, "TcpListener.listen for read_exact failed")
+    }
+
+    // 5b. TcpListener.accept(50) times out cleanly on non-blocking listener
+    if lst2 = net.TcpListener.listen("127.0.0.1", 0) {
+      if c = lst2.accept(50) {
+        c.close()
+        t.check(false, "TcpListener.accept(50) with no client must time out")
+      } else e {
+        t.check(e.message().size > 0, "TcpListener.accept(50) timed out cleanly")
+      }
+      lst2.close()
+    } else _ {
+      t.check(false, "TcpListener.listen for accept timeout failed")
+    }
+    nil
+  })
+
+  t.finish()
+}

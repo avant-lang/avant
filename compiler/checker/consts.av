@@ -197,6 +197,34 @@ pub fn (checker_self: Checker) find_const(name: String, from_mod: String, loc: L
   found
 }
 
+// Whether a module constant named name is in scope in the current module
+// (either declared here or pub in an imported module), without reporting
+// ambiguity errors.
+pub fn (checker_self: Checker) has_const_in_scope(name: String): Bool {
+  if checker_self.const_list.size == 0 {
+    return false
+  }
+  from_mod = checker_self.current_module
+  if checker_self.const_at(from_mod, name).is_some() {
+    return true
+  }
+  for info in checker_self.program.mods {
+    if info.name == from_mod {
+      for imp in info.imports {
+        if imp != from_mod {
+          if cv = checker_self.const_at(imp, name) {
+            if d = cv.def, d.vis {
+              return true
+            }
+          }
+        }
+      }
+      break
+    }
+  }
+  false
+}
+
 // `m.name`: the pub constant name of module m, which from_mod imports (or
 // m is from_mod itself), else nil.
 pub fn (checker_self: Checker) find_qualified_const(m: String, name: String, from_mod: String): ConstVal? {
@@ -211,6 +239,26 @@ pub fn (checker_self: Checker) find_qualified_const(m: String, name: String, fro
   nil
 }
 
+// Unwinds an ex_name / ex_field chain (`a` or `a.b`) into a dotted
+// module qualifier string, or "" if the expression is not a plain chain.
+pub fn (checker_self: Checker) const_qual_mod(obj: Expr): String {
+  if obj.kind == ex_name {
+    if obj.type_args.size == 0 && obj.args.size == 0 && obj.mod_name.size == 0 {
+      return obj.ident
+    }
+    return ""
+  }
+  if obj.kind == ex_field {
+    if inner = obj.object {
+      prefix = checker_self.const_qual_mod(inner)
+      if prefix.size > 0 {
+        return "${prefix}.${obj.ident}"
+      }
+    }
+  }
+  ""
+}
+
 // The constant that expression e names where it stands, or nil: a bare
 // name that no local, field or method of the receiver takes, or a
 // qualified `module.name`.
@@ -219,7 +267,7 @@ pub fn (checker_self: Checker) const_named(e: Expr): ConstVal? {
     return nil
   }
   if e.kind == ex_name {
-    if e.type_args.size > 0 || e.ident == "self" {
+    if e.type_args.size > 0 || e.args.size > 0 || e.mod_name.size > 0 || e.ident == "self" {
       return nil
     }
     if got = checker_self.lookup(e.ident) {
@@ -234,12 +282,33 @@ pub fn (checker_self: Checker) const_named(e: Expr): ConstVal? {
     return checker_self.find_const(e.ident, checker_self.current_module, e.loc)
   }
   if e.kind == ex_field {
-    if obj = e.object, obj.kind == ex_name && obj.type_args.size == 0 {
-      if got2 = checker_self.lookup(obj.ident) {
-        return nil
-      }
-      if k = checker_self.known_mods.get(obj.ident) {
-        return checker_self.find_qualified_const(obj.ident, e.ident, checker_self.current_module)
+    if obj = e.object {
+      mod = checker_self.const_qual_mod(obj)
+      if mod.size > 0 {
+        root = obj
+        while root.kind == ex_field {
+          if r = root.object {
+            root = r
+          } else {
+            break
+          }
+        }
+        if root.kind == ex_name {
+          if checker_self.root_is_value(root.ident) {
+            return nil
+          }
+        }
+        if !mod.contains(".") && checker_self.last_names.has(mod) {
+          if mod == checker_self.current_module || checker_self.known_mods.get(mod).is_nil() {
+            full = checker_self.last_name_module(mod, checker_self.current_module, root.loc)
+            if full.size > 0 {
+              return checker_self.find_qualified_const(full, e.ident, checker_self.current_module)
+            }
+          }
+        }
+        if k = checker_self.known_mods.get(mod) {
+          return checker_self.find_qualified_const(mod, e.ident, checker_self.current_module)
+        }
       }
     }
   }
@@ -314,7 +383,11 @@ pub fn (checker_self: Checker) inline_const(e: Expr): Bool {
 pub fn (checker_self: Checker) refuse_const_write(target: Expr): Bool {
   if cv = checker_self.const_named(target) {
     if obj = target.object {
-      checker_self.fail(target.loc, "${obj.ident}.${target.ident} is a constant and cannot be assigned")
+      mod = checker_self.const_qual_mod(obj)
+      if mod.size == 0 {
+        mod = obj.ident
+      }
+      checker_self.fail(target.loc, "${mod}.${target.ident} is a constant and cannot be assigned")
     } else {
       checker_self.fail(target.loc, "${target.ident} is a constant and cannot be assigned; a local needs another name")
     }
@@ -346,17 +419,34 @@ pub fn (checker_self: Checker) fold_const(e: Expr, m: String): ConstVal? {
   if k == ex_name || k == ex_field {
     found: ConstVal? = nil
     if k == ex_name {
-      found = checker_self.find_const(e.ident, m, e.loc)
-    } else if obj = e.object, obj.kind == ex_name {
-      found = checker_self.find_qualified_const(obj.ident, e.ident, m)
-      if _ = found {
-      } else if hidden = checker_self.const_at(obj.ident, e.ident) {
-        if d = hidden.def, !d.vis {
-          checker_self.fail(e.loc, "constant ${e.ident} is private to module ${obj.ident}; mark it pub")
-        } else {
-          checker_self.fail(e.loc, "constant ${obj.ident}.${e.ident} is in a module this one does not import; import ${obj.ident}")
+      if e.type_args.size == 0 && e.args.size == 0 && e.mod_name.size == 0 {
+        found = checker_self.find_const(e.ident, m, e.loc)
+      }
+    } else if obj = e.object {
+      mod = checker_self.const_qual_mod(obj)
+      if mod.size > 0 {
+        if !mod.contains(".") && checker_self.last_names.has(mod) {
+          if mod == m || checker_self.known_mods.get(mod).is_nil() {
+            mark = checker_self.err_count()
+            full = checker_self.last_name_module(mod, m, obj.loc)
+            if checker_self.new_err_since(mark) {
+              return nil
+            }
+            if full.size > 0 {
+              mod = full
+            }
+          }
         }
-        return nil
+        found = checker_self.find_qualified_const(mod, e.ident, m)
+        if _ = found {
+        } else if hidden = checker_self.const_at(mod, e.ident) {
+          if d = hidden.def, !d.vis {
+            checker_self.fail(e.loc, "constant ${e.ident} is private to module ${mod}; mark it pub")
+          } else {
+            checker_self.fail(e.loc, "constant ${mod}.${e.ident} is in a module this one does not import; import ${mod}")
+          }
+          return nil
+        }
       }
     }
     if cv = found {
@@ -659,6 +749,10 @@ pub fn (checker_self: Checker) fold_u64(e: Expr, op: Int, a: UInt64, b: UInt64):
 // constant, which stands for its value as written, so it takes the
 // switch value's type and must fit in it.
 pub fn (checker_self: Checker) check_const_label(label: CaseLabel, disc: Ty): Bool {
+  if label.binds.size > 0 {
+    checker_self.fail(label.loc, "cannot bind payload on non-ADT case label")
+    return false
+  }
   ne = Expr.new(ex_name, label.loc)
   ne.ident = label.text
   if label.qual.size > 0 {
@@ -730,9 +824,21 @@ pub fn (checker_self: Checker) check_enum_consts {
         if decl.val_kinds[i] == 2 {
           cname = decl.val_names[i]
           cv: ConstVal? = nil
+          mark = checker_self.err_count()
           if decl.val_quals[i].size > 0 {
-            cname = "${decl.val_quals[i]}.${decl.val_names[i]}"
-            cv = checker_self.find_qualified_const(decl.val_quals[i], decl.val_names[i], sdef.mod_name)
+            q = decl.val_quals[i]
+            cname = "${q}.${decl.val_names[i]}"
+            if !q.contains(".") && checker_self.last_names.has(q) {
+              if q == sdef.mod_name || checker_self.known_mods.get(q).is_nil() {
+                full = checker_self.last_name_module(q, sdef.mod_name, loc)
+                if full.size > 0 {
+                  q = full
+                }
+              }
+            }
+            if !checker_self.new_err_since(mark) {
+              cv = checker_self.find_qualified_const(q, decl.val_names[i], sdef.mod_name)
+            }
           } else {
             cv = checker_self.find_const(decl.val_names[i], sdef.mod_name, loc)
           }
@@ -751,7 +857,9 @@ pub fn (checker_self: Checker) check_enum_consts {
               ok = false
             }
           } else {
-            checker_self.fail(loc, "${cname} is not a constant: an enum member's value is an integer literal or a constant")
+            if !checker_self.new_err_since(mark) {
+              checker_self.fail(loc, "${cname} is not a constant: an enum member's value is an integer literal or a constant")
+            }
             ok = false
           }
         } else if decl.val_kinds[i] == 1 {

@@ -66,6 +66,17 @@ pub class TypeBody {
   comptimes: Array(ComptimeWalk) = []
 }
 
+class ForBody {
+  pub body: Array(Stmt) = []
+  pub latched: Bool = false
+}
+
+class ContainerNewHead {
+  pub targs: Array(TypeName) = []
+  pub type_arg: Expr? = nil
+  pub meth_loc: Location? = nil
+}
+
 pub class Parser {
   source: Source
   tokens: Array(Token)
@@ -81,15 +92,13 @@ pub class Parser {
   int_suffix: String = ""
   in_quote: Bool = false
   for_id: Int = 0
-  // The end of the inclusive range whose body for_advance walks ("" for
-  // `..` and an array): its step stops after the last value.
-  for_last: String = ""
-  // The step of the range whose body for_advance walks (`by k`; 1
-  // without one).
-  for_by: UInt64 = 1
   // The `defer` statements parsed so far: a `for` whose body holds one
   // has a latch (parse_for).
   defers_seen: Int = 0
+  // The `quote` statements parsed so far: a `for` whose body holds one
+  // has a latch (parse_for) so a `continue` inside the expanded quote
+  // reaches the loop step without rewriting inside the quote body.
+  quotes_seen: Int = 0
   opt_chain_n: Int = 0
   tuple_n: Int = 0
   pub used_tuples: Bool = false
@@ -823,6 +832,7 @@ pub class Parser {
     }
     loc = expect(tk_quote).loc
     self.skip_newlines()
+    self.quotes_seen += 1
     self.in_quote = true
     body = self.parse_block()
     self.in_quote = false
@@ -849,10 +859,17 @@ pub class Parser {
     self.bump()
     self.skip_newlines()
     type_tok = expect(tk_ident)
+    type_path = type_tok.value
     self.skip_newlines()
     expect(tk_dot)
     self.skip_newlines()
     fields_tok = self.take_name_after_dot()
+    while self.current().kind == tk_dot {
+      type_path = "${type_path}.${fields_tok.value}"
+      self.bump()
+      self.skip_newlines()
+      fields_tok = self.take_name_after_dot()
+    }
     if fields_tok.value == "fields" {
     } else {
       fail(fields_tok.loc, "a comptime block is a field walk: comptime { for f in Type.fields { quote { ... } } }")
@@ -868,7 +885,7 @@ pub class Parser {
     expect(tk_r_brace)
     self.skip_newlines()
     expect(tk_r_brace)
-    walk = ComptimeWalk.new(loc, var_tok.value, type_tok.value, qdecl)
+    walk = ComptimeWalk.new(loc, var_tok.value, type_path, qdecl)
     walk.owner = owner
     walk
   }
@@ -1029,7 +1046,11 @@ pub class Parser {
     loc = expect(tk_enum).loc
     name_tok = expect(tk_ident)
     name = name_tok.value
-    if name.size > 0 && !(name[0] >= 65 && name[0] <= 90) {
+    if name.starts_with("__avant_") {
+      fail(name_tok.loc, "names starting with __avant_ are reserved for the compiler")
+    } else if name == "__consts" {
+      fail(name_tok.loc, "the name __consts is reserved for the compiler")
+    } else if name.size > 0 && !(name[0] >= 65 && name[0] <= 90) {
       fail(name_tok.loc, "an enum's name is a type name, written with a capital first letter: write ${type_camel(name)}")
     }
     if self.current().kind == tk_l_paren {
@@ -1139,9 +1160,13 @@ pub class Parser {
           // ones after it (check_enum_consts).
           vkind = 2
           vname = self.bump().value
-          if self.current().kind == tk_dot {
+          while self.current().kind == tk_dot {
             self.bump()
-            vqual = vname
+            if vqual.size > 0 {
+              vqual = "${vqual}.${vname}"
+            } else {
+              vqual = vname
+            }
             vname = self.take_name_after_dot().value
           }
           if decl.first_named < 0 {
@@ -1269,7 +1294,7 @@ pub class Parser {
   // initialize has them (parse_fn refuses them elsewhere).
   pub fn field_params(owner: String, body: TypeBody) {
     for m in body.methods {
-      if m.name != "initialize" {
+      if m.name != "initialize" || m.type_method {
         continue
       }
       sets: Array(Stmt) = []
@@ -1522,6 +1547,9 @@ pub class Parser {
         // A C enum: C's int wherever it is stored.
         en = parse_enum(vis)
         if decl = en.enum_of {
+          if decl.has_payloads {
+            fail(en.loc, "a C enum in a lib block cannot have payload variants")
+          }
           decl.c_int = true
         }
         defn.enums.push(en)
@@ -1807,6 +1835,7 @@ pub class Parser {
         self.bump()
         self.skip_newlines()
         recv = self.parse_param()
+        refuse_field_params([recv])
         if d = recv.default {
           fail(recv.loc, "receiver cannot have a default")
         }
@@ -1848,6 +1877,7 @@ pub class Parser {
       }
       self.skip_newlines()
       fnn_hold.body = self.parse_block()
+      refuse_field_params(fnn_hold.params)
       return fnn_hold
     }
     type_meth = false
@@ -1905,7 +1935,7 @@ pub class Parser {
       self.skip_newlines()
       fnn.return_type = self.parse_bounded_type()
     }
-    if name != "initialize" || owner.size == 0 {
+    if self.in_quote || type_meth || name != "initialize" || owner.size == 0 {
       refuse_field_params(fnn.params)
     }
     self.skip_newlines()
@@ -2185,10 +2215,6 @@ pub class Parser {
     if k == tk_if {
       return self.parse_if()
     }
-    if k == tk_switch {
-      expr = self.parse_switch()
-      return stmt_expr(expr.loc, expr)
-    }
     if k == tk_while {
       return self.parse_while()
     }
@@ -2306,8 +2332,14 @@ pub class Parser {
       value = maybe_trailing_block(self.parse_expr())
       if op.kind == tk_eq {
         value = self.parse_else_guard(value)
-      } else if self.current().kind == tk_else {
-        fail(self.current().loc, "an else guard follows a plain assignment: write `v = f() else e { ... }`, then update with v")
+      } else {
+        i = self.index
+        while i < self.tokens.size && self.tokens[i].kind == tk_newline {
+          i += 1
+        }
+        if i < self.tokens.size && self.tokens[i].kind == tk_else {
+          fail(self.tokens[i].loc, "an else guard follows a plain assignment: write `v = f() else e { ... }`, then update with v")
+        }
       }
       s = Stmt.new(st_assign, op.loc)
       s.target = expr2
@@ -2317,10 +2349,7 @@ pub class Parser {
     }
     // `f() else e { ... }`: the else guard of a call whose success is
     // nothing (`Void | E`), the guard of an assignment without a name.
-    if self.current().kind == tk_else {
-      return stmt_expr(expr2.loc, self.parse_else_guard(expr2))
-    }
-    stmt_expr(expr2.loc, expr2)
+    stmt_expr(expr2.loc, self.parse_else_guard(expr2))
   }
 
   // `n = f() else e { ...; continue }`: the else guard of a plain
@@ -2460,12 +2489,17 @@ pub class Parser {
     then_body = self.parse_block()
     else_body: Array(Stmt) = []
     else_bind = ""
+    has_else = false
     self.skip_newlines()
     if self.current().kind == tk_else {
+      has_else = true
       self.bump()
       self.skip_newlines()
       if self.current().kind == tk_if {
-        else_body.push(self.parse_if())
+        if self.nest_enter(self.current().loc) {
+          else_body.push(self.parse_if())
+          self.nest_leave()
+        }
       } else {
         if self.current().kind == tk_ident {
           // `else e { }`: the failure's name.
@@ -2480,6 +2514,7 @@ pub class Parser {
     s.cond = cond
     s.then_body = then_body
     s.else_body = else_body
+    s.has_else = has_else
     s.bind = bind
     s.pre = head.pre
     s
@@ -2623,31 +2658,6 @@ pub class Parser {
     e
   }
 
-  pub fn for_inc(loc: Location, name: String): Stmt {
-    for_inc_by(loc, name, 1)
-  }
-
-  pub fn for_inc_by(loc: Location, name: String, by: UInt64): Stmt {
-    for_assign(loc, name, for_binary(loc, tk_plus, for_name_expr(loc, name), for_int_expr(loc, by)))
-  }
-
-  // The step a range's body takes (Parser.for_last and for_by, read
-  // where the body is walked).
-  pub fn range_step_now: RangeStep {
-    rs = RangeStep.new()
-    rs.last = self.for_last
-    rs.by = self.for_by
-    rs
-  }
-
-  pub fn for_step(loc: Location, counter: String, into: Array(Stmt)) {
-    range_step_into(range_step_now(), loc, counter, into)
-  }
-
-  pub fn for_advance(body: Array(Stmt), counter: String, loc: Location): Array(Stmt) {
-    range_advance(range_step_now(), body, counter, loc)
-  }
-
   // `by k` after a range: k an integer literal or a module constant
   // (`by 4`, `by -1`, `by chunk`, `by -m.step`), the stride (the values
   // a, a + k, a + 2k, ... inside the range; a step down gives the same
@@ -2665,7 +2675,7 @@ pub class Parser {
       name_tok = self.bump()
       e = Expr.new(ex_name, name_tok.loc)
       e.ident = name_tok.value
-      if self.current().kind == tk_dot && self.index + 1 < self.tokens.size && self.tokens[self.index + 1].kind == tk_ident {
+      while self.current().kind == tk_dot && self.index + 1 < self.tokens.size && self.tokens[self.index + 1].kind == tk_ident {
         self.bump()
         field_tok = self.bump()
         q = Expr.new(ex_field, name_tok.loc)
@@ -2737,13 +2747,20 @@ pub class Parser {
     i < self.tokens.size && self.tokens[i].kind == tk_eq
   }
 
-  pub fn parse_tuple_destructure(into: Array(Stmt)) {
-    loc = self.current().loc
-    parens = match_tok(tk_l_paren)
+  fn parse_tuple_binders(parens: Bool, skip_nl: Bool): Array(Token) {
     names: Array(Token) = []
+    if skip_nl {
+      self.skip_newlines()
+    }
     while true {
       names.push(expect(tk_ident))
+      if skip_nl {
+        self.skip_newlines()
+      }
       if match_tok(tk_comma) {
+        if skip_nl {
+          self.skip_newlines()
+        }
         if parens && self.current().kind == tk_r_paren {
           break
         }
@@ -2754,19 +2771,29 @@ pub class Parser {
     if parens {
       expect(tk_r_paren)
     }
-    expect(tk_eq)
-    self.skip_newlines()
-    rhs = maybe_trailing_block(self.parse_expr())
-    self.tuple_n += 1
-    if names.size < 2 || names.size > 8 {
-      fail(loc, "tuple destructuring requires between 2 and 8 names, got ${names.size}")
+    if skip_nl {
+      self.skip_newlines()
     }
-    tmp = "__tup${names.size}_${self.tuple_n}"
-    tmp_st = Stmt.new(st_assign, loc)
-    tmp_st.target = for_name_expr(loc, tmp)
-    tmp_st.value = rhs
-    tmp_st.op = tk_eq
-    into.push(tmp_st)
+    names
+  }
+
+  fn check_tuple_binders(loc: Location, names: Array(Token), ctx: String) {
+    if names.size < 2 || names.size > 8 {
+      fail(loc, "${ctx} requires between 2 and 8 names, got ${names.size}")
+    }
+    for i, tok in names {
+      if tok.value != "_" {
+        for j in 0..i {
+          if names[j].value == tok.value {
+            fail(tok.loc, "duplicate binding ${tok.value} in ${ctx}")
+            break
+          }
+        }
+      }
+    }
+  }
+
+  fn emit_tuple_unpack(into: Array(Stmt), tmp: String, names: Array(Token), for_kind: Int) {
     for i, tok in names {
       if tok.value != "_" {
         fa = Expr.new(ex_field, tok.loc)
@@ -2777,9 +2804,40 @@ pub class Parser {
         dst_st.target = for_name_expr(tok.loc, tok.value)
         dst_st.value = fa
         dst_st.op = tk_eq
+        dst_st.for_kind = for_kind
         into.push(dst_st)
       }
     }
+  }
+
+  pub fn parse_tuple_destructure(into: Array(Stmt)) {
+    loc = self.current().loc
+    parens = match_tok(tk_l_paren)
+    names = parse_tuple_binders(parens, false)
+    expect(tk_eq)
+    self.skip_newlines()
+    rhs = self.parse_else_guard(maybe_trailing_block(self.parse_expr()))
+    self.tuple_n += 1
+    check_tuple_binders(loc, names, "tuple destructuring")
+    tmp = "__tup${names.size}_${self.tuple_n}"
+    tmp_st = Stmt.new(st_assign, loc)
+    tmp_st.target = for_name_expr(loc, tmp)
+    tmp_st.value = rhs
+    tmp_st.op = tk_eq
+    tmp_st.synthetic = true
+    tmp_st.tuple_arity = names.size
+    into.push(tmp_st)
+    emit_tuple_unpack(into, tmp, names, 0)
+  }
+
+  fn parse_for_body: ForBody {
+    seen_d = self.defers_seen
+    seen_q = self.quotes_seen
+    fb = ForBody.new()
+    fb.body = self.parse_block()
+    self.refuse_for_else()
+    fb.latched = self.defers_seen > seen_d || self.quotes_seen > seen_q
+    fb
   }
 
   pub fn parse_for: Stmt {
@@ -2790,24 +2848,8 @@ pub class Parser {
     pos_name = ""
     if self.current().kind == tk_l_paren {
       self.bump()
-      self.skip_newlines()
-      while true {
-        tuple_binders.push(expect(tk_ident))
-        self.skip_newlines()
-        if match_tok(tk_comma) {
-          self.skip_newlines()
-          if self.current().kind == tk_r_paren {
-            break
-          }
-        } else {
-          break
-        }
-      }
-      expect(tk_r_paren)
-      self.skip_newlines()
-      if tuple_binders.size < 2 || tuple_binders.size > 8 {
-        fail(loc, "for tuple destructuring requires between 2 and 8 names, got ${tuple_binders.size}")
-      }
+      tuple_binders = parse_tuple_binders(true, true)
+      check_tuple_binders(loc, tuple_binders, "for tuple destructuring")
       self.tuple_n += 1
       var_tok = Token.new(tk_ident, loc, "__tup${tuple_binders.size}_for_${self.tuple_n}")
     } else {
@@ -2854,53 +2896,14 @@ pub class Parser {
         rb = self.parse_for_by()
         self.skip_newlines()
       }
-      by = rb.by
-      seen_range = self.defers_seen
-      raw_body = self.parse_block()
-      self.refuse_for_else()
-      end_name = "__for${id}_end"
-      pending = false
-      if _ = rb.named {
-        pending = true
-      }
-      if rb.down || pending {
-        return range_loop(loc, var_tok.value, first, end_expr, end_name, incl, rb, raw_body, self.defers_seen > seen_range)
-      }
-      s = Stmt.new(st_while, loc)
-      s.for_kind = 1
-      s.pre.push(for_assign(loc, var_tok.value, first))
-      s.pre.push(for_assign(loc, end_name, end_expr))
-      op = tk_less
-      self.for_last = ""
-      if incl {
-        op = tk_less_eq
-        self.for_last = end_name
-      }
-      s.cond = for_binary(loc, op, for_name_expr(loc, var_tok.value), for_name_expr(loc, end_name))
-      self.for_by = by
-      if self.defers_seen > seen_range {
-        // A body with a defer: its deferred blocks run before the step,
-        // which `continue` reaches as the body's end does.
-        s.body = raw_body
-        n_range = s.body.size
-        for_step(loc, var_tok.value, s.body)
-        s.latch = s.body.size - n_range
-      } else {
-        s.body = for_advance(raw_body, var_tok.value, loc)
-        for_step(loc, var_tok.value, s.body)
-      }
-      self.for_last = ""
-      self.for_by = 1
-      return s
+      fb = parse_for_body()
+      return range_loop(loc, var_tok.value, first, end_expr, "__for${id}_end", incl, rb, fb.body, fb.latched)
     }
     if self.current().kind == tk_ident && self.current().value == "by" {
       fail(self.current().loc, "for ... by takes a range (for i in a..b by 2); to visit every k-th element, walk the positions: for i in 0..xs.size by k")
       self.bump()
     }
-    seen_walk = self.defers_seen
-    raw_body2 = self.parse_block()
-    self.refuse_for_else()
-    self.for_last = ""
+    fb2 = parse_for_body()
     xs_name = "__for${id}_xs"
     idx_name = "__for${id}_i"
     if pos_name.size > 0 {
@@ -2909,8 +2912,12 @@ pub class Parser {
     }
     s2 = Stmt.new(st_while, loc)
     s2.for_kind = 2
-    s2.pre.push(for_assign(loc, xs_name, first))
-    s2.pre.push(for_assign(loc, idx_name, for_int_expr(loc, 0)))
+    xs_st = for_assign(loc, xs_name, first)
+    xs_st.synthetic = true
+    s2.pre.push(xs_st)
+    idx_st = for_assign(loc, idx_name, for_int_expr(loc, 0))
+    idx_st.synthetic = pos_name.size == 0
+    s2.pre.push(idx_st)
     size_expr = Expr.new(ex_field, loc)
     size_expr.object = for_name_expr(loc, xs_name)
     size_expr.ident = "size"
@@ -2920,36 +2927,11 @@ pub class Parser {
     elem_expr.right = for_name_expr(loc, idx_name)
     elem_set = for_assign(loc, var_tok.value, elem_expr)
     elem_set.for_kind = 4
+    elem_set.synthetic = tuple_binders.size > 0
+    elem_set.tuple_arity = tuple_binders.size
     s2.body.push(elem_set)
-    for ti, ttok in tuple_binders {
-      if ttok.value != "_" {
-        fa = Expr.new(ex_field, ttok.loc)
-        fa.object = for_name_expr(ttok.loc, var_tok.value)
-        fa.ident = "_${ti}"
-        fa.bare_name = ttok.loc
-        tset = for_assign(ttok.loc, ttok.value, fa)
-        tset.for_kind = 4
-        s2.body.push(tset)
-      }
-    }
-    latched = self.defers_seen > seen_walk
-    if latched {
-      s2.body.concat(raw_body2)
-    } else {
-      adv = for_advance(raw_body2, idx_name, loc)
-      s2.body.concat(adv)
-    }
-    n_walk = s2.body.size
-    if pos_name.size > 0 {
-      // A step, as a range's: a lambda that captures the position keeps
-      // that iteration's value.
-      for_step(loc, idx_name, s2.body)
-    } else {
-      s2.body.push(for_inc(loc, idx_name))
-    }
-    if latched {
-      s2.latch = s2.body.size - n_walk
-    }
+    emit_tuple_unpack(s2.body, var_tok.value, tuple_binders, 4)
+    append_for_body(s2, RangeStep.new(), fb2.body, idx_name, loc, fb2.latched, pos_name.size > 0)
     s2
   }
 
@@ -2957,9 +2939,14 @@ pub class Parser {
   // else: a for has none. The else and its block are read and dropped,
   // so the rest of the file still parses.
   pub fn refuse_for_else {
-    if self.current().kind != tk_else {
+    i = self.index
+    while i < self.tokens.size && self.tokens[i].kind == tk_newline {
+      i += 1
+    }
+    if i >= self.tokens.size || self.tokens[i].kind != tk_else {
       return
     }
+    self.skip_newlines()
     fail(self.current().loc, "a for loop has no else: a walk whose step can fail is written while v = it.next() { ... } else e { ... }, whose else runs once when the loop ends, with the failure in e")
     self.bump()
     self.skip_newlines()
@@ -3075,10 +3062,12 @@ pub class Parser {
       blabel.tname = self.parse_type_name()
       return blabel
     }
-    if self.current().kind == tk_ident && self.label_is_type() {
+    ck = self.current().kind
+    if (ck == tk_ident && self.label_is_type()) || ck == tk_l_paren || ck == tk_fn || ck == tk_pound {
       // A union member's type without a binding: a capital first
-      // letter means a type, as in `case Json`; `case Tok.eof` stays a
-      // member label.
+      // letter means a type, as in `case Json`, while tuple `(A, B)`,
+      // function `fn(...)`, and spliced `#(...)` types are unambiguous;
+      // `case Tok.eof` stays a member label.
       tloc = self.current().loc
       tlabel = CaseLabel.new(lb_type, tloc)
       tlabel.tname = self.parse_type_name()
@@ -3245,6 +3234,9 @@ pub class Parser {
     while i < self.tokens.size && self.tokens[i].kind == tk_newline {
       i += 1
     }
+    if i >= self.tokens.size || self.tokens[i].kind != tk_colon {
+      return false
+    }
     i += 1
     while i < self.tokens.size && self.tokens[i].kind == tk_newline {
       i += 1
@@ -3256,7 +3248,7 @@ pub class Parser {
     if k == tk_ident {
       return i + 1 < self.tokens.size && self.tokens[i + 1].kind == tk_comma
     }
-    k != tk_fn && k != tk_pound
+    k != tk_fn && k != tk_pound && k != tk_l_paren
   }
 
   pub fn parse_misplaced_literal(tok: Token, qual: String): Expr {
@@ -3400,15 +3392,6 @@ pub class Parser {
         right.else_body.push(st)
       } else {
         right = parse_expr_min(next_prec)
-        if op.kind == tk_question_question && ast_is_exit_call(right) {
-          // `x ?? panic("why")`, `?? exit(2)`: a call that never
-          // returns leaves as `?? return` does, held the same way.
-          st = stmt_expr(right.loc, right)
-          right = Expr.new(ex_switch, st.loc)
-          right.op = tk_return
-          right.has_else = true
-          right.else_body.push(st)
-        }
       }
       bin = Expr.new(ex_binary, op.loc)
       bin.op = op.kind
@@ -3457,6 +3440,56 @@ pub class Parser {
     call
   }
 
+  fn make_field_expr(at: Location, obj: Expr, ident: String, bare: Location): Expr {
+    fa = Expr.new(ex_field, at)
+    fa.object = obj
+    fa.ident = ident
+    fa.bare_name = bare
+    fa
+  }
+
+  fn make_method_call(at: Location, recv: Expr, callee: String, args: Array(Expr)): Expr {
+    call = Expr.new(ex_call, at)
+    call.callee = callee
+    call.args = args
+    take_arg_names(call)
+    call.receiver = recv
+    call
+  }
+
+  fn parse_tuple_index_member(at: Location, obj: Expr, opt_chain: Bool): Expr {
+    if self.current().kind == tk_integer {
+      itok = self.bump()
+      return make_field_expr(at, obj, "_${itok.value}", itok.loc)
+    }
+    ftok = self.bump()
+    fparts = ftok.value.split(".")
+    if fparts.size == 2 {
+      fa1 = make_field_expr(at, obj, "_${fparts[0]}", ftok.loc)
+      return make_field_expr(if opt_chain { ftok.loc } else { at }, fa1, "_${fparts[1]}", ftok.loc)
+    }
+    if opt_chain {
+      fail(ftok.loc, "expected field or tuple index after ?.")
+      return Expr.new(ex_nil, at)
+    }
+    fail(ftok.loc, "invalid tuple index `.${ftok.value}`")
+    obj
+  }
+
+  fn parse_index_rest(at: Location, recv: Expr, first_idx: Expr): Expr {
+    ix = Expr.new(ex_index, at)
+    // `g[x, y]`: the indexes after the first, for a type's `fn []`.
+    while match_tok(tk_comma) {
+      self.skip_newlines()
+      ix.elems.push(self.parse_expr())
+      self.skip_newlines()
+    }
+    expect(tk_r_bracket)
+    ix.left = recv
+    ix.right = first_idx
+    ix
+  }
+
   pub fn parse_postfix(left: Expr): Expr {
     cur = left
     keep = true
@@ -3488,39 +3521,15 @@ pub class Parser {
               fa.bare_name = sp.loc
               cur = fa
             }
-          } else if self.current().kind == tk_integer {
-            itok = self.bump()
-            fa = Expr.new(ex_field, at)
-            fa.object = cur
-            fa.ident = "_${itok.value}"
-            fa.bare_name = itok.loc
-            cur = fa
-          } else if self.current().kind == tk_float {
-            ftok = self.bump()
-            fparts = ftok.value.split(".")
-            if fparts.size == 2 {
-              fa1 = Expr.new(ex_field, at)
-              fa1.object = cur
-              fa1.ident = "_${fparts[0]}"
-              fa1.bare_name = ftok.loc
-              fa2 = Expr.new(ex_field, at)
-              fa2.object = fa1
-              fa2.ident = "_${fparts[1]}"
-              fa2.bare_name = ftok.loc
-              cur = fa2
-            } else {
-              fail(ftok.loc, "invalid tuple index `.${ftok.value}`")
-            }
+          } else if self.current().kind == tk_integer || self.current().kind == tk_float {
+            cur = parse_tuple_index_member(at, cur, false)
           } else {
             field = self.take_name_after_dot()
             if field.kind != tk_ident {
               // No name after the dot (refused above): the member ends
               // here, so what follows (`x.() {}`) never reads a name that
               // is not there.
-              fa = Expr.new(ex_field, at)
-              fa.object = cur
-              fa.bare_name = field.loc
-              cur = fa
+              cur = make_field_expr(at, cur, "", field.loc)
             } else if self.current().kind == tk_l_paren {
               took_type = false
               qual_pre = qual_of(cur)
@@ -3536,13 +3545,7 @@ pub class Parser {
                 }
               }
               if !took_type {
-                args = self.parse_call_args(field.value)
-                call = Expr.new(ex_call, at)
-                call.callee = field.value
-                call.args = args
-                take_arg_names(call)
-                call.receiver = cur
-                cur = call
+                cur = make_method_call(at, cur, field.value, self.parse_call_args(field.value))
               }
             } else if field.value == "new" {
               call = Expr.new(ex_call, at)
@@ -3554,20 +3557,12 @@ pub class Parser {
               if self.struct_literal_ahead(field.value) {
                 cur = parse_struct_literal(field, qual_of(cur))
               } else {
-                fa = Expr.new(ex_field, at)
-                fa.object = cur
-                fa.ident = field.value
-                fa.bare_name = field.loc
-                cur = fa
+                cur = make_field_expr(at, cur, field.value, field.loc)
               }
             } else if misplaced_literal_ahead(field.value) {
               cur = parse_misplaced_literal(field, qual_of(cur))
             } else {
-              fa = Expr.new(ex_field, at)
-              fa.object = cur
-              fa.ident = field.value
-              fa.bare_name = field.loc
-              cur = fa
+              cur = make_field_expr(at, cur, field.value, field.loc)
             }
           }
         }
@@ -3585,17 +3580,7 @@ pub class Parser {
             if self.current().kind == tk_dot_dot || self.current().kind == tk_dot_dot_eq {
               cur = self.parse_slice_rest(cur, at, idxe)
             } else {
-              ix = Expr.new(ex_index, at)
-              // `g[x, y]`: the indexes after the first, for a type's `fn []`.
-              while match_tok(tk_comma) {
-                self.skip_newlines()
-                ix.elems.push(self.parse_expr())
-                self.skip_newlines()
-              }
-              expect(tk_r_bracket)
-              ix.left = cur
-              ix.right = idxe
-              cur = ix
+              cur = parse_index_rest(at, cur, idxe)
             }
           }
         }
@@ -3618,63 +3603,25 @@ pub class Parser {
             self.skip_newlines()
             idxe = self.parse_expr()
             self.skip_newlines()
-            ix = Expr.new(ex_index, bat)
-            while match_tok(tk_comma) {
-              self.skip_newlines()
-              ix.elems.push(self.parse_expr())
-              self.skip_newlines()
-            }
-            expect(tk_r_bracket)
-            ix.left = recv_ref
-            ix.right = idxe
-            inner_expr = ix
-          } else if self.current().kind == tk_integer {
-            itok = self.bump()
-            fa = Expr.new(ex_field, at)
-            fa.object = recv_ref
-            fa.ident = "_${itok.value}"
-            fa.bare_name = itok.loc
-            inner_expr = fa
-          } else if self.current().kind == tk_float {
-            ftok = self.bump()
-            fparts = ftok.value.split(".")
-            if fparts.size == 2 {
-              fa1 = Expr.new(ex_field, at)
-              fa1.object = recv_ref
-              fa1.ident = "_${fparts[0]}"
-              fa1.bare_name = ftok.loc
-              fa2 = Expr.new(ex_field, ftok.loc)
-              fa2.object = fa1
-              fa2.ident = "_${fparts[1]}"
-              fa2.bare_name = ftok.loc
-              inner_expr = fa2
-            } else {
-              fail(ftok.loc, "expected field or tuple index after ?.")
-            }
+            inner_expr = parse_index_rest(bat, recv_ref, idxe)
+          } else if self.current().kind == tk_integer || self.current().kind == tk_float {
+            inner_expr = parse_tuple_index_member(at, recv_ref, true)
           } else {
             field = self.take_name_after_dot()
             if self.current().kind == tk_l_paren {
-              args = self.parse_call_args(field.value)
-              call = Expr.new(ex_call, at)
-              call.callee = field.value
-              call.args = args
-              take_arg_names(call)
-              call.receiver = recv_ref
-              inner_expr = call
+              inner_expr = make_method_call(at, recv_ref, field.value, self.parse_call_args(field.value))
             } else {
-              fa = Expr.new(ex_field, at)
-              fa.object = recv_ref
-              fa.ident = field.value
-              fa.bare_name = field.loc
-              inner_expr = fa
+              inner_expr = make_field_expr(at, recv_ref, field.value, field.loc)
             }
           }
           st = Stmt.new(st_if, at)
           st.cond = cur
           st.bind = tmp_name
           st.opt_chain = true
+          st.synthetic = true
           st.then_body.push(stmt_expr(at, inner_expr))
           st.else_body.push(stmt_expr(at, Expr.new(ex_nil, at)))
+          st.has_else = true
           ife = Expr.new(ex_switch, at)
           ife.op = tk_if
           ife.has_else = true
@@ -3765,7 +3712,7 @@ pub class Parser {
       // An `if` used as a value: held by a switch node with op tk_if
       // (ast.av); it needs an else.
       st = self.parse_if()
-      if st.else_body.size == 0 {
+      if !st.has_else {
         fail(st.loc, "an if used as a value needs an else, so every case gives one")
       }
       ife = Expr.new(ex_switch, st.loc)
@@ -4096,23 +4043,40 @@ pub class Parser {
     e
   }
 
-  pub fn parse_array_new(tok: Token): Expr {
+  fn parse_container_new_head(tok: Token, arity: Int, label: String): ContainerNewHead {
+    head = ContainerNewHead.new()
     expect(tk_l_paren)
     self.skip_newlines()
-    elem = self.parse_type_name()
+    head.targs.push(self.parse_type_name())
     self.skip_newlines()
+    if arity == 2 {
+      expect(tk_comma)
+      self.skip_newlines()
+      head.targs.push(self.parse_type_name())
+      self.skip_newlines()
+    }
     expect(tk_r_paren)
     self.skip_newlines()
     if self.type_argument_end() {
-      return self.type_as_argument(tok, [elem])
+      head.type_arg = self.type_as_argument(tok, head.targs)
+      return head
     }
     expect(tk_dot)
     self.skip_newlines()
     meth = self.take_name_after_dot()
-    if meth.value == "new" {
-    } else {
-      fail(meth.loc, "Array(T) only supports .new")
+    if meth.value != "new" {
+      fail(meth.loc, "${label} only supports .new")
     }
+    head.meth_loc = meth.loc
+    head
+  }
+
+  pub fn parse_array_new(tok: Token): Expr {
+    head = parse_container_new_head(tok, 1, "Array(T)")
+    if ta = head.type_arg {
+      return ta
+    }
+    elem = head.targs[0]
     expect(tk_l_paren)
     self.skip_newlines()
     // Inside the parentheses the arguments read as any call's do, also in
@@ -4152,22 +4116,11 @@ pub class Parser {
   // `Set(T).new()`: the hash-new node with the element as its key type
   // and no value type, ident "Set".
   pub fn parse_set_new(tok: Token): Expr {
-    expect(tk_l_paren)
-    self.skip_newlines()
-    elem = self.parse_type_name()
-    self.skip_newlines()
-    expect(tk_r_paren)
-    self.skip_newlines()
-    if self.type_argument_end() {
-      return self.type_as_argument(tok, [elem])
+    head = parse_container_new_head(tok, 1, "Set(T)")
+    if ta = head.type_arg {
+      return ta
     }
-    expect(tk_dot)
-    self.skip_newlines()
-    meth = self.take_name_after_dot()
-    if meth.value != "new" {
-      fail(meth.loc, "Set(T) only supports .new")
-    }
-    bare: Location? = meth.loc
+    bare = head.meth_loc
     if self.current().kind == tk_l_paren {
       self.bump()
       self.skip_newlines()
@@ -4176,33 +4129,17 @@ pub class Parser {
     }
     e = Expr.new(ex_hash_new, tok.loc)
     e.ident = "Set"
-    e.key_type = elem
+    e.key_type = head.targs[0]
     e.bare_name = bare
     e
   }
 
   pub fn parse_hash_new(tok: Token): Expr {
-    expect(tk_l_paren)
-    self.skip_newlines()
-    key = self.parse_type_name()
-    self.skip_newlines()
-    expect(tk_comma)
-    self.skip_newlines()
-    val = self.parse_type_name()
-    self.skip_newlines()
-    expect(tk_r_paren)
-    self.skip_newlines()
-    if self.type_argument_end() {
-      return self.type_as_argument(tok, [key, val])
+    head = parse_container_new_head(tok, 2, "Hash(K, V)")
+    if ta = head.type_arg {
+      return ta
     }
-    expect(tk_dot)
-    self.skip_newlines()
-    meth = self.take_name_after_dot()
-    if meth.value == "new" {
-    } else {
-      fail(meth.loc, "Hash(K, V) only supports .new")
-    }
-    bare: Location? = meth.loc
+    bare = head.meth_loc
     // `Hash(K, V).new(capacity)`: room for that many entries.
     cap: Expr? = nil
     if self.current().kind == tk_l_paren {
@@ -4220,8 +4157,8 @@ pub class Parser {
     }
     e = Expr.new(ex_hash_new, tok.loc)
     e.size_expr = cap
-    e.key_type = key
-    e.val_type = val
+    e.key_type = head.targs[0]
+    e.val_type = head.targs[1]
     e.bare_name = bare
     e
   }
@@ -4544,15 +4481,33 @@ pub class Parser {
 
   // Whether the `(` at the current token begins a lambda: a parameter
   // list, a result type maybe, and the body's `{` on the same line. One
-  // bare name in parentheses is an expression when the `{` after it
-  // begins a statement's body (a head's operand: `if (ok) { ... }`).
+  // or more bare names in parentheses (`(ok)` or `(a, b)`) is an
+  // expression when the `{` after it begins a statement's body (a head's
+  // operand: `if (ok) { ... }` or `if p == (a, b) { ... }`).
   pub fn paren_lambda_ahead: Bool {
     brace = self.lambda_head_at(self.index)
     if brace < 0 {
       return false
     }
-    if !self.allow_struct_lit && brace == self.index + 3 {
-      return false
+    if !self.allow_struct_lit {
+      n = self.tokens.size
+      i = self.skip_nl_at(self.index + 1)
+      if i < n && self.tokens[i].kind == tk_ident {
+        while true {
+          j = self.skip_nl_at(i + 1)
+          if j < n && self.tokens[j].kind == tk_comma {
+            i = self.skip_nl_at(j + 1)
+            if i >= n || self.tokens[i].kind != tk_ident {
+              break
+            }
+          } else {
+            if j < n && self.tokens[j].kind == tk_r_paren && j + 1 == brace {
+              return false
+            }
+            break
+          }
+        }
+      }
     }
     true
   }
@@ -4846,6 +4801,7 @@ pub fn error_text_method(loc: Location, owner: String, fields: Array(Field)): Fu
   fnn = Function.new(loc, "__avant_error_text")
   fnn.owner = owner
   fnn.vis = true
+  fnn.synthetic = true
   fnn.return_type = TypeName.new(loc, "String")
   cause: Field? = nil
   for f in fields {
@@ -4867,6 +4823,7 @@ pub fn error_text_method(loc: Location, owner: String, fields: Array(Field)): Fu
       ret = stmt_return(loc, error_chain_text(loc, c))
       st = Stmt.new(st_if, loc)
       st.bind = "__avant_cause"
+      st.synthetic = true
       st.cond = error_self_field(loc, "cause")
       st.then_body.push(ret)
       fnn.body.push(st)
@@ -4904,11 +4861,13 @@ pub fn error_self_field(loc: Location, name: String): Expr {
 }
 
 // The step of a range `for` (`for i in a..b by k`), as its body is
-// walked: `last` is the inclusive range's end ("" for `..`), `by` the
-// step's size, `down` a step down (`by -k`), whose values are those of
-// `by k` in reverse, ending at `lo`, the range's start.
+// walked: `last` is the range's end ("" for an array), `incl` is true
+// for `..=`, `by` is the step's size, `down` a step down (`by -k`),
+// whose values are those of `by k` in reverse, ending at `lo`, the
+// range's start.
 pub class RangeStep {
   pub last: String = ""
+  pub incl: Bool = false
   pub by: UInt64 = 1
   pub down: Bool = false
   pub lo: String = ""
@@ -4955,8 +4914,9 @@ pub fn range_assign(loc: Location, name: String, value: Expr): Stmt {
 // first, so a range that ends at the type's maximum never computes the
 // value after it (the increment would overflow and trap).
 // With a step `by k` (k above 1), the break comes when fewer than k
-// values are left before the end (`end - i < k`), which never
-// overflows either: i is at most the end.
+// values are left before the end (`(end &- i).wrap_u64() < k` for `..=`,
+// `<= k` for `..`): the unsigned distance is exact even beyond Int's
+// range, and the subsequent `i + k` never overflows.
 // A step down breaks at the range's start (`i == lo`), or when fewer
 // than k values are left above it (`(i &- lo)` read as a UInt64, below
 // k: the distance is exact even beyond Int's range), and then
@@ -4977,13 +4937,14 @@ pub fn range_step_into(rs: RangeStep, loc: Location, counter: String, into: Arra
     into.push(dec)
     return
   }
-  if rs.last.size > 0 {
+  if rs.last.size > 0 && (rs.incl || rs.by > 1) {
     stop = Stmt.new(st_if, loc)
     if rs.by == 1 {
       stop.cond = range_binary(loc, tk_eq_eq, range_name(loc, counter), range_name(loc, rs.last))
     } else {
-      left = range_binary(loc, tk_minus, range_name(loc, rs.last), range_name(loc, counter))
-      stop.cond = range_binary(loc, tk_less, left, range_int(loc, rs.by))
+      dist = range_call0(loc, range_binary(loc, tk_amp_minus, range_name(loc, rs.last), range_name(loc, counter)), "wrap_u64")
+      cmp_op = if rs.incl { tk_less } else { tk_less_eq }
+      stop.cond = range_binary(loc, cmp_op, dist, range_int(loc, rs.by))
     }
     stop.then_body.push(Stmt.new(st_break, loc))
     into.push(stop)
@@ -5000,7 +4961,10 @@ pub fn range_advance(rs: RangeStep, body: Array(Stmt), counter: String, loc: Loc
       range_step_into(rs, loc, counter, out)
       out.push(s)
     } else if s.kind == st_while {
-      // A nested loop's `continue` is its own.
+      // A nested loop's `continue` in its body is its own, but its setup
+      // (`pre`) and condition (`cond`) execute in the enclosing loop's scope.
+      s.pre = range_advance(rs, s.pre, counter, loc)
+      range_advance_opt(rs, s.cond, counter, loc)
       out.push(s)
     } else {
       if s.kind == st_if {
@@ -5047,6 +5011,7 @@ pub fn range_advance_expr(rs: RangeStep, e: Expr, counter: String, loc: Location
   range_advance_opt(rs, e.cond, counter, loc)
   range_advance_opt(rs, e.receiver, counter, loc)
   range_advance_opt(rs, e.inner, counter, loc)
+  range_advance_opt(rs, e.size_expr, counter, loc)
   for a in e.args {
     range_advance_expr(rs, a, counter, loc)
   }
@@ -5055,6 +5020,11 @@ pub fn range_advance_expr(rs: RangeStep, e: Expr, counter: String, loc: Location
   }
   for f in e.field_exprs {
     range_advance_expr(rs, f, counter, loc)
+  }
+  for part in e.parts {
+    if pe = part.expr {
+      range_advance_expr(rs, pe, counter, loc)
+    }
   }
   // A `Mutex.with` block runs in place, and its `continue` is the
   // enclosing loop's; a builtin's block (`each`) is a loop of its own,
@@ -5089,7 +5059,9 @@ pub const range_kind_pending = 10
 pub fn range_loop(loc: Location, var: String, first: Expr, end_expr: Expr, end_name: String, incl: Bool, rb: RangeBy, raw_body: Array(Stmt), latched: Bool): Stmt {
   s = Stmt.new(st_while, loc)
   s.pre.push(range_assign(loc, var, first))
-  s.pre.push(range_assign(loc, end_name, end_expr))
+  end_st = range_assign(loc, end_name, end_expr)
+  end_st.synthetic = true
+  s.pre.push(end_st)
   if named = rb.named {
     s.for_kind = range_kind_pending
     step = named
@@ -5128,9 +5100,8 @@ pub fn range_build(s: Stmt, loc: Location, var: String, end_name: String, incl: 
   rs.by = by
   op = if incl { tk_less_eq } else { tk_less }
   if !down {
-    if incl {
-      rs.last = end_name
-    }
+    rs.last = end_name
+    rs.incl = incl
     s.cond = range_binary(loc, op, range_name(loc, var), range_name(loc, end_name))
     range_body(s, rs, raw_body, var, loc, latched)
     return
@@ -5138,7 +5109,9 @@ pub fn range_build(s: Stmt, loc: Location, var: String, end_name: String, incl: 
   lo_name = "${end_name}_lo"
   rs.down = true
   rs.lo = lo_name
-  s.pre.push(range_assign(loc, lo_name, range_name(loc, var)))
+  lo_st = range_assign(loc, lo_name, range_name(loc, var))
+  lo_st.synthetic = true
+  s.pre.push(lo_st)
   // The first value, set only when the range is not empty (so `end -
   // 1` never goes below Int's least value): the top, the end itself
   // (`..=`) or the value before it (`..`), lowered to the last value of
@@ -5167,16 +5140,26 @@ pub fn range_build(s: Stmt, loc: Location, var: String, end_name: String, incl: 
   range_body(s, rs, raw_body, var, loc, latched)
 }
 
-pub fn range_body(s: Stmt, rs: RangeStep, raw_body: Array(Stmt), var: String, loc: Location, latched: Bool) {
+pub fn append_for_body(s: Stmt, rs: RangeStep, raw_body: Array(Stmt), var: String, loc: Location, latched: Bool, use_step: Bool) {
   if latched {
-    s.body = raw_body
-    n = s.body.size
-    range_step_into(rs, loc, var, s.body)
-    s.latch = s.body.size - n
-    return
+    s.body.concat(raw_body)
+  } else {
+    s.body.concat(range_advance(rs, raw_body, var, loc))
   }
-  s.body = range_advance(rs, raw_body, var, loc)
-  range_step_into(rs, loc, var, s.body)
+  n = s.body.size
+  if use_step {
+    range_step_into(rs, loc, var, s.body)
+  } else {
+    s.body.push(range_assign(loc, var, range_binary(loc, tk_plus, range_name(loc, var), range_int(loc, 1))))
+  }
+  if latched {
+    s.latch = s.body.size - n
+  }
+}
+
+pub fn range_body(s: Stmt, rs: RangeStep, raw_body: Array(Stmt), var: String, loc: Location, latched: Bool) {
+  s.body = []
+  append_for_body(s, rs, raw_body, var, loc, latched, true)
 }
 
 // The refusal of a block in pipes (`{ |x| ... }`, `{ || ... }`).

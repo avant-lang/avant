@@ -1,0 +1,834 @@
+// Regression tests for runtime, GC, finalizer, safepoint, deep-freeze,
+// Hash, concurrency, and stdlib hardening.
+
+import std.testing
+import std.sync
+import std.gc
+import std.fs
+import std.net
+import std.json
+import std.time
+import std.zlib
+import std.process
+
+lib harden_rt {
+  fun avant_buf_copy_ranges(dst: Buf, src: Buf, d: Array(Int), s: Array(Int), l: Array(Int), n: Int)
+  fun avant_process_run_split_env(path: String, args: Array(String), env: Array(String), out_path: String, err_path: String): Int
+  fun blocking usleep(usec: UInt32): Int32
+}
+
+class FinTarget {
+  pub id: Int
+
+  fn initialize(self.id) {
+  }
+}
+
+class YoungBox {
+  pub tag: String
+  pub nums: Array(Int)
+
+  fn initialize(self.tag, self.nums) {
+  }
+}
+
+struct CollideKey {
+  pub id: Int
+
+  fn hash(h: Hasher) {
+    h.add(42)
+  }
+
+  fn equals(other: CollideKey): Bool {
+    self.id == other.id
+  }
+}
+
+struct FrozenCustomKey {
+  pub id: Int
+
+  fn hash(h: Hasher) {
+    h.add(self.id * 31 + 7)
+  }
+
+  fn equals(other: FrozenCustomKey): Bool {
+    self.id == other.id
+  }
+}
+
+enum CyclicHashVal {
+  leaf(Int)
+  map(Hash(String, CyclicHashVal))
+}
+
+const class CyclicConst {
+  pub arr: Array(Int)
+  pub kids: Array(CyclicConst)
+
+  fn initialize(self.arr, self.kids) {
+  }
+}
+
+struct ShareBox {
+  pub xs: Array(Int)
+
+  fn hash(h: Hasher) {
+    h.add(self.xs.size)
+  }
+
+  fn equals(other: ShareBox): Bool {
+    self.xs.size == other.xs.size
+  }
+}
+
+fn make_share_box_map: Hash(ShareBox, Int) {
+  m = Hash(ShareBox, Int).new()
+  m[ShareBox { xs: [10, 20] }] = 77
+  m
+}
+
+const frozen_share_map = make_share_box_map()
+
+struct HeldElem {
+  pub tag: Int
+  pub inner: Array(Int)
+
+  fn send_outer(outer: Array(HeldElem), ch: sync.Channel(Array(HeldElem))): Bool {
+    self.tag += 1
+    ch.send(outer)
+  }
+}
+
+enum MixTag {
+  empty
+  items(Array(Int))
+}
+
+enum ConstAdt {
+  none
+  list(Array(Int))
+}
+
+const frozen_adt = ConstAdt.list([10, 20, 30])
+
+fn make_dead_finalized_mutex(mu: sync.Mutex(Int), ran: sync.AtomicInt) {
+  obj = FinTarget.new(1)
+  gc.finalize(obj, () {
+    mu.with (v) {
+      v += 1
+    }
+    _ = ran.fetch_add(1)
+  })
+}
+
+fn make_dead_finalized_batch(ran: sync.AtomicInt, count: Int) {
+  cb = () {
+    _ = ran.fetch_add(1)
+  }
+  for i in 0..count {
+    obj = FinTarget.new(i)
+    gc.finalize(obj, cb)
+  }
+}
+
+fn make_dead_finalized_heap_env(ran: sync.AtomicInt, sum: sync.AtomicInt) {
+  captured = ["alpha", "beta", "gamma"]
+  obj = FinTarget.new(7)
+  gc.finalize(obj, () {
+    total = 0
+    for s in captured {
+      total += s.size
+    }
+    _ = sum.fetch_add(total)
+    _ = ran.fetch_add(1)
+  })
+}
+
+fn young_churn(rounds: Int) {
+  for r in 0..rounds {
+    xs: Array(String) = []
+    for i in 0..128 {
+      xs.push("churn-${r}-${i}-0123456789abcdef")
+    }
+    _ = xs.size
+  }
+}
+
+fn put_frozen_custom(h: Hash(FrozenCustomKey, Int), k: FrozenCustomKey, v: Int) {
+  h[k] = v
+}
+
+fn del_frozen_custom(h: Hash(FrozenCustomKey, Int), k: FrozenCustomKey): Int? {
+  h.delete(k)
+}
+
+fn put_cyclic_hash(h: Hash(String, CyclicHashVal), k: String, v: CyclicHashVal) {
+  h[k] = v
+}
+
+fn put_str_hash(h: Hash(String, Int), k: String, v: Int) {
+  h[k] = v
+}
+
+fn expect_traps(t: testing.Test, name: String, body: fn()) {
+  h = spawn {
+    body()
+    0
+  }
+  _ = h.join() else _e {
+    t.check(true, name)
+    return
+  }
+  t.check(false, "${name} (expected trap)")
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  dir = t.temp_dir()
+
+  // 1. GC Finalizers & Non-Reentrant Safety
+
+  t.test("non-reentrant-finalizer-no-mutex-self-deadlock", () {
+    mu = sync.Mutex(Int).new(0)
+    ran = sync.AtomicInt.new(0)
+    make_dead_finalized_mutex(mu, ran)
+
+    // Holding mu while allocating enough young objects to trigger automatic GC
+    // inside avant_alloc must not synchronously run the finalizer and deadlock.
+    mu.with (v) {
+      young_churn(40)
+      v += 10
+    }
+
+    // Draining after releasing mu runs the pending finalizer cleanly.
+    gc.collect()
+    final_val = mu.with (v) { v }
+    t.check_eq(ran.load(), 1, "finalizer ran once after mutex release")
+    t.check_eq(final_val, 11, "mutex value reflects both critical section and finalizer")
+    nil
+  })
+
+  t.test("young-churn-drains-pending-finalizers-without-explicit-collect", () {
+    ran = sync.AtomicInt.new(0)
+    make_dead_finalized_batch(ran, 16)
+
+    // Young-only allocation churn collects dead young targets into pending,
+    // and registering a new finalizer or exiting gc.hold drains them without gc.collect().
+    for _r in 0..20 {
+      young_churn(15)
+      gc.hold {
+        _ = FinTarget.new(0)
+      }
+      if ran.load() > 0 {
+        break
+      }
+    }
+    t.check(ran.load() > 0, "pending finalizers drained during young churn without gc.collect()")
+    gc.collect()
+    t.check_eq(ran.load(), 16, "all 16 finalizers eventually ran")
+    nil
+  })
+
+  t.test("los-nozero-cleared-on-trap-recovery", () {
+    // Trigger traps on oversized Buf allocations, then allocate large pointer-bearing
+    // Array(String) objects on worker threads and run gc.collect() cleanly.
+    for _k in 0..4 {
+      expect_traps(t, "Buf.new oversized traps", () {
+        _ = Buf.new(3000000000)
+      })
+    }
+    handles: Array(JoinHandle(Int)) = []
+    for i in 0..4 {
+      handles.push(spawn {
+        big = Array(String).new(12000, "entry-${i}")
+        big[0] = "head-${i}"
+        big[11999] = "tail-${i}"
+        gc.collect()
+        big[0].size + big[11999].size + big.size
+      })
+    }
+    ok = 0
+    for h in handles {
+      v = h.join() ?? -1
+      if v > 12000 {
+        ok += 1
+      }
+    }
+    t.check_eq(ok, 4, "large pointer-bearing Array(String) survives gc.collect after Buf trap")
+    nil
+  })
+
+  t.test("finalizer-freeing-heap-env-survives-collect", () {
+    ran = sync.AtomicInt.new(0)
+    sum = sync.AtomicInt.new(0)
+    make_dead_finalized_heap_env(ran, sum)
+    gc.collect()
+    young_churn(10)
+    gc.collect()
+    t.check_eq(ran.load(), 1, "heap-env finalizer ran")
+    t.check_eq(sum.load(), 14, "heap-env finalizer read captured array accurately")
+    nil
+  })
+
+  // 2. GC Safepoints, Lazy Frames & Root Preservation
+
+  t.test("live-young-local-across-blocking-ffi-and-sleep-under-gc", () {
+    stop = sync.AtomicBool.new(false)
+    collector = spawn {
+      while !stop.load() {
+        gc.collect()
+        time.sleep_ms(1)
+      }
+      0
+    }
+    ok = true
+    for i in 0..10 {
+      box = YoungBox.new("young-item-${i}", [i, i + 1, i + 2])
+      _ = harden_rt.usleep(2000.to_u32())
+      time.sleep_ms(2)
+      if box.tag != "young-item-${i}" || box.nums.size != 3 || box.nums[2] != i + 2 {
+        ok = false
+      }
+    }
+    stop.store(true)
+    _ = collector.join() ?? 0
+    t.check(ok, "live young locals preserved across blocking FFI and sleep_ms under concurrent GC")
+    nil
+  })
+
+  t.test("process-output-and-custom-env-under-concurrent-gc", () {
+    stop = sync.AtomicBool.new(false)
+    collector = spawn {
+      while !stop.load() {
+        gc.collect()
+        time.sleep_ms(2)
+      }
+      0
+    }
+    out_ok = true
+    for i in 0..4 {
+      args = ["hello-${i}"]
+      if res = process.output("/bin/echo", args, "") {
+        if res.status != 0 || !res.stdout.contains("hello-${i}") {
+          out_ok = false
+        }
+      } else {
+        out_ok = false
+      }
+    }
+    env_ok = true
+    for i in 0..4 {
+      out_p = "${dir}/env-out-${i}.txt"
+      err_p = "${dir}/env-err-${i}.txt"
+      envs = ["AVANT_HARDEN_KEY=val-${i}"]
+      st = harden_rt.avant_process_run_split_env("/usr/bin/env", [], envs, out_p, err_p)
+      text = fs.read(out_p) ?? ""
+      if st != 0 || !text.contains("AVANT_HARDEN_KEY=val-${i}") {
+        env_ok = false
+      }
+    }
+    stop.store(true)
+    _ = collector.join() ?? 0
+    t.check(out_ok, "process.output succeeded under concurrent gc.collect()")
+    t.check(env_ok, "custom env child execution succeeded under concurrent gc.collect()")
+    nil
+  })
+
+  t.test("parallel-for-and-spawn-with-young-captures-and-gc", () {
+    all_ok = true
+    for round in 0..6 {
+      prefix = "round-${round}-capture"
+      nums = [round, round + 10, round + 20, round + 30]
+      par_out = [0, 1, 2, 3].parallel (idx) {
+        if idx == 1 {
+          gc.collect()
+        }
+        "${prefix}:${nums[idx]}"
+      }
+      for idx in 0..4 {
+        if par_out[idx] != "${prefix}:${nums[idx]}" {
+          all_ok = false
+        }
+      }
+      s_tag = "spawn-${round}"
+      s_arr = [round * 2, round * 2 + 1]
+      h = spawn {
+        gc.collect()
+        "${s_tag}:${s_arr[0] + s_arr[1]}"
+      }
+      got = h.join() ?? ""
+      if got != "${s_tag}:${round * 4 + 1}" {
+        all_ok = false
+      }
+      gc.collect()
+    }
+    t.check(all_ok, "parallel and spawn preserve young captures across repeated gc.collect()")
+    nil
+  })
+
+  t.test("channel-recv-timeout-unblocks-gc-collect-immediately", () {
+    ch = sync.Channel(Int).new(1)
+    entered = sync.AtomicBool.new(false)
+    waiter = spawn {
+      entered.store(true)
+      ch.recv(5000) ?? -1
+    }
+    while !entered.load() {
+      time.sleep_ms(1)
+    }
+    time.sleep_ms(20)
+    t0 = now_ms()
+    gc.collect()
+    dt = now_ms() - t0
+    _ = ch.send(99)
+    got = waiter.join() ?? -1
+    t.check_eq(got, 99, "blocked Channel.recv(5000) received value cleanly")
+    t.check(dt < 500, "gc.collect() completed in ${dt}ms (< 500ms) while thread blocked in Channel.recv(5000)")
+    nil
+  })
+
+  t.test("blocking-tcp-readers-do-not-starve-compute-task", () {
+    listener = net.TcpListener.listen("127.0.0.1", 0) else _e {
+      t.check(false, "TcpListener.listen failed")
+      return nil
+    }
+    port = listener.port()
+    n_readers = sync.pool_size() + 2
+    if n_readers < 4 {
+      n_readers = 4
+    }
+    if n_readers > 12 {
+      n_readers = 12
+    }
+    ready = sync.AtomicInt.new(0)
+    server_conns: Array(net.TcpConn) = []
+    readers: Array(JoinHandle(Int)) = []
+
+    for _i in 0..n_readers {
+      readers.push(spawn {
+        if conn = net.TcpConn.connect("127.0.0.1", port, 2000) {
+          _ = conn.set_read_timeout(2000)
+          _ = ready.fetch_add(1)
+          res = if data = conn.read(16) {
+            data.size
+          } else {
+            -2
+          }
+          conn.close()
+          res
+        } else {
+          -1
+        }
+      })
+      srv = listener.accept(2000) else _e {
+        t.check(false, "TcpListener.accept failed")
+        break
+      }
+      server_conns.push(srv)
+    }
+
+    while ready.load() < server_conns.size {
+      time.sleep_ms(1)
+    }
+    time.sleep_ms(15)
+
+    t0 = now_ms()
+    compute = spawn {
+      acc = 0
+      for k in 0..10000 {
+        acc += k
+      }
+      acc
+    }
+    res = compute.join() ?? -1
+    dt = now_ms() - t0
+
+    for sc in server_conns {
+      _ = sc.write("x")
+      sc.close()
+    }
+    listener.close()
+    read_ok = 0
+    for rh in readers {
+      if (rh.join() ?? -1) == 1 {
+        read_ok += 1
+      }
+    }
+    t.check_eq(res, 49995000, "compute task returned exact sum while TCP readers blocked")
+    t.check(dt < 500, "compute task was not starved by blocking TCP readers (${dt}ms)")
+    t.check_eq(read_ok, server_conns.size, "all TCP readers unblocked cleanly")
+    nil
+  })
+
+  t.test("sliced-string-read-across-nursery-collect", () {
+    base = "0123" + "hello-avant-slice" + "-tail-9876"
+    s = base[4..21]
+    b0 = s[0]
+    b_last = s[s.size - 1]
+    gc.collect()
+    t.check_eq(b0, s[0], "first byte of sliced String unchanged across gc.collect()")
+    t.check_eq(b_last, s[s.size - 1], "last byte of sliced String unchanged across gc.collect()")
+    t.check_eq(s, "hello-avant-slice", "sliced String content intact across gc.collect()")
+    nil
+  })
+
+  // 3. Hash & Deep-Freeze Hardening
+
+  t.test("hash-frozen-custom-key-traps-on-put-and-delete", () {
+    m = Hash(FrozenCustomKey, Int).new()
+    alias_m = m
+    k1 = FrozenCustomKey { id: 1 }
+    k2 = FrozenCustomKey { id: 2 }
+    m[k1] = 10
+    gate = sync.Channel(Int).new(1)
+    reader = spawn {
+      v = m[k1] ?? -1
+      _ = gate.recv()
+      v
+    }
+    expect_traps(t, "frozen custom-key Hash traps on put", () {
+      put_frozen_custom(alias_m, k2, 20)
+    })
+    expect_traps(t, "frozen custom-key Hash traps on delete", () {
+      _ = del_frozen_custom(alias_m, k1)
+    })
+    _ = gate.send(1)
+    t.check_eq(reader.join() ?? -1, 10, "frozen custom-key Hash readable while frozen")
+    nil
+  })
+
+  t.test("hash-many-colliding-custom-keys", () {
+    m = Hash(CollideKey, Int).new()
+    for i in 0..150 {
+      m[CollideKey { id: i }] = i * 3 + 1
+    }
+    t.check_eq(m.size, 150, "all 150 colliding keys inserted")
+
+    lookup_ok = true
+    for i in 0..150 {
+      if (m[CollideKey { id: i }] ?? -1) != i * 3 + 1 {
+        lookup_ok = false
+      }
+    }
+    t.check(lookup_ok, "all 150 colliding keys looked up accurately")
+
+    for i in 0..150 {
+      if i % 2 == 0 {
+        _ = m.delete(CollideKey { id: i })
+      }
+    }
+    t.check_eq(m.size, 75, "75 colliding keys remain after deleting evens")
+
+    half_ok = true
+    for i in 0..150 {
+      v = m[CollideKey { id: i }]
+      if i % 2 == 0 {
+        if _ = v {
+          half_ok = false
+        }
+      } else {
+        if (v ?? -1) != i * 3 + 1 {
+          half_ok = false
+        }
+      }
+    }
+    t.check(half_ok, "odd colliding keys intact and even keys absent")
+
+    for i in 0..150 {
+      if i % 2 == 1 {
+        _ = m.delete(CollideKey { id: i })
+      }
+    }
+    t.check_eq(m.size, 0, "all colliding keys deleted cleanly")
+    nil
+  })
+
+  t.test("cyclic-hash-frozen-across-task-terminates-cleanly", () {
+    m = Hash(String, CyclicHashVal).new()
+    alias_m = m
+    m["num"] = CyclicHashVal.leaf(7)
+    m["self"] = CyclicHashVal.map(m)
+    gate = sync.Channel(Int).new(1)
+    h = spawn {
+      sz = m.size
+      _ = gate.recv()
+      sz
+    }
+    expect_traps(t, "cyclic Hash is frozen while shared with task", () {
+      put_cyclic_hash(alias_m, "extra", CyclicHashVal.leaf(9))
+    })
+    _ = gate.send(1)
+    t.check_eq(h.join() ?? -1, 2, "cyclic Hash freeze terminated and task read size cleanly")
+    nil
+  })
+
+  t.test("cyclic-const-class-with-array-sent-over-channel-freezes-array", () {
+    arr = [1, 2, 3]
+    kids: Array(CyclicConst) = []
+    node = CyclicConst.new(arr, kids)
+    kids.push(node)
+    ch = sync.Channel(CyclicConst).new(1)
+    t.check(ch.send(node), "cyclic const class send over Channel terminates")
+    got = ch.recv() ?? node
+    t.check_eq(got.arr.size, 3, "cyclic const class array readable")
+    expect_traps(t, "cyclic const class inner array frozen after Channel send", () {
+      got.arr.push(4)
+    })
+    nil
+  })
+
+  t.test("hash-struct-key-holding-array-frozen", () {
+    t.check_eq(frozen_share_map[ShareBox { xs: [1, 2] }] ?? 0, 77, "const Hash(ShareBox, Int) lookup works")
+    ks = frozen_share_map.keys()
+    t.check_eq(ks.size, 1, "const Hash(ShareBox, Int) has 1 key")
+    expect_traps(t, "struct key inner array frozen inside const Hash", () {
+      ks[0].xs.push(30)
+    })
+    nil
+  })
+
+  t.test("elem-hold-frozen-array-still-deep-freezes-inner-on-channel-send", () {
+    inner = [5, 6]
+    outer: Array(HeldElem) = [HeldElem { tag: 1, inner: inner }]
+    ch = sync.Channel(Array(HeldElem)).new(1)
+    sent = outer[0].send_outer(outer, ch)
+    t.check(sent, "elem-held Array sent over Channel succeeds")
+    got = ch.recv() ?? []
+    t.check_eq(got[0].inner.size, 2, "inner array readable after send")
+    expect_traps(t, "elem-held outer array deep-froze inner array on Channel send", () {
+      inner.push(7)
+    })
+    nil
+  })
+
+  t.test("tagged-union-payloadless-and-array-frozen-over-channel", () {
+    ch = sync.Channel(MixTag).new(2)
+    arr = [100, 200]
+    t.check(ch.send(MixTag.empty), "payload-less enum variant sent over Channel")
+    t.check(ch.send(MixTag.items(arr)), "array-bearing enum variant sent over Channel")
+    v1 = ch.recv() ?? MixTag.empty
+    v2 = ch.recv() ?? MixTag.empty
+    empty_ok = switch v1 {
+      case empty { true }
+      else { false }
+    }
+    items_sum = switch v2 {
+      case items (xs) { xs[0] + xs[1] }
+      else { 0 }
+    }
+    t.check(empty_ok, "payload-less variant received intact")
+    t.check_eq(items_sum, 300, "array variant received intact")
+    expect_traps(t, "array inside tagged union frozen after Channel send", () {
+      arr.push(300)
+    })
+    nil
+  })
+
+  t.test("adt-wrapped-const-array-traps-on-mutation", () {
+    expect_traps(t, "ADT-wrapped const Array traps on push", () {
+      switch frozen_adt {
+        case list (xs) { xs.push(40) }
+        case none { }
+      }
+    })
+    nil
+  })
+
+  t.test("concurrent-hash-freeze-and-read-write-check", () {
+    h = Hash(String, Int).new()
+    alias_h = h
+    h["a"] = 1
+    h["b"] = 2
+    h["c"] = 3
+    gate = sync.Channel(Int).new(1)
+    reader = spawn {
+      sum = 0
+      for _i in 0..100 {
+        sum += (h["a"] ?? 0) + (h["b"] ?? 0) + (h["c"] ?? 0)
+      }
+      _ = gate.recv()
+      sum
+    }
+    expect_traps(t, "concurrent writer traps on frozen Hash", () {
+      put_str_hash(alias_h, "d", 4)
+    })
+    _ = gate.send(1)
+    t.check_eq(reader.join() ?? -1, 600, "concurrent reader sees frozen Hash accurately")
+    nil
+  })
+
+  // 4. Concurrency & Stdlib Hardening
+
+  t.test("buffered-channel-timeout-handoff-stress", () {
+    ch = sync.Channel(Int).new(1)
+    n_senders = 4
+    per_sender = 25
+    total_items = n_senders * per_sender
+    expected_sum = 0
+    for s in 0..n_senders {
+      for k in 0..per_sender {
+        expected_sum += s * 1000 + k + 1
+      }
+    }
+    recv_count = sync.AtomicInt.new(0)
+    recv_sum = sync.AtomicInt.new(0)
+
+    senders: Array(JoinHandle(Int)) = []
+    for s in 0..n_senders {
+      senders.push(spawn {
+        sent = 0
+        for k in 0..per_sender {
+          val = s * 1000 + k + 1
+          timeout = if (k % 2) == 0 { 1 } else { 50 }
+          while !ch.send(val, timeout) {
+            timeout = 20
+          }
+          sent += 1
+        }
+        sent
+      })
+    }
+
+    receivers: Array(JoinHandle(Int)) = []
+    for r in 0..4 {
+      receivers.push(spawn {
+        got = 0
+        while recv_count.load() < total_items {
+          timeout = if (r % 2) == 0 { 1 } else { 50 }
+          if v = ch.recv(timeout) {
+            _ = recv_sum.fetch_add(v)
+            _ = recv_count.fetch_add(1)
+            got += 1
+          }
+        }
+        got
+      })
+    }
+
+    total_sent = 0
+    for sh in senders {
+      total_sent += sh.join() ?? 0
+    }
+    total_recv = 0
+    for rh in receivers {
+      total_recv += rh.join() ?? 0
+    }
+    ch.close()
+    t.check_eq(total_sent, total_items, "all buffered channel items sent across timeout handoffs")
+    t.check_eq(total_recv, total_items, "all buffered channel items received without lost wakeup")
+    t.check_eq(recv_sum.load(), expected_sum, "buffered channel timeout stress preserved exact sum")
+    nil
+  })
+
+  t.test("waitgroup-add-overflow-traps-without-poisoning", () {
+    wg = sync.WaitGroup.new()
+    wg.add(1)
+    expect_traps(t, "WaitGroup.add(Int.max) after add(1) traps on overflow", () {
+      wg.add(9223372036854775807)
+    })
+    wg.done()
+    t.check(wg.wait_timeout(500), "WaitGroup remains usable and completes after overflow trap")
+    nil
+  })
+
+  t.test("buf-overlapping-range-copy-uses-memmove", () {
+    b1 = Buf.new(16)
+    b1.push_str("ABCDEFGHIJ")
+    harden_rt.avant_buf_copy_ranges(b1, b1, [2], [0], [6], 1)
+    t.check_eq(b1.to_s(), "ABABCDEFIJ", "forward overlapping Buf copy_ranges produces exact bytes")
+
+    b2 = Buf.new(16)
+    b2.push_str("0123456789")
+    harden_rt.avant_buf_copy_ranges(b2, b2, [0], [2], [6], 1)
+    t.check_eq(b2.to_s(), "2345676789", "backward overlapping Buf copy_ranges produces exact bytes")
+    nil
+  })
+
+  t.test("zlib-gzip-uncompress-rejects-gzip-bomb", () {
+    // 1 MiB of zero bytes compresses to ~1 KiB; concatenating 260 gzip members
+    // yields a ~260 KiB payload that expands past the 256 MiB ceiling.
+    zeros = Buf.new(1048576)
+    for _i in 0..1048576 {
+      zeros.push_byte(0)
+    }
+    chunk = zeros.to_bytes().gzip_compress() else _e {
+      t.check(false, "gzip_compress 1 MiB chunk failed")
+      return nil
+    }
+    bomb_buf = Buf.new(chunk.size * 260)
+    for _k in 0..260 {
+      bomb_buf.push_bytes(chunk)
+    }
+    bomb = bomb_buf.to_bytes()
+    rejected = switch bomb.gzip_uncompress() {
+      case e: zlib.ZlibError { e == zlib.ZlibError.too_large }
+      else { false }
+    }
+    t.check(rejected, "gzip_uncompress rejects gzip bomb with ZlibError.too_large")
+    nil
+  })
+
+  t.test("json-builder-invalid-state-transitions-rejected", () {
+    expect_traps(t, "JsonBuilder.end on empty stack traps", () {
+      _ = json.JsonBuilder.new().end()
+    })
+    expect_traps(t, "JsonBuilder.key outside object traps", () {
+      _ = json.JsonBuilder.new().key("a")
+    })
+    expect_traps(t, "JsonBuilder consecutive keys without value traps", () {
+      _ = json.JsonBuilder.new().obj().key("a").key("b")
+    })
+    expect_traps(t, "JsonBuilder value inside object without key traps", () {
+      _ = json.JsonBuilder.new().obj().value(1)
+    })
+    expect_traps(t, "JsonBuilder.end with dangling key traps", () {
+      _ = json.JsonBuilder.new().obj().key("a").end()
+    })
+    expect_traps(t, "JsonBuilder second root value traps", () {
+      _ = json.JsonBuilder.new().value(1).value(2)
+    })
+    expect_traps(t, "JsonBuilder.to_s with unclosed container traps", () {
+      _ = json.JsonBuilder.new().obj().to_s()
+    })
+    nil
+  })
+
+  t.test("concurrent-temp-file-and-env-set-tmpdir", () {
+    orig_tmp = process.env("TMPDIR")
+    d1 = "${dir}/tmp-a"
+    d2 = "${dir}/tmp-b"
+    _ = fs.make_dir(d1)
+    _ = fs.make_dir(d2)
+    stop = sync.AtomicBool.new(false)
+    setter = spawn {
+      n = 0
+      while !stop.load() {
+        if (n % 2) == 0 {
+          process.env_set("TMPDIR", d1)
+        } else {
+          process.env_set("TMPDIR", d2)
+        }
+        n += 1
+      }
+      n
+    }
+    created = 0
+    for _i in 0..40 {
+      if path = fs.temp_file("harden-") {
+        created += 1
+        _ = fs.delete(path)
+      }
+    }
+    stop.store(true)
+    _ = setter.join() ?? 0
+    if prev = orig_tmp {
+      process.env_set("TMPDIR", prev)
+    } else {
+      process.env_unset("TMPDIR")
+    }
+    t.check_eq(created, 40, "all 40 concurrent fs.temp_file calls succeeded alongside env_set(TMPDIR)")
+    nil
+  })
+
+  t.finish()
+}

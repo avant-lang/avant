@@ -31,6 +31,16 @@
 // Mutex is an element like an Int. What a send may carry is the rule
 // for what crosses a task (checker/guard.av check_send).
 
+const max_timeout_ms = 3153600000000
+
+fn clamp_deadline(timeout_ms: Int): Int {
+  if timeout_ms <= 0 {
+    return 0
+  }
+  clamped = if timeout_ms > max_timeout_ms { max_timeout_ms } else { timeout_ms }
+  now_ms() + clamped
+}
+
 pub class Channel(T) {
   slots: Array(T?)
   cap: Int
@@ -54,9 +64,9 @@ pub class Channel(T) {
   }
 
   pub fn send(value: T, timeout_ms: Int = -1): Bool {
+    deadline = clamp_deadline(timeout_ms)
     avant_gate_lock(gate)
     ok = false
-    deadline = if timeout_ms > 0 { now_ms() + timeout_ms } else { 0 }
     if cap == 0 {
       if timeout_ms == 0 {
         // Non-blocking rendezvous send has no buffer slot to place into.
@@ -135,7 +145,11 @@ pub class Channel(T) {
         }
         ok = true
       } else if timed_out && !closed && count < cap && send_waiters > 0 {
-        avant_gate_signal(gate)
+        if recv_waiters == 0 {
+          avant_gate_signal(gate)
+        } else {
+          avant_gate_broadcast(gate)
+        }
       }
     }
     avant_gate_unlock(gate)
@@ -166,9 +180,9 @@ pub class Channel(T) {
   }
 
   pub fn recv(timeout_ms: Int = -1): T? {
+    deadline = clamp_deadline(timeout_ms)
     avant_gate_lock(gate)
     got: T? = nil
-    deadline = if timeout_ms > 0 { now_ms() + timeout_ms } else { 0 }
     if cap == 0 {
       timed_out = false
       while !has && !closed && !timed_out {
@@ -374,18 +388,29 @@ pub fn set_pool_size(n: Int) {
   }
 }
 
+// Holds a Callback(T)'s value so a live callback carrying nil (when T is
+// nilable) is distinct from a closed callback, while close() still drops
+// the GC reference to the value.
+class CallbackBox(T) {
+  val: T
+
+  fn initialize(v: T) {
+    self.val = v
+  }
+}
+
 // Callback(T) pins a shareable value (such as a shareable fn closure,
 // Channel, Mutex, or const class) at a stable address so C APIs with a
 // `void *` context parameter can receive cb.ptr() and recover the value
 // inside a C callback with Callback(T).from_ptr(p). Call cb.close()
 // once C will no longer invoke the callback to release the GC pin.
 pub class Callback(T) {
-  value: T?
+  box: CallbackBox(T)?
   closed: Bool
   gate: UInt64
 
   fn initialize(v: T) {
-    self.value = v
+    self.box = CallbackBox(T).new(v)
     self.closed = false
     self.gate = avant_gate_new()
     avant_callback_pin(self)
@@ -404,20 +429,21 @@ pub class Callback(T) {
 
   pub fn get: T {
     avant_gate_lock(gate)
-    if v = value {
+    if b = box, !closed {
+      v = b.val
       avant_gate_unlock(gate)
       return v
     }
     avant_gate_unlock(gate)
     panic("sync.Callback has been closed")
-    self.value.expect("sync.Callback has been closed")
+    self.box.expect("sync.Callback has been closed").val
   }
 
   pub fn close {
     avant_gate_lock(gate)
     if !closed {
       self.closed = true
-      self.value = nil
+      self.box = nil
       avant_gate_unlock(gate)
       avant_callback_unpin(self)
       return
@@ -573,7 +599,7 @@ pub class Semaphore {
     if timeout_ms <= 0 {
       return self.try_acquire()
     }
-    deadline = now_ms() + timeout_ms
+    deadline = clamp_deadline(timeout_ms)
     avant_gate_lock(gate)
     while self.permits <= 0 {
       rem = deadline - now_ms()
@@ -592,6 +618,10 @@ pub class Semaphore {
       return
     }
     avant_gate_lock(gate)
+    if count > 9223372036854775807 - self.permits {
+      avant_gate_unlock(gate)
+      panic("sync.Semaphore permit counter overflow")
+    }
     self.permits += count
     avant_gate_broadcast(gate)
     avant_gate_unlock(gate)
@@ -610,11 +640,15 @@ pub class WaitGroup {
 
   pub fn add(delta: Int = 1) {
     avant_gate_lock(gate)
-    self.count += delta
-    if self.count < 0 {
+    if delta > 0 && delta > 9223372036854775807 - self.count {
+      avant_gate_unlock(gate)
+      panic("sync.WaitGroup counter overflow")
+    }
+    if delta < 0 && (delta == -9223372036854775807 - 1 || self.count < -delta) {
       avant_gate_unlock(gate)
       panic("sync.WaitGroup negative counter")
     }
+    self.count += delta
     if self.count == 0 {
       avant_gate_broadcast(gate)
     }
@@ -640,7 +674,7 @@ pub class WaitGroup {
       avant_gate_unlock(gate)
       return ok
     }
-    deadline = now_ms() + timeout_ms
+    deadline = clamp_deadline(timeout_ms)
     avant_gate_lock(gate)
     while self.count > 0 {
       rem = deadline - now_ms()

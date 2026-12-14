@@ -203,18 +203,18 @@ fn test_net_concurrent_gc(fails: Array(String)) {
 }
 
 fn test_finalizer_overwrite(fails: Array(String)) {
-  count = [0]
+  count = sync.AtomicInt.new(0)
   obj = FinTarget.new(1)
-  // Overwrite finalizer with a different closure capturing a heap object.
+  // Overwrite finalizer with a different closure capturing a shareable handle.
   gc.finalize(obj, () {
-    count[0] += 1
+    _ = count.fetch_add(1)
   })
   gc.finalize(obj, () {
-    count[0] += 10
+    _ = count.fetch_add(10)
   })
   gc.unfinalize(obj)
   gc.collect()
-  check(count[0] == 0, "unfinalized overwritten target did not run", fails)
+  check(count.load() == 0, "unfinalized overwritten target did not run", fails)
 }
 
 fn main: Int {

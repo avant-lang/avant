@@ -22,6 +22,27 @@ pub fn mir_has_switch(e: Expr): Bool {
   if e.kind == ex_switch {
     return true
   }
+  if e.kind == ex_unary && e.op == tk_amp {
+    return true
+  }
+  if e.kind == ex_call {
+    if rc = e.receiver, rt = rc.ty, rt.is_struct() {
+      return true
+    }
+  }
+  if e.kind == ex_field && e.method_call {
+    if obj = e.object, ot = obj.ty, ot.is_struct() {
+      return true
+    }
+  }
+  if e.kind == ex_binary && e.resolved.size > 0 {
+    if l0 = e.left, lt0 = l0.ty, lt0.is_struct() {
+      return true
+    }
+    if r0 = e.right, rt0 = r0.ty, rt0.is_struct() {
+      return true
+    }
+  }
   if l = e.left, mir_has_switch(l) {
     return true
   }
@@ -276,7 +297,10 @@ pub fn (lw: MirLower) lower_unary(e: Expr): MOperand {
     }
     ty = lw.ety(e)
     a = lw.lower_expr(inner)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() && ty != mt_void {
+        return b.copy_local(b.temp(ty))
+      }
       return b.c_i32(0)
     }
     lw.at(e.loc)
@@ -345,9 +369,25 @@ pub fn (lw: MirLower) lower_binary(e: Expr): MOperand {
       lw.refuse(e.loc, "this operator on ${lw.lw_b.types.text(lt)}")
       return zero
     }
-    a = lw.snap(lw.lower_expr(l), r)
+    a = lw.lower_expr(l)
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        et = lw.ety(e)
+        if !lw.failed() && et != mt_void {
+          return b.copy_local(b.temp(et))
+        }
+      }
+      return zero
+    }
+    a = lw.snap(a, r)
     c = lw.lower_expr(r)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        et = lw.ety(e)
+        if !lw.failed() && et != mt_void {
+          return b.copy_local(b.temp(et))
+        }
+      }
       return zero
     }
     lw.at(e.loc)
@@ -371,8 +411,8 @@ pub fn (lw: MirLower) lower_logical(e: Expr): MOperand {
   b = lw.lw_b
   if l = e.left, r = e.right {
     a = lw.lower_expr(l)
-    if lw.failed() {
-      return b.c_i32(0)
+    if lw.failed() || !lw.open_now() {
+      return b.c_bool(false)
     }
     lw.at(e.loc)
     d = b.temp(mt_bool)
@@ -405,13 +445,17 @@ pub fn (lw: MirLower) lower_logical(e: Expr): MOperand {
       b.goto(join)
     }
     b.at(right)
+    ready = lw.box_ready_copy()
     c = lw.lower_expr(r)
+    lw.lw_cl.box_ready = ready
     if lw.failed() {
       return b.c_i32(0)
     }
-    lw.at(e.loc)
-    b.assign(b.pl(d), b.rv_use(c))
-    b.goto(join)
+    if lw.open_now() {
+      lw.at(e.loc)
+      b.assign(b.pl(d), b.rv_use(c))
+      b.goto(join)
+    }
     b.at(join)
     return b.copy_local(d)
   }

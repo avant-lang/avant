@@ -115,9 +115,11 @@ fn (lw: MirLower) sort_cmp(bl: Block, want: Ty, et: Int, xv: MOperand, yv: MOper
   r = b.temp(mt_bool)
   no = b.block()
   after = b.block()
+  ready = lw.box_ready_copy()
   lw.bind_name(bl.params[0], want, et, xv, bl.loc, true)
   lw.bind_name(bl.params[1], want, et, yv, bl.loc, true)
   cv = lw.block_value(bl, no, no)
+  lw.lw_cl.box_ready = ready
   if lw.failed() {
     return -1
   }
@@ -158,7 +160,10 @@ pub fn (lw: MirLower) arr_sort_block(e: Expr, recv: Expr, bl: Block, do_copy: Bo
     return zero
   }
   arr = lw.block_recv(recv, aty)
-  if lw.failed() {
+  if arr < 0 || lw.failed() || !lw.open_now() {
+    if do_copy && !lw.failed() {
+      return b.copy_local(b.temp(aty))
+    }
     return zero
   }
   lw.at(e.loc)
@@ -167,6 +172,7 @@ pub fn (lw: MirLower) arr_sort_block(e: Expr, recv: Expr, bl: Block, do_copy: Bo
     b.call(c, "avant_array_copy", [b.copy_local(arr), lw.elem_size(aty), lw.buf_tid(aty)])
     arr = c
   } else {
+    lw.frozen_check(arr, mir_frozen_sort(), e.loc)
     lw.walk_reorder_check(arr, mir_frozen_sort(), e.loc)
   }
   in_place = !do_copy
@@ -190,7 +196,7 @@ pub fn (lw: MirLower) arr_sort_block(e: Expr, recv: Expr, bl: Block, do_copy: Bo
   // note_sort_proof): -1 for none.
   nck = n
   vck = false
-  if e.walk_proven {
+  if e.walk_proven && !lw.lw_m.has_finalizers {
     nck = -1
     if lw.lw_m.verdicts {
       // The checked mode: the test stays, as a verdict check.
@@ -512,8 +518,15 @@ pub fn (lw: MirLower) arr_sort_block(e: Expr, recv: Expr, bl: Block, do_copy: Bo
   b.at(alloc_do)
   half = lw.sort_int(b.rv_bin(mop_div, b.copy_local(n), b.c_i32(2)))
   sn = lw.tmp(mt_u64, b.rv_cast(b.copy_local(half), mt_u64))
-  bytes = lw.tmp(mt_u64, b.rv_bin(mop_mul, sn, lw.elem_size(aty)))
+  bytes = lw.checked_alloc_bytes(sn, aty, e.loc)
   b.call(s, "avant_alloc", [bytes, lw.buf_tid(aty)])
+  if in_place {
+    lw.frozen_check(arr, mir_frozen_sort(), e.loc)
+    cur = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(arr)), 1))))
+    shrunk = lw.tmp(mt_bool, b.rv_cmp(mop_lt, cur, b.copy_local(n)))
+    ok = lw.trap_open(shrunk, true)
+    lw.trap_close(ok, "avant_trap_walk", [b.c_i32(4)], e.loc)
+  }
   b.assign(b.pl(has_s), b.rv_use(b.c_bool(true)))
   b.goto(copy_in)
   // The shorter run into the scratch: the left one merges up from the

@@ -104,6 +104,7 @@ pub class LlEmit {
   pub used_stubs: Bool = false
   pub rt_names: Array(String) = []
   rt_seen: Hash(String, Int) = Hash(String, Int).new()
+  pub called_externs: Hash(String, Int) = Hash(String, Int).new()
   pub intrinsics: Array(String) = []
   intr_seen: Hash(String, Int) = Hash(String, Int).new()
   pa_ty: Int = 0
@@ -133,9 +134,12 @@ pub class LlEmit {
   // field.
   pub startup_reach: Set(String) = Set(String).new()
   pub const_fields: Bool = false
+  pub global_nonnull: Set(String) = Set(String).new()
   pub cslots: Set(Int) = Set(Int).new()
+  pub cslots_nonnull: Set(Int) = Set(Int).new()
   pub cvals: Set(Int) = Set(Int).new()
   pa_cslot: Int = -1
+  pa_cslot_nonnull: Bool = false
   pa_cfield: Bool = false
 
   fn initialize(self.m) {
@@ -485,10 +489,12 @@ pub class LlEmit {
     region = 0
     pend = 0
     arr = false
+    hash_frozen = false
     // In region 5, the byte offset from the object's start of the part
     // reached (-1 once an index makes it unknown).
     foff = -1
     self.pa_cslot = -1
+    self.pa_cslot_nonnull = false
     self.pa_cfield = false
     if self.cslots.size > 0 {
       const_place(p, ty)
@@ -504,6 +510,7 @@ pub class LlEmit {
         volatile = false
         region = -1
         pend = -1
+        hash_frozen = false
         if self.ts.is_refkind(ty) && mt.layout >= 0 {
           lk = self.ts.layouts[mt.layout].kind
           arr = lk == mlk_array
@@ -516,6 +523,9 @@ pub class LlEmit {
             }
             case mlk_class, mlk_record {
               pend = 3
+            }
+            case mlk_hash {
+              pend = 4
             }
           }
           ty = self.ts.agg(mt.layout)
@@ -534,6 +544,7 @@ pub class LlEmit {
           self.ts.layouts[mt.layout].offsets[pr.field]
         }
         ty = self.ts.layouts[mt.layout].fields[pr.field]
+        hash_frozen = pend == 4 && pr.field == 10
         if pend == 2 {
           region = 2 + pr.field
         } else if pend == 3 {
@@ -561,6 +572,7 @@ pub class LlEmit {
         ptr = t
         ty = et
         foff = -1
+        hash_frozen = false
         if pend == 1 {
           region = 1
         } else if region > 1 && region != 5 {
@@ -571,7 +583,7 @@ pub class LlEmit {
     }
     self.pa_ty = ty
     self.pa_vol = volatile
-    self.pa_atomic = region == 4 && arr
+    self.pa_atomic = (region == 4 && arr) || hash_frozen
     self.pa_size = region == 3
     self.pa_tbaa = region_tag(region, foff, ty)
     if self.pa_tbaa.size > 0 {
@@ -621,6 +633,7 @@ pub class LlEmit {
   fn const_place(p: MPlace, ty: Int) {
     if p.proj.size == 1 && p.proj[0].kind == mpk_deref && self.cslots.has(p.local) {
       self.pa_cslot = self.ts.get(ty).pointee
+      self.pa_cslot_nonnull = self.cslots_nonnull.has(p.local)
       return
     }
     if self.const_fields && p.proj.size == 2 && p.proj[0].kind == mpk_deref && p.proj[1].kind == mpk_field && self.cvals.has(p.local) {
@@ -637,7 +650,7 @@ pub class LlEmit {
   // spans its layout; a pinned constant object's field never changes.
   fn const_marks: String {
     t = ", !invariant.load !13"
-    if self.pa_cslot >= 0 && self.ts.is_refkind(self.pa_cslot) {
+    if self.pa_cslot >= 0 && self.pa_cslot_nonnull && self.ts.is_refkind(self.pa_cslot) {
       t = "${t}, !nonnull !13, !align !{i64 8}"
       l = self.ts.get(self.pa_cslot).layout
       if l >= 0 && self.ts.layouts[l].size > 0 {

@@ -28,6 +28,7 @@ lib httpc {
   fun avant_http_listen(host: String, port: Int, max_body: Int, loops: Int, max_message: Int): Ptr(Void)
   fun avant_http_listen_unix(path: String, max_body: Int, max_message: Int): Ptr(Void)
   fun avant_http_prefork_arm_signals
+  fun avant_http_prefork_disarm_signals
   fun avant_http_prefork_stopped: Int
   fun avant_http_fork_worker: Int
   blocking {
@@ -1300,6 +1301,9 @@ fn parse_port(text: String): Int? {
 // well-formed absolute http URL with a host; the caller turns that
 // into an HttpError with a message.
 fn http_parse_url(url: String): UrlParts? {
+  if !url.starts_with("http://") {
+    return nil
+  }
   rest = url[7..]
   auth_end = rest.size
   i = 0
@@ -1349,6 +1353,9 @@ fn http_parse_url(url: String): UrlParts? {
     colon = -1
     for j in 0..authority.size {
       if authority[j] == 58 {
+        if colon >= 0 {
+          return nil
+        }
         colon = j
       }
     }
@@ -1415,11 +1422,28 @@ fn remove_dot_segments(path: String): String {
 
 // Resolves a redirect Location against the URL that produced it.
 fn resolve_url(base: String, loc: String): String? {
-  if loc.starts_with("http://") {
-    return loc
-  }
-  if loc.starts_with("https://") {
-    return nil
+  // Detect any RFC 3986 §3.1 scheme prefix: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":".
+  if loc.size > 0 {
+    c0 = loc[0]
+    if (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) {
+      si = 1
+      while si < loc.size {
+        sc = loc[si]
+        if sc == 58 {
+          scheme = loc[..si]
+          if scheme.eq_ignore_ascii_case("http") && loc[si..].starts_with("://") {
+            return "http://${loc[si + 3..]}"
+          }
+          return nil
+        }
+        is_scheme_char = (sc >= 65 && sc <= 90) || (sc >= 97 && sc <= 122) ||
+        (sc >= 48 && sc <= 57) || sc == 43 || sc == 45 || sc == 46
+        if !is_scheme_char {
+          break
+        }
+        si += 1
+      }
+    }
   }
   if loc.starts_with("//") {
     return "http:${loc}"
@@ -1429,9 +1453,6 @@ fn resolve_url(base: String, loc: String): String? {
     origin = "http://${p.authority}"
     if loc.starts_with("/") {
       return "${origin}${loc}"
-    }
-    if loc.starts_with("?") {
-      return "${origin}${p.target}${loc}"
     }
     if loc.size == 0 {
       return base
@@ -1446,14 +1467,29 @@ fn resolve_url(base: String, loc: String): String? {
         qi += 1
       }
     }
+    if loc.starts_with("?") {
+      return "${origin}${base_path}${loc}"
+    }
+    if loc.starts_with("#") {
+      return "${origin}${p.target}${loc}"
+    }
     slash = -1
     for j in 0..base_path.size {
       if base_path[j] == 47 {
         slash = j
       }
     }
-    merged = "${base_path[..slash + 1]}${loc}"
-    return "${origin}${remove_dot_segments(merged)}"
+    loc_path = loc
+    loc_suffix = ""
+    for j in 0..loc.size {
+      if loc[j] == 63 || loc[j] == 35 {
+        loc_path = loc[..j]
+        loc_suffix = loc[j..]
+        break
+      }
+    }
+    merged = "${base_path[..slash + 1]}${loc_path}"
+    return "${origin}${remove_dot_segments(merged)}${loc_suffix}"
   }
   nil
 }
@@ -1674,6 +1710,9 @@ pub fn listen(port: Int, host: String = "127.0.0.1", max_body: Int = 1048576, lo
 // Binds an HTTP/WebSocket server on a Unix domain socket at `path`.
 // When `mode > 0` (e.g. `0o600`), sets the socket file permissions via chmod.
 pub fn listen_unix(path: String, max_body: Int = 1048576, max_message: Int = 1048576, mode: Int = 0): Server | HttpError {
+  if mode < 0 || mode > 4095 {
+    return HttpError.new("invalid unix socket permissions mode ${mode}")
+  }
   handle = httpc.avant_http_listen_unix(path, max_body, max_message)
   if httpc.avant_http_take_status() != 0 {
     return HttpError.new("could not listen on unix:${path}")
@@ -1711,6 +1750,9 @@ pub fn request_unix(socket_path: String, method: String, path: String, body: Str
       continue
     }
     if k.eq_ignore_ascii_case("host") {
+      if has_host {
+        continue
+      }
       has_host = true
     }
     buf.push_str("${k}: ${v}\r\n")
@@ -1805,6 +1847,8 @@ pub fn serve_workers(workers: Int, worker: fn(Int), max_restarts: Int = -1, rest
             }
           }
         } else if r < 0 {
+          pids = []
+          ids = []
           break
         } else {
           httpc.avant_http_sleep_ms(10)
@@ -1815,13 +1859,21 @@ pub fn serve_workers(workers: Int, worker: fn(Int), max_restarts: Int = -1, rest
         for p in pids {
           _ = httpc.avant_http_kill_worker(p, 9)
         }
-        while httpc.avant_http_wait_any(&st) > 0 {
+        while true {
+          rw = httpc.avant_http_wait_any(&st)
+          if rw == -2 || rw == 0 {
+            break
+          }
         }
       }
+      httpc.avant_http_prefork_disarm_signals()
       return restarts
     }
     st: Int32 = 0
     dead = httpc.avant_http_wait_any(&st)
+    if dead == -2 {
+      break
+    }
     if dead <= 0 {
       continue
     }
@@ -1845,9 +1897,16 @@ pub fn serve_workers(workers: Int, worker: fn(Int), max_restarts: Int = -1, rest
     }
     if st != 0 && (max_restarts < 0 || restarts < max_restarts) {
       restarts += 1
-      if restart_backoff_ms > 0 {
-        delay = restart_backoff_ms * restarts
-        if delay > 1000 {
+      backoff = restart_backoff_ms
+      if backoff < 0 {
+        backoff = 0
+      }
+      if backoff > 1000 {
+        backoff = 1000
+      }
+      if backoff > 0 {
+        delay = backoff * restarts
+        if delay > 1000 || delay < 0 {
           delay = 1000
         }
         httpc.avant_http_sleep_ms(delay.to_i32())
@@ -1883,6 +1942,7 @@ pub fn serve_workers(workers: Int, worker: fn(Int), max_restarts: Int = -1, rest
       _ = ids.pop()
     }
   }
+  httpc.avant_http_prefork_disarm_signals()
   restarts
 }
 
@@ -1966,6 +2026,8 @@ fn request_lines(method: String, url: String, body: String | Bytes, headers: Arr
   limit = timeout_ms
   if limit <= 0 {
     limit = 10000
+  } else if limit > 3153600000000 {
+    limit = 3153600000000
   }
   deadline = now_ms() + limit
   origin = http_parse_url(url)

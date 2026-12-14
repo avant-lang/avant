@@ -49,7 +49,7 @@ import receiver_writes
 // fold reports what is wrong): its own or the pub one of a module it
 // imports; `module.name`.
 pub fn (checker_self: Checker) const_quiet(e: Expr, m: String): ConstVal? {
-  if e.kind == ex_name && e.type_args.size == 0 {
+  if e.kind == ex_name && e.type_args.size == 0 && e.args.size == 0 && e.mod_name.size == 0 {
     if cv = checker_self.const_at(m, e.ident) {
       return cv
     }
@@ -65,8 +65,35 @@ pub fn (checker_self: Checker) const_quiet(e: Expr, m: String): ConstVal? {
     return nil
   }
   if e.kind == ex_field {
-    if obj = e.object, obj.kind == ex_name {
-      return checker_self.const_at(obj.ident, e.ident)
+    if obj = e.object {
+      mod = checker_self.const_qual_mod(obj)
+      if mod.size > 0 {
+        if !mod.contains(".") && checker_self.last_names.has(mod) {
+          if mod == m || checker_self.known_mods.get(mod).is_nil() {
+            if mod != "gc" {
+              found = ""
+              ambig = false
+              for info in checker_self.program.mods {
+                if info.name == m {
+                  for imp in info.imports {
+                    if imp.ends_with(".${mod}") && imp != mod {
+                      if found.size == 0 {
+                        found = imp
+                      } else if imp != found {
+                        ambig = true
+                      }
+                    }
+                  }
+                }
+              }
+              if found.size > 0 && !ambig {
+                return checker_self.const_at(found, e.ident)
+              }
+            }
+          }
+        }
+        return checker_self.const_at(mod, e.ident)
+      }
     }
   }
   nil
@@ -200,7 +227,7 @@ pub fn (checker_self: Checker) check_const_inits {
 }
 
 pub fn (checker_self: Checker) check_const_init(d: ConstDef) {
-  fnn = Function.new(d.loc, "const ${d.name}")
+  fnn = Function.new(d.loc, "__avant_const_${d.name}")
   fnn.mod_name = d.mod_name
   fnn.emit_name = d.slot
   fnn.body.push(stmt_expr(d.loc, d.value))
@@ -240,9 +267,15 @@ pub fn (checker_self: Checker) const_type_problem(t: Ty, path: String, seen: Set
   if checker_self.is_sync_ty(t, "Mutex") || checker_self.is_sync_ty(t, "Channel") {
     return "a ${t.show()} (${path}): a Mutex or a Channel is for a value that changes"
   }
+  if checker_self.is_share_ty(t) {
+    return "a ${t.show()} (${path}): a sync type is for a value that changes"
+  }
   if t.is_buf() {
     return "a Buf (${path}), which changes in place: use Bytes"
   }
+  // Source of truth: const declarations cannot hold C values including T[N]
+  // inline arrays (relied on by mir_const_holds_array / mir_const_holds_hash
+  // in compiler/mir/lower_const.av).
   if t.is_ptr() || t.is_clayout() || t.is_carray() || t.is_opaque() {
     return "a C value (${path}: ${t.show()}), which C code may change"
   }
@@ -271,6 +304,11 @@ pub fn (checker_self: Checker) const_type_problem(t: Ty, path: String, seen: Set
     return ""
   }
   if t.is_union() {
+    if t.name.size > 0 {
+      if !seen.add("U:${t.mod_name}::${t.name}") {
+        return ""
+      }
+    }
     for m in t.members {
       why2 = checker_self.const_type_problem(m, path, seen)
       if why2.size > 0 {
@@ -279,8 +317,25 @@ pub fn (checker_self: Checker) const_type_problem(t: Ty, path: String, seen: Set
     }
     return ""
   }
+  if t.is_adt() {
+    if !seen.add("A:${canon_ty_key(t)}") {
+      return ""
+    }
+    if info = t.members_of {
+      for i, row in info.payloads {
+        vname = if i < info.names.size { info.names[i] } else { "${i}" }
+        for pt in row {
+          why_adt = checker_self.const_type_problem(pt, "${path}.${vname}", seen)
+          if why_adt.size > 0 {
+            return why_adt
+          }
+        }
+      }
+    }
+    return ""
+  }
   if t.is_struct() || t.is_class() {
-    if !seen.add("${t.mod_name}.${t.show()}") {
+    if !seen.add(canon_ty_key(t)) {
       return ""
     }
     for f in t.fields {
@@ -311,13 +366,31 @@ pub fn const_classes(t: Ty, seen: Set(String), out: Array(Ty)) {
     return
   }
   if t.is_union() {
+    if t.name.size > 0 {
+      if !seen.add("U:${t.mod_name}::${t.name}") {
+        return
+      }
+    }
     for m in t.members {
       const_classes(m, seen, out)
     }
     return
   }
+  if t.is_adt() {
+    if !seen.add("A:${canon_ty_key(t)}") {
+      return
+    }
+    if info = t.members_of {
+      for row in info.payloads {
+        for pt in row {
+          const_classes(pt, seen, out)
+        }
+      }
+    }
+    return
+  }
   if t.is_struct() || t.is_class() {
-    if !seen.add("${t.mod_name}.${t.show()}") {
+    if !seen.add(canon_ty_key(t)) {
       return
     }
     if t.is_class() {
@@ -336,6 +409,9 @@ pub fn const_holds_container(t: Ty, seen: Set(String)): Bool {
     return true
   }
   if t.is_union() {
+    if t.name.size > 0 && !seen.add("U:${t.mod_name}::${t.name}") {
+      return false
+    }
     for m in t.members {
       if const_holds_container(m, seen) {
         return true
@@ -343,8 +419,23 @@ pub fn const_holds_container(t: Ty, seen: Set(String)): Bool {
     }
     return false
   }
+  if t.is_adt() {
+    if !seen.add("A:${canon_ty_key(t)}") {
+      return false
+    }
+    if info = t.members_of {
+      for row in info.payloads {
+        for pt in row {
+          if const_holds_container(pt, seen) {
+            return true
+          }
+        }
+      }
+    }
+    return false
+  }
   if t.is_struct() || t.is_class() {
-    if !seen.add("${t.mod_name}.${t.show()}") {
+    if !seen.add(canon_ty_key(t)) {
       return false
     }
     for f in t.fields {
@@ -470,7 +561,7 @@ pub fn const_flat_expr(e: Expr, stmts: Array(Stmt), exprs: Array(Expr)) {
     const_flat(cs.body, stmts, exprs)
   }
   const_flat(e.else_body, stmts, exprs)
-  for x in [e.inner, e.left, e.right, e.object, e.receiver, e.cond, e.size_expr] {
+  for x in [e.inner, e.left, e.right, e.object, e.receiver, e.cond, e.size_expr, e.splice] {
     if y = x {
       const_flat_expr(y, stmts, exprs)
     }
@@ -538,10 +629,37 @@ pub fn (checker_self: Checker) check_const_values(fns: Array(Function)) {
       checker_self.const_change_call(e, rw, all, by_name, changes)
     }
   }
+  def_stmts: Array(Stmt) = []
+  def_exprs: Array(Expr) = []
+  for cdef in checker_self.program.classes {
+    for fl in cdef.fields {
+      if d = fl.default {
+        const_flat_expr(d, def_stmts, def_exprs)
+      }
+    }
+  }
+  for sdef in checker_self.program.structs {
+    for fl in sdef.fields {
+      if d = fl.default {
+        const_flat_expr(d, def_stmts, def_exprs)
+      }
+    }
+  }
+  for st in def_stmts {
+    if st.kind == st_assign {
+      if t = st.target, d2 = checker_self.const_root(t) {
+        checker_self.clear_poison()
+        checker_self.fail(t.loc, "this changes the constant ${d2.name}: a constant's value never changes, at any depth (change a copy: clone())")
+      }
+    }
+  }
+  for e in def_exprs {
+    checker_self.const_change_call(e, rw, all, by_name, changes)
+  }
   if checker_self.any_err() {
     return
   }
-  checker_self.check_const_classes(all)
+  checker_self.check_const_classes(bodies)
   if checker_self.any_err() {
     return
   }
@@ -559,7 +677,7 @@ pub fn (checker_self: Checker) const_change_call(e: Expr, rw: ReceiverWrites, al
     if r = e.receiver {
       recv = r
       name = e.callee
-    } else if verb_template_mutator(e.callee) && e.args.size > 0 {
+    } else if is_verb_template_mutator_call(e) {
       recv = e.args[0]
       name = e.callee
     }
@@ -568,6 +686,9 @@ pub fn (checker_self: Checker) const_change_call(e: Expr, rw: ReceiverWrites, al
       recv = o
       name = e.ident
     }
+  } else if r = binary_op_receiver(e) {
+    recv = r
+    name = fn_op_name(e.op)
   }
   if r2 = recv, rt = r2.ty, d = checker_self.const_root(r2) {
     hit = false
@@ -577,7 +698,7 @@ pub fn (checker_self: Checker) const_change_call(e: Expr, rw: ReceiverWrites, al
       hit = true
     } else if e.resolved.size > 0 && rt.is_struct() && rw.writes(e.resolved) {
       hit = true
-    } else if e.resolved.size > 0 && rt.is_class() && checker_self.method_changes(e.resolved, all, by_name, changes) {
+    } else if e.resolved.size > 0 && (rt.is_class() || rt.is_struct()) && checker_self.method_changes(e.resolved, all, by_name, changes) {
       hit = true
     }
     if hit {
@@ -617,7 +738,7 @@ pub fn (checker_self: Checker) method_changes(sym: String, all: Array(Function),
       if rr = e.receiver {
         r = rr
         name = e.callee
-      } else if verb_template_mutator(e.callee) && e.args.size > 0 {
+      } else if is_verb_template_mutator_call(e) {
         r = e.args[0]
         name = e.callee
       }
@@ -626,6 +747,9 @@ pub fn (checker_self: Checker) method_changes(sym: String, all: Array(Function),
         r = o
         name = e.ident
       }
+    } else if rr = binary_op_receiver(e) {
+      r = rr
+      name = fn_op_name(e.op)
     }
     if r2 = r, rt = r2.ty, const_self_rooted(r2, recv) {
       if rt.is_array() && (checker_self.array_mutator(name) || verb_template_mutator(name)) {
@@ -701,69 +825,98 @@ pub fn (checker_self: Checker) check_const_classes(all: Array(Function)) {
   if cls.size == 0 {
     return
   }
+  rw = ReceiverWrites.new()
+  for fnn in all {
+    rw.add(fnn)
+  }
   for fnn in all {
     in_init = ""
-    if fnn.name == "initialize" && fnn.owner.size > 0 {
+    if fnn.name == "initialize" && !fnn.type_method && fnn.owner.size > 0 {
       om = fnn.owner_mod
       if om.size == 0 {
         om = fnn.mod_name
       }
       in_init = "${om}.${fnn.owner}"
     }
-    stmts: Array(Stmt) = []
-    exprs: Array(Expr) = []
-    const_flat(fnn.body, stmts, exprs)
-    for st in stmts {
-      if st.kind != st_assign {
-        continue
-      }
-      if t = st.target {
-        ot: Ty? = nil
-        self_store = false
-        if t.kind == ex_field {
-          if obj = t.object {
-            ot = obj.ty
-            self_store = obj.kind == ex_name && obj.ident == "self"
-          }
-        } else if t.kind == ex_name && t.implicit_field {
-          ot = checker_self.const_owner_of(fnn)
-          self_store = true
-        }
-        if o = ot, o.is_class() {
-          for i, c in cls {
-            if o.name == c.name && o.mod_name == c.mod_name && !(self_store && in_init == "${c.mod_name}.${c.name}") {
-              checker_self.clear_poison()
-              checker_self.fail(owners[i].loc, "the constant ${owners[i].name} never changes, so it cannot hold a ${c.show()}: its field ${t.ident} is assigned at ${t.loc.show()}, outside initialize; set the field in initialize, or build the value from a struct")
-              return
-            }
-          }
-        }
-      }
+    owner_ty = checker_self.const_owner_of(fnn)
+    sname = fn_self_name(fnn)
+    esc = InitEscape.new(in_init.size > 0, sname)
+    sctx = InitStoreCtx.new(store_kind_startup_const)
+    sctx.owner_ty = owner_ty
+    sctx.rw = rw
+    sctx.cls = cls
+    sctx.owners = owners
+    checker_self.walk_init_stores(fnn.body, in_init, sname, sctx, esc)
+    if checker_self.has_err() {
+      return
     }
   }
+  dctx = InitStoreCtx.new(store_kind_startup_const)
+  dctx.rw = rw
+  dctx.cls = cls
+  dctx.owners = owners
+  checker_self.walk_init_stores_defaults(dctx)
 }
 
 pub fn (checker_self: Checker) const_owner_of(fnn: Function): Ty? {
   if fnn.owner.size == 0 {
     return nil
   }
-  if fnn.owner_mod.size > 0 {
-    if o = checker_self.resolver.get_named_in(fnn.owner_mod, fnn.owner) {
-      return o
-    }
+  om = fnn.owner_mod
+  if om.size == 0 {
+    om = fnn.mod_name
   }
-  checker_self.resolver.get_named(fnn.owner)
+  checker_self.resolver.get_named_for(om, fnn.owner)
 }
 
 // Each value reads only values computed before it: the constants its
 // expression reads, and those the functions it calls read, at any depth
 // (a constructor's initialize and its fields' defaults included).
+fn const_collect_implicit_methods(t: Ty, all: Array(Function), callees: Array(String), mseen: Set(String)) {
+  k = canon_ty_key(t)
+  if !mseen.add(k) {
+    return
+  }
+  if t.is_class() || t.is_struct() || t.is_enum() || t.is_adt() {
+    for g2 in all {
+      if !g2.type_method && (g2.name == "hash" || g2.name == "==" || g2.name == "equals" || g2.name == "compare" || g2.name == "<" || g2.name == "to_s" || g2.name == "__avant_error_text") && g2.owner == t.name && (g2.owner_mod == t.mod_name || g2.mod_name == t.mod_name) {
+        callees.push(g2.emit_name)
+      }
+    }
+    for f in t.fields {
+      const_collect_implicit_methods(f.ty, all, callees, mseen)
+    }
+  }
+  if e = t.inner {
+    const_collect_implicit_methods(e, all, callees, mseen)
+  }
+  if kt = t.key {
+    const_collect_implicit_methods(kt, all, callees, mseen)
+  }
+  if vt = t.val {
+    const_collect_implicit_methods(vt, all, callees, mseen)
+  }
+  for m in t.members {
+    const_collect_implicit_methods(m, all, callees, mseen)
+  }
+  if t.is_adt() {
+    if info = t.members_of {
+      for row in info.payloads {
+        for pt in row {
+          const_collect_implicit_methods(pt, all, callees, mseen)
+        }
+      }
+    }
+  }
+}
+
 pub fn (checker_self: Checker) check_const_order(all: Array(Function), by_name: Hash(String, Int)) {
   for d in checker_self.program.startup_consts {
     if f = d.init {
       todo: Array(Function) = []
       via: Array(String) = []
       seen = Set(String).new()
+      mseen = Set(String).new()
       todo.push(f)
       via.push("")
       i = 0
@@ -774,15 +927,19 @@ pub fn (checker_self: Checker) check_const_order(all: Array(Function), by_name: 
         stmts: Array(Stmt) = []
         exprs: Array(Expr) = []
         const_flat(g.body, stmts, exprs)
-        for e in exprs {
+        ei = 0
+        while ei < exprs.size {
+          e = exprs[ei]
+          ei += 1
           if e.kind == ex_const_ref {
             for d2 in checker_self.program.startup_consts {
               if d2.slot == e.resolved && d2.order >= d.order {
                 checker_self.clear_poison()
+                how_msg = if how.size > 0 { how } else { "a field default" }
                 if d2.order == d.order {
-                  checker_self.fail(d.loc, "the value of constant ${d.name} reads ${d.name} itself (through ${how})")
+                  checker_self.fail(d.loc, "the value of constant ${d.name} reads ${d.name} itself (through ${how_msg})")
                 } else {
-                  checker_self.fail(d.loc, "the value of constant ${d.name} reads the constant ${d2.name} through ${how}, and ${d2.name} is computed after it (${checker_self.const_where(d2)}): constants are computed in the order they are written, a module's after those of the modules it imports")
+                  checker_self.fail(d.loc, "the value of constant ${d.name} reads the constant ${d2.name} through ${how_msg}, and ${d2.name} is computed after it (${checker_self.const_where(d2)}): constants are computed in the order they are written, a module's after those of the modules it imports")
                 }
                 return
               }
@@ -792,11 +949,96 @@ pub fn (checker_self: Checker) check_const_order(all: Array(Function), by_name: 
           if e.resolved.size > 0 && e.kind != ex_const_ref {
             callees.push(e.resolved)
           }
+          if e.kind == ex_hash_lit {
+            if ht = e.ty {
+              const_collect_implicit_methods(ht, all, callees, mseen)
+            }
+          } else if e.kind == ex_array {
+            if et = e.ty, et.is_set() {
+              const_collect_implicit_methods(et, all, callees, mseen)
+            }
+          } else if e.kind == ex_index {
+            if l = e.left, lt = l.ty, lt.is_hash() {
+              const_collect_implicit_methods(lt, all, callees, mseen)
+            }
+          } else if e.kind == ex_call && e.resolved.size == 0 {
+            if rec = e.receiver, rt = rec.ty {
+              const_collect_implicit_methods(rt, all, callees, mseen)
+            }
+            if et = e.ty, et.is_set() {
+              const_collect_implicit_methods(et, all, callees, mseen)
+            }
+            if e.receiver.is_nil() && (e.callee == "puts" || e.callee == "print" || e.callee == "eputs" || e.callee == "eprint") {
+              for a in e.args {
+                if at = a.ty {
+                  const_collect_implicit_methods(at, all, callees, mseen)
+                }
+              }
+            }
+          } else if e.kind == ex_field && e.method_call && e.resolved.size == 0 {
+            if obj = e.object, ot = obj.ty {
+              const_collect_implicit_methods(ot, all, callees, mseen)
+            }
+          } else if e.kind == ex_interp {
+            for part in e.parts {
+              if pe = part.expr, pt = pe.ty {
+                const_collect_implicit_methods(pt, all, callees, mseen)
+              }
+            }
+          } else if e.kind == ex_binary && (e.op == tk_eq_eq || e.op == tk_not_eq || e.op == tk_less || e.op == tk_less_eq || e.op == tk_greater || e.op == tk_greater_eq) {
+            if l = e.left, lt = l.ty {
+              const_collect_implicit_methods(lt, all, callees, mseen)
+            }
+            if r = e.right, rt = r.ty {
+              const_collect_implicit_methods(rt, all, callees, mseen)
+            }
+          }
           if e.kind == ex_call && e.callee == "new" {
             if t = e.ty, t.is_class() || t.is_struct() {
               for g2 in all {
-                if g2.name == "initialize" && g2.owner == t.name && (g2.owner_mod == t.mod_name || g2.mod_name == t.mod_name) {
+                if !g2.type_method && g2.name == "initialize" && g2.owner == t.name && (g2.owner_mod == t.mod_name || g2.mod_name == t.mod_name) {
                   callees.push(g2.emit_name)
+                }
+              }
+              if t.is_class() && seen.add("#defaults:${t.mod_name}.${t.name}") {
+                for cdef in checker_self.program.classes {
+                  if cdef.name == t.name && cdef.mod_name == t.mod_name {
+                    for fl in cdef.fields {
+                      if df = fl.default {
+                        const_flat_expr(df, stmts, exprs)
+                      }
+                    }
+                  }
+                }
+              } else if t.is_struct() && seen.add("#sdefaults:${t.mod_name}.${t.name}") {
+                for sdef in checker_self.program.structs {
+                  if sdef.name == t.name && sdef.mod_name == t.mod_name {
+                    for fl in sdef.fields {
+                      if df = fl.default {
+                        const_flat_expr(df, stmts, exprs)
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          } else if e.kind == ex_struct {
+            if t = e.ty, t.is_struct() {
+              for sdef in checker_self.program.structs {
+                if sdef.name == t.name && sdef.mod_name == t.mod_name {
+                  for fl in sdef.fields {
+                    if df = fl.default {
+                      provided = false
+                      for fi, fnm in e.field_names {
+                        if fnm == fl.name && fi < e.field_exprs.size && !e.field_exprs[fi].is_default {
+                          provided = true
+                        }
+                      }
+                      if !provided && seen.add("#sdefault:${t.mod_name}.${t.name}.${fl.name}") {
+                        const_flat_expr(df, stmts, exprs)
+                      }
+                    }
+                  }
                 }
               }
             }

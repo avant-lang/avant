@@ -453,81 +453,203 @@ pub fn (checker_self: Checker) unknown_type_text(name: String): String {
   "unknown type ${name}"
 }
 
+class AliasWalkResult {
+  pub al: AliasDef? = nil
+  pub is_non_value: Bool = false
+  pub entry_mod: String = ""
+  pub entry_name: String = ""
+}
+
+fn (checker_self: Checker) alias_unqual_blocked(name: String): Bool {
+  if checker_self.current_module.size == 0 {
+    return false
+  }
+  if checker_self.resolver.template_in(checker_self.current_module, name) {
+    return true
+  }
+  if _ = checker_self.resolver.get_named_in(checker_self.current_module, name) {
+    return true
+  }
+  checker_self.clash_unqualified(name, checker_self.current_module)
+}
+
+fn (checker_self: Checker) walk_alias_chain(qual_in: String, name: String, loc: Location, check_root_val: Bool, check_clash: Bool): AliasWalkResult {
+  res = AliasWalkResult.new()
+  cur = name
+  qual = qual_in
+  lookup_mod = checker_self.current_module
+  depth = 0
+  while depth < 16 {
+    tn = TypeName.new(loc, cur)
+    tn.mod_name = qual
+    saved = checker_self.resolver.scope_mod
+    checker_self.resolver.scope_mod = lookup_mod
+    got = checker_self.resolver.find_alias(tn)
+    checker_self.resolver.scope_mod = saved
+    if al = got {
+      if al.mod_name != lookup_mod && !(al.vis && checker_self.imported_by(lookup_mod, al.mod_name)) {
+        return res
+      }
+      if depth == 0 && check_root_val && checker_self.root_is_value(name) {
+        return res
+      }
+      if res.entry_mod.size == 0 && al.mod_name.size > 0 && checker_self.qualifier_ok(al.mod_name, checker_self.current_module) {
+        res.entry_mod = al.mod_name
+        res.entry_name = cur
+      }
+      t = al.target
+      if t.fn_type || t.members.size > 0 || t.nilable {
+        res.is_non_value = true
+        return res
+      }
+      if t.args.size == 0 {
+        more: AliasDef? = nil
+        if t.mod_name.size > 0 || (!checker_self.resolver.bare_alias_blocked(t.name, al.mod_name) && (!check_clash || !checker_self.clash_unqualified(t.name, al.mod_name))) {
+          saved_next = checker_self.resolver.scope_mod
+          checker_self.resolver.scope_mod = al.mod_name
+          more = checker_self.resolver.find_alias(t)
+          checker_self.resolver.scope_mod = saved_next
+        }
+        if _ = more {
+          cur = t.name
+          qual = t.mod_name
+          lookup_mod = al.mod_name
+          depth += 1
+          continue
+        }
+      }
+      res.al = al
+      return res
+    }
+    return res
+  }
+  res
+}
+
+fn (checker_self: Checker) finish_alias_value_name(w: AliasWalkResult, loc: Location): TypeName? {
+  if al = w.al {
+    out = clone_type_name(al.target)
+    saved_pin = checker_self.resolver.scope_mod
+    checker_self.resolver.scope_mod = al.mod_name
+    checker_self.resolver.pin_type_name(out)
+    checker_self.resolver.scope_mod = saved_pin
+    if out.args.size == 0 && out.mod_name.size > 0 && w.entry_mod.size > 0 && !(checker_self.qualifier_ok(out.mod_name, checker_self.current_module) && checker_self.type_is_visible(out.name, checker_self.current_module, out.mod_name)) {
+      // The alias re-exports a type from a module the caller did not
+      // import directly or a private type of its declaring module:
+      // keep the entry alias qualified by its own module so
+      // lookup_named_type / lookup_module_type / type_call_target
+      // resolve it via alias_value_target_in.
+      re = TypeName.new(loc, w.entry_name)
+      re.mod_name = w.entry_mod
+      re.pinned = true
+      return re
+    }
+    out.pinned = true
+    return out
+  }
+  nil
+}
+
 // The type a type alias names where the alias is used as a value
 // (`type Rx = regex.Regex`, then `Rx.compile(...)`, `Rx { ... }` or, for
 // an alias of a class, `Rx.new(...)`): its target when that is a named
 // type, through an alias of an alias; nil when name is a local, not an
 // alias this module sees, or an alias of a union or a function type.
 pub fn (checker_self: Checker) alias_value_target(name: String, loc: Location): TypeName? {
-  if name.size == 0 || !(name[0] >= 65 && name[0] <= 90) {
+  if name.size == 0 || !(name[0] >= 65 && name[0] <= 90) || checker_self.alias_unqual_blocked(name) {
     return nil
   }
-  first = TypeName.new(loc, name)
-  saved0 = checker_self.resolver.scope_mod
-  checker_self.resolver.scope_mod = checker_self.current_module
-  any = checker_self.resolver.find_alias(first)
-  checker_self.resolver.scope_mod = saved0
-  if any.is_nil() {
+  checker_self.finish_alias_value_name(checker_self.walk_alias_chain("", name, loc, true, true), loc)
+}
+
+// The resolved target type of a module-qualified type alias (`m.Alias`)
+// used in a value/constructor/struct/enum position. Verifies visibility
+// of `mod_name.name` from the current module and follows alias chains
+// within each alias's declaring module.
+pub fn (checker_self: Checker) alias_value_target_in(mod_name: String, name: String, loc: Location): Ty? {
+  if mod_name.size == 0 || name.size == 0 || !(name[0] >= 65 && name[0] <= 90) {
     return nil
   }
-  if found = checker_self.lookup(name) {
-    return nil
-  }
-  if f = checker_self.implicit_field(name) {
-    return nil
-  }
-  cur = name
-  qual = ""
-  depth = 0
-  while depth < 16 {
-    tn = TypeName.new(loc, cur)
-    tn.mod_name = qual
-    saved = checker_self.resolver.scope_mod
-    checker_self.resolver.scope_mod = checker_self.current_module
-    got = checker_self.resolver.find_alias(tn)
-    checker_self.resolver.scope_mod = saved
-    if al = got {
-      if al.mod_name != checker_self.current_module && !(al.vis && checker_self.imported_by(checker_self.current_module, al.mod_name)) {
+  w = checker_self.walk_alias_chain(mod_name, name, loc, false, false)
+  if al = w.al {
+    t = al.target
+    if t.args.size == 0 {
+      if t.mod_name.size > 0 {
+        if !(checker_self.qualifier_ok(t.mod_name, al.mod_name) && checker_self.type_is_visible(t.name, al.mod_name, t.mod_name)) {
+          return nil
+        }
+        if ty = checker_self.resolver.get_named_in(t.mod_name, t.name) {
+          return ty
+        }
         return nil
       }
-      t = al.target
-      if t.fn_type || t.members.size > 0 || t.nilable {
-        return nil
+      if ty = checker_self.resolver.get_named_in(al.mod_name, t.name) {
+        return ty
       }
-      if t.args.size == 0 {
-        cur = t.name
-        qual = t.mod_name
-        if more = checker_self.resolver.find_alias(t) {
-          depth += 1
-          continue
+      owner = checker_self.visible_type_mod(t.name, al.mod_name, "")
+      if owner.size > 0 {
+        if ty = checker_self.resolver.get_named_in(owner, t.name) {
+          return ty
         }
       }
-      return clone_type_name(t)
+      if t.name == "Int" || t.name == "Int8" || t.name == "Int16" || t.name == "Int32" || t.name == "Int64" || t.name == "UInt8" || t.name == "UInt16" || t.name == "UInt32" || t.name == "UInt64" || t.name == "Float32" || t.name == "Float64" || t.name == "Bool" || t.name == "String" || t.name == "Bytes" || t.name == "Buf" || t.name == "Hasher" {
+        saved_b = checker_self.resolver.scope_mod
+        checker_self.resolver.scope_mod = al.mod_name
+        resolved_b = checker_self.resolver.resolve(t)
+        checker_self.resolver.scope_mod = saved_b
+        checker_self.pull_resolve()
+        if !checker_self.has_err() {
+          return resolved_b
+        }
+      }
+      return nil
     }
-    return nil
+    if t.mod_name.size > 0 && !(checker_self.qualifier_ok(t.mod_name, al.mod_name) && checker_self.type_is_visible(t.name, al.mod_name, t.mod_name)) {
+      return nil
+    }
+    saved_r = checker_self.resolver.scope_mod
+    checker_self.resolver.scope_mod = al.mod_name
+    resolved = checker_self.resolver.resolve(t)
+    checker_self.resolver.scope_mod = saved_r
+    checker_self.pull_resolve()
+    if checker_self.has_err() {
+      return nil
+    }
+    return resolved
   }
   nil
+}
+
+// The expanded TypeName of a module-qualified type alias (`m.Alias`)
+// used in a value/constructor/struct/enum position, matching
+// alias_value_target.
+pub fn (checker_self: Checker) alias_value_target_name_in(mod: String, name: String, loc: Location): TypeName? {
+  if mod.size == 0 || name.size == 0 || !(name[0] >= 65 && name[0] <= 90) {
+    return nil
+  }
+  checker_self.finish_alias_value_name(checker_self.walk_alias_chain(mod, name, loc, false, true), loc)
+}
+
+// Why a module-qualified type alias (`m.Alias`) used as a value names
+// no one type to build (an alias of a union or a function type), or "".
+pub fn (checker_self: Checker) alias_not_value_text_in(mod: String, name: String, loc: Location): String {
+  if mod.size == 0 || name.size == 0 || !(name[0] >= 65 && name[0] <= 90) {
+    return ""
+  }
+  if checker_self.walk_alias_chain(mod, name, loc, false, false).is_non_value {
+    return "${mod}.${name} is an alias of a union or a function type, not one type: build a value with its member's own name"
+  }
+  ""
 }
 
 // Why a type alias used as a value names no one type to build (an alias
 // of a union or a function type), or "" (not such an alias, or a local).
 pub fn (checker_self: Checker) alias_not_value_text(name: String, loc: Location): String {
-  if name.size == 0 || !(name[0] >= 65 && name[0] <= 90) {
+  if name.size == 0 || !(name[0] >= 65 && name[0] <= 90) || checker_self.alias_unqual_blocked(name) {
     return ""
   }
-  tn = TypeName.new(loc, name)
-  saved = checker_self.resolver.scope_mod
-  checker_self.resolver.scope_mod = checker_self.current_module
-  got = checker_self.resolver.find_alias(tn)
-  checker_self.resolver.scope_mod = saved
-  if al = got {
-    if found = checker_self.lookup(name) {
-      return ""
-    }
-    t = al.target
-    if t.members.size > 0 || t.fn_type || t.nilable {
-      return "${name} is an alias of a union or a function type, not one type: build a value with its member's own name"
-    }
+  if checker_self.walk_alias_chain("", name, loc, true, false).is_non_value {
+    return "${name} is an alias of a union or a function type, not one type: build a value with its member's own name"
   }
   ""
 }
@@ -763,22 +885,27 @@ pub fn (checker_self: Checker) method_is_visible(fnn: Function, from_mod: String
   // external method of String, Bytes, Buf, a number, Bool, an Array, a
   // Hash or a Set is seen as a function is, in
   // its module and, when pub, in the modules that import it.
+  vis_m = if fnn.vis_mod.size > 0 { fnn.vis_mod } else { fnn.mod_name }
+  override_ok = checker_self.vis_mod_override.size > 0 && from_mod == checker_self.current_module
   if builtin_owner_name(fnn.owner) {
-    if fnn.mod_name == from_mod {
+    if vis_m == from_mod || (override_ok && vis_m == checker_self.vis_mod_override) {
       return true
     }
-    return fnn.vis && checker_self.imported_by(from_mod, fnn.mod_name)
+    return fnn.vis && (checker_self.imported_by(from_mod, vis_m) || (override_ok && checker_self.imported_by(checker_self.vis_mod_override, vis_m)))
   }
+  // Public methods and public interface opt-ins on user-defined types travel
+  // globally with the type once linked (matching checker/lambda.av fact_visible),
+  // whereas builtin owners above require imported_by from the caller's module.
   if fnn.vis {
     return true
   }
-  if fnn.name == "initialize" {
+  if fnn.name == "initialize" && !fnn.type_method {
     return true
   }
-  if fnn.mod_name == from_mod {
+  if vis_m == from_mod || (override_ok && vis_m == checker_self.vis_mod_override) {
     return true
   }
-  if fnn.mod_name.size == 0 {
+  if vis_m.size == 0 {
     return true
   }
   if from_mod.size == 0 {
@@ -927,6 +1054,9 @@ pub fn (checker_self: Checker) lookup_named_type(name: String, loc: Location, qu
     return ty
   }
   if qual.size > 0 {
+    if ty = checker_self.alias_value_target_in(qual, name, loc) {
+      return ty
+    }
     checker_self.fail(loc, "unknown type ${qual}.${name}")
   } else {
     checker_self.fail_hint(loc, checker_self.unknown_type_text(name), checker_self.type_hint_here(name))
@@ -975,6 +1105,9 @@ pub fn (checker_self: Checker) type_part_seen(tn: TypeName): Bool {
         return false
       }
     } else if owners.size > 0 {
+      if (tn.args.size == 0 && checker_self.resolver.has_tparam(tn.name)) || (checker_self.resolver.get_opaque_in(checker_self.current_module, tn.name).is_some() && !checker_self.type_is_visible(tn.name, checker_self.current_module, "")) {
+        return checker_self.type_parts_seen(tn)
+      }
       clash = checker_self.clash_message(tn.name, checker_self.current_module)
       if clash.size > 0 {
         checker_self.fail(tn.loc, clash)
@@ -994,9 +1127,12 @@ pub fn (checker_self: Checker) type_part_seen(tn: TypeName): Bool {
 
 pub fn (checker_self: Checker) resolve_in_module(tn: TypeName): Ty {
   saved = checker_self.resolver.scope_mod
+  saved_fb = checker_self.resolver.fallback_mod
   checker_self.resolver.scope_mod = checker_self.current_module
+  checker_self.resolver.fallback_mod = checker_self.current_inst_caller_mod
   ty = checker_self.resolve_in_module_core(tn)
   checker_self.resolver.scope_mod = saved
+  checker_self.resolver.fallback_mod = saved_fb
   ty
 }
 
@@ -1019,7 +1155,7 @@ pub fn (checker_self: Checker) resolve_in_module_core(tn: TypeName): Ty {
     }
   } else {
     owners = checker_self.mods_of_type(tn.name)
-    if owners.size > 0 {
+    if owners.size > 0 && !(tn.args.size == 0 && checker_self.resolver.has_tparam(tn.name)) && !(checker_self.resolver.get_opaque_in(checker_self.current_module, tn.name).is_some() && !checker_self.type_is_visible(tn.name, checker_self.current_module, "")) {
       clash = checker_self.clash_message(tn.name, checker_self.current_module)
       if clash.size > 0 {
         checker_self.fail(tn.loc, clash)
@@ -1065,30 +1201,73 @@ pub fn (checker_self: Checker) resolve_value_in_module(tn: TypeName): Ty {
 // which publishes what it names; written by its own name it is refused.
 pub fn (checker_self: Checker) ensure_pub_sig(tn: TypeName?, ty: Ty, loc: Location, fnn: Function) {
   via: Array(Ty) = []
+  via_templates: Array(String) = []
   if t = tn {
     seen: Array(String) = []
-    checker_self.pub_aliases_in(t, fnn, via, seen)
+    checker_self.pub_aliases_in(t, fnn, via, via_templates, seen)
   }
-  checker_self.ensure_pub_sig_ty(ty, loc, fnn, via)
+  checker_self.ensure_pub_sig_ty(ty, loc, fnn, via, via_templates)
 }
 
 // The types the pub aliases written in tn name, each resolved in the
 // alias's own module.
-pub fn (checker_self: Checker) pub_aliases_in(tn: TypeName, fnn: Function, via: Array(Ty), seen: Array(String)) {
+pub fn (checker_self: Checker) pub_aliases_in(tn: TypeName, fnn: Function, via: Array(Ty), via_templates: Array(String), seen: Array(String)) {
   saved = checker_self.resolver.scope_mod
   checker_self.resolver.scope_mod = fnn.mod_name
-  found = checker_self.resolver.find_alias(tn)
-  checker_self.resolver.scope_mod = saved
-  if al = found, al.vis && al.mod_name != fnn.mod_name && tn.args.size == 0 {
-    if g = checker_self.resolver.generic_alias_target(tn) {
-      // A generic alias is resolved with its arguments where it is
-      // used; its arguments are walked below.
-    } else {
-      via.push(checker_self.resolver.resolve_alias(al, tn))
-      checker_self.pull_resolve()
-      return
+  found: AliasDef? = nil
+  if tn.mod_name.size > 0 || !checker_self.resolver.bare_alias_blocked(tn.name, fnn.mod_name) {
+    found = checker_self.resolver.find_alias(tn)
+  }
+  if al = found, al.vis && al.mod_name != fnn.mod_name && checker_self.imported_by(fnn.mod_name, al.mod_name) {
+    if tn.args.size == 0 {
+      if g = checker_self.resolver.generic_alias_target(tn) {
+        // A generic alias is resolved with its arguments where it is
+        // used; its arguments are walked below.
+      } else {
+        via.push(checker_self.resolver.resolve_alias(al, tn))
+        checker_self.pull_resolve()
+        checker_self.resolver.scope_mod = saved
+        return
+      }
+    } else if g = checker_self.resolver.generic_alias_target(tn) {
+      // A generic pub alias publishes its target template, not the
+      // caller's type arguments (which are still walked below).
+      slot = type_slot(g.mod_name, g.name)
+      if !via_templates.has(slot) {
+        via_templates.push(slot)
+      }
     }
   }
+  if al2 = found, al2.mod_name == fnn.mod_name && tn.args.size > 0 && al2.target.args.size == 0 {
+    // Follow a local generic alias chain (`type LocalG = m.PubBox`) to
+    // any external pub alias it names, then walk `tn.args` below.
+    cur_tn = al2.target
+    depth = 0
+    while depth < 16 {
+      if cur_tn.mod_name.size == 0 && checker_self.resolver.bare_alias_blocked(cur_tn.name, fnn.mod_name) {
+        break
+      }
+      cur_found = checker_self.resolver.find_alias(cur_tn)
+      cur_al = cur_found ?? break
+      if cur_al.mod_name != fnn.mod_name {
+        if cur_al.vis && checker_self.imported_by(fnn.mod_name, cur_al.mod_name) {
+          if g = checker_self.resolver.generic_alias_target(cur_tn) {
+            slot = type_slot(g.mod_name, g.name)
+            if !via_templates.has(slot) {
+              via_templates.push(slot)
+            }
+          }
+        }
+        break
+      }
+      if cur_al.target.args.size > 0 {
+        break
+      }
+      cur_tn = cur_al.target
+      depth += 1
+    }
+  }
+  checker_self.resolver.scope_mod = saved
   if al2 = found, al2.mod_name == fnn.mod_name && tn.args.size == 0 {
     // The function's own module's alias: what it names, as written there,
     // each alias once (a recursive one names itself).
@@ -1096,17 +1275,18 @@ pub fn (checker_self: Checker) pub_aliases_in(tn: TypeName, fnn: Function, via: 
       return
     }
     seen.push(al2.name)
-    checker_self.pub_aliases_in(al2.target, fnn, via, seen)
+    checker_self.pub_aliases_in(al2.target, fnn, via, via_templates, seen)
+    seen.pop()
     return
   }
   for a in tn.args {
-    checker_self.pub_aliases_in(a, fnn, via, seen)
+    checker_self.pub_aliases_in(a, fnn, via, via_templates, seen)
   }
   for m in tn.members {
-    checker_self.pub_aliases_in(m, fnn, via, seen)
+    checker_self.pub_aliases_in(m, fnn, via, via_templates, seen)
   }
   if r = tn.ret {
-    checker_self.pub_aliases_in(r, fnn, via, seen)
+    checker_self.pub_aliases_in(r, fnn, via, via_templates, seen)
   }
 }
 
@@ -1121,35 +1301,47 @@ pub fn ty_named_via(t: Ty, via: Array(Ty)): Bool {
 }
 
 pub fn ty_mentions(hay: Ty, t: Ty, depth: Int): Bool {
+  seen: Array(String) = []
+  ty_mentions_seen(hay, t, depth, seen)
+}
+
+fn ty_mentions_seen(hay: Ty, t: Ty, depth: Int, seen: Array(String)): Bool {
   if depth > 32 {
     return false
   }
   if hay.same_as(t) {
     return true
   }
+  if hay.rec {
+    key = "${hay.mod_name}::${hay.name}"
+    if seen.has(key) {
+      return false
+    }
+    seen.push(key)
+  }
   for m in hay.members {
-    if ty_mentions(m, t, depth + 1) {
+    if ty_mentions_seen(m, t, depth + 1, seen) {
       return true
     }
   }
   for a in hay.ty_args {
-    if ty_mentions(a, t, depth + 1) {
+    if ty_mentions_seen(a, t, depth + 1, seen) {
       return true
     }
   }
-  if i = hay.inner, ty_mentions(i, t, depth + 1) {
+  if i = hay.inner, ty_mentions_seen(i, t, depth + 1, seen) {
     return true
   }
-  if k = hay.key, ty_mentions(k, t, depth + 1) {
+  if k = hay.key, ty_mentions_seen(k, t, depth + 1, seen) {
     return true
   }
-  if v = hay.val, ty_mentions(v, t, depth + 1) {
+  if v = hay.val, ty_mentions_seen(v, t, depth + 1, seen) {
     return true
   }
   false
 }
 
-pub fn (checker_self: Checker) ensure_pub_sig_ty(ty: Ty, loc: Location, fnn: Function, via: Array(Ty)) {
+pub fn (checker_self: Checker) ensure_pub_sig_ty(ty: Ty, loc: Location, fnn: Function, via: Array(Ty), via_templates: Array(String)) {
   if !fnn.vis {
     return
   }
@@ -1157,13 +1349,13 @@ pub fn (checker_self: Checker) ensure_pub_sig_ty(ty: Ty, loc: Location, fnn: Fun
     // A recursive alias is its members, each checked once.
     if ty_walk_enter(ty, wk_pub) {
       for m in ty.members {
-        checker_self.ensure_pub_sig_ty(m, loc, fnn, via)
+        checker_self.ensure_pub_sig_ty(m, loc, fnn, via, via_templates)
       }
       ty_walk_leave(ty, wk_pub)
     }
     return
   }
-  if ty.is_agg() {
+  if ty.is_agg() || ty.is_enum() || ty.is_adt() || ty.is_iface() {
     owner = fnn.mod_name
     if ty.mod_name.size > 0 {
       owner = ty.mod_name
@@ -1180,7 +1372,7 @@ pub fn (checker_self: Checker) ensure_pub_sig_ty(ty: Ty, loc: Location, fnn: Fun
     if ty.origin.size > 0 {
       named = ty.origin
       for arg in ty.ty_args {
-        checker_self.ensure_pub_sig_ty(arg, loc, fnn, via)
+        checker_self.ensure_pub_sig_ty(arg, loc, fnn, via, via_templates)
       }
     }
     if owner != fnn.mod_name {
@@ -1192,33 +1384,36 @@ pub fn (checker_self: Checker) ensure_pub_sig_ty(ty: Ty, loc: Location, fnn: Fun
           vis = flag2
         }
       }
-      if vis != 1 && !ty_named_via(ty, via) {
-        // Another module's private type can reach a signature only by a
-        // name of its own module (a pub alias, allowed above); kept as
-        // the stop for a way not seen yet.
-        checker_self.fail(loc, "pub signature cannot use private type ${ty.show()}")
+      if vis != 1 {
+        via_ok = ty_named_via(ty, via) || (ty.origin.size > 0 && via_templates.has(type_slot(owner, named)))
+        if !via_ok {
+          // Another module's private type can reach a signature only by a
+          // name of its own module (a pub alias, allowed above); kept as
+          // the stop for a way not seen yet.
+          checker_self.fail(loc, "pub signature cannot use private type ${ty.show()}")
+        }
       }
     }
     return
   }
-  if ty.is_array() {
+  if ty.is_array() || ty.is_carray() {
     if elem = ty.inner {
-      checker_self.ensure_pub_sig_ty(elem, loc, fnn, via)
+      checker_self.ensure_pub_sig_ty(elem, loc, fnn, via, via_templates)
     }
     return
   }
   if ty.is_hash() {
     if hk = ty.key {
-      checker_self.ensure_pub_sig_ty(hk, loc, fnn, via)
+      checker_self.ensure_pub_sig_ty(hk, loc, fnn, via, via_templates)
     }
     if hv = ty.val {
-      checker_self.ensure_pub_sig_ty(hv, loc, fnn, via)
+      checker_self.ensure_pub_sig_ty(hv, loc, fnn, via, via_templates)
     }
     return
   }
   if ty.is_ptr() {
     if inner = ty.inner {
-      checker_self.ensure_pub_sig_ty(inner, loc, fnn, via)
+      checker_self.ensure_pub_sig_ty(inner, loc, fnn, via, via_templates)
     }
     return
   }
@@ -1251,28 +1446,31 @@ pub fn (checker_self: Checker) ensure_pub_sig_ty(ty: Ty, loc: Location, fnn: Fun
   }
   if ty.is_join() {
     if jin = ty.inner {
-      checker_self.ensure_pub_sig_ty(jin, loc, fnn, via)
+      checker_self.ensure_pub_sig_ty(jin, loc, fnn, via, via_templates)
     }
     return
   }
   if ty.is_union() {
     for mem in ty.members {
-      checker_self.ensure_pub_sig_ty(mem, loc, fnn, via)
+      checker_self.ensure_pub_sig_ty(mem, loc, fnn, via, via_templates)
     }
     return
   }
   if ty.is_fn() {
     for mem in ty.members {
-      checker_self.ensure_pub_sig_ty(mem, loc, fnn, via)
+      checker_self.ensure_pub_sig_ty(mem, loc, fnn, via, via_templates)
     }
     if r = ty.inner {
-      checker_self.ensure_pub_sig_ty(r, loc, fnn, via)
+      checker_self.ensure_pub_sig_ty(r, loc, fnn, via, via_templates)
     }
   }
 }
 
 pub fn (checker_self: Checker) lookup_module_type(mod: String, name: String, loc: Location): Ty? {
   if ty = checker_self.resolver.get_named_in(mod, name), checker_self.type_is_visible(name, checker_self.current_module, mod) {
+    return ty
+  }
+  if ty = checker_self.alias_value_target_in(mod, name, loc) {
     return ty
   }
   checker_self.fail(loc, checker_self.qualified_type_text(mod, name))
@@ -1310,6 +1508,11 @@ pub fn (checker_self: Checker) type_from_recv(recv: Expr, loc: Location): Ty? {
 }
 
 pub fn (checker_self: Checker) dispatch_qualified_call(expr: Expr, mod: String): Ty {
+  none: Ty? = nil
+  checker_self.dispatch_qualified_call_as(expr, mod, none)
+}
+
+pub fn (checker_self: Checker) dispatch_qualified_call_as(expr: Expr, mod: String, expected: Ty?): Ty {
   if expr.callee == "new" {
     checker_self.fail(expr.loc, "new is a type constructor")
     return checker_self.t_int()
@@ -1317,8 +1520,11 @@ pub fn (checker_self: Checker) dispatch_qualified_call(expr: Expr, mod: String):
   // A block or lambda argument: `m.f (x) { ... }` picks m's f as
   // `f { ... }` would, its body checked in the calling module.
   checker_self.absorb_fn_block_q(expr, mod)
-  none: Ty? = nil
-  if got = checker_self.dispatch_deferred_q(expr, none, mod) {
+  if expr.block.is_some() {
+    checker_self.fail(expr.loc, checker_self.stray_block_text(expr))
+    return checker_self.t_int()
+  }
+  if got = checker_self.dispatch_deferred_q(expr, expected, mod) {
     expr.receiver = nil
     return got
   }
@@ -1328,13 +1534,16 @@ pub fn (checker_self: Checker) dispatch_qualified_call(expr: Expr, mod: String):
     arg_tys.push(checker_self.check_call_arg(arg))
   }
   checker_self.call_mod = mod
-  matched = checker_self.match_func(expr.callee, arg_tys, none, expr.loc, checker_self.int_literal_flags(expr.args))
+  matched = checker_self.match_func_args(expr.callee, arg_tys, expected, expr.loc, checker_self.int_literal_flags(expr.args), expr.args)
   checker_self.call_mod = ""
-  checker_self.current_module = mod
   if sig = matched {
     checker_self.fill_defaults(expr, sig.node)
-    i = 0
-    while i < expr.args.size {
+    ord_i = 0
+    while ord_i < expr.args.size {
+      i = ord_i
+      if ord = expr.arg_order, ord.size == expr.args.size {
+        i = ord[ord_i]
+      }
       got = checker_self.t_int()
       if i < arg_tys.size {
         got = arg_tys[i]
@@ -1346,7 +1555,7 @@ pub fn (checker_self: Checker) dispatch_qualified_call(expr: Expr, mod: String):
         n = i + 1
         checker_self.fail(expr.args[i].loc, "argument ${n} of ${expr.callee} ${checker_self.arg_is_text(got, sig.params[i])}")
       }
-      i += 1
+      ord_i += 1
     }
     expr.resolved = sig.node.emit_name
     expr.receiver = nil
@@ -1363,10 +1572,7 @@ pub fn (checker_self: Checker) names_std_gc(name: String): Bool {
   if name != "gc" {
     return false
   }
-  if checker_self.lookup(name).is_some() {
-    return false
-  }
-  if checker_self.implicit_field(name).is_some() {
+  if checker_self.root_is_value(name) {
     return false
   }
   checker_self.imported_by(checker_self.current_module, "std.gc")
@@ -1403,6 +1609,7 @@ pub fn (checker_self: Checker) check_gc_call(expr: Expr): Ty {
       return checker_self.t_void()
     }
     obj_ty = checker_self.check_expr(expr.args[0])
+    checker_self.register_spawn_pending_expr(expr.args[0], "")
     fn_want = ty_fn([], checker_self.t_void())
     fn_ty = checker_self.check_expr_as(expr.args[1], fn_want)
     if !checker_self.has_err() {
@@ -1411,6 +1618,14 @@ pub fn (checker_self: Checker) check_gc_call(expr: Expr): Ty {
       }
       if !ty_assignable(fn_ty, fn_want) {
         checker_self.fail(expr.args[1].loc, "gc.finalize second argument must be fn(): Void, got ${fn_ty.show()}")
+      }
+    }
+    checker_self.program.has_finalizers = true
+    if !checker_self.has_err() {
+      if expr.args[1].kind == ex_lambda {
+        checker_self.finalizer_lambdas.push(expr.args[1])
+      } else {
+        checker_self.note_handles(fn_want, expr.loc, "gc.finalize")
       }
     }
     expr.receiver = nil
@@ -1516,10 +1731,7 @@ pub fn (checker_self: Checker) qualify_last_name(expr: Expr) {
       return
     }
   }
-  if found = checker_self.lookup(q) {
-    return
-  }
-  if f = checker_self.implicit_field(q) {
+  if checker_self.root_is_value(q) {
     return
   }
   full = checker_self.last_name_module(q, checker_self.current_module, root.loc)
@@ -1541,6 +1753,108 @@ pub fn moved_io_name(name: String): String {
   ""
 }
 
+pub fn (checker_self: Checker) has_err_at(loc: Location): Bool {
+  prefix = "${loc.show()}: "
+  for e in checker_self.errors.items {
+    if e.show().starts_with(prefix) {
+      return true
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) type_part_seen_skip(tn: TypeName, skip: Set(String)) {
+  if tn.pinned || checker_self.has_err_at(tn.loc) {
+    return
+  }
+  if !tn.fn_type && tn.members.size == 0 && tn.mod_name.size == 0 && skip.has(tn.name) {
+    return
+  }
+  if !tn.fn_type && tn.members.size == 0 {
+    owners = checker_self.mods_of_type(tn.name)
+    if tn.mod_name.size > 0 {
+      if !checker_self.qualifier_ok(tn.mod_name, checker_self.current_module) {
+        checker_self.fail(tn.loc, "unknown module ${tn.mod_name}")
+        return
+      }
+      if owners.size > 0 && !checker_self.type_is_visible(tn.name, checker_self.current_module, tn.mod_name) {
+        checker_self.fail(tn.loc, checker_self.qualified_type_text(tn.mod_name, tn.name))
+        return
+      }
+    } else if owners.size > 0 {
+      if (tn.args.size == 0 && checker_self.resolver.has_tparam(tn.name)) || (checker_self.resolver.get_opaque_in(checker_self.current_module, tn.name).is_some() && !checker_self.type_is_visible(tn.name, checker_self.current_module, "")) {
+        return
+      }
+      clash = checker_self.clash_message(tn.name, checker_self.current_module)
+      if clash.size > 0 {
+        checker_self.fail(tn.loc, clash)
+        return
+      }
+      if !checker_self.type_is_visible(tn.name, checker_self.current_module, "") {
+        checker_self.fail(tn.loc, checker_self.unknown_type_text(tn.name))
+        return
+      }
+    }
+  }
+  for arg in tn.args {
+    checker_self.type_part_seen_skip(arg, skip)
+  }
+  for member in tn.members {
+    checker_self.type_part_seen_skip(member, skip)
+  }
+  if r = tn.ret {
+    checker_self.type_part_seen_skip(r, skip)
+  }
+}
+
+pub fn (checker_self: Checker) check_decl_type_visibility {
+  saved = checker_self.current_module
+  for sdef in checker_self.program.structs {
+    if ty = checker_self.resolver.get_named_in(sdef.mod_name, sdef.name), ty.origin.size > 0 {
+      continue
+    }
+    checker_self.current_module = sdef.mod_name
+    skip = Set(String).new()
+    for tp in sdef.type_params {
+      skip.add(tp)
+    }
+    if decl = sdef.enum_of, decl.has_payloads {
+      for row in decl.payloads {
+        for tn in row {
+          checker_self.type_part_seen_skip(tn, skip)
+        }
+      }
+    } else {
+      for f in sdef.fields {
+        checker_self.type_part_seen_skip(f.type, skip)
+      }
+    }
+  }
+  for cdef in checker_self.program.classes {
+    if ty = checker_self.resolver.get_named_in(cdef.mod_name, cdef.name), ty.origin.size > 0 {
+      continue
+    }
+    checker_self.current_module = cdef.mod_name
+    skip = Set(String).new()
+    for tp in cdef.type_params {
+      skip.add(tp)
+    }
+    for f in cdef.fields {
+      checker_self.type_part_seen_skip(f.type, skip)
+    }
+  }
+  for lib_def in checker_self.program.libs {
+    checker_self.current_module = lib_def.mod_name
+    empty = Set(String).new()
+    for lay in lib_def.layouts {
+      for f in lay.fields {
+        checker_self.type_part_seen_skip(f.type, empty)
+      }
+    }
+  }
+  checker_self.current_module = saved
+}
+
 // std.fs's and std.process's own calls of the three runtime entries
 // they wrap (`argv`, `env_get`, `file_exists`): the builtins #argv,
 // #env_get and #file_exists, names no program can write, so a program's
@@ -1553,4 +1867,74 @@ pub fn (checker_self: Checker) std_io_builtin(expr: Expr) {
   if expr.callee == "argv" || expr.callee == "env_get" || expr.callee == "file_exists" {
     expr.callee = "#${expr.callee}"
   }
+}
+
+// All non-type-level instance methods named `name` on `ty` (regardless of
+// visibility, used for owner-module checks and private-method diagnostics).
+pub fn (checker_self: Checker) instance_methods_of(ty: Ty, name: String): Array(FuncSig) {
+  out: Array(FuncSig) = []
+  for mi in checker_self.method_indices_named(name) {
+    ms = checker_self.methods[mi]
+    if ms.is_method_of(ty) && !ms.node.type_method {
+      out.push(ms)
+    }
+  }
+  out
+}
+
+// All non-type-level instance methods named `name` on `ty`, including generic
+// template methods matching `ty.origin`.
+pub fn (checker_self: Checker) instance_methods_or_generic(ty: Ty, name: String): Array(FuncSig) {
+  out: Array(FuncSig) = []
+  for mi in checker_self.method_indices_named(name) {
+    ms = checker_self.methods[mi]
+    if !ms.node.type_method && (ms.is_method_of(ty) || (ty.origin.size > 0 && ms.node.generic && ms.owner == ty.origin && ms.node.owner_mod == ty.mod_name)) {
+      out.push(ms)
+    }
+  }
+  out
+}
+
+// All non-type-level instance methods named `name` on `ty` that are visible
+// from `from_mod`.
+pub fn (checker_self: Checker) visible_instance_methods_from(ty: Ty, name: String, from_mod: String): Array(FuncSig) {
+  out: Array(FuncSig) = []
+  for ms in checker_self.instance_methods_of(ty, name) {
+    if checker_self.method_is_visible(ms.node, from_mod) {
+      out.push(ms)
+    }
+  }
+  out
+}
+
+// All non-type-level instance methods named `name` on `ty` that are visible
+// from `current_module`.
+pub fn (checker_self: Checker) visible_instance_methods(ty: Ty, name: String): Array(FuncSig) {
+  checker_self.visible_instance_methods_from(ty, name, checker_self.current_module)
+}
+
+// All non-type-level instance methods named `name` with raw owner name `owner`
+// (and matching `owner_mod` when non-empty) that are visible from `from_mod`.
+pub fn (checker_self: Checker) named_instance_methods(owner: String, owner_mod: String, name: String, from_mod: String): Array(FuncSig) {
+  out: Array(FuncSig) = []
+  for mi in checker_self.method_indices_named(name) {
+    ms = checker_self.methods[mi]
+    if ms.owner == owner && !ms.node.type_method && (owner_mod.size == 0 || ms.node.owner_mod.size == 0 || ms.node.owner_mod == owner_mod) && checker_self.method_is_visible(ms.node, from_mod) {
+      out.push(ms)
+    }
+  }
+  out
+}
+
+// All non-type-level `initialize` constructors defined in `ty`'s own module.
+// Cross-module `fn (x: mod.T) initialize` methods are ordinary extension methods,
+// not constructors for `T.new(...)`.
+pub fn (checker_self: Checker) class_init_methods(ty: Ty): Array(FuncSig) {
+  out: Array(FuncSig) = []
+  for ms in checker_self.instance_methods_of(ty, "initialize") {
+    if ms.node.mod_name == ty.mod_name {
+      out.push(ms)
+    }
+  }
+  out
 }

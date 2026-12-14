@@ -84,13 +84,13 @@ pub fn json_quote(s: String): String {
 // A type's part of a generated function's name: letters, digits and
 // underscores.
 pub fn json_key(ty: Ty): String {
-  raw = "${ty.mod_name}_${mangle_ty(ty)}"
+  raw = canon_ty_key(ty)
   b = Buf.new()
   for c in raw.bytes {
-    if c == 95 || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) {
+    if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) {
       b.push_byte(c)
     } else {
-      b.push_str("_")
+      b.push_str("_${c}_")
     }
   }
   b.to_s()
@@ -108,7 +108,7 @@ pub class JsonGen {
   }
 
   pub fn ph(ty: Ty): String {
-    key = mangle_ty(ty) + "@" + ty.mod_name
+    key = canon_ty_key(ty)
     i = 0
     while i < self.keys.size {
       if self.keys[i] == key {
@@ -166,6 +166,9 @@ pub fn (checker_self: Checker) json_problem(ty: Ty, decode: Bool, seen: Array(St
     if ty.c_scalar > 0 {
       return json_unsupported(ty, where)
     }
+    if ty.is_enum() && decode && ty.error_mark {
+      return "${where}: ${ty.show()} is an Error type and cannot be decoded directly from JSON"
+    }
     return ""
   }
   if ty.is_nil() {
@@ -184,14 +187,14 @@ pub fn (checker_self: Checker) json_problem(ty: Ty, decode: Bool, seen: Array(St
     return ""
   }
   if ty.is_union() {
-    if ty.is_nilable() && ty.members.size == 2 {
-      return checker_self.json_problem(ty_without_nil(ty), decode, seen, where)
-    }
-    key = mangle_ty(ty) + "@" + ty.mod_name
+    key = canon_ty_key(ty)
     if seen.has(key) {
       return ""
     }
     seen.push(key)
+    if ty.is_nilable() && ty.members.size == 2 {
+      return checker_self.json_problem(ty_without_nil(ty), decode, seen, where)
+    }
     kinds: Array(Int) = []
     for m in ty.members {
       k = json_union_kind(m)
@@ -225,7 +228,10 @@ pub fn (checker_self: Checker) json_problem(ty: Ty, decode: Bool, seen: Array(St
     }
   }
   if (ty.is_struct() || ty.is_class()) && !ty.is_clayout() {
-    key = mangle_ty(ty) + "@" + ty.mod_name
+    if decode && ty.error_mark {
+      return "${where}: ${ty.show()} is an Error type and cannot be decoded directly from JSON"
+    }
+    key = canon_ty_key(ty)
     if seen.has(key) {
       return ""
     }
@@ -417,30 +423,34 @@ pub fn (checker_self: Checker) json_type_arg(e: Expr): TypeName? {
 
 // The call expr made a call of sig, its arguments (arg_tys, checked)
 // fitted to the parameters, defaults and named arguments placed as for
-// any call, in std.json's module.
+// any call.
 pub fn (checker_self: Checker) json_call_to(expr: Expr, sig: FuncSig, arg_tys: Array(Ty)): Ty {
-  saved = checker_self.current_module
-  checker_self.current_module = "std.json"
   checker_self.fill_defaults(expr, sig.node)
-  i = 0
-  while i < expr.args.size && i < sig.params.size {
-    got = checker_self.t_int()
-    if i < arg_tys.size {
-      got = arg_tys[i]
-    } else {
-      got = checker_self.check_default_arg(expr, i, sig.params, sig.node)
+  ord_i = 0
+  while ord_i < expr.args.size {
+    i = ord_i
+    if ord = expr.arg_order, ord.size == expr.args.size {
+      i = ord[ord_i]
     }
-    got = checker_self.fit_call_arg(expr.args[i], got, sig.params[i])
-    if !ty_assignable(got, sig.params[i]) {
-      // The number as written: decode's type, its second argument, is
-      // no longer among the arguments.
-      n = i + 1
-      if expr.callee == "decode" && i > 0 {
-        n = i + 2
+    if i < sig.params.size {
+      got = checker_self.t_int()
+      if i < arg_tys.size {
+        got = arg_tys[i]
+      } else {
+        got = checker_self.check_default_arg(expr, i, sig.params, sig.node)
       }
-      checker_self.fail(expr.args[i].loc, "argument ${n} of json.${expr.callee} ${checker_self.arg_is_text(got, sig.params[i])}")
+      got = checker_self.fit_call_arg(expr.args[i], got, sig.params[i])
+      if !ty_assignable(got, sig.params[i]) {
+        // The number as written: decode's type, its second argument, is
+        // no longer among the arguments.
+        n = i + 1
+        if expr.callee == "decode" && i > 0 {
+          n = i + 2
+        }
+        checker_self.fail(expr.args[i].loc, "argument ${n} of json.${expr.callee} ${checker_self.arg_is_text(got, sig.params[i])}")
+      }
     }
-    i += 1
+    ord_i += 1
   }
   if expr.args.size > sig.params.size {
     most = sig.params.size
@@ -451,7 +461,6 @@ pub fn (checker_self: Checker) json_call_to(expr: Expr, sig: FuncSig, arg_tys: A
   }
   expr.resolved = sig.node.emit_name
   expr.receiver = nil
-  checker_self.current_module = saved
   sig.ret
 }
 
@@ -494,19 +503,19 @@ pub fn (checker_self: Checker) json_register(name: String, text: String, gen: Js
   fnn.emit_name = name
   checker_self.alloc_ol(fnn)
   checker_self.resolver.clear_tparams()
-  saved_scope = checker_self.resolver.scope_mod
-  checker_self.resolver.scope_mod = "std.json"
+  saved_mod = checker_self.current_module
+  checker_self.current_module = "std.json"
   params: Array(Ty) = []
   for prm in fnn.params {
-    params.push(checker_self.resolver.resolve_value(prm.type))
+    params.push(checker_self.resolve_value_in_module(prm.type))
     checker_self.pull_resolve()
   }
   ret = checker_self.t_void()
   if t = fnn.return_type {
-    ret = checker_self.resolver.resolve(t)
+    ret = checker_self.resolve_in_module(t)
     checker_self.pull_resolve()
   }
-  checker_self.resolver.scope_mod = saved_scope
+  checker_self.current_module = saved_mod
   checker_self.program.functions.push(fnn)
   sig = FuncSig.new(name, fnn, params, ret)
   checker_self.functions.push(sig)
@@ -656,18 +665,28 @@ pub fn json_dec_call(ty: Ty, j: String, deps: Array(Ty)): String {
 // (a struct or a class, or an Array or a Hash holding one), which moves
 // the cursor.
 pub fn json_nests(ty: Ty): Bool {
+  seen: Array(String) = []
+  json_nests_seen(ty, seen)
+}
+
+pub fn json_nests_seen(ty: Ty, seen: Array(String)): Bool {
+  key = canon_ty_key(ty)
+  if seen.has(key) {
+    return true
+  }
+  seen.push(key)
   t = if ty.is_nilable() && ty.members.size == 2 { ty_without_nil(ty) } else { ty }
   if t.is_int() || t.is_float() || t.is_string() || t.is_bool() || t.is_enum() || json_std_type(t, "Json") || json_std_type(t, "JsonValue") {
     return false
   }
   if t.is_array() {
     if e = t.inner {
-      return json_nests(e)
+      return json_nests_seen(e, seen)
     }
   }
   if t.is_hash() {
     if v = t.val {
-      return json_nests(v)
+      return json_nests_seen(v, seen)
     }
   }
   true
@@ -943,8 +962,11 @@ pub fn json_dec_object(b: Buf, ty: Ty, t0: String, gen: JsonGen, deps: Array(Ty)
   lit = Buf.new()
   lit.push_str("${t0} {")
   first = true
+  has_defaulted = false
   for i, f in ty.fields {
-    if !f.defaulted {
+    if f.defaulted {
+      has_defaulted = true
+    } else {
       if !f.ty.includes_nil() {
         b.push_str("  g${i} = f${i} ?? return codec_missing(${json_quote(f.name)})\n")
       }
@@ -960,21 +982,48 @@ pub fn json_dec_object(b: Buf, ty: Ty, t0: String, gen: JsonGen, deps: Array(Ty)
     }
   }
   lit.push_str(" }")
-  b.push_str("  out = ${lit.to_s()}\n")
-  for i, f in ty.fields {
-    if f.defaulted {
-      if f.ty.includes_nil() {
-        b.push_str("  if s${i} {\n")
-        b.push_str("    out.${f.name} = f${i}\n")
-        b.push_str("  }\n")
+  if ty.is_class() && ty.is_const && has_defaulted {
+    b.push_str("  def = ${lit.to_s()}\n")
+    full = Buf.new()
+    full.push_str("${t0} {")
+    full_first = true
+    for i, f in ty.fields {
+      if !full_first {
+        full.push_str(",")
+      }
+      full_first = false
+      if f.defaulted {
+        if f.ty.includes_nil() {
+          b.push_str("  d${i} = if s${i} { f${i} } else { def.${f.name} }\n")
+        } else {
+          b.push_str("  d${i} = f${i} ?? def.${f.name}\n")
+        }
+        full.push_str(" ${f.name}: d${i}")
+      } else if f.ty.includes_nil() {
+        full.push_str(" ${f.name}: f${i}")
       } else {
-        b.push_str("  if w${i} = f${i} {\n")
-        b.push_str("    out.${f.name} = w${i}\n")
-        b.push_str("  }\n")
+        full.push_str(" ${f.name}: g${i}")
       }
     }
+    full.push_str(" }")
+    b.push_str("  ${full.to_s()}\n")
+  } else {
+    b.push_str("  out = ${lit.to_s()}\n")
+    for i, f in ty.fields {
+      if f.defaulted {
+        if f.ty.includes_nil() {
+          b.push_str("  if s${i} {\n")
+          b.push_str("    out.${f.name} = f${i}\n")
+          b.push_str("  }\n")
+        } else {
+          b.push_str("  if w${i} = f${i} {\n")
+          b.push_str("    out.${f.name} = w${i}\n")
+          b.push_str("  }\n")
+        }
+      }
+    }
+    b.push_str("  out\n")
   }
-  b.push_str("  out\n")
 }
 
 // ---- encoding
@@ -1085,10 +1134,22 @@ pub fn (checker_self: Checker) json_enc_fn(ty: Ty, loc: Location): String {
 // writer of a struct, class, Array or Hash is named and noted in deps,
 // to be written after the function that calls it.
 pub fn json_enc_inline(b: Buf, ind: String, ty: Ty, x: String, gen: JsonGen, deps: Array(Ty)) {
+  seen: Array(String) = []
+  json_enc_inline_seen(b, ind, ty, x, gen, deps, seen)
+}
+
+pub fn json_enc_inline_seen(b: Buf, ind: String, ty: Ty, x: String, gen: JsonGen, deps: Array(Ty), seen: Array(String)) {
   if ty.is_nilable() && ty.members.size == 2 {
+    key = canon_ty_key(ty)
+    if seen.has(key) {
+      deps.push(ty)
+      b.push_str("${ind}__avant_json_enc__${json_key(ty)}(b, ${x})\n")
+      return
+    }
+    seen.push(key)
     n = gen.local("x")
     b.push_str("${ind}if ${n} = ${x} {\n")
-    json_enc_inline(b, ind + "  ", ty_without_nil(ty), n, gen, deps)
+    json_enc_inline_seen(b, ind + "  ", ty_without_nil(ty), n, gen, deps, seen)
     b.push_str("${ind}} else {\n")
     b.push_str("${ind}  b.push_str(\"null\")\n")
     b.push_str("${ind}}\n")
@@ -1105,7 +1166,7 @@ pub fn json_enc_inline(b: Buf, ind: String, ty: Ty, x: String, gen: JsonGen, dep
   } else if ty.is_nil() {
     b.push_str("${ind}b.push_str(\"null\")\n")
   } else if ty.is_enum() {
-    b.push_str("${ind}builder_escape(b, \"\${${x}}\")\n")
+    b.push_str("${ind}builder_escape(b, ${x}.name())\n")
   } else if json_std_type(ty, "Json") {
     b.push_str("${ind}b.push_str(${x}.text())\n")
   } else if json_std_type(ty, "JsonBuilder") {

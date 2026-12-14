@@ -1,0 +1,391 @@
+// Regression tests covering index-assignment receiver pre-checking,
+// deferred-lambda fallthrough preserving pre-checked arguments, chained
+// Mutex.with drop-guard preservation, visibility-module scoping and
+// diagnostics for late interface opt-ins and derived operators, cross-module
+// equality/hash/MIR key-method isolation, generalized nested container
+// literal widening, module-qualified builtin type aliases, package lockfile
+// rev pinning and unpinned-to-pinned fetch transitions, and case-insensitive
+// URL redirect scheme checks.
+
+import std.fs
+import std.process
+import std.testing
+
+fn run_git(args: Array(String)): Bool {
+  if res = process.output("git", args) {
+    return res.status == 0
+  }
+  false
+}
+
+fn git_head_sha(repo: String): String {
+  if res = process.output("git", ["-C", repo, "rev-parse", "HEAD"]) {
+    if res.status == 0 {
+      return res.stdout.strip()
+    }
+  }
+  ""
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Index assignment receiver must not be destructively re-checked.
+  t.test("index-assign-receiver-not-rechecked", () {
+    sub = "${dir}/idx_assign_precheck"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/m.av", "pub class Store {\n  pub items: Array(Int)\n\n  pub fn initialize(self.items) {}\n\n  pub fn get_items: Array(Int) {\n    self.items\n  }\n}\n\npub fn make_store(a: Int, b: Int): Store {\n  Store.new([a, b])\n}\n\npub fn get_items(s: Store): Array(Int) {\n  s.items\n}\n")
+    p_main = "${sub}/main.av"
+    _ = fs.write(p_main, "import m\n\nfn get_items(s: m.Store): String {\n  _ = s\n  \"shadowed\"\n}\n\nfn make_store(a: Int, b: Int): String {\n  \"\${a}:\${b}\"\n}\n\nfn main {\n  s = m.make_store(10, 20)\n  m.get_items(s)[0] = 42\n  s2 = m.make_store(1, 2)\n  s2.get_items()[1] = 99\n  puts(\"\${s.items[0]}:\${s.items[1]}:\${s2.items[0]}:\${s2.items[1]}\")\n}\n")
+    if res = process.output(compiler, ["run", p_main]) {
+      t.check_eq(res.status, 0, "module-qualified index assignment compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42:20:1:99", "index assignment mutates target array cleanly")
+    } else _ {
+      t.fail("failed to run idx_assign_precheck/main.av")
+    }
+    nil
+  })
+
+  // 2. Deferred-lambda fallthrough in type calls and method calls must
+  // preserve pre-checked non-deferred arguments without re-checking them.
+  t.test("deferred-lambda-fallthrough-preserves-prechecked-args", () {
+    sub = "${dir}/deferred_fallthrough"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/m.av", "pub fn val: Int {\n  41\n}\n")
+    p_main = "${sub}/main.av"
+    _ = fs.write(p_main, "import m\n\nfn val: String {\n  \"shadowed\"\n}\n\nstruct Runner {\n  pub fn self.run(n: Int, f: Int | fn(Int): Int): Int {\n    switch f {\n      case cb: fn(Int): Int { cb(n) }\n      case k: Int { n + k }\n    }\n  }\n}\n\nfn (r: Runner) apply(n: Int, f: Int | fn(Int): Int): Int {\n  _ = r\n  switch f {\n    case cb: fn(Int): Int { cb(n) }\n    case k: Int { n + k }\n  }\n}\n\nfn main {\n  r = Runner {}\n  a = Runner.run(m.val(), (x: Int) { x + 1 })\n  b = r.apply(m.val(), (x: Int) { x + 2 })\n  puts(\"\${a}:\${b}\")\n}\n")
+    if res = process.output(compiler, ["run", p_main]) {
+      t.check_eq(res.status, 0, "deferred-lambda fallthrough compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42:43", "pre-checked module-qualified args are preserved across fallthrough")
+    } else _ {
+      t.fail("failed to run deferred_fallthrough/main.av")
+    }
+    nil
+  })
+
+  // 3. Chained Mutex.with expressions must preserve the outer drop guard.
+  t.test("chained-mutex-with-drop-guard-preservation", () {
+    p_mtx = "${dir}/chained_mutex_with.av"
+    _ = fs.write(p_mtx, "import std.sync\n\nclass Box {\n  pub v: Int\n\n  pub fn initialize(self.v) {}\n}\n\nfn main {\n  inner = sync.Mutex.new(Box.new(10))\n  outer = sync.Mutex.new(inner)\n  (outer.with((m) { m })).with((b) {\n    b.v += 32\n  })\n  res = (outer.with((m) { m })).with((b) { b.v })\n  puts(res)\n}\n")
+    if res = process.output(compiler, ["run", p_mtx]) {
+      t.check_eq(res.status, 0, "chained Mutex.with dropped statement compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42", "chained Mutex.with updates and reads protected value cleanly")
+    } else _ {
+      t.fail("failed to run chained_mutex_with.av")
+    }
+
+    p_mtx_bad = "${dir}/chained_mutex_with_unused_ret.av"
+    _ = fs.write(p_mtx_bad, "import std.sync\n\nclass Box {\n  pub v: Int\n\n  pub fn initialize(self.v) {}\n}\n\nfn main {\n  inner = sync.Mutex.new(Box.new(10))\n  outer = sync.Mutex.new(inner)\n  (outer.with((m) { m })).with((b): Int {\n    b.v\n  })\n}\n")
+    if res = process.output(compiler, ["run", p_mtx_bad]) {
+      t.check(res.status > 0 && res.status < 128, "chained Mutex.with dropped statement refuses declared return type: ${res.stderr}")
+      t.check(res.stderr.contains("value is unused"), "chained Mutex.with dropped statement reports unused value diagnostic: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run chained_mutex_with_unused_ret.av")
+    }
+    nil
+  })
+
+  // 4. Private late opt-in interface default methods may call sibling default
+  // methods and private witness methods in the opting-in module, while
+  // remaining private to that module.
+  t.test("private-late-optin-defaults-sibling-and-private-witness", () {
+    sub = "${dir}/priv_optin_sibling_witness"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub struct S {\n  pub x: Int\n}\n\npub interface Compute {\n  fn witness: Int\n  fn step: Int {\n    self.witness() + 1\n  }\n  fn run: Int {\n    self.step() * 2\n  }\n}\n")
+    _ = fs.write("${sub}/b.av", "import a\n\nfn (s: a.S) witness: Int {\n  s.x + 10\n}\n\na.S: a.Compute\n\npub fn run_in_b(s: a.S): Int {\n  s.run()\n}\n")
+    p_ok = "${sub}/main.av"
+    _ = fs.write(p_ok, "import a\nimport b\n\nfn main {\n  puts(b.run_in_b(a.S { x: 5 }))\n}\n")
+    if res = process.output(compiler, ["run", p_ok]) {
+      t.check_eq(res.status, 0, "private late opt-in default calling sibling default and private witness compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "32", "private late opt-in default chain produces expected result")
+    } else _ {
+      t.fail("failed to run priv_optin_sibling_witness/main.av")
+    }
+
+    p_bad = "${sub}/bad.av"
+    _ = fs.write(p_bad, "import a\nimport b\n\nfn main {\n  _ = b.run_in_b(a.S { x: 1 })\n  puts(a.S { x: 2 }.run())\n}\n")
+    if res = process.output(compiler, ["run", p_bad]) {
+      t.check(res.status > 0 && res.status < 128, "unrelated module cannot call private late opt-in default method: ${res.stderr}")
+      t.check(res.stderr.contains("is private to its module"), "unrelated module failure reports privacy: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run priv_optin_sibling_witness/bad.av")
+    }
+    nil
+  })
+
+  // 5. Derived `<` from a private late opt-in `compare` default method
+  // propagates vis_mod to the opting-in module and does not leak to other
+  // modules.
+  t.test("derived-lt-vis-mod-propagation", () {
+    sub = "${dir}/derived_lt_vis_mod"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub struct Item {\n  pub v: Int\n}\n\npub interface Ord {\n  fn rank: Int\n  fn compare(other: Item): Int {\n    self.rank() - other.v\n  }\n}\n")
+    _ = fs.write("${sub}/b.av", "import a\n\nfn (it: a.Item) rank: Int {\n  it.v\n}\n\na.Item: a.Ord\n\npub fn is_less(x: a.Item, y: a.Item): Bool {\n  x < y\n}\n")
+    p_ok = "${sub}/main.av"
+    _ = fs.write(p_ok, "import a\nimport b\n\nfn main {\n  puts(\"\${b.is_less(a.Item { v: 1 }, a.Item { v: 2 })}:\${b.is_less(a.Item { v: 3 }, a.Item { v: 2 })}\")\n}\n")
+    if res = process.output(compiler, ["run", p_ok]) {
+      t.check_eq(res.status, 0, "derived < in private late opt-in module compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "true:false", "derived < evaluates correctly in opting-in module")
+    } else _ {
+      t.fail("failed to run derived_lt_vis_mod/main.av")
+    }
+
+    p_leak = "${sub}/leak.av"
+    _ = fs.write(p_leak, "import a\nimport b\n\nfn main {\n  _ = b.is_less(a.Item { v: 1 }, a.Item { v: 2 })\n  puts(a.Item { v: 1 } < a.Item { v: 2 })\n}\n")
+    if res = process.output(compiler, ["run", p_leak]) {
+      t.check(res.status > 0 && res.status < 128, "derived < from private late opt-in does not leak to unrelated module: ${res.stderr}")
+      t.check(res.stderr.contains("is private") || res.stderr.contains("has no order") || res.stderr.contains("no method"), "leak refusal reports expected error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run derived_lt_vis_mod/leak.av")
+    }
+    nil
+  })
+
+  // 6. Public late opt-in of a builtin type into an interface with a default
+  // method is visible to modules importing the opting-in module.
+  t.test("public-builtin-late-optin-default-visibility", () {
+    sub = "${dir}/pub_builtin_optin"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub interface Tag {\n  fn tag_val: Int\n  fn doubled: Int {\n    self.tag_val() * 2\n  }\n}\n")
+    _ = fs.write("${sub}/b.av", "import a\n\nlib c {\n  fun malloc(n: Int): Ptr(Void)\n  fun free(p: Ptr(Void))\n}\n\npub fn make_ptr: Ptr(Void) {\n  c.malloc(8)\n}\n\npub fn free_ptr(p: Ptr(Void)) {\n  c.free(p)\n}\n\nfn (p: Ptr(Void)) tag_val: Int {\n  _ = p\n  21\n}\n\npub Ptr(Void): a.Tag\n")
+    p_c = "${sub}/main.av"
+    _ = fs.write(p_c, "import b\n\nfn main {\n  p = b.make_ptr()\n  puts(p.doubled())\n  b.free_ptr(p)\n}\n")
+    if res = process.output(compiler, ["run", p_c]) {
+      t.check_eq(res.status, 0, "public builtin late opt-in default method is visible via importing opt-in module: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42", "public builtin late opt-in default method returns expected value")
+    } else _ {
+      t.fail("failed to run pub_builtin_optin/main.av")
+    }
+    nil
+  })
+
+  // 7. Visibility filtering in equality/hash/order lookups and MIR key-method
+  // resolution ignores private external methods defined in unrelated modules.
+  t.test("equality-hash-visibility-filtering-and-mir-key-methods", () {
+    sub = "${dir}/vis_filter_eq_hash"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub struct Key {\n  pub x: Int\n}\n")
+    _ = fs.write("${sub}/c.av", "import a\n\nfn (k: a.Key) equals(other: a.Key): Bool {\n  _ = k\n  _ = other\n  false\n}\n\nfn (k: a.Key) hash(h: Hasher) {\n  _ = k\n  h.add(999)\n}\n\nfn (k: a.Key) compare(other: a.Key): Int {\n  _ = k\n  _ = other\n  1\n}\n\npub fn touch_c: Int {\n  k1 = a.Key { x: 1 }\n  k2 = a.Key { x: 1 }\n  if k1 == k2 || k1 < k2 { 1 } else { 0 }\n}\n")
+    p_main = "${sub}/main.av"
+    _ = fs.write(p_main, "import a\nimport c\n\nstruct Wrap {\n  pub k: a.Key\n\n  pub fn equals(other: Wrap): Bool {\n    self.k == other.k\n  }\n\n  pub fn hash(h: Hasher) {\n    h.add(self.k)\n  }\n}\n\nfn main {\n  _ = c.touch_c()\n  k1 = a.Key { x: 7 }\n  k2 = a.Key { x: 7 }\n  eq_ok = k1 == k2\n  m = [k1: 42]\n  got = m[k2] ?? 0\n  s: Set(a.Key) = [k1]\n  has_ok = s.has(k2)\n  wm = [Wrap { k: k1 }: 99]\n  wgot = wm[Wrap { k: k2 }] ?? 0\n  puts(\"\${eq_ok}:\${got}:\${has_ok}:\${wgot}\")\n}\n")
+    if res = process.output(compiler, ["run", p_main]) {
+      t.check_eq(res.status, 0, "unrelated private external equals/hash/compare do not interfere with structural eq/hash/Hash/Set: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "true:42:true:99", "structural ==, Hasher.add, Hash, and Set work cleanly")
+    } else _ {
+      t.fail("failed to run vis_filter_eq_hash/main.av")
+    }
+    nil
+  })
+
+  // 8. Private owner-module hash method called via h.add(s) across modules
+  // fails cleanly at compile time with privacy diagnostic.
+  t.test("private-owner-module-hash-refusal", () {
+    sub = "${dir}/priv_owner_hash"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub struct Secret {\n  pub x: Int\n\n  fn equals(other: Secret): Bool {\n    self.x == other.x\n  }\n\n  fn hash(h: Hasher) {\n    h.add(self.x)\n  }\n}\n")
+    p_main = "${sub}/main.av"
+    _ = fs.write(p_main, "import a\n\nstruct Wrap {\n  pub s: a.Secret\n\n  pub fn equals(other: Wrap): Bool {\n    self.s == other.s\n  }\n\n  pub fn hash(h: Hasher) {\n    h.add(self.s)\n  }\n}\n\nfn main {\n  m = [Wrap { s: a.Secret { x: 1 } }: 1]\n  puts(m.size)\n}\n")
+    if res = process.output(compiler, ["run", p_main]) {
+      t.check(res.status > 0 && res.status < 128, "h.add(a.Secret) with private owner-module hash fails at compile time: ${res.stderr}")
+      t.check(res.stderr.contains("is private to its module; mark it pub"), "private owner-module hash reports privacy diagnostic: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run priv_owner_hash/main.av")
+    }
+    nil
+  })
+
+  // 9. Private-method diagnostic prints the opting-in visibility module,
+  // not the interface's defining module.
+  t.test("private-method-diagnostic-names-vis-mod", () {
+    sub = "${dir}/priv_diag_vis_mod"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/iface_m.av", "pub interface Greeter {\n  fn hello: String {\n    \"hi\"\n  }\n}\n")
+    _ = fs.write("${sub}/optin_m.av", "import iface_m\n\npub struct Person {\n  pub name: String\n}\n\nPerson: iface_m.Greeter\n")
+    p_main = "${sub}/main.av"
+    _ = fs.write(p_main, "import optin_m\n\nfn main {\n  puts(optin_m.Person { name: \"a\" }.hello())\n}\n")
+    if res = process.output(compiler, ["run", p_main]) {
+      t.check(res.status > 0 && res.status < 128, "calling private late opt-in method fails at compile time: ${res.stderr}")
+      t.check(res.stderr.contains("of module optin_m is private to its module; mark it pub"), "private-method diagnostic names optin_m (vis_mod): ${res.stderr}")
+      t.check(!res.stderr.contains("of module iface_m is private"), "private-method diagnostic does not misattribute to iface_m: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run priv_diag_vis_mod/main.av")
+    }
+    nil
+  })
+
+  // 10. Distinct modules may define private late opt-ins with the same
+  // default method signature on the same foreign type without duplicate
+  // method collision.
+  t.test("methods-meet-distinguishes-vis-mod", () {
+    sub = "${dir}/methods_meet_vis_mod"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub struct Target {\n  pub v: Int\n}\n\npub interface Calc1 {\n  fn step1: Int\n  fn twice(a: Int): Int {\n    self.step1() + a\n  }\n}\n\npub interface Calc2 {\n  fn step2: Int\n  fn twice(a: Int, b: Int): Int {\n    self.step2() + a + b\n  }\n}\n")
+    _ = fs.write("${sub}/m1.av", "import a\n\nfn (t: a.Target) step1: Int {\n  t.v + 1\n}\n\na.Target: a.Calc1\n\npub fn f1(t: a.Target): Int {\n  t.twice(6)\n}\n")
+    _ = fs.write("${sub}/m2.av", "import a\n\nfn (t: a.Target) step2: Int {\n  t.v + 10\n}\n\na.Target: a.Calc2\n\npub fn f2(t: a.Target): Int {\n  t.twice(5, 10)\n}\n")
+    p_main = "${sub}/main.av"
+    _ = fs.write(p_main, "import a\nimport m1\nimport m2\n\nfn main {\n  t = a.Target { v: 5 }\n  puts(\"\${m1.f1(t)}:\${m2.f2(t)}\")\n}\n")
+    if res = process.output(compiler, ["run", p_main]) {
+      t.check_eq(res.status, 0, "two modules with private late opt-ins on same foreign type compile together: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "12:30", "each module dispatches to its own private late opt-in")
+    } else _ {
+      t.fail("failed to run methods_meet_vis_mod/main.av")
+    }
+    nil
+  })
+
+  // 11. Generalized nested container literal widening across declarations,
+  // overloaded calls, methods, type calls, and deferred-lambda contexts.
+  t.test("generalized-nested-container-literal-widening", () {
+    p_lit = "${dir}/nested_lit_widening.av"
+    _ = fs.write(p_lit, "fn sum_nested(xs: Array(Array(Float64))): Float64 {\n  total = 0.0\n  for row in xs {\n    for v in row {\n      total += v\n    }\n  }\n  total\n}\n\nfn sum_nested(s: String): Float64 {\n  _ = s\n  -1.0\n}\n\nfn count_map(m: Hash(String, Array(Float64))): Int {\n  n = 0\n  if a = m[\"a\"] {\n    n += a.size\n  }\n  if b = m[\"b\"] {\n    n += b.size\n  }\n  n\n}\n\nfn with_cb(xs: Array(Array(Float64)), f: fn(Float64): Float64): Float64 {\n  f(xs[0][0])\n}\n\nstruct Helper {\n  pub fn self.take_nested(xs: Array(Array(Int))): Int {\n    xs[0].size + xs[1].size\n  }\n}\n\nfn (h: Helper) take_sets(xs: Array(Set(Int))): Int {\n  _ = h\n  xs[0].size + xs[1].size\n}\n\nfn main {\n  x: Array(Array(Float64)) = [[1, 2], [3]]\n  y: Array(Array(Int)) = [[], [1]]\n  z: Hash(String, Array(Float64)) = [\"a\": [1, 2], \"b\": []]\n  s: Array(Set(Int)) = [[1, 2], []]\n  r1 = sum_nested([[1, 2], [3]])\n  r2 = count_map([\"a\": [1, 2], \"b\": []])\n  r3 = with_cb([[4, 5]], (v) { v + 0.5 })\n  r4 = Helper {}.take_sets([[1, 2], []])\n  r5 = Helper.take_nested([[1, 2], []])\n  puts(\"\${x[0][0]}:\${y[1][0]}:\${z[\"a\"]?.size ?? 0}:\${s[0].size}:\${r1}:\${r2}:\${r3}:\${r4}:\${r5}\")\n}\n")
+    if res = process.output(compiler, ["run", p_lit]) {
+      t.check_eq(res.status, 0, "generalized nested container literal widening compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1.0:1:2:2:6.0:2:4.5:2:2", "nested container literals widen cleanly in all positions")
+    } else _ {
+      t.fail("failed to run nested_lit_widening.av")
+    }
+    nil
+  })
+
+  // 12. Module-qualified builtin and generic type aliases work for constants,
+  // constructors, and struct literals, and non-value aliases report clear
+  // errors.
+  t.test("module-qualified-builtin-type-aliases", () {
+    sub = "${dir}/mod_qual_builtin_alias"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/m.av", "pub struct Box(T) {\n  pub v: T\n}\n\npub class Cell(T) {\n  pub v: T\n\n  pub fn initialize(self.v) {}\n}\n\npub type MyFloat = Float64\npub type MyInt = Int32\npub type MyBuf = Buf\npub type MyBox = Box(Int)\npub type MyCell = Cell(Int)\npub type MyUnion = Int | String\n")
+    p_ok = "${sub}/main.av"
+    _ = fs.write(p_ok, "import m\n\nfn main {\n  pi_ok = m.MyFloat.pi > 3.14\n  imax = m.MyInt.max\n  b = m.MyBuf.new()\n  b.push_str(\"ok\")\n  bx = m.MyBox { v: 7 }\n  cl = m.MyCell.new(9)\n  puts(\"\${pi_ok}:\${imax}:\${b.to_s()}:\${bx.v}:\${cl.v}\")\n}\n")
+    if res = process.output(compiler, ["run", p_ok]) {
+      t.check_eq(res.status, 0, "module-qualified builtin and generic type aliases compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "true:2147483647:ok:7:9", "module-qualified builtin and generic type aliases evaluate correctly")
+    } else _ {
+      t.fail("failed to run mod_qual_builtin_alias/main.av")
+    }
+
+    p_bad = "${sub}/bad.av"
+    _ = fs.write(p_bad, "import m\n\nfn main {\n  _ = m.MyUnion.new()\n}\n")
+    if res = process.output(compiler, ["run", p_bad]) {
+      t.check(res.status > 0 && res.status < 128, "module-qualified union alias constructor fails at compile time: ${res.stderr}")
+      t.check(res.stderr.contains("m.MyUnion is an alias of a union or a function type, not one type"), "module-qualified union alias reports clear diagnostic: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run mod_qual_builtin_alias/bad.av")
+    }
+    nil
+  })
+
+  // 13. Package lockfile rev pin enforcement and unpinned-to-pinned fetch
+  // transitions for both tags and explicit commit SHAs.
+  t.test("pkg-lockfile-rev-pin-and-unpinned-to-pinned-fetch", () {
+    dep_repo = "${dir}/rev_pin_dep"
+    _ = fs.make_dir(dep_repo)
+    _ = fs.write("${dep_repo}/avant.toml", "[package]\nname = \"rev_pin_dep\"\n")
+    _ = fs.write("${dep_repo}/rev_pin_dep.av", "pub fn ver: Int {\n  1\n}\n")
+    ok_git = run_git(["init", "-q", dep_repo])
+    if !ok_git {
+      t.fail("git init failed for rev_pin_dep")
+      return nil
+    }
+    _ = run_git(["-C", dep_repo, "config", "user.name", "Test"])
+    _ = run_git(["-C", dep_repo, "config", "user.email", "test@example.com"])
+    _ = run_git(["-C", dep_repo, "add", "."])
+    _ = run_git(["-C", dep_repo, "commit", "-q", "-m", "v1"])
+    sha1 = git_head_sha(dep_repo)
+    _ = run_git(["-C", dep_repo, "tag", "v1"])
+
+    _ = fs.write("${dep_repo}/rev_pin_dep.av", "pub fn ver: Int {\n  2\n}\n")
+    _ = run_git(["-C", dep_repo, "add", "."])
+    _ = run_git(["-C", dep_repo, "commit", "-q", "-m", "v2"])
+    sha2 = git_head_sha(dep_repo)
+    t.check(sha1.size >= 40 && sha2.size >= 40 && sha1 != sha2, "local git repo has two distinct commits")
+
+    // 13a. Unpinned -> pinned to tag `v1`.
+    app_tag = "${dir}/app_tag"
+    _ = fs.make_dir(app_tag)
+    _ = fs.write("${app_tag}/avant.toml", "[package]\nname = \"app_tag\"\n\n[dependencies]\nrev_pin_dep = { git = \"${dep_repo}\" }\n")
+    _ = fs.write("${app_tag}/main.av", "import rev_pin_dep\n\nfn main {\n  puts(rev_pin_dep.ver())\n}\n")
+    if res = process.output(compiler, ["fetch", app_tag]) {
+      t.check_eq(res.status, 0, "initial unpinned fetch succeeds: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run initial fetch for app_tag")
+    }
+    if res = process.output(compiler, ["run", "${app_tag}/main.av"]) {
+      t.check_eq(res.status, 0, "unpinned app_tag runs cleanly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2", "unpinned app_tag resolves HEAD commit (v2)")
+    } else _ {
+      t.fail("failed to run unpinned app_tag")
+    }
+
+    // Pin to tag `v1` in avant.toml without fetching yet -> check must refuse stale lockfile.
+    _ = fs.write("${app_tag}/avant.toml", "[package]\nname = \"app_tag\"\n\n[dependencies]\nrev_pin_dep = { git = \"${dep_repo}\", rev = \"v1\" }\n")
+    if res = process.output(compiler, ["check", "${app_tag}/main.av"]) {
+      t.check(res.status != 0, "stale unpinned lockfile is refused once avant.toml pins rev = v1")
+      out = "${res.stdout}${res.stderr}"
+      t.check(out.contains("asks for rev_pin_dep at v1"), "stale lockfile refusal mentions requested rev v1: ${out}")
+    } else _ {
+      t.fail("failed to run check on stale app_tag")
+    }
+
+    // Re-fetch with rev = "v1" -> must update lockfile to v1 (sha1) cleanly.
+    if res = process.output(compiler, ["fetch", app_tag]) {
+      t.check_eq(res.status, 0, "fetch transitions unpinned lockfile to pinned tag v1: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run pinned fetch for app_tag")
+    }
+    if res = process.output(compiler, ["run", "${app_tag}/main.av"]) {
+      t.check_eq(res.status, 0, "tag-pinned app_tag runs cleanly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1", "tag-pinned app_tag resolves commit v1")
+    } else _ {
+      t.fail("failed to run tag-pinned app_tag")
+    }
+
+    // 13b. Unpinned -> pinned to explicit commit SHA (`sha1`).
+    app_sha = "${dir}/app_sha"
+    _ = fs.make_dir(app_sha)
+    _ = fs.write("${app_sha}/avant.toml", "[package]\nname = \"app_sha\"\n\n[dependencies]\nrev_pin_dep = { git = \"${dep_repo}\" }\n")
+    _ = fs.write("${app_sha}/main.av", "import rev_pin_dep\n\nfn main {\n  puts(rev_pin_dep.ver())\n}\n")
+    if res = process.output(compiler, ["fetch", app_sha]) {
+      t.check_eq(res.status, 0, "initial unpinned fetch for app_sha succeeds: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run initial fetch for app_sha")
+    }
+    _ = fs.write("${app_sha}/avant.toml", "[package]\nname = \"app_sha\"\n\n[dependencies]\nrev_pin_dep = { git = \"${dep_repo}\", rev = \"${sha1}\" }\n")
+    if res = process.output(compiler, ["fetch", app_sha]) {
+      t.check_eq(res.status, 0, "fetch transitions unpinned lockfile to pinned SHA without deadlock: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run SHA-pinned fetch for app_sha")
+    }
+    if res = process.output(compiler, ["run", "${app_sha}/main.av"]) {
+      t.check_eq(res.status, 0, "SHA-pinned app_sha runs cleanly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1", "SHA-pinned app_sha resolves commit sha1")
+    } else _ {
+      t.fail("failed to run SHA-pinned app_sha")
+    }
+    nil
+  })
+
+  // 14. Case-insensitive HTTP/HTTPS scheme prefix recognition used by the URL
+  // fuzz target.
+  t.test("url-fuzz-target-case-insensitive-scheme", () {
+    samples = ["http://example.com", "HTTP://example.com", "Http://example.com", "https://example.com", "HTTPS://example.com", "HtTpS://example.com"]
+    for loc in samples {
+      abs_http = (loc.size >= 7 && loc[..7].eq_ignore_ascii_case("http://")) || (loc.size >= 8 && loc[..8].eq_ignore_ascii_case("https://"))
+      t.check(abs_http, "case-insensitive scheme check accepts ${loc}")
+    }
+    non_http = ["/relative/path", "ftp://example.com", "http:missing-slashes", "https:/one-slash"]
+    for loc in non_http {
+      abs_http = (loc.size >= 7 && loc[..7].eq_ignore_ascii_case("http://")) || (loc.size >= 8 && loc[..8].eq_ignore_ascii_case("https://"))
+      t.check(!abs_http, "case-insensitive scheme check rejects ${loc}")
+    }
+    if res = process.output(compiler, ["format", "--check", "tests/fuzz/url/target.av"]) {
+      t.check_eq(res.status, 0, "tests/fuzz/url/target.av parses and formats cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to format-check tests/fuzz/url/target.av")
+    }
+    nil
+  })
+
+  t.finish()
+}

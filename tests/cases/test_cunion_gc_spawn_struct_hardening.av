@@ -1,0 +1,146 @@
+// Regression tests covering untagged C union GC rooting and inline frame
+// bitmaps, captured local struct mutation refusals inside spawn and .parallel,
+// and bare implicit field compound assignment refusals inside lambdas of
+// mutable class methods.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Untagged C union GC rooting and inline frame bitmap integrity.
+  t.test("cunion-gc-rooting-and-frame-bitmap", () {
+    // An untagged C union with multiple pointer fields at offset 0 must not
+    // be traced as a GC root or emit duplicate root bits that carry into
+    // adjacent frame slots and drop live String / Array(Int) roots during
+    // moving GC.
+    p_carry = "${dir}/cunion_multi_ptr_gc.av"
+    _ = fs.write(p_carry, "import std.gc\n\nlib C {\n  union FourPtrs {\n    a: Ptr(Int32)\n    b: Ptr(UInt8)\n    c: Ptr(Int32)\n    d: Ptr(UInt8)\n  }\n  struct Holder {\n    u: FourPtrs\n    arr: Int32[1]\n  }\n  fun calloc(nmemb: Int, size: Int): Ptr(Void)\n  fun free(p: Ptr(Void))\n}\n\nfn keep_strings(raw: Ptr(Void), flag: Bool): String {\n  p = raw.as(Holder)\n  res = \"\"\n  _ = (if flag { p } else { p }).arr[if true {\n    s1 = \"alpha-\" + \"0123456789\"\n    s2 = \"beta-\" + \"abcdefghij\"\n    s3 = \"gamma-\" + \"klmnopqrst\"\n    xs = [10, 20, 30, 40]\n    i = 0\n    while i < 8 {\n      j = 0\n      while j < 500 {\n        _ = \"junk-\" + \"\${i}-\${j}\"\n        j += 1\n      }\n      gc.collect()\n      i += 1\n    }\n    res = \"\${s1}:\${s2}:\${s3}:\${xs[0]},\${xs[1]},\${xs[2]},\${xs[3]}\"\n    0\n  } else {\n    0\n  }]\n  res\n}\n\nfn main {\n  raw = C.calloc(1, Holder.size)\n  puts(keep_strings(raw, true))\n  C.free(raw)\n}\n")
+    if d_res = process.output(compiler, ["dump", p_carry]) {
+      t.check_eq(d_res.status, 0, "FourPtrs C union program dumps MIR")
+      t.check(!d_res.stdout.contains(": %cunion_multi_ptr_gc.Holder slot"), "by-value Holder containing FourPtrs cunion is not marked as a GC root slot")
+    } else _ {
+      t.fail("failed to dump MIR for FourPtrs C union program")
+    }
+    bin_carry = "${dir}/cunion_multi_ptr_gc"
+    if c_res = process.output(compiler, ["compile", p_carry, bin_carry, "--debug"]) {
+      t.check_eq(c_res.status, 0, "FourPtrs C union GC program compiles")
+      if c_res.status == 0 {
+        if r_res = process.output("/bin/sh", ["-c", "AVANT_GC_VERIFY=1 \"${bin_carry}\""]) {
+          t.check_eq(r_res.status, 0, "FourPtrs C union survives moving GC under AVANT_GC_VERIFY=1 without frame-bitmap carry corruption")
+          t.check_eq(r_res.stdout.strip(), "alpha-0123456789:beta-abcdefghij:gamma-klmnopqrst:10,20,30,40", "all live Strings and Array(Int) beside FourPtrs stay intact")
+        } else _ {
+          t.fail("failed to run FourPtrs C union binary")
+        }
+      }
+    } else _ {
+      t.fail("failed to compile FourPtrs C union program")
+    }
+
+    // TwoPtrs union at offset 0 must not be marked as a GC root slot.
+    p_two = "${dir}/cunion_two_ptrs_gc.av"
+    _ = fs.write(p_two, "import std.gc\n\nlib C {\n  union TwoPtrs {\n    a: Ptr(Int32)\n    b: Ptr(UInt8)\n  }\n  struct Holder {\n    u: TwoPtrs\n    arr: Int32[1]\n  }\n  fun calloc(nmemb: Int, size: Int): Ptr(Void)\n  fun free(p: Ptr(Void))\n}\n\nfn keep_two(raw: Ptr(Void), flag: Bool): String {\n  p = raw.as(Holder)\n  res = \"\"\n  _ = (if flag { p } else { p }).arr[if true {\n    s1 = \"one-\" + \"two\"\n    gc.collect()\n    res = s1\n    0\n  } else {\n    0\n  }]\n  res\n}\n\nfn main {\n  raw = C.calloc(1, Holder.size)\n  puts(keep_two(raw, true))\n  C.free(raw)\n}\n")
+    if d_res = process.output(compiler, ["dump", p_two]) {
+      t.check_eq(d_res.status, 0, "TwoPtrs C union program dumps MIR")
+      t.check(!d_res.stdout.contains(": %cunion_two_ptrs_gc.Holder slot"), "by-value Holder containing TwoPtrs cunion is not marked as a GC root slot")
+    } else _ {
+      t.fail("failed to dump MIR for TwoPtrs C union program")
+    }
+
+    // A C union overlaying a pointer and an Int holding a non-pointer integer
+    // (0x123456789abc) must not be marked as a GC root across gc.collect().
+    p_int = "${dir}/cunion_ptr_or_int_gc.av"
+    _ = fs.write(p_int, "import std.gc\n\nlib C {\n  union PtrOrInt {\n    p: Ptr(Int32)\n    n: Int\n  }\n  struct Holder {\n    u: PtrOrInt\n    arr: Int32[1]\n  }\n  fun calloc(nmemb: Int, size: Int): Ptr(Void)\n  fun free(p: Ptr(Void))\n}\n\nfn exercise(raw: Ptr(Void), flag: Bool): String {\n  p = raw.as(Holder)\n  p.u.n = 0x123456789abc\n  res = \"\"\n  _ = (if flag { p } else { p }).arr[if true {\n    s1 = \"hello-\" + \"world\"\n    xs = [1, 2, 3]\n    i = 0\n    while i < 6 {\n      j = 0\n      while j < 400 {\n        _ = \"tmp-\" + \"\${i}-\${j}\"\n        j += 1\n      }\n      gc.collect()\n      i += 1\n    }\n    res = \"\${p.u.n}:\${s1}:\${xs.size}\"\n    0\n  } else {\n    0\n  }]\n  res\n}\n\nfn main {\n  raw = C.calloc(1, Holder.size)\n  puts(exercise(raw, true))\n  C.free(raw)\n}\n")
+    if d_res = process.output(compiler, ["dump", p_int]) {
+      t.check_eq(d_res.status, 0, "PtrOrInt C union program dumps MIR")
+      t.check(!d_res.stdout.contains(": %cunion_ptr_or_int_gc.Holder slot"), "by-value Holder containing PtrOrInt cunion is not marked as a GC root slot")
+    } else _ {
+      t.fail("failed to dump MIR for PtrOrInt C union program")
+    }
+    bin_int = "${dir}/cunion_ptr_or_int_gc"
+    if c_res = process.output(compiler, ["compile", p_int, bin_int, "--debug"]) {
+      t.check_eq(c_res.status, 0, "PtrOrInt C union GC program compiles")
+      if c_res.status == 0 {
+        if r_res = process.output("/bin/sh", ["-c", "AVANT_GC_VERIFY=1 \"${bin_int}\""]) {
+          t.check_eq(r_res.status, 0, "PtrOrInt C union with non-pointer Int survives AVANT_GC_VERIFY=1")
+          t.check_eq(r_res.stdout.strip(), "20015998343868:hello-world:3", "PtrOrInt value and live heap objects stay intact")
+        } else _ {
+          t.fail("failed to run PtrOrInt C union binary")
+        }
+      }
+    } else _ {
+      t.fail("failed to compile PtrOrInt C union program")
+    }
+    nil
+  })
+
+  // 2. Captured local struct mutations refused inside spawn and .parallel.
+  t.test("spawn-and-parallel-captured-struct-mutation-refusals", () {
+    p_spawn_field = "${dir}/spawn_struct_field_assign.av"
+    _ = fs.write(p_spawn_field, "struct S {\n  pub n: Int\n}\n\nfn main {\n  s = S { n: 1 }\n  h = spawn {\n    s.n = 99\n    s.n\n  }\n  _ = h.join()\n}\n")
+    t.rejects(p_spawn_field, "spawn cannot assign to s")
+
+    p_par_field = "${dir}/parallel_struct_field_assign.av"
+    _ = fs.write(p_par_field, "struct S {\n  pub n: Int\n}\n\nfn main {\n  s = S { n: 1 }\n  _ = [1, 2].parallel((x) {\n    s.n = x\n    s.n\n  })\n}\n")
+    t.rejects(p_par_field, ".parallel cannot assign to s")
+
+    p_spawn_compound = "${dir}/spawn_struct_field_compound.av"
+    _ = fs.write(p_spawn_compound, "struct S {\n  pub n: Int\n}\n\nfn main {\n  s = S { n: 1 }\n  h = spawn {\n    s.n += 1\n    s.n\n  }\n  _ = h.join()\n}\n")
+    t.rejects(p_spawn_compound, "spawn cannot assign to s")
+
+    p_spawn_carray = "${dir}/spawn_struct_carray_write.av"
+    _ = fs.write(p_spawn_carray, "struct S {\n  pub tag: Int\n  pub arr: Int[4]\n}\n\nfn main {\n  s = S { tag: 1 }\n  h = spawn {\n    s.arr[0] = 1\n    s.arr[0]\n  }\n  _ = h.join()\n}\n")
+    t.rejects(p_spawn_carray, "spawn cannot assign to s")
+
+    p_spawn_method = "${dir}/spawn_struct_mut_method.av"
+    _ = fs.write(p_spawn_method, "struct S {\n  pub n: Int\n\n  pub fn bump {\n    self.n += 1\n  }\n}\n\nfn main {\n  s = S { n: 1 }\n  h = spawn {\n    s.bump()\n    s.n\n  }\n  _ = h.join()\n}\n")
+    t.rejects(p_spawn_method, "spawn cannot mutate captured s")
+
+    p_par_method = "${dir}/parallel_struct_mut_method.av"
+    _ = fs.write(p_par_method, "struct S {\n  pub n: Int\n\n  pub fn bump {\n    self.n += 1\n  }\n}\n\nfn main {\n  s = S { n: 1 }\n  _ = [1, 2].parallel((x) {\n    _ = x\n    s.bump()\n    s.n\n  })\n}\n")
+    t.rejects(p_par_method, ".parallel cannot mutate captured s")
+
+    p_spawn_self_method = "${dir}/spawn_struct_self_mut_method.av"
+    _ = fs.write(p_spawn_self_method, "struct S {\n  pub n: Int\n\n  pub fn bump {\n    self.n += 1\n  }\n\n  pub fn run {\n    h = spawn {\n      self.bump()\n      self.n\n    }\n    _ = h.join()\n  }\n}\n\nfn main {\n  s = S { n: 1 }\n  s.run()\n}\n")
+    t.rejects(p_spawn_self_method, "spawn cannot mutate captured self")
+
+    p_spawn_op = "${dir}/spawn_struct_mut_op.av"
+    _ = fs.write(p_spawn_op, "struct S {\n  pub n: Int\n\n  pub fn +(d: Int): Int {\n    self.n += d\n    self.n\n  }\n}\n\nfn main {\n  s = S { n: 1 }\n  h = spawn {\n    s + 1\n  }\n  _ = h.join()\n}\n")
+    t.rejects(p_spawn_op, "spawn cannot mutate captured s")
+
+    // Positive: non-mutating struct method and field reads inside spawn and .parallel.
+    p_ok = "${dir}/spawn_parallel_struct_read_ok.av"
+    _ = fs.write(p_ok, "struct S {\n  pub n: Int\n\n  pub fn get: Int {\n    self.n\n  }\n}\n\nfn main {\n  s = S { n: 7 }\n  h = spawn {\n    s.get() + s.n\n  }\n  a = h.join()\n  bs = [1, 2, 3].parallel((x) {\n    s.get() + s.n + x\n  })\n  puts(\"\${a}:\${bs[0]},\${bs[1]},\${bs[2]}\")\n}\n")
+    if res = process.output(compiler, ["run", p_ok]) {
+      t.check_eq(res.status, 0, "non-mutating struct reads and methods inside spawn and .parallel compile and run")
+      t.check_eq(res.stdout.strip(), "14:15,16,17", "spawn and .parallel struct reads return expected values")
+    } else _ {
+      t.fail("failed to run positive spawn/parallel struct read test")
+    }
+    nil
+  })
+
+  // 3. Bare implicit field compound assignment refused inside lambda of mutable class method.
+  t.test("bare-implicit-field-compound-assign-in-lambda", () {
+    p_bare = "${dir}/bare_field_compound_in_lambda.av"
+    _ = fs.write(p_bare, "class Box {\n  x: Int = 0\n\n  pub fn inc {\n    f = () {\n      x += 1\n    }\n    f()\n  }\n}\n\nfn main {\n  b = Box.new()\n  b.inc()\n}\n")
+    t.rejects(p_bare, "is a field of")
+
+    // Positive: explicit self.x += 1 inside lambda of mutable class method still works.
+    p_self = "${dir}/self_field_compound_in_lambda_ok.av"
+    _ = fs.write(p_self, "class Box {\n  pub x: Int = 0\n\n  pub fn inc {\n    f = () {\n      self.x += 1\n    }\n    f()\n  }\n}\n\nfn main {\n  b = Box.new()\n  b.inc()\n  b.inc()\n  puts(\"\${b.x}\")\n}\n")
+    if res = process.output(compiler, ["run", p_self]) {
+      t.check_eq(res.status, 0, "explicit self.x += 1 inside lambda compiles and runs")
+      t.check_eq(res.stdout.strip(), "2", "explicit self.x += 1 mutates receiver field")
+    } else _ {
+      t.fail("failed to run positive self.x += 1 lambda test")
+    }
+    nil
+  })
+
+  t.finish()
+}

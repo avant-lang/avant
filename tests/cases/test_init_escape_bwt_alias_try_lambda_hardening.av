@@ -1,0 +1,144 @@
+// Regression tests covering self-escape followed by field mutation inside
+// initialize for const classes, handle classes, and startup-const classes;
+// aliased buffer rejection in avant_bwt_transform and avant_bwt_inverse; and
+// postfix ? inside inlined lambdas in const initializers and class field
+// defaults.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1a. const class initialize: escaping self to spawn before a field write is rejected.
+  t.test("const-class-init-spawn-escape-then-write-rejected", () {
+    p = "${dir}/const_init_spawn_escape.av"
+    _ = fs.write(p, "const class C {\n  pub x: Int = 0\n\n  fn initialize {\n    self.x = 1\n    h = spawn {\n      self.x\n    }\n    self.x = 2\n    _ = h.join()\n  }\n}\n\nfn main {\n  c = C.new()\n  puts(c.x)\n}\n")
+    t.rejects(p, "cannot assign field x of const class C after self escapes initialize")
+    nil
+  })
+
+  // 1b. const class initialize: deferred field write executing after spawn escape is rejected.
+  t.test("const-class-init-defer-write-after-escape-rejected", () {
+    p = "${dir}/const_init_defer_escape.av"
+    _ = fs.write(p, "const class C {\n  pub x: Int = 0\n\n  fn initialize {\n    defer {\n      self.x = 2\n    }\n    h = spawn {\n      self.x\n    }\n    _ = h.join()\n  }\n}\n\nfn main {\n  c = C.new()\n  puts(c.x)\n}\n")
+    t.rejects(p, "cannot assign field x of const class C after self escapes initialize")
+    nil
+  })
+
+  // 1c. const class initialize: loop back-edge writing a field after spawn escape is rejected.
+  t.test("const-class-init-loop-backedge-escape-write-rejected", () {
+    p = "${dir}/const_init_loop_escape.av"
+    _ = fs.write(p, "const class C {\n  pub x: Int = 0\n\n  fn initialize {\n    i = 0\n    while i < 2 {\n      self.x = i\n      h = spawn {\n        self.x\n      }\n      _ = h.join()\n      i += 1\n    }\n  }\n}\n\nfn main {\n  c = C.new()\n  puts(c.x)\n}\n")
+    t.rejects(p, "cannot assign field x of const class C after self escapes initialize")
+    nil
+  })
+
+  // 1d. const class initialize with custom receiver name escaping before field write is rejected.
+  t.test("const-class-init-custom-receiver-escape-write-rejected", () {
+    p = "${dir}/const_init_custom_recv_escape.av"
+    _ = fs.write(p, "const class C {\n  pub x: Int = 0\n}\n\nfn (me: C) initialize {\n  me.x = 1\n  h = spawn {\n    me.x\n  }\n  me.x = 2\n  _ = h.join()\n}\n\nfn main {\n  c = C.new()\n  puts(c.x)\n}\n")
+    t.rejects(p, "cannot assign field x of const class C after me escapes initialize")
+    nil
+  })
+
+  // 1e. Positive control: const class initialize setting fields first, then escaping
+  // self to gc.finalize and a read-only helper with no subsequent writes, succeeds.
+  t.test("const-class-init-escape-at-end-without-post-write-allowed", () {
+    p = "${dir}/const_init_escape_end_ok.av"
+    _ = fs.write(p, "import std.gc\n\nfn inspect_pool(p: Pool): Int {\n  p.id * 10\n}\n\nconst class Pool {\n  pub id: Int = 0\n\n  fn initialize(id: Int) {\n    self.id = id\n    gc.finalize(self, () {\n    })\n    _ = inspect_pool(self)\n  }\n}\n\nfn main {\n  pool = Pool.new(7)\n  puts(pool.id)\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "const class initialize escaping self after all writes compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "7", "const class Pool prints expected id")
+    } else _ {
+      t.fail("failed to run const_init_escape_end_ok")
+    }
+    nil
+  })
+
+  // 2. Handle-class initialize: escaping self to spawn before reassigning a Mutex field is rejected.
+  t.test("handle-class-init-spawn-escape-then-write-rejected", () {
+    p = "${dir}/handle_init_spawn_escape.av"
+    _ = fs.write(p, "import std.sync\n\nclass H {\n  pub m: sync.Mutex(Int)\n\n  fn initialize {\n    self.m = sync.Mutex(Int).new(0)\n    h = spawn {\n      _ = self.m.with (v) {\n        v\n      }\n    }\n    self.m = sync.Mutex(Int).new(1)\n    _ = h.join()\n  }\n}\n\nfn main {\n  h = H.new()\n  puts(h.m.with (v) {\n    v\n  })\n}\n")
+    t.rejects(p, "after self escapes initialize")
+    nil
+  })
+
+  // 3. Startup-const class initialize: escaping self before mutating a field is rejected.
+  t.test("startup-const-class-init-escape-then-write-rejected", () {
+    p = "${dir}/startup_const_init_escape.av"
+    _ = fs.write(p, "fn observe(c: Cfg): Int {\n  c.x\n}\n\nclass Cfg {\n  pub x: Int = 0\n\n  fn initialize {\n    self.x = 1\n    _ = observe(self)\n    self.x = 2\n  }\n}\n\nconst cfg = Cfg.new()\n\nfn main {\n  puts(cfg.x)\n}\n")
+    t.rejects(p, "after self escapes initialize")
+    nil
+  })
+
+  // 4a. avant_bwt_transform traps when rank and count are aliased.
+  t.test("bwt-transform-aliased-rank-count-traps", () {
+    p = "${dir}/bwt_alias_rank_count.av"
+    _ = fs.write(p, "lib fast {\n  fun avant_bwt_transform(input: Buf, sa: Array(Int), rank: Array(Int32), tmp: Array(Int), count: Array(Int32), out: Buf): Int\n  fun avant_buf_set_size(buf: Buf, n: Int)\n}\n\nfn sized(n: Int): Buf {\n  b = Buf.new(n)\n  fast.avant_buf_set_size(b, n)\n  b\n}\n\nfn main {\n  n = 6\n  input = sized(n)\n  for i in 0..n {\n    input[i] = 97 + i\n  }\n  shared = Array(Int32).new(n + 1)\n  _ = fast.avant_bwt_transform(input, Array(Int).new(n), shared, Array(Int).new(n), shared, sized(n))\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check(run_res.status != 0, "aliased rank/count must trap with non-zero exit")
+      t.check(run_res.stderr.contains("avant_bwt_transform: aliased buffers"), "stderr reports aliased buffers: ${run_res.stderr}")
+    } else _ {
+      t.fail("failed to run bwt_alias_rank_count")
+    }
+    nil
+  })
+
+  // 4b. avant_bwt_transform traps when sa and tmp are aliased.
+  t.test("bwt-transform-aliased-sa-tmp-traps", () {
+    p = "${dir}/bwt_alias_sa_tmp.av"
+    _ = fs.write(p, "lib fast {\n  fun avant_bwt_transform(input: Buf, sa: Array(Int), rank: Array(Int32), tmp: Array(Int), count: Array(Int32), out: Buf): Int\n  fun avant_buf_set_size(buf: Buf, n: Int)\n}\n\nfn sized(n: Int): Buf {\n  b = Buf.new(n)\n  fast.avant_buf_set_size(b, n)\n  b\n}\n\nfn main {\n  n = 6\n  input = sized(n)\n  for i in 0..n {\n    input[i] = 97 + i\n  }\n  shared = Array(Int).new(n)\n  _ = fast.avant_bwt_transform(input, shared, Array(Int32).new(n), shared, Array(Int32).new(n + 1), sized(n))\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check(run_res.status != 0, "aliased sa/tmp must trap with non-zero exit")
+      t.check(run_res.stderr.contains("avant_bwt_transform: aliased buffers"), "stderr reports aliased buffers: ${run_res.stderr}")
+    } else _ {
+      t.fail("failed to run bwt_alias_sa_tmp")
+    }
+    nil
+  })
+
+  // 4c. avant_bwt_transform traps when input and out are aliased.
+  t.test("bwt-transform-aliased-input-out-traps", () {
+    p = "${dir}/bwt_alias_input_out.av"
+    _ = fs.write(p, "lib fast {\n  fun avant_bwt_transform(input: Buf, sa: Array(Int), rank: Array(Int32), tmp: Array(Int), count: Array(Int32), out: Buf): Int\n  fun avant_buf_set_size(buf: Buf, n: Int)\n}\n\nfn sized(n: Int): Buf {\n  b = Buf.new(n)\n  fast.avant_buf_set_size(b, n)\n  b\n}\n\nfn main {\n  n = 6\n  shared = sized(n)\n  for i in 0..n {\n    shared[i] = 97 + i\n  }\n  _ = fast.avant_bwt_transform(shared, Array(Int).new(n), Array(Int32).new(n), Array(Int).new(n), Array(Int32).new(n + 1), shared)\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check(run_res.status != 0, "aliased input/out must trap with non-zero exit")
+      t.check(run_res.stderr.contains("avant_bwt_transform: aliased buffers"), "stderr reports aliased buffers: ${run_res.stderr}")
+    } else _ {
+      t.fail("failed to run bwt_alias_input_out")
+    }
+    nil
+  })
+
+  // 4d. avant_bwt_inverse traps when bwt and out are aliased.
+  t.test("bwt-inverse-aliased-bwt-out-traps", () {
+    p = "${dir}/bwt_inv_alias_bwt_out.av"
+    _ = fs.write(p, "lib fast {\n  fun avant_bwt_inverse(bwt: Buf, next: Array(Int), out: Buf, start: Int)\n  fun avant_buf_set_size(buf: Buf, n: Int)\n}\n\nfn sized(n: Int): Buf {\n  b = Buf.new(n)\n  fast.avant_buf_set_size(b, n)\n  b\n}\n\nfn main {\n  n = 6\n  shared = sized(n)\n  for i in 0..n {\n    shared[i] = 97 + i\n  }\n  fast.avant_bwt_inverse(shared, Array(Int).new(n), shared, 0)\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check(run_res.status != 0, "aliased bwt/out must trap with non-zero exit")
+      t.check(run_res.stderr.contains("avant_bwt_inverse: aliased buffers"), "stderr reports aliased buffers: ${run_res.stderr}")
+    } else _ {
+      t.fail("failed to run bwt_inv_alias_bwt_out")
+    }
+    nil
+  })
+
+  // 5. Postfix ? inside an inlined lambda in a const initializer and a class field default.
+  t.test("const-init-and-field-default-inlined-lambda-try-operator", () {
+    p = "${dir}/try_in_inlined_lambda_const_field.av"
+    _ = fs.write(p, "fn maybe(x: Int): Int? {\n  if x == 2 {\n    nil\n  } else {\n    x * 10\n  }\n}\n\nconst ys = [1, 2, 3].map (x): Int? {\n  v = maybe(x)?\n  v + 1\n}\n\nclass C {\n  pub ys: Array(Int?) = [1, 2, 3].map (x): Int? {\n    v = maybe(x)?\n    v + 1\n  }\n}\n\nfn fmt(xs: Array(Int?)): String {\n  out: Array(String) = []\n  for x in xs {\n    if v = x {\n      out.push(\"\${v}\")\n    } else {\n      out.push(\"nil\")\n    }\n  }\n  out.join(\",\")\n}\n\nfn main {\n  c = C.new()\n  puts(\"\${fmt(ys)}|\${fmt(c.ys)}\")\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "postfix ? in inlined lambda for const and field default compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "11,nil,31|11,nil,31", "postfix ? in inlined lambda produces expected values")
+    } else _ {
+      t.fail("failed to run try_in_inlined_lambda_const_field")
+    }
+    nil
+  })
+
+  t.finish()
+}

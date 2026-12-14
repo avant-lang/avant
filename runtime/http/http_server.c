@@ -91,8 +91,11 @@ typedef struct HeadScan {
   int upgrade;
   int ws_key;
   int ws_version;
-  /* More than one Connection line: the list is read from every one. */
+  /* More than one Connection or Upgrade line: the list is read from every one. */
   int connection_more;
+  int upgrade_more;
+  int ws_key_dup;
+  int ws_version_dup;
 } HeadScan;
 
 /* The seam between the bytes and the server: a request head, the length
@@ -179,7 +182,7 @@ http_head_parse(const char *at, size_t len, AvantHttpReq *req, HttpHead *h) {
   h->minor_version = 0;
   h->content_length = 0;
   h->has_cl = 0;
-  h->hs = (HeadScan){-1, -1, -1, -1, -1, -1, 0};
+  h->hs = (HeadScan){-1, -1, -1, -1, -1, -1, 0, 0, 0, 0};
   req->num_headers = HTTP_MAX_HEADERS;
   h->pret = phr_parse_request(at, len, &req->method, &req->method_len, &req->target,
                               &req->target_len, &h->minor_version, req->headers,
@@ -192,6 +195,13 @@ http_head_parse(const char *at, size_t len, AvantHttpReq *req, HttpHead *h) {
      * or in one read: the loop's receive buffer is 512 KiB, so a whole
      * head of up to that much used to be taken. */
     return 400;
+  }
+  /* Reject bare LF (without preceding CR) anywhere in the request head to
+   * prevent HTTP/1.1 request smuggling across strict-CRLF reverse proxies. */
+  for (size_t li = 0; li < (size_t)h->pret; li++) {
+    if (at[li] == '\n' && (li == 0 || at[li - 1] != '\r')) {
+      return 400;
+    }
   }
   /* One pass over the header lines. Every Content-Length line is
    * read, not the first only: lines that disagree, or one continued on
@@ -232,8 +242,12 @@ http_head_parse(const char *at, size_t len, AvantHttpReq *req, HttpHead *h) {
         }
         break;
       case 7:
-        if (h->hs.upgrade < 0 && ascii_ieq(nm, nl, "Upgrade", 7)) {
-          h->hs.upgrade = (int)hi;
+        if (ascii_ieq(nm, nl, "Upgrade", 7)) {
+          if (h->hs.upgrade < 0) {
+            h->hs.upgrade = (int)hi;
+          } else {
+            h->hs.upgrade_more = 1;
+          }
         }
         break;
       case 10:
@@ -262,13 +276,21 @@ http_head_parse(const char *at, size_t len, AvantHttpReq *req, HttpHead *h) {
       case 17:
         if (h->hs.te < 0 && ascii_ieq(nm, nl, "Transfer-Encoding", 17)) {
           h->hs.te = (int)hi;
-        } else if (h->hs.ws_key < 0 && ascii_ieq(nm, nl, "Sec-WebSocket-Key", 17)) {
-          h->hs.ws_key = (int)hi;
+        } else if (ascii_ieq(nm, nl, "Sec-WebSocket-Key", 17)) {
+          if (h->hs.ws_key < 0) {
+            h->hs.ws_key = (int)hi;
+          } else {
+            h->hs.ws_key_dup = 1;
+          }
         }
         break;
       case 21:
-        if (h->hs.ws_version < 0 && ascii_ieq(nm, nl, "Sec-WebSocket-Version", 21)) {
-          h->hs.ws_version = (int)hi;
+        if (ascii_ieq(nm, nl, "Sec-WebSocket-Version", 21)) {
+          if (h->hs.ws_version < 0) {
+            h->hs.ws_version = (int)hi;
+          } else {
+            h->hs.ws_version_dup = 1;
+          }
         }
         break;
       default:
@@ -357,6 +379,30 @@ http_head_keep_alive(const AvantHttpReq *req, const HttpHead *h) {
   return keep_alive;
 }
 
+/* Whether the request's Upgrade list, from every Upgrade line,
+ * holds tok. */
+static int http_head_upgrade_has(const AvantHttpReq *req, const HttpHead *h,
+                                 const char *tok, size_t tl) {
+  size_t i;
+  if (h->hs.upgrade < 0) {
+    return 0;
+  }
+  if (token_list_has(req->headers[h->hs.upgrade].value,
+                     req->headers[h->hs.upgrade].value_len, tok, tl)) {
+    return 1;
+  }
+  if (!h->hs.upgrade_more) {
+    return 0;
+  }
+  for (i = (size_t)h->hs.upgrade + 1; i < req->num_headers; i++) {
+    if (ascii_ieq(req->headers[i].name, req->headers[i].name_len, "Upgrade", 7) &&
+        token_list_has(req->headers[i].value, req->headers[i].value_len, tok, tl)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 /* WebSocket upgrade: a request whose Upgrade list names websocket must
  * be a well-formed RFC 6455 handshake (GET, HTTP/1.1, upgrade in its
  * Connection list, version 13, a valid key) or it is answered 400.
@@ -365,20 +411,20 @@ static inline __attribute__((always_inline)) int
 http_head_upgrade(const AvantHttpReq *req, const HttpHead *h) {
   const HeadScan *hs = &h->hs;
   int ok = 1;
-  if (hs->upgrade < 0 ||
-      !token_list_has(req->headers[hs->upgrade].value, req->headers[hs->upgrade].value_len, "websocket", 9)) {
+  if (!http_head_upgrade_has(req, h, "websocket", 9)) {
     return 0;
   }
   if (req->method_len != 3 || memcmp(req->method, "GET", 3) != 0) { ok = 0; }
+  if (h->has_cl && h->content_length > 0) { ok = 0; }
   if (h->minor_version < 1) { ok = 0; }
   if (!http_head_connection_has(req, h, "upgrade", 7)) {
     ok = 0;
   }
-  if (hs->ws_version < 0 ||
+  if (hs->ws_version < 0 || hs->ws_version_dup ||
       !ascii_ieq(req->headers[hs->ws_version].value, req->headers[hs->ws_version].value_len, "13", 2)) {
     ok = 0;
   }
-  if (hs->ws_key < 0 ||
+  if (hs->ws_key < 0 || hs->ws_key_dup ||
       !ws_key_valid(req->headers[hs->ws_key].value, req->headers[hs->ws_key].value_len)) {
     ok = 0;
   }
@@ -481,6 +527,12 @@ static void conn_process_requests(Conn *conn, struct us_socket_t *s, const char 
     if (len == 0) {
       break;
     }
+    if (conn->body_total) {
+      if (len < conn->body_total) {
+        break;
+      }
+      conn->body_total = 0;
+    }
     st = http_head_parse(at, len, &req, &head);
     if (st != 0) {
       if (st != HTTP_HEAD_PARTIAL) {
@@ -524,6 +576,7 @@ static void conn_process_requests(Conn *conn, struct us_socket_t *s, const char 
       off = 0;
       ext = 0;
       in_len = 0;
+      conn->body_total = total;
       if (!conn->body_at) {
         /* The body takes its length from the server's budget while it
          * waits (a body that arrives with its head takes none). */
@@ -675,10 +728,12 @@ static void conn_process_requests(Conn *conn, struct us_socket_t *s, const char 
       return;
     }
     if (trapped && !req.responded) {
+      int is_head = (req.method_len == 4 && memcmp(req.method, "HEAD", 4) == 0);
       write_response(conn, s, 500, NULL, 0, "Content-Type: text/plain\r\n",
                      "Internal Server Error", strlen("Internal Server Error"),
                      !keep_alive ? "close"
-                                 : head.minor_version == 0 ? "keep-alive" : NULL);
+                                 : head.minor_version == 0 ? "keep-alive" : NULL,
+                     is_head);
     }
     conn->corking = 0;
     if (req.upgraded) {
@@ -816,7 +871,7 @@ static void reply_deliver(Conn *conn, struct us_socket_t *s) {
     conn_header = "keep-alive";
   }
   write_response(conn, s, r->status, r->ctype, r->ctype_len, r->head, r->body, r->body_len,
-                 conn_header);
+                 conn_header, r->is_head);
   free(r->ctype);
   free(r->head);
   free(r->body);
@@ -1172,9 +1227,12 @@ static struct us_socket_t *srv_on_data(struct us_socket_t *s, char *data,
     return s;
   }
   if (!conn->ws) {
-    /* Request bytes arrived: the idle timeout starts again. */
-    conn->kread = 0;
-    idle_arm(s, conn->srv->idle_secs, conn->srv->idle_mins);
+    /* Request bytes arrived: re-arm idle timeout unless a deferred reply
+     * (Response.later) is currently governing this connection. */
+    if (!conn->reply) {
+      conn->kread = 0;
+      idle_arm(s, conn->srv->idle_secs, conn->srv->idle_mins);
+    }
   } else if (__builtin_expect(conn->ws->dead, 0)) {
     /* The connection has failed, or the peer's close frame has come:
      * nothing after it is read (RFC 6455 5.5.1, 7.1.7). Every byte was
@@ -1211,7 +1269,11 @@ static struct us_socket_t *srv_on_data(struct us_socket_t *s, char *data,
     return s;
   }
   if (!conn_buf_append(conn, data, (size_t)length)) {
-    send_error(conn, s, 500);
+    if (conn->ws) {
+      ws_fail(conn->ws, 1011);
+    } else {
+      send_error(conn, s, 500);
+    }
     return s;
   }
   if (__builtin_expect(conn->reply != NULL, 0) &&
@@ -1395,6 +1457,9 @@ static struct us_socket_t *srv_on_timeout(struct us_socket_t *s) {
     ws_send_frame(ws, 9, "", 0);
     ws_flush(ws);
     idle_arm(s, srv->ws_idle_secs, srv->ws_idle_mins);
+    return s;
+  }
+  if (!ws && node->conn.reply) {
     return s;
   }
   if (!ws && node->conn.kread && conn_idle_reading(&node->conn, s)) {

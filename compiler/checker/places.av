@@ -65,7 +65,8 @@ pub fn (checker_self: Checker) clear_places {
 pub fn (checker_self: Checker) walked_text(e: Expr): String {
   if e.kind == ex_name {
     if e.implicit_field {
-      return "self.${e.ident}"
+      recv = if checker_self.self_name.size > 0 { checker_self.self_name } else { "self" }
+      return "${recv}.${e.ident}"
     }
     return e.ident
   }
@@ -134,8 +135,20 @@ fn shadow_rename_expr(e: Expr, map: Hash(String, String)) {
     return
   }
   if e.kind == ex_name {
-    if fresh = map.get(e.ident) {
+    if e.mod_name.size > 0 {
+      dot = 0
+      while dot < e.mod_name.size && e.mod_name[dot] != 46 {
+        dot += 1
+      }
+      head = if dot < e.mod_name.size { e.mod_name[0..dot] } else { e.mod_name }
+      if fresh = map.get(head) {
+        e.mod_name = if dot < e.mod_name.size { "${fresh}${e.mod_name[dot..]}" } else { fresh }
+      }
+    } else if fresh = map.get(e.ident) {
       e.ident = fresh
+    }
+    for a in e.args {
+      shadow_rename_expr(a, map)
     }
     return
   }
@@ -189,6 +202,11 @@ fn shadow_rename_expr(e: Expr, map: Hash(String, String)) {
       if lb.bind.size > 0 {
         sw_binds.push(lb.bind)
       }
+      for bn in lb.binds {
+        if bn.size > 0 && bn != "_" {
+          sw_binds.push(bn)
+        }
+      }
     }
     sub = if sw_binds.size > 0 { shadow_map_drop(map, sw_binds) } else { map }
     shadow_rename_stmts(sw.body, sub)
@@ -214,38 +232,63 @@ fn shadow_rename_stmt(st: Stmt, map: Hash(String, String)) {
     inner_binds: Array(String) = []
     if st.for_kind == 1 || st.for_kind == range_kind_pending {
       if st.pre.size > 0 {
-        if t = st.pre[0].target, t.ident.size > 0 && t.ident != "_" && !t.ident.starts_with("__") {
+        if t = st.pre[0].target, !st.pre[0].synthetic && t.ident.size > 0 && t.ident != "_" {
           inner_binds.push(t.ident)
         }
       }
     } else if st.for_kind == 2 {
       if st.pre.size > 1 {
-        if pi = st.pre[1].target, pi.ident.size > 0 && pi.ident != "_" && !pi.ident.starts_with("__") {
+        if pi = st.pre[1].target, !st.pre[1].synthetic && pi.ident.size > 0 && pi.ident != "_" {
           inner_binds.push(pi.ident)
         }
       }
       bi = 0
       while bi < st.body.size && (st.body[bi].for_kind == 4 || st.body[bi].for_kind == 5) {
-        if bt = st.body[bi].target, bt.ident.size > 0 && bt.ident != "_" && !bt.ident.starts_with("__") {
+        if bt = st.body[bi].target, !st.body[bi].synthetic && bt.ident.size > 0 && bt.ident != "_" {
           inner_binds.push(bt.ident)
         }
         bi += 1
       }
     } else if st.for_kind == 9 && st.body.size > 4 {
-      if t9 = st.body[4].target, t9.ident.size > 0 && t9.ident != "_" && !t9.ident.starts_with("__") {
+      if t9 = st.body[4].target, !st.body[4].synthetic && t9.ident.size > 0 && t9.ident != "_" {
         inner_binds.push(t9.ident)
       }
     }
-    for ps in st.pre {
-      if pv = ps.value {
-        shadow_rename_expr(pv, map)
+    sub = if inner_binds.size > 0 { shadow_map_drop(map, inner_binds) } else { map }
+    for pi, ps in st.pre {
+      if pi < 2 {
+        if pv = ps.value {
+          shadow_rename_expr(pv, map)
+        }
+      } else {
+        shadow_rename_stmt(ps, sub)
       }
     }
-    sub = if inner_binds.size > 0 { shadow_map_drop(map, inner_binds) } else { map }
     if c = st.cond {
       shadow_rename_expr(c, sub)
     }
     shadow_rename_stmts(st.body, sub)
+    return
+  }
+  if st.kind == st_if {
+    cur_map = map
+    for pre in st.pre {
+      shadow_rename_stmt(pre, cur_map)
+      if pre.bind.size > 0 {
+        cur_map = shadow_map_drop(cur_map, [pre.bind])
+      }
+    }
+    if c = st.cond {
+      shadow_rename_expr(c, cur_map)
+    }
+    if st.then_body.size > 0 {
+      then_map = if st.bind.size > 0 { shadow_map_drop(cur_map, [st.bind]) } else { cur_map }
+      shadow_rename_stmts(st.then_body, then_map)
+    }
+    if st.else_body.size > 0 {
+      else_map = if st.else_bind.size > 0 { shadow_map_drop(map, [st.else_bind]) } else { map }
+      shadow_rename_stmts(st.else_body, else_map)
+    }
     return
   }
   if e = st.expr {
@@ -298,11 +341,16 @@ pub fn (checker_self: Checker) refuse_for_outer_name(stmt: Stmt) {
   if stmt.for_kind == 1 && stmt.pre.size > 0 {
     if t = stmt.pre[0].target {
       name = t.ident
-      if name.size > 0 && name != "_" && !name.starts_with("__") {
+      if !stmt.pre[0].synthetic && name.size > 0 && name != "_" {
         if _ = checker_self.lookup(name) {
           fresh = checker_self.shadow_fresh(name)
           t.ident = fresh
           map = [name: fresh]
+          pi = 2
+          while pi < stmt.pre.size {
+            shadow_rename_stmt(stmt.pre[pi], map)
+            pi += 1
+          }
           if c = stmt.cond {
             shadow_rename_expr(c, map)
           }
@@ -315,7 +363,7 @@ pub fn (checker_self: Checker) refuse_for_outer_name(stmt: Stmt) {
   if stmt.for_kind == 2 && stmt.body.size > 0 && (stmt.body[0].for_kind == 4 || stmt.body[0].for_kind == 5) {
     pos_map = Hash(String, String).new()
     if stmt.pre.size > 1 {
-      if pi = stmt.pre[1].target, !pi.ident.starts_with("__for") && pi.ident != "_" {
+      if pi = stmt.pre[1].target, !stmt.pre[1].synthetic && pi.ident != "_" {
         if _ = checker_self.lookup(pi.ident) {
           fresh = checker_self.shadow_fresh(pi.ident)
           pos_map[pi.ident] = fresh
@@ -334,7 +382,7 @@ pub fn (checker_self: Checker) refuse_for_outer_name(stmt: Stmt) {
     while bi < stmt.body.size && (stmt.body[bi].for_kind == 4 || stmt.body[bi].for_kind == 5) {
       if t = stmt.body[bi].target {
         name = t.ident
-        if name.size > 0 && name != "_" && !name.starts_with("__") {
+        if !stmt.body[bi].synthetic && name.size > 0 && name != "_" {
           if _ = checker_self.lookup(name) {
             fresh = checker_self.shadow_fresh(name)
             t.ident = fresh
@@ -353,7 +401,7 @@ pub fn (checker_self: Checker) refuse_for_outer_name(stmt: Stmt) {
   }
   if stmt.for_kind == 8 && stmt.body.size > 0 {
     name = stmt.body[0].bind
-    if name.size > 0 && name != "_" && !name.starts_with("__") {
+    if !stmt.body[0].synthetic && name.size > 0 && name != "_" {
       if _ = checker_self.lookup(name) {
         fresh = checker_self.shadow_fresh(name)
         stmt.body[0].bind = fresh
@@ -365,7 +413,7 @@ pub fn (checker_self: Checker) refuse_for_outer_name(stmt: Stmt) {
   if stmt.for_kind == 9 && stmt.body.size > 4 {
     if t9 = stmt.body[4].target {
       name = t9.ident
-      if name.size > 0 && name != "_" && !name.starts_with("__") {
+      if !stmt.body[4].synthetic && name.size > 0 && name != "_" {
         if _ = checker_self.lookup(name) {
           fresh = checker_self.shadow_fresh(name)
           t9.ident = fresh
@@ -388,7 +436,7 @@ pub fn (checker_self: Checker) refuse_for_outer_name(stmt: Stmt) {
 // the loop's own check.
 pub fn (checker_self: Checker) refuse_bind_outer_name(st: Stmt, at: Location) {
   name = st.bind
-  if name.size == 0 || name == "_" || st.for_kind == 7 || name.starts_with("__") {
+  if name.size == 0 || name == "_" || st.for_kind == 7 || st.synthetic {
     return
   }
   if old = checker_self.lookup(name) {
@@ -425,7 +473,10 @@ pub fn (checker_self: Checker) resolve_range_step(stmt: Stmt) {
     what = if named.kind == ex_field { "a module's constant" } else { named.ident }
     if named.kind == ex_field {
       if o = named.object {
-        what = "${o.ident}.${named.ident}"
+        qual = checker_self.const_qual_mod(o)
+        if qual.size > 0 {
+          what = "${qual}.${named.ident}"
+        }
       }
     }
     if cv = checker_self.const_named(named) {
@@ -473,7 +524,7 @@ pub fn (checker_self: Checker) check_enum_lit(expr: Expr, has_want: Bool, want: 
     }
   }
   if found.size != 1 {
-    what = if !has_want { "no type" } else { want.show() }
+    what = if !has_want || type.ty_has_var(want) { "no type" } else { want.show() }
     if found.size > 1 {
       with: Array(String) = []
       for f in found {
@@ -511,7 +562,7 @@ pub fn (checker_self: Checker) check_enum_lit(expr: Expr, has_want: Bool, want: 
 pub fn (checker_self: Checker) refuse_block_param_outer(b: Block, what: String) {
   map = Hash(String, String).new()
   for i, name in b.params {
-    if name.size > 0 && name != "_" && !name.starts_with("__") {
+    if name.size > 0 && name != "_" {
       if _ = checker_self.lookup(name) {
         fresh = checker_self.shadow_fresh(name)
         b.params[i] = fresh
@@ -537,6 +588,13 @@ pub fn (checker_self: Checker) begin_for_place(stmt: Stmt) {
   }
   if t = setup.target, pa = stmt.pre[0].target, pi = stmt.pre[1].target, at = checker_self.lookup(pa.ident), at.is_array() {
     if inner = at.inner, inner.is_struct() {
+      if setup.tuple_arity > 0 {
+        want = setup.tuple_arity
+        if !(inner.mod_name == "prelude_tuples" && inner.ty_args.size == want) {
+          checker_self.fail(setup.loc, "cannot destructure ${inner.show()} into ${want} variables: expected a ${want}-element tuple")
+          return
+        }
+      }
       if old = checker_self.lookup(t.ident) {
         // Refused already (refuse_for_outer_name).
         return
@@ -698,18 +756,45 @@ pub fn (checker_self: Checker) refuse_walk_change(expr: Expr, recv: Expr): Bool 
 // the for variables): noted, refused once every method is checked when
 // it changes its receiver.
 pub fn (checker_self: Checker) note_copy_call(expr: Expr, recv: Expr) {
-  if checker_self.walk.for_names.size == 0 || recv.kind != ex_name {
+  if checker_self.walk.for_names.size == 0 || expr.resolved.size == 0 {
     return
   }
-  k = checker_self.for_var_kind(recv.ident)
+  rt = recv.ty ?? return
+  if !rt.is_struct() {
+    return
+  }
+  cur = recv
+  while true {
+    if cur.kind == ex_field && !cur.method_call {
+      o = cur.object ?? return
+      ot = o.ty ?? return
+      if !ot.is_struct() {
+        return
+      }
+      cur = o
+      continue
+    }
+    if cur.kind == ex_index {
+      l = cur.left ?? return
+      lt = l.ty ?? return
+      if !lt.is_carray() {
+        return
+      }
+      cur = l
+      continue
+    }
+    break
+  }
+  if cur.kind != ex_name {
+    return
+  }
+  k = checker_self.for_var_kind(cur.ident)
   if k < 7 {
     return
   }
-  if rt = recv.ty, rt.is_struct(), expr.resolved.size > 0 {
-    checker_self.walk.copy_calls.push(expr)
-    checker_self.walk.copy_call_names.push(recv.ident)
-    checker_self.walk.copy_call_kinds.push(k)
-  }
+  checker_self.walk.copy_calls.push(expr)
+  checker_self.walk.copy_call_names.push(cur.ident)
+  checker_self.walk.copy_call_kinds.push(k)
 }
 
 pub fn (checker_self: Checker) check_copy_calls {
@@ -725,7 +810,7 @@ pub fn (checker_self: Checker) check_copy_calls {
   }
   for i, e in checker_self.walk.copy_calls {
     if rw.writes(e.resolved) {
-      name = if e.kind == ex_field { e.ident } else { e.callee }
+      name = if e.kind == ex_field { e.ident } else if e.kind == ex_binary { fn_op_name(e.op) } else { e.callee }
       checker_self.fail(e.loc, "this call changes a copy: ${name} changes its receiver, and ${copy_param_what(checker_self.walk.copy_call_names[i], checker_self.walk.copy_call_kinds[i])}")
       return
     }
@@ -769,7 +854,7 @@ pub fn (checker_self: Checker) for_walk_operand(stmt: Stmt): String {
     if stmt.pre.size < 2 || stmt.body.size < 2 {
       return ""
     }
-    pos = if pi = stmt.pre[1].target, !pi.ident.starts_with("__for") { pi.ident } else { "" }
+    pos = if pi = stmt.pre[1].target, !stmt.pre[1].synthetic { pi.ident } else { "" }
     if pty.is_array() && pos.size == 0 {
       if v = pre0.value, src = string_of_fields(v) {
         checker_self.for_fields(stmt, src)
@@ -787,13 +872,13 @@ pub fn (checker_self: Checker) for_walk_operand(stmt: Stmt): String {
     }
     method = if checker_self.is_sync_ty(pty, "Channel") {
       "recv"
-    } else if pty.is_agg() && checker_self.user_op(pty, "next") {
+    } else if (pty.is_agg() || pty.is_adt() || pty.is_enum()) && checker_self.user_op(pty, "next") {
       "next"
     } else {
       ""
     }
     if method.size == 0 {
-      if pty.is_agg() {
+      if pty.is_agg() || pty.is_adt() || pty.is_enum() {
         return "for needs a range (a..b), an Array or a type with a method next: T?, got ${pty.show()}, which has no method next"
       }
       return "for needs a range (a..b), an Array or a type with a method next: T?, got ${pty.show()}"
@@ -836,6 +921,7 @@ pub fn (checker_self: Checker) for_walk_operand(stmt: Stmt): String {
       step.then_body = for_unadvance(inner, pi2.ident)
       step.else_body.push(Stmt.new(st_break, stmt.loc))
       step.for_kind = 7
+      step.tuple_arity = stmt.body[0].tuple_arity
       yes = Expr.new(ex_bool, stmt.loc)
       yes.bool_val = true
       stmt.cond = yes
@@ -878,17 +964,19 @@ pub fn (checker_self: Checker) hash_for_walk(stmt: Stmt): Bool {
     if checker_self.name_failed(pt.ident) {
       return false
     }
-    pos = if !pi.ident.starts_with("__for") { pi.ident } else { "" }
+    pos = if !stmt.pre[1].synthetic { pi.ident } else { "" }
     base = pt.ident[..pt.ident.size - 2]
     params: Array(String) = []
     if pos.size > 0 && pty.is_struct() && pty.mod_name == "std.http" && (pty.origin == "Headers" || pty.name == "Headers") {
       checker_self.headers_for_walk(stmt, pt.ident, pi.ident, pos, el.ident, base)
       return true
     }
+    elem_ty: Ty? = nil
     if pty.is_set() {
       if pos.size > 0 {
         return false
       }
+      elem_ty = pty.key
       params.push(el.ident)
     } else if pty.is_hash() {
       if pos.size == 0 {
@@ -896,6 +984,7 @@ pub fn (checker_self: Checker) hash_for_walk(stmt: Stmt): Bool {
         checker_self.mark_failed(pt.ident)
         return true
       }
+      elem_ty = pty.val
       params.push(pos)
       params.push(el.ident)
     } else if pty.is_array() && pos.size == 0 && v.kind == ex_call && v.args.size == 0 && (v.callee == "keys" || v.callee == "values") {
@@ -904,10 +993,12 @@ pub fn (checker_self: Checker) hash_for_walk(stmt: Stmt): Bool {
       }
       if r = v.receiver, rt = r.ty, rt.is_hash() && !rt.is_set() {
         if v.callee == "keys" {
+          elem_ty = rt.key
           params.push(el.ident)
-          params.push("${base}v")
+          params.push("_")
         } else {
-          params.push("${base}k")
+          elem_ty = rt.val
+          params.push("_")
           params.push(el.ident)
         }
         pre0.value = r
@@ -918,6 +1009,16 @@ pub fn (checker_self: Checker) hash_for_walk(stmt: Stmt): Bool {
       }
     } else {
       return false
+    }
+    want = stmt.body[0].tuple_arity
+    if want > 0 {
+      if et = elem_ty {
+        if !(et.is_struct() && et.mod_name == "prelude_tuples" && et.ty_args.size == want) {
+          checker_self.fail(stmt.body[0].loc, "cannot destructure ${et.show()} into ${want} variables: expected a ${want}-element tuple")
+          checker_self.mark_failed(pt.ident)
+          return true
+        }
+      }
     }
     inner: Array(Stmt) = []
     for bi in 1..stmt.body.size - 1 {
@@ -1162,7 +1263,10 @@ pub fn for_unadvance(body: Array(Stmt), counter: String): Array(Stmt) {
     if s.kind == st_pin || s.kind == st_hold {
       s.body = for_unadvance(s.body, counter)
     }
-    if s.kind != st_while {
+    if s.kind == st_while {
+      s.pre = for_unadvance(s.pre, counter)
+      for_unadvance_opt(s.cond, counter)
+    } else {
       for_unadvance_opt(s.expr, counter)
       for_unadvance_opt(s.value, counter)
       for_unadvance_opt(s.target, counter)
@@ -1195,6 +1299,7 @@ pub fn for_unadvance_expr(e: Expr, counter: String) {
   for_unadvance_opt(e.cond, counter)
   for_unadvance_opt(e.receiver, counter)
   for_unadvance_opt(e.inner, counter)
+  for_unadvance_opt(e.size_expr, counter)
   for a in e.args {
     for_unadvance_expr(a, counter)
   }
@@ -1203,6 +1308,11 @@ pub fn for_unadvance_expr(e: Expr, counter: String) {
   }
   for f in e.field_exprs {
     for_unadvance_expr(f, counter)
+  }
+  for part in e.parts {
+    if pe = part.expr {
+      for_unadvance_expr(pe, counter)
+    }
   }
   if e.callee == "with" || e.callee == "try_with" {
     if b = e.block {
@@ -1217,7 +1327,7 @@ pub fn (checker_self: Checker) note_for_position(stmt: Stmt) {
   if stmt.for_kind != 2 || stmt.pre.size < 2 {
     return
   }
-  if pi = stmt.pre[1].target, !pi.ident.starts_with("__for") {
+  if pi = stmt.pre[1].target, !stmt.pre[1].synthetic {
     i = checker_self.walk.for_names.size - 1
     while i >= 0 {
       if checker_self.walk.for_names[i] == pi.ident {
@@ -1285,10 +1395,11 @@ pub fn (checker_self: Checker) note_for_walk_proof(stmt: Stmt) {
   }
   if pa = stmt.pre[0].target, at = checker_self.lookup(pa.ident), at.is_array() {
     p = checker_self.walk_proof(stmt.body, at, av_reorders)
-    if p.ok && p.callees.size == 0 && !p.hooks {
+    if p.ok && p.callees.size == 0 && !p.hooks && !p.any_hook {
       stmt.walk_proven = true
     } else if p.ok {
       w = WalkPending.new(at, p.callees)
+      w.hooks = p.hooks
       w.stmt = stmt
       checker_self.walk.walk_pending.push(w)
     }
@@ -1301,10 +1412,11 @@ pub fn (checker_self: Checker) note_for_walk_proof(stmt: Stmt) {
 pub fn (checker_self: Checker) note_block_walk_proof(expr: Expr, b: Block, array: Ty, elem: Ty) {
   expr.walk_proven = false
   p = checker_self.walk_proof(b.body, array, av_reorders)
-  if p.ok && p.callees.size == 0 && !p.hooks {
+  if p.ok && p.callees.size == 0 && !p.hooks && !p.any_hook {
     expr.walk_proven = true
   } else if p.ok {
     w = WalkPending.new(array, p.callees)
+    w.hooks = p.hooks
     w.expr = expr
     checker_self.walk.walk_pending.push(w)
   }
@@ -1322,20 +1434,21 @@ pub fn (checker_self: Checker) note_block_walk_proof(expr: Expr, b: Block, array
 pub fn (checker_self: Checker) note_sort_proof(expr: Expr, b: Block, array: Ty) {
   expr.walk_proven = false
   p = checker_self.walk_proof(b.body, array, av_shrinks)
-  expr.walk_proven = p.ok && p.callees.size == 0 && !p.hooks
-}
-
-// A walk proven but for the callees' summaries: its loop or its call, the
-// walked Array's type and the functions its body hands a value of a type
-// that may lead to it.
-pub class WalkPending {
-  pub arr: Ty
-  pub callees: Array(String)
-  pub stmt: Stmt? = nil
-  pub expr: Expr? = nil
-
-  fn initialize(self.arr, self.callees) {
+  if !p.ok || p.hooks {
+    return
   }
+  if p.any_hook && checker_self.any_hook_calls_opaque() {
+    return
+  }
+  for c in p.callees {
+    if !c.starts_with("@opaque:") {
+      return
+    }
+    if checker_self.callee_calls_opaque(c[8..c.size]) {
+      return
+    }
+  }
+  expr.walk_proven = true
 }
 
 pub class WalkProof {
@@ -1349,6 +1462,10 @@ pub class WalkProof {
   // program unseen on a value whose type may lead to the Array's: the
   // proof then waits for those methods' summary too.
   pub hooks: Bool = false
+  // An interpolation, Hash/Set literal, Hash index, composite comparison, or
+  // Array/Hash/Set hook builtin may invoke an implicit hook (`==`, `hash`,
+  // `compare`, `to_s`) even on a value whose type does not reach the Array.
+  pub any_hook: Bool = false
   // ty_may_reach's answers (Checker.walk_reach): the walked type's text
   // and the other type's, joined.
   pub reach: Hash(String, Bool)
@@ -1358,7 +1475,7 @@ pub class WalkProof {
   pub verbs: Int = 0
 
   fn initialize(self.arr, self.reach) {
-    self.arr_key = mangle_ty(arr)
+    self.arr_key = canon_ty_key(arr)
   }
 }
 
@@ -1389,7 +1506,7 @@ fn wp_reaches_cached(cache: Hash(String, Bool), arr: Ty, arr_key: String, t: Ty)
   if wp_flat(t) {
     return false
   }
-  key = "${arr_key} ${mangle_ty(t)}"
+  key = "${arr_key} ${canon_ty_key(t)}"
   if got = cache.get(key) {
     return got
   }
@@ -1431,6 +1548,10 @@ fn wp_stmts(p: WalkProof, body: Array(Stmt)) {
 }
 
 fn wp_stmt(p: WalkProof, s: Stmt) {
+  if s.kind == st_hold {
+    p.ok = false
+    return
+  }
   if x_expr = s.expr {
     wp_expr(p, x_expr)
   }
@@ -1470,6 +1591,11 @@ fn wp_operands_give(p: WalkProof, e: Expr): Bool {
       return true
     }
   }
+  for el in e.elems {
+    if wp_gives(p, el) {
+      return true
+    }
+  }
   for f in e.field_exprs {
     if wp_gives(p, f) {
       return true
@@ -1481,6 +1607,10 @@ fn wp_operands_give(p: WalkProof, e: Expr): Bool {
     }
   }
   false
+}
+
+fn is_mutex_type(ty: Ty): Bool {
+  ty.is_class() && ty.mod_name == "std.sync" && (ty.origin == "Mutex" || ty.name == "Mutex")
 }
 
 fn wp_expr(p: WalkProof, e: Expr) {
@@ -1510,13 +1640,60 @@ fn wp_expr(p: WalkProof, e: Expr) {
         return
       }
     }
-    if k == ex_call && e.indirect {
-      // A function value's call: what it captured may lead anywhere.
+    if k == ex_call && (e.indirect || e.lib_name.size > 0 || e.callee == "#gc.collect" || e.callee == "#gc.finalize") {
+      // A function value's call, C library call, gc.collect(), or gc.finalize(): what it runs may lead anywhere.
       p.ok = false
       return
     }
+    if e.resolved.size == 0 {
+      if r = recv, rt = r.ty {
+        if (k == ex_call && (name == "with" || name == "try_with") && is_mutex_type(rt)) || (name == "join" && rt.is_join()) {
+          // Mutex.with/try_with may synchronously invoke a recover hook, and
+          // JoinHandle.join may synchronously execute a queued task in-place.
+          p.ok = false
+          return
+        }
+      }
+    }
   }
-  if e.resolved.size == 0 && !p.hooks && (k == ex_call || k == ex_index || k == ex_binary || k == ex_interp || (k == ex_field && e.method_call)) {
+  is_set_lit = if et = e.ty { et.is_set() } else { false }
+  if e.resolved.size == 0 && !p.any_hook {
+    if k == ex_interp {
+      for pt in e.parts {
+        if _ = pt.expr {
+          p.any_hook = true
+          break
+        }
+      }
+    } else if k == ex_hash_lit {
+      if e.elems.size > 0 {
+        p.any_hook = true
+      }
+    } else if k == ex_array && is_set_lit {
+      if e.elems.size > 0 {
+        p.any_hook = true
+      }
+    } else if k == ex_index {
+      if l = e.left, lt = l.ty, lt.is_hash() {
+        p.any_hook = true
+      }
+    } else if k == ex_binary && (e.op == tk_eq_eq || e.op == tk_not_eq || e.op == tk_less || e.op == tk_less_eq || e.op == tk_greater || e.op == tk_greater_eq) {
+      if l = e.left, lt = l.ty, lt.is_struct() || lt.is_array() || lt.is_union() || lt.is_hash() || lt.is_set() {
+        p.any_hook = true
+      }
+    } else if k == ex_call || (k == ex_field && e.method_call) {
+      bname = if k == ex_field { e.ident } else { e.callee }
+      brecv = if k == ex_field { e.object } else { e.receiver }
+      if is_implicit_hook_builtin(bname) {
+        p.any_hook = true
+      } else if br = brecv, brt = br.ty {
+        if (brt.is_array() && !plain_array_method(bname) && !array_verb_has(bname, av_shrinks)) || brt.is_hash() || brt.is_set() {
+          p.any_hook = true
+        }
+      }
+    }
+  }
+  if e.resolved.size == 0 && !p.hooks && (k == ex_call || k == ex_index || k == ex_binary || k == ex_interp || k == ex_hash_lit || (k == ex_array && is_set_lit) || (k == ex_field && e.method_call)) {
     // A builtin, an index or an operator: it may run an element's ==,
     // hash, compare or to_s on what it is given.
     if r0 = e.receiver {
@@ -1530,7 +1707,10 @@ fn wp_expr(p: WalkProof, e: Expr) {
   }
   if e.resolved.size > 0 && k != ex_lambda && k != ex_const_ref {
     // A call into Avant code (a bare method name included): what it is
-    // given, it may reorder.
+    // given, it may reorder. Even when it is given nothing that reaches
+    // the walked Array, a callee that transitively invokes an opaque
+    // call (indirect call, C library call, or gc.collect) can trigger a
+    // callback or finalizer that mutates the walked Array.
     given = false
     if r2 = e.receiver {
       if !e.type_call && wp_gives(p, r2) {
@@ -1545,6 +1725,8 @@ fn wp_expr(p: WalkProof, e: Expr) {
     }
     if given {
       p.callees.push(e.resolved)
+    } else {
+      p.callees.push("@opaque:${e.resolved}")
     }
   }
   if x_left = e.left {
@@ -1611,10 +1793,14 @@ fn wp_expr(p: WalkProof, e: Expr) {
 pub class WalkSummary {
   pub fns: Array(Function) = []
   pub index: Hash(String, Int) = Hash(String, Int).new()
-  // The owners of the program's initialize methods.
+  // The owners of the program's initialize methods, and their indexes in fns.
   pub init_owners: Array(String) = []
+  pub init_fns: Array(Int) = []
+  // Non-generic class constructors (`T__new`), mapped from their index in
+  // fns to their ClassDef so ws_build scans field defaults and initialize.
+  pub ctor_defs: Hash(Int, ClassDef) = Hash(Int, ClassDef).new()
   // Per function: its callees' indexes (-1 for a name not known, -2 for
-  // a constructor that runs no initialize), the
+  // a pure compiler builtin), the
   // types of the receivers it reorders, whether it calls a function value.
   pub calls: Array(Array(Int)) = []
   pub rtys: Array(Array(Ty)) = []
@@ -1625,6 +1811,8 @@ pub class WalkSummary {
   // and whether no function a builtin runs unseen may.
   pub answers: Hash(String, Array(Bool)) = Hash(String, Array(Bool)).new()
   pub hooks_ok: Hash(String, Bool) = Hash(String, Bool).new()
+  pub base_hooks_done: Bool = false
+  pub base_hooks_ok: Bool = true
   // The functions that may reorder an Array of any type, and those with a
   // reorder of their own.
   pub base: Array(Bool) = []
@@ -1645,30 +1833,36 @@ fn ws_add(ws: WalkSummary, f: Function) {
   }
   ws.index[f.emit_name] = ws.fns.size
   ws.fns.push(f)
-  if f.name == "initialize" && f.owner.size > 0 {
+  if f.name == "initialize" && !f.type_method && f.owner.size > 0 {
     ws.init_owners.push(f.owner)
+    ws.init_fns.push(ws.fns.size - 1)
   }
+}
+
+fn ws_add_ctor(ws: WalkSummary, cdef: ClassDef, ctor: String) {
+  if ctor.size == 0 || ws.index.has(ctor) {
+    return
+  }
+  idx = ws.fns.size
+  dummy = Function.new(cdef.loc, ctor)
+  dummy.emit_name = ctor
+  ws.index[ctor] = idx
+  ws.fns.push(dummy)
+  ws.ctor_defs[idx] = cdef
 }
 
 // The function a call's resolved name runs.
 fn ws_find(ws: WalkSummary, name: String): Int {
+  if name == "#adt_ctor" || name == "carray.to_s" || name == "ptr.as" {
+    return -2
+  }
   if i = ws.index.get(name) {
     return i
   }
   if name.ends_with("__new") {
-    base = name[0..name.size - 5]
-    if j = ws.index.get("${base}__initialize") {
-      return j
-    }
-    for owner in ws.init_owners {
-      if base.contains(owner) {
-        // An initialize this name may run under another spelling.
-        return -1
-      }
-    }
-    // A type without initialize: its fields' defaults, which reach no
-    // Array that exists already.
-    return -2
+    // Unknown constructor: conservatively unknown so field defaults or
+    // initialize are never skipped.
+    return -1
   }
   -1
 }
@@ -1690,6 +1884,9 @@ fn ws_stmts(sc: WsScan, body: Array(Stmt)) {
 }
 
 fn ws_stmt(sc: WsScan, s: Stmt) {
+  if s.kind == st_hold {
+    sc.unknown = true
+  }
   if x_expr = s.expr {
     ws_expr(sc, x_expr)
   }
@@ -1738,8 +1935,15 @@ fn ws_expr(sc: WsScan, e: Expr) {
         sc.unknown = true
       }
     }
-    if k == ex_call && e.indirect {
+    if k == ex_call && (e.indirect || e.lib_name.size > 0 || e.callee == "#gc.collect" || e.callee == "#gc.finalize") {
       sc.unknown = true
+    }
+    if e.resolved.size == 0 {
+      if r = recv, rt = r.ty {
+        if (k == ex_call && (name == "with" || name == "try_with") && is_mutex_type(rt)) || (name == "join" && rt.is_join()) {
+          sc.unknown = true
+        }
+      }
     }
   }
   if e.resolved.size > 0 && k != ex_lambda && !e.indirect && k != ex_const_ref {
@@ -1820,6 +2024,26 @@ fn ws_build(ws: WalkSummary, seeds: Array(Int)) {
     q += 1
     sc = WsScan.new()
     ws_stmts(sc, ws.fns[i].body)
+    if cdef = ws.ctor_defs.get(i) {
+      for fld in cdef.fields {
+        if def = fld.default {
+          ws_expr(sc, def)
+        }
+      }
+      ctor_name = ws.fns[i].emit_name
+      if ctor_name.ends_with("__new") {
+        init_name = "${ctor_name[0..ctor_name.size - 5]}__initialize"
+        if ws.index.has(init_name) {
+          sc.calls.push(init_name)
+        }
+      }
+      for init_idx in ws.init_fns {
+        f_init = ws.fns[init_idx]
+        if f_init.owner == cdef.name && (f_init.owner_mod == cdef.mod_name || f_init.mod_name == cdef.mod_name) {
+          sc.calls.push(f_init.emit_name)
+        }
+      }
+    }
     ids: Array(Int) = []
     for c in sc.calls {
       j = ws_find(ws, c)
@@ -1872,7 +2096,7 @@ fn ws_close(ws: WalkSummary, may: Array(Bool), seeds: Array(Int)) {
 // those that reorder a receiver whose type may lead to t, with every
 // caller of either.
 fn ws_answers(ws: WalkSummary, t: Ty, cache: Hash(String, Bool)): Array(Bool) {
-  key = mangle_ty(t)
+  key = canon_ty_key(t)
   if got = ws.answers.get(key) {
     return got
   }
@@ -1913,7 +2137,7 @@ fn ws_answers(ws: WalkSummary, t: Ty, cache: Hash(String, Bool)): Array(Bool) {
 }
 
 fn ws_hook(name: String): Bool {
-  name == "==" || name == "!=" || name == "<" || name == "<=" || name == ">" || name == ">=" || name == "hash" || name == "compare" || name == "to_s" || name == "next" || name == "equals"
+  name == "==" || name == "!=" || name == "<" || name == "<=" || name == ">" || name == ">=" || name == "hash" || name == "compare" || name == "to_s" || name == "next" || name == "equals" || name == "__avant_error_text"
 }
 
 pub fn (checker_self: Checker) check_walk_proofs(fns: Array(Function)) {
@@ -1930,35 +2154,74 @@ pub fn (checker_self: Checker) check_walk_proofs(fns: Array(Function)) {
   for f2 in checker_self.pending {
     ws_add(ws, f2)
   }
+  for cdef in checker_self.program.classes {
+    if cdef.type_params.size > 0 {
+      continue
+    }
+    ctor = "${cdef.name}__new"
+    if _ = checker_self.resolver.collide.get(cdef.name) {
+      ctor = "${mod_emit_prefix(cdef.mod_name)}__${cdef.name}__new"
+    }
+    ws_add_ctor(ws, cdef, ctor)
+  }
   seeds: Array(Int) = []
   seeds.concat(ws.hook_fns)
   for w0 in checker_self.walk.walk_pending {
     for c0 in w0.callees {
-      seeds.push(ws_find(ws, c0))
+      cname = if c0.starts_with("@opaque:") { c0[8..c0.size] } else { c0 }
+      seeds.push(ws_find(ws, cname))
     }
   }
   ws_build(ws, seeds)
   for w in checker_self.walk.walk_pending {
     may = ws_answers(ws, w.arr, checker_self.walk.walk_reach)
-    key = mangle_ty(w.arr)
-    ok = true
-    if h = ws.hooks_ok.get(key) {
-      ok = h
-    } else {
-      for i in ws.hook_fns {
-        if may[i] {
-          ok = false
-          break
-        }
+    key = canon_ty_key(w.arr)
+    has_given = false
+    for c_chk in w.callees {
+      if !c_chk.starts_with("@opaque:") {
+        has_given = true
+        break
       }
-      ws.hooks_ok[key] = ok
+    }
+    ok = true
+    if has_given || w.hooks {
+      if h = ws.hooks_ok.get(key) {
+        ok = h
+      } else {
+        for i in ws.hook_fns {
+          if may[i] {
+            ok = false
+            break
+          }
+        }
+        ws.hooks_ok[key] = ok
+      }
+    } else {
+      if !ws.base_hooks_done {
+        for i in ws.hook_fns {
+          if ws.base[i] {
+            ws.base_hooks_ok = false
+            break
+          }
+        }
+        ws.base_hooks_done = true
+      }
+      ok = ws.base_hooks_ok
     }
     if ok {
       for c in w.callees {
-        j = ws_find(ws, c)
-        if j == -1 || (j >= 0 && may[j]) {
-          ok = false
-          break
+        if c.starts_with("@opaque:") {
+          j = ws_find(ws, c[8..c.size])
+          if j == -1 || (j >= 0 && ws.base[j]) {
+            ok = false
+            break
+          }
+        } else {
+          j = ws_find(ws, c)
+          if j == -1 || (j >= 0 && may[j]) {
+            ok = false
+            break
+          }
         }
       }
     }

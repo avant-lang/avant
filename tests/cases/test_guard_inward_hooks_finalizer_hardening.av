@@ -1,0 +1,160 @@
+// Regression tests covering Mutex.with inward value checks and mixed-holder
+// outward leak refusals, guarded class implicit hook verification (to_s, ==,
+// hash, <), Mutex.with Array min/max/contains/index_of ergonomics, zero-arg
+// http.Server.serve shared-mode detection, gc.finalize + gc.hold trap recovery,
+// nested pending-spawn mutation refusals across value if/switch, trailing
+// blocks, and control-flow headers, and bindgen rejection of K&R unprototyped
+// C function definitions with parameters.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Guarded inward smuggling and mixed-holder outward leak refusals.
+  t.test("guard-inward-and-mixed-holder-refusals", () {
+    p_if = "${dir}/guard_inward_if.av"
+    _ = fs.write(p_if, "import std.sync\n\nclass Box {\n  pub n: Int = 0\n}\n\nclass State {\n  pub b: Box = Box.new()\n}\n\nfn main {\n  outside = Box.new()\n  m = sync.Mutex(State).new(State.new())\n  m.with (g) {\n    g.b = if false {\n      g.b\n    } else {\n      outside\n    }\n  }\n}\n")
+    t.rejects(p_if, "comes from outside it")
+
+    p_sw = "${dir}/guard_inward_switch.av"
+    _ = fs.write(p_sw, "import std.sync\n\nclass Box {\n  pub n: Int = 0\n}\n\nclass State {\n  pub b: Box = Box.new()\n}\n\nfn main {\n  outside = Box.new()\n  m = sync.Mutex(State).new(State.new())\n  m.with (g) {\n    g.b = switch 0 {\n      case 1 {\n        g.b\n      }\n      else {\n        outside\n      }\n    }\n  }\n}\n")
+    t.rejects(p_sw, "comes from outside it")
+
+    p_qq = "${dir}/guard_inward_nil_coalesce.av"
+    _ = fs.write(p_qq, "import std.sync\n\nclass Box {\n  pub n: Int = 0\n}\n\nclass State {\n  pub b: Box = Box.new()\n  pub opt: Box? = nil\n}\n\nfn main {\n  outside = Box.new()\n  m = sync.Mutex(State).new(State.new())\n  m.with (g) {\n    g.b = g.opt ?? outside\n  }\n}\n")
+    t.rejects(p_qq, "comes from outside it")
+
+    p_join = "${dir}/guard_inward_array_join.av"
+    _ = fs.write(p_join, "import std.sync\n\nclass Box {\n  pub n: Int = 0\n}\n\nclass State {\n  pub items: Array(Box) = []\n}\n\nfn main {\n  outside_arr = [Box.new()]\n  m = sync.Mutex(State).new(State.new())\n  m.with (g) {\n    g.items = g.items + outside_arr\n  }\n}\n")
+    t.rejects(p_join, "comes from outside it")
+
+    p_map = "${dir}/guard_inward_map_block.av"
+    _ = fs.write(p_map, "import std.sync\n\nclass Box {\n  pub n: Int = 0\n}\n\nclass State {\n  pub items: Array(Box) = []\n}\n\nfn main {\n  outside = Box.new()\n  m = sync.Mutex(State).new(State.new())\n  m.with (g) {\n    g.items = g.items.map((_) {\n      outside\n    })\n  }\n}\n")
+    t.rejects(p_map, "comes from outside it")
+
+    p_mixed_store = "${dir}/guard_mixed_holder_store.av"
+    _ = fs.write(p_mixed_store, "import std.sync\n\nclass Inner {\n  pub n: Int = 0\n}\n\nclass Box {\n  pub inner: Inner = Inner.new()\n}\n\nclass State {\n  pub b: Box = Box.new()\n  pub inner: Inner = Inner.new()\n}\n\nfn main {\n  outer_box = Box.new()\n  flag = false\n  m = sync.Mutex(State).new(State.new())\n  m.with (g) {\n    h = if flag {\n      g.b\n    } else {\n      outer_box\n    }\n    h.inner = g.inner\n  }\n}\n")
+    t.rejects(p_mixed_store, "is the guarded value or a reference reached from it")
+
+    p_mixed_sort = "${dir}/guard_mixed_receiver_sort_by.av"
+    _ = fs.write(p_mixed_sort, "import std.sync\n\nclass Box {\n  pub n: Int = 0\n}\n\nclass State {\n  pub items: Array(Box) = []\n  pub stolen: Box = Box.new()\n}\n\nfn main {\n  outer_items = [Box.new()]\n  flag = false\n  m = sync.Mutex(State).new(State.new())\n  m.with (g) {\n    arr = if flag {\n      g.items\n    } else {\n      outer_items\n    }\n    arr.sort_by((x) {\n      g.stolen = x\n      0\n    })\n  }\n}\n")
+    t.rejects(p_mixed_sort, "comes from outside it")
+    nil
+  })
+
+  // 2. Guarded class implicit hook verification on locally constructed wrappers holding self.
+  t.test("guarded-class-implicit-hook-refusals", () {
+    p_tos = "${dir}/class_hook_interp_to_s.av"
+    _ = fs.write(p_tos, "import std.sync\n\nclass Box {\n  pub n: Int = 0\n}\n\nclass Wrapper {\n  pub inner: Box\n\n  pub fn initialize(self.inner) {\n  }\n\n  pub fn to_s: String {\n    \"w\"\n  }\n}\n\nclass State {\n  pub b: Box = Box.new()\n\n  pub fn render: String {\n    w = Wrapper.new(self.b)\n    \"\${w}\"\n  }\n}\n\nfn main {\n  _ = sync.Mutex(State).new(State.new())\n}\n")
+    t.rejects(p_tos, "to_s")
+
+    p_eq = "${dir}/class_hook_array_eq.av"
+    _ = fs.write(p_eq, "import std.sync\n\nclass Box {\n  pub n: Int = 0\n}\n\nclass Wrapper {\n  pub inner: Box\n\n  pub fn initialize(self.inner) {\n  }\n\n  pub fn hash(h: Hasher) {\n    h.add(0)\n  }\n\n  pub fn equals(other: Wrapper): Bool {\n    _ = other\n    true\n  }\n}\n\nclass State {\n  pub b: Box = Box.new()\n\n  pub fn same: Bool {\n    w = Wrapper.new(self.b)\n    [w] == [w]\n  }\n}\n\nfn main {\n  _ = sync.Mutex(State).new(State.new())\n}\n")
+    t.rejects(p_eq, "invokes Wrapper.")
+
+    p_set_has = "${dir}/class_hook_set_has.av"
+    _ = fs.write(p_set_has, "import std.sync\n\nclass Box {\n  pub n: Int = 0\n}\n\nstruct Wrapper {\n  inner: Box\n\n  pub fn hash(h: Hasher) {\n    h.add(0)\n  }\n\n  pub fn equals(other: Wrapper): Bool {\n    _ = other\n    true\n  }\n}\n\nclass State {\n  pub b: Box = Box.new()\n\n  pub fn lookup: Bool {\n    w = Wrapper { inner: self.b }\n    Set(Wrapper).new().has(w)\n  }\n}\n\nfn main {\n  _ = sync.Mutex(State).new(State.new())\n}\n")
+    t.rejects(p_set_has, "invokes Wrapper.hash")
+
+    p_set_lit = "${dir}/class_hook_set_literal.av"
+    _ = fs.write(p_set_lit, "import std.sync\n\nclass Box {\n  pub n: Int = 0\n}\n\nstruct Wrapper {\n  inner: Box\n\n  pub fn hash(h: Hasher) {\n    h.add(0)\n  }\n\n  pub fn equals(other: Wrapper): Bool {\n    _ = other\n    true\n  }\n}\n\nclass State {\n  pub b: Box = Box.new()\n\n  pub fn count: Int {\n    w = Wrapper { inner: self.b }\n    s: Set(Wrapper) = [w]\n    s.size\n  }\n}\n\nfn main {\n  _ = sync.Mutex(State).new(State.new())\n}\n")
+    t.rejects(p_set_lit, "invokes Wrapper.hash")
+
+    p_sort_by = "${dir}/class_hook_sort_by_lt.av"
+    _ = fs.write(p_sort_by, "import std.sync\n\nclass Box {\n  pub n: Int = 0\n}\n\nclass Wrapper {\n  pub inner: Box\n\n  pub fn initialize(self.inner) {\n  }\n\n  pub fn compare(other: Wrapper): Int {\n    _ = other\n    0\n  }\n}\n\nclass State {\n  pub items: Array(Box) = []\n\n  pub fn order {\n    self.items.sort_by((x) {\n      Wrapper.new(x)\n    })\n  }\n}\n\nfn main {\n  _ = sync.Mutex(State).new(State.new())\n}\n")
+    t.rejects(p_sort_by, "invokes Wrapper.compare")
+    nil
+  })
+
+  // 3. Mutex(Array(Int)) rewritten Array templates (min, max, contains, index_of).
+  t.test("mutex-array-min-max-contains-index-of", () {
+    p_ok = "${dir}/mutex_array_templates_ok.av"
+    _ = fs.write(p_ok, "import std.sync\n\nfn main {\n  m = sync.Mutex(Array(Int)).new([3, 1, 2])\n  out = m.with (xs) {\n    lo = xs.min() ?? -1\n    hi = xs.max() ?? -1\n    has2 = xs.has(2)\n    idx2 = xs.index_of(2) ?? -1\n    \"\${lo}:\${hi}:\${has2}:\${idx2}\"\n  }\n  puts(out)\n}\n")
+    if res = process.output(compiler, ["run", p_ok]) {
+      t.check_eq(res.status, 0, "Mutex(Array(Int)) min/max/contains/index_of compiles and runs")
+      t.check_eq(res.stdout.strip(), "1:3:true:2", "Mutex(Array(Int)) min/max/contains/index_of outputs 1:3:true:2")
+    } else _ {
+      t.fail("failed to run Mutex(Array(Int)) templates test")
+    }
+    nil
+  })
+
+  // 4. Zero-arg http.Server.serve marks the MIR module shared even without spawn/.parallel/handlers.
+  t.test("zero-arg-http-serve-marks-module-shared", () {
+    p_srv = "${dir}/http_serve_zero_arg.av"
+    _ = fs.write(p_srv, "import std.http\n\nfn main {\n  if srv = http.listen(0, host: \"127.0.0.1\") {\n    srv.serve()\n  }\n}\n")
+    if res = process.output(compiler, ["dump", p_srv]) {
+      t.check_eq(res.status, 0, "avant dump succeeds on zero-arg srv.serve program")
+      first_line = res.stdout.split("\n")[0]
+      t.check(first_line.starts_with("module ") && first_line.ends_with(" shared"), "MIR dump marks module shared for zero-arg srv.serve")
+    } else _ {
+      t.fail("failed to run avant dump on zero-arg srv.serve program")
+    }
+    nil
+  })
+
+  // 5. gc.finalize callback trapping inside gc.hold restores hold depth so subsequent gc.collect() runs.
+  t.test("gc-finalize-hold-trap-recovery", () {
+    p_fin = "${dir}/gc_finalize_hold_trap.av"
+    _ = fs.write(p_fin, "import std.gc\nimport std.sync\n\nclass Tok {\n  pub id: Int = 0\n}\n\nfn register_trapping(ran: sync.AtomicInt) {\n  tok = Tok.new()\n  gc.finalize(tok, () {\n    gc.hold {\n      _ = ran.fetch_add(1)\n      xs = [1]\n      _ = xs[5]\n    }\n  })\n}\n\nfn register_follow_up(ran: sync.AtomicInt) {\n  tok = Tok.new()\n  gc.finalize(tok, () {\n    _ = ran.fetch_add(1)\n  })\n}\n\nfn main {\n  ran1 = sync.AtomicInt.new(0)\n  ran2 = sync.AtomicInt.new(0)\n  register_trapping(ran1)\n  gc.collect()\n  register_follow_up(ran2)\n  gc.collect()\n  puts(\"\${ran1.load()}:\${ran2.load()}\")\n}\n")
+    if res = process.output(compiler, ["run", p_fin]) {
+      t.check_eq(res.status, 0, "gc.finalize trapping inside gc.hold recovers cleanly")
+      t.check_eq(res.stdout.strip(), "1:1", "subsequent gc.collect() runs follow-up finalizer after gc.hold trap")
+    } else _ {
+      t.fail("failed to run gc.finalize gc.hold trap recovery test")
+    }
+    nil
+  })
+
+  // 6. Pending-spawn mutation refusals for nested spawn in value if/switch, trailing blocks, and headers.
+  t.test("spawn-pending-nested-value-block-header-refusals", () {
+    p_val_if = "${dir}/spawn_pending_value_if.av"
+    _ = fs.write(p_val_if, "fn main {\n  xs = [1, 2, 3]\n  h = if true {\n    spawn {\n      xs.size\n    }\n  } else {\n    spawn {\n      xs.size\n    }\n  }\n  xs.push(4)\n  _ = h.join()\n}\n")
+    t.rejects(p_val_if, "cannot mutate xs")
+
+    p_trail = "${dir}/spawn_pending_trailing_block.av"
+    _ = fs.write(p_trail, "fn main {\n  xs = [1, 2, 3]\n  [1].each (_) {\n    _ = spawn {\n      xs.size\n    }\n  }\n  xs.push(4)\n}\n")
+    t.rejects(p_trail, "cannot mutate xs")
+
+    p_if_hdr = "${dir}/spawn_pending_if_header.av"
+    _ = fs.write(p_if_hdr, "fn helper(h: JoinHandle(Int)): Bool {\n  _ = h\n  true\n}\n\nfn main {\n  xs = [1, 2, 3]\n  if helper(spawn {\n    xs.size\n  }) {\n    xs.push(4)\n  }\n}\n")
+    t.rejects(p_if_hdr, "cannot mutate xs")
+
+    p_sw_hdr = "${dir}/spawn_pending_switch_header.av"
+    _ = fs.write(p_sw_hdr, "fn helper(h: JoinHandle(Int)): Int {\n  _ = h\n  1\n}\n\nfn main {\n  xs = [1, 2, 3]\n  _ = switch helper(spawn {\n    xs.size\n  }) {\n    case 1 {\n      xs.push(4)\n      1\n    }\n    else {\n      0\n    }\n  }\n}\n")
+    t.rejects(p_sw_hdr, "cannot mutate xs")
+    nil
+  })
+
+  // 7. avant-bind rejects unprototyped C functions and promotes K&R float parameter to Float64.
+  t.test("bindgen-kr-unprototyped-definition-refusal", () {
+    bind_bin = "./runtime/build/avant-bind"
+    t.check(fs.exists(bind_bin), "avant-bind binary exists")
+
+    h_noproto = "${dir}/kr_noproto.h"
+    _ = fs.write(h_noproto, "int kr_decl();\n")
+    if bres = process.output(bind_bin, ["krnplib", h_noproto]) {
+      combined = "${bres.stdout}\n${bres.stderr}"
+      t.check(bres.status != 0 && combined.contains("unprototyped C functions are not supported"), "avant-bind rejects unprototyped C function declaration")
+    } else _ {
+      t.fail("failed to invoke avant-bind on kr_noproto.h")
+    }
+
+    h_kr = "${dir}/kr_def_params.h"
+    _ = fs.write(h_kr, "double kr_def(x)\nfloat x;\n{\n  return x;\n}\n")
+    if bres = process.output(bind_bin, ["krdeflib", h_kr]) {
+      combined = "${bres.stdout}\n${bres.stderr}"
+      t.check(bres.status != 0 || (bres.stdout.contains("Float64") && !bres.stdout.contains("Float32")), "avant-bind does not emit unpromoted Float32 for K&R float parameter")
+    } else _ {
+      t.fail("failed to invoke avant-bind on kr_def_params.h")
+    }
+    nil
+  })
+
+  t.finish()
+}

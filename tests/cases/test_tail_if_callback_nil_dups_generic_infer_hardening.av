@@ -1,0 +1,269 @@
+// Regression tests covering tail value if/else lowering across scoped
+// blocks, lambdas, and verbs; nilable sync.Callback(Int?) open/closed
+// semantics; spawn with Void | Error tail try; untargeted all-Void switch
+// arms ending in all-Void if/else; overloaded binary operator literal
+// bucketing; recursive Set coercion in generic struct and constructor
+// inference; union Array vs Set literal adoption; concrete container
+// parameter fitting on generic functions; exact container overload
+// preference and recursive-union termination safety; annotated lambdas
+// against multi-function unions; suffixed integer rejection against Float
+// targets; cross-lambda generic inference; deep nested heterogeneous and
+// nil container overload disambiguation; generic struct and constructor
+// target adoption in call arguments; heterogeneous container generic
+// inference; test runner environment isolation; duplicate binding and
+// parameter name rejection across all binding sites; and trailing-block
+// absorption with defaulted trailing parameters.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Tail value if/else in scoped block, array-build, lambda (with early
+  // return), and verb lowering.
+  t.test("tail-if-else-in-scoped-blocks-lambdas-and-verbs", () {
+    p = "${dir}/tail_if_scoped.av"
+    _ = fs.write(p, "import std.sync\n\nfn main {\n  xs = [1, 2, 3, 4]\n  sel = xs.select((x) {\n    if x > 2 {\n      true\n    } else {\n      false\n    }\n  })\n  rej = xs.reject((x) {\n    if x > 2 {\n      true\n    } else {\n      false\n    }\n  })\n  fnd = xs.find((x) {\n    if x == 3 {\n      true\n    } else {\n      false\n    }\n  }) ?? -1\n  has_big = xs.any((x) {\n    if x > 3 {\n      true\n    } else {\n      false\n    }\n  })\n  all_pos = xs.all((x) {\n    if x > 0 {\n      true\n    } else {\n      false\n    }\n  })\n  mut_xs = [1, 2, 3, 4]\n  mut_xs.delete_if((x) {\n    if x % 2 == 0 {\n      true\n    } else {\n      false\n    }\n  })\n  srt = [3, 1, 2]\n  srt.sort((a, b) {\n    if a < b {\n      true\n    } else {\n      false\n    }\n  })\n  built = Array(Int).new(3, (i) {\n    if i > 0 {\n      i * 10\n    } else {\n      -1\n    }\n  })\n  mp = [1, 2, 3].map((x) {\n    if x > 1 {\n      x * 10\n    } else {\n      x\n    }\n  })\n  m = sync.Mutex(Int).new(5)\n  mv = m.with((v): Int {\n    if v == 0 {\n      return 99\n    }\n    if v > 3 {\n      v + 1\n    } else {\n      v - 1\n    }\n  })\n  mp_ret = [0, 2, 5].map((x): Int {\n    if x == 0 {\n      return -1\n    }\n    if x > 3 {\n      x * 2\n    } else {\n      x + 1\n    }\n  })\n  red = [1, 2, 3].reduce(0, (acc, x) {\n    if x > 1 {\n      acc + x\n    } else {\n      acc\n    }\n  })\n  fm = [1, 2].flat_map((x) {\n    if x == 1 {\n      [10, 20]\n    } else {\n      [30]\n    }\n  })\n  mn = [3, 1, 2].min_by((x) {\n    if x == 2 {\n      -10\n    } else {\n      x\n    }\n  }) ?? -1\n  mx = [3, 1, 2].max_by((x) {\n    if x == 1 {\n      100\n    } else {\n      x\n    }\n  }) ?? -1\n  sb = [3, 1, 2]\n  sb.sort_by((x) {\n    if x == 2 {\n      0\n    } else {\n      x\n    }\n  })\n  puts(\"\${sel.size}:\${rej.size}:\${fnd}:\${has_big}:\${all_pos}:\${mut_xs.size}:\${srt[0]}:\${built[1]}:\${mp[1]}:\${mv}:\${mp_ret[0]},\${mp_ret[1]},\${mp_ret[2]}:\${red}:\${fm.size}:\${mn}:\${mx}:\${sb[0]}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "tail_if_scoped compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2:2:3:true:true:2:1:10:20:6:-1,3,10:5:3:2:1:2", "tail_if_scoped produces expected values across all scoped lowering paths")
+    } else _ {
+      t.fail("failed to run tail_if_scoped.av")
+    }
+    nil
+  })
+
+  // 2. sync.Callback(Int?).new(nil) returns nil while open (directly and via
+  // from_ptr) and traps with "sync.Callback has been closed" only after close().
+  t.test("callback-nilable-value-open-and-closed-semantics", () {
+    p_open = "${dir}/callback_nil_open.av"
+    _ = fs.write(p_open, "import std.sync\n\nfn main {\n  cb = sync.Callback(Int?).new(nil)\n  g1 = cb.get()\n  g2 = sync.Callback(Int?).from_ptr(cb.ptr())\n  cb.close()\n  cb2 = sync.Callback(Int?).new(42)\n  g3 = cb2.get() ?? -1\n  cb2.close()\n  puts(\"\${g1.is_nil()}:\${g2.is_nil()}:\${g3}\")\n}\n")
+    if res = process.output(compiler, ["run", p_open]) {
+      t.check_eq(res.status, 0, "callback_nil_open compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "true:true:42", "open Callback(Int?) carrying nil returns nil via get and from_ptr")
+    } else _ {
+      t.fail("failed to run callback_nil_open.av")
+    }
+
+    p_closed = "${dir}/callback_nil_closed.av"
+    _ = fs.write(p_closed, "import std.sync\n\nfn main {\n  cb = sync.Callback(Int?).new(nil)\n  cb.close()\n  _ = cb.get()\n}\n")
+    if res = process.output(compiler, ["run", p_closed]) {
+      t.check(res.status != 0, "closed Callback(Int?).get() traps: stdout=${res.stdout} stderr=${res.stderr}")
+      t.check(res.stderr.contains("sync.Callback has been closed"), "closed Callback(Int?).get() reports closed message: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run callback_nil_closed.av")
+    }
+    nil
+  })
+
+  // 3. spawn { work()? } with Void | Error tail try, and untargeted all-Void
+  // switch arms ending in all-Void if/else (both untargeted and bound).
+  t.test("spawn-void-error-try-and-void-switch-tail-if", () {
+    p = "${dir}/spawn_try_and_void_switch.av"
+    _ = fs.write(p, "enum WorkErr: Error {\n  failed\n}\n\nfn work(ok: Bool): Void | WorkErr {\n  if !ok {\n    return :failed\n  }\n}\n\nfn run_switch(x: Int, flag: Bool): Int {\n  out = 0\n  switch x {\n    case 1 {\n      if flag {\n        out = 10\n      } else {\n        out = 20\n      }\n    }\n    else {\n      out = 30\n    }\n  }\n  out\n}\n\nfn run_bound_switch(v: Int | String): Int {\n  out = 0\n  switch v {\n    case n: Int {\n      if n > 0 {\n        out = n\n      } else {\n        out = -n\n      }\n    }\n    case String {\n      out = 99\n    }\n  }\n  out\n}\n\nfn main {\n  h1 = spawn {\n    work(true)?\n  }\n  h2 = spawn {\n    work(false)?\n  }\n  r1 = switch h1.join() {\n    case Void { \"ok\" }\n    case WorkErr { \"err\" }\n    case TaskError { \"task\" }\n  }\n  r2 = switch h2.join() {\n    case Void { \"ok\" }\n    case WorkErr { \"err\" }\n    case TaskError { \"task\" }\n  }\n  s1 = run_switch(1, true)\n  s2 = run_switch(1, false)\n  s3 = run_bound_switch(-7)\n  s4 = run_bound_switch(\"hi\")\n  puts(\"\${r1}:\${r2}:\${s1}:\${s2}:\${s3}:\${s4}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "spawn_try_and_void_switch compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "ok:err:10:20:7:99", "spawn Void|Error try and all-Void switch arms with tail if/else succeed")
+    } else _ {
+      t.fail("failed to run spawn_try_and_void_switch.av")
+    }
+    nil
+  })
+
+  // 4. Overloaded binary ops on user types are not misclassified as numeric
+  // literals in array and hash literals.
+  t.test("overloaded-binary-op-literal-bucket", () {
+    p = "${dir}/overloaded_binop_lit.av"
+    _ = fs.write(p, "struct Vec {\n  x: Int\n\n  fn -(other: Vec): Vec {\n    Vec { x: self.x - other.x }\n  }\n}\n\nfn take_arr(xs: Array(Vec)): String {\n  \"vec:\${xs[0].x + xs[1].x}\"\n}\n\nfn take_arr(xs: Array(Vec | Int)): String {\n  _ = xs\n  \"union\"\n}\n\nfn take_hash(hs: Hash(String, Vec)): String {\n  v1 = hs[\"k1\"] ?? Vec { x: -1 }\n  v2 = hs[\"k2\"] ?? Vec { x: -1 }\n  \"vec:\${v1.x + v2.x}\"\n}\n\nfn take_hash(hs: Hash(String, Vec | Int)): String {\n  _ = hs\n  \"union\"\n}\n\nfn main {\n  a = Vec { x: 10 }\n  b = Vec { x: 3 }\n  r1 = take_arr([Vec { x: 10 }, a - b])\n  r2 = take_hash([\"k1\": Vec { x: 10 }, \"k2\": a - b])\n  puts(\"\${r1}:\${r2}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "overloaded_binop_lit compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "vec:17:vec:17", "array and hash literals with overloaded user binary ops preserve user type")
+    } else _ {
+      t.fail("failed to run overloaded_binop_lit.av")
+    }
+    nil
+  })
+
+  // 5. Recursive Set coercion in generic struct literals and constructor calls,
+  // union Array vs Set adoption, and concrete container param on generic fn.
+  t.test("generic-struct-set-coercion-union-array-set-and-concrete-param", () {
+    p = "${dir}/generic_set_and_union_arr.av"
+    _ = fs.write(p, "struct Bag(T) {\n  groups: Array(Set(T))\n}\n\nstruct HBag(T) {\n  groups: Hash(String, Set(T))\n}\n\nclass CBag(T) {\n  groups: Array(Set(T))\n\n  fn initialize(g: Array(Set(T))) {\n    self.groups = g\n  }\n}\n\nfn tag(x: T, ys: Array(Int32)): T {\n  _ = ys\n  x\n}\n\nfn main {\n  b = Bag { groups: [[1, 2, 2], [3]] }\n  hb = HBag { groups: [\"a\": [1, 2, 2]] }\n  cb = CBag.new([[1, 2, 2], [4, 4]])\n  v: Array(Int) | Array(String) | Set(Bool) = [1, 2]\n  kind = switch v {\n    case xs: Array(Int) { \"arr:\${xs.size}\" }\n    case Array(String) { \"str\" }\n    case Set(Bool) { \"set\" }\n  }\n  sb: Set(Bool) | String = [true, false, true]\n  sb_n = switch sb {\n    case s: Set(Bool) { s.size }\n    case String { -1 }\n  }\n  t1 = tag(\"ok\", [1, 2])\n  t2 = tag(7, [10, 20])\n  hsz = if s = hb.groups[\"a\"] { s.size } else { -1 }\n  puts(\"\${b.groups[0].size}:\${hsz}:\${cb.groups[1].size}:\${kind}:\${sb_n}:\${t1}:\${t2}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "generic_set_and_union_arr compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2:2:1:arr:2:2:ok:7", "recursive Set coercion, Array-vs-Set union adoption, and concrete Array(Int32) param work")
+    } else _ {
+      t.fail("failed to run generic_set_and_union_arr.av")
+    }
+    nil
+  })
+
+  // 6. Exact container overload preference, deep nested heterogeneous/nil
+  // overload disambiguation, and recursive-union termination safety.
+  t.test("exact-container-overload-deep-nested-and-recursive-union-safety", () {
+    p = "${dir}/container_overload_and_rec_union.av"
+    _ = fs.write(p, "type ChainA = Array(ChainA)?\ntype ChainB = Array(ChainB)?\ntype Tree = Int | Array(Tree)\n\nfn pick_opt(xs: Array(Int)): String {\n  _ = xs\n  \"exact\"\n}\n\nfn pick_opt(xs: Array(Int?)): String {\n  _ = xs\n  \"nilable\"\n}\n\nfn pick_union(xs: Array(Int)): String {\n  _ = xs\n  \"exact\"\n}\n\nfn pick_union(xs: Array(Int | String)): String {\n  _ = xs\n  \"union\"\n}\n\nfn pick_het2(xs: Array(Array(Int))): String {\n  _ = xs\n  \"int\"\n}\n\nfn pick_het2(xs: Array(Array(Int | String))): String {\n  _ = xs\n  \"het\"\n}\n\nfn pick_nil3(xs: Array(Array(Array(Int)))): String {\n  _ = xs\n  \"plain\"\n}\n\nfn pick_nil3(xs: Array(Array(Array(Int?)))): String {\n  _ = xs\n  \"nilable\"\n}\n\nfn take_tree(t: Tree): String {\n  switch t {\n    case Int { \"leaf\" }\n    case Array(Tree) { \"branch\" }\n  }\n}\n\nfn take_tree(s: String): String {\n  _ = s\n  \"str\"\n}\n\nfn take_chain(c: ChainA): String {\n  if c.is_nil() { \"nil\" } else { \"arr\" }\n}\n\nfn take_chain(s: String): String {\n  _ = s\n  \"str\"\n}\n\nfn take_chain_b(c: ChainB): String {\n  if c.is_nil() { \"nil\" } else { \"arr\" }\n}\n\nfn main {\n  r1 = pick_opt([1, 2])\n  r2 = pick_opt([1, nil])\n  r3 = pick_union([1, 2])\n  r4 = pick_union([1, \"a\"])\n  r5 = pick_het2([[1, \"a\"]])\n  r6 = pick_nil3([[[1, nil]]])\n  r7 = take_tree([1, [2]])\n  r8 = take_chain([nil])\n  r9 = take_chain_b([])\n  puts(\"\${r1}:\${r2}:\${r3}:\${r4}:\${r5}:\${r6}:\${r7}:\${r8}:\${r9}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "container_overload_and_rec_union compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "exact:nilable:exact:union:het:nilable:branch:arr:arr", "exact container match, deep nested overloads, and recursive union checks terminate cleanly")
+    } else _ {
+      t.fail("failed to run container_overload_and_rec_union.av")
+    }
+    nil
+  })
+
+  // 7. Annotated lambda against multi-fn union (accepted when matching,
+  // rejected when incompatible, including as implicit tail return).
+  t.test("annotated-lambda-against-multi-fn-union", () {
+    p_ok = "${dir}/multi_fn_union_ok.av"
+    _ = fs.write(p_ok, "fn make_fn: (fn(Int): Int) | (fn(String): String) {\n  (x: Int) {\n    x + 1\n  }\n}\n\nfn main {\n  v: (fn(Int): Int) | (fn(String): String) = (x: Int) {\n    x + 10\n  }\n  a = switch v {\n    case f: fn(Int): Int { f(5) }\n    case fn(String): String { -1 }\n  }\n  b = switch make_fn() {\n    case f: fn(Int): Int { f(41) }\n    case fn(String): String { -1 }\n  }\n  puts(\"\${a}:\${b}\")\n}\n")
+    if res = process.output(compiler, ["run", p_ok]) {
+      t.check_eq(res.status, 0, "multi_fn_union_ok compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "15:42", "annotated lambda adopts multi-fn union in assignment and implicit tail return")
+    } else _ {
+      t.fail("failed to run multi_fn_union_ok.av")
+    }
+
+    p_bad = "${dir}/multi_fn_union_bad.av"
+    _ = fs.write(p_bad, "fn make_bad: (fn(Int): Int) | (fn(String): String) {\n  (x: Bool) {\n    x\n  }\n}\n\nfn main {\n  _ = make_bad()\n}\n")
+    if res = process.output(compiler, ["check", p_bad]) {
+      t.check(res.status > 0 && res.status < 128, "incompatible annotated lambda rejected against multi-fn union: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check multi_fn_union_bad.av")
+    }
+    nil
+  })
+
+  // 8. Suffixed integer literals (1u64 and -1u64) are rejected against Float64,
+  // Float64?, and Float64 | String, while unsuffixed integers still adopt Float64.
+  t.test("suffixed-integer-rejected-against-float-targets", () {
+    bad_cases = [
+      "x: Float64 = 1u64",
+      "x: Float64? = 1u64",
+      "x: Float64 | String = 1u64",
+      "x: Float64 = -1u64",
+      "x: Float64? = -1u64",
+      "x: Float64 | String = -1u64"
+    ]
+    for i, stmt in bad_cases {
+      p_bad = "${dir}/suffixed_float_bad_${i}.av"
+      _ = fs.write(p_bad, "fn main {\n  ${stmt}\n  _ = x\n}\n")
+      if res = process.output(compiler, ["check", p_bad]) {
+        t.check(res.status > 0 && res.status < 128, "rejected `${stmt}`: ${res.stderr}")
+        t.check(res.stderr.contains("UInt64") || res.stderr.contains("Float64"), "diagnostic for `${stmt}` reports type mismatch: ${res.stderr}")
+      } else _ {
+        t.fail("failed to check suffixed_float_bad_${i}.av")
+      }
+    }
+
+    p_ok = "${dir}/unsuffixed_float_ok.av"
+    _ = fs.write(p_ok, "fn main {\n  a: Float64 = 1\n  b: Float64? = -1\n  c: Float64 | String = 2\n  _ = a\n  _ = b\n  _ = c\n  puts(\"ok\")\n}\n")
+    if res = process.output(compiler, ["run", p_ok]) {
+      t.check_eq(res.status, 0, "unsuffixed_float_ok compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "ok", "unsuffixed integers still adopt Float64 / Float64? / Float64 | String")
+    } else _ {
+      t.fail("failed to run unsuffixed_float_ok.av")
+    }
+    nil
+  })
+
+  // 9. Cross-lambda generic inference (free function, method, and generic
+  // struct literal with reversed field order), generic struct/constructor
+  // target adoption in call arguments, heterogeneous container generic
+  // inference, and trailing-block absorption with defaulted trailing params.
+  t.test("cross-lambda-generic-ctor-heterogeneous-infer-and-defaulted-trailing-block", () {
+    p = "${dir}/generic_infer_and_trailing_block.av"
+    _ = fs.write(p, "fn chain(a: fn(): T, b: fn(T): U): U {\n  b(a())\n}\n\nclass Runner {\n  fn chain(a: fn(): T, b: fn(T): U): U {\n    b(a())\n  }\n}\n\nstruct Pipe(T, U) {\n  transform: fn(T): U\n  source: fn(): T\n}\n\nstruct Box(T) {\n  val: T\n}\n\nclass CBox(T) {\n  val: T\n\n  fn initialize(v: T) {\n    self.val = v\n  }\n}\n\nenum BoxErr: Error {\n  bad\n}\n\nfn take_box(b: Box(Int32)): Int {\n  b.val.to_i()\n}\n\nfn take_box_opt(b: Box(Int32)?): Int {\n  if x = b { x.val.to_i() } else { -1 }\n}\n\nfn take_box_res(b: Box(Int32) | BoxErr): Int {\n  switch b {\n    case x: Box(Int32) { x.val.to_i() }\n    case BoxErr { -1 }\n  }\n}\n\nfn take_cbox(b: CBox(Int32)): Int {\n  b.val.to_i()\n}\n\nfn take_cbox_opt(b: CBox(Int32)?): Int {\n  if x = b { x.val.to_i() } else { -1 }\n}\n\nfn take_cbox_res(b: CBox(Int32) | BoxErr): Int {\n  switch b {\n    case x: CBox(Int32) { x.val.to_i() }\n    case BoxErr { -1 }\n  }\n}\n\nfn infer_arr(xs: Array(T | String)): Int {\n  xs.size\n}\n\nfn infer_arr_set(xs: Array(Set(T) | String)): Int {\n  switch xs[0] {\n    case s: Set(T) { s.size }\n    case String { -1 }\n  }\n}\n\nfn infer_hash_set(h: Hash(String, Set(T) | String)): Int {\n  if v = h[\"a\"] {\n    switch v {\n      case s: Set(T) { s.size }\n      case String { -1 }\n    }\n  } else {\n    -2\n  }\n}\n\nfn run_fn(f: fn(): Int, retries: Int = 1): Int {\n  f() + retries\n}\n\nstruct Task {\n  pub fn self.run(f: fn(): Int, retries: Int = 2): Int {\n    f() + retries\n  }\n}\n\nclass Worker {\n  fn run(f: fn(): Int, retries: Int = 3): Int {\n    f() + retries\n  }\n}\n\nfn main {\n  c1 = chain(() { 42 }, (x) { x + 1 })\n  c2 = Runner.new().chain(() { 42 }, (x) { x + 2 })\n  pipe = Pipe { transform: (x) { x + 3 }, source: (): Int { 42 } }\n  c3 = pipe.transform(pipe.source())\n  b1 = take_box(Box { val: 12 })\n  b2 = take_box_opt(Box { val: 13 })\n  b3 = take_box_res(Box { val: 14 })\n  cb1 = take_cbox(CBox.new(15))\n  cb2 = take_cbox_opt(CBox.new(16))\n  cb3 = take_cbox_res(CBox.new(17))\n  h1 = infer_arr([1, \"abc\"])\n  h2 = infer_arr_set([[1, 2, 2], \"abc\"])\n  h3 = infer_hash_set([\"a\": [1, 2, 2], \"b\": \"abc\"])\n  t1 = run_fn () { 40 }\n  t2 = Task.run () { 40 }\n  t3 = Worker.new().run () { 40 }\n  puts(\"\${c1}:\${c2}:\${c3}:\${b1},\${b2},\${b3},\${cb1},\${cb2},\${cb3}:\${h1},\${h2},\${h3}:\${t1},\${t2},\${t3}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "generic_infer_and_trailing_block compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "43:44:45:12,13,14,15,16,17:2,2,2:41,42,43", "cross-lambda, generic ctor adoption, heterogeneous container infer, and trailing-block defaults work")
+    } else _ {
+      t.fail("failed to run generic_infer_and_trailing_block.av")
+    }
+    nil
+  })
+
+  // 10. Test runner (compiler test_cmd env_base and std.testing testing_run)
+  // strips AVANT_JUNIT_FRAGMENT, AVANT_MUTANT_ID, AVANT_MUTATE_MAP, and
+  // AVANT_MUTATE_FILTER from child processes.
+  t.test("test-runner-and-std-testing-strip-junit-and-mutate-env", () {
+    p_child = "${dir}/test_env_child.av"
+    _ = fs.write(p_child, "import std.process\nimport std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check_eq(process.env(\"AVANT_JUNIT_FRAGMENT\") ?? \"\", \"\", \"AVANT_JUNIT_FRAGMENT cleared\")\n  t.check(process.env(\"AVANT_MUTANT_ID\").is_nil(), \"AVANT_MUTANT_ID stripped\")\n  t.check(process.env(\"AVANT_MUTATE_MAP\").is_nil(), \"AVANT_MUTATE_MAP stripped\")\n  t.check(process.env(\"AVANT_MUTATE_FILTER\").is_nil(), \"AVANT_MUTATE_FILTER stripped\")\n  t.finish()\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_JUNIT_FRAGMENT=${dir}/bad.xml", "AVANT_MUTANT_ID=7", "AVANT_MUTATE_MAP=${dir}/map", "AVANT_MUTATE_FILTER=foo", compiler, "test", p_child]) {
+      t.check_eq(res.status, 0, "compiler test strips junit and mutate env vars from child test: stdout=${res.stdout} stderr=${res.stderr}")
+    } else _ {
+      t.fail("failed to run compiler test with junit/mutate env vars")
+    }
+
+    bin_dir = "${dir}/env_probe_bin"
+    _ = fs.make_dir(bin_dir)
+    probe_path = "${bin_dir}/avant-env-probe"
+    _ = fs.write(probe_path, "#!/bin/sh\necho \"PROBE=[\${AVANT_JUNIT_FRAGMENT}-\${AVANT_MUTANT_ID}-\${AVANT_MUTATE_MAP}-\${AVANT_MUTATE_FILTER}]\" >&2\nexit 1\n")
+    _ = process.output("chmod", ["+x", probe_path])
+    dummy_src = "${dir}/dummy_env_probe.av"
+    _ = fs.write(dummy_src, "fn main {}\n")
+    sub_test = "${dir}/test_std_testing_env_strip.av"
+    _ = fs.write(sub_test, "import std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.rejects(\"${dummy_src}\", \"PROBE=[---]\")\n  t.finish()\n}\n")
+    sub_bin = "${dir}/test_std_testing_env_strip.bin"
+    if comp = process.output(compiler, ["compile", sub_test, sub_bin]) {
+      t.check_eq(comp.status, 0, "compile test_std_testing_env_strip succeeds: ${comp.stderr}")
+      old_path = process.env("PATH") ?? "/usr/bin:/bin"
+      if r_slash = process.output("/usr/bin/env", ["AVANT_JUNIT_FRAGMENT=${dir}/bad.xml", "AVANT_MUTANT_ID=7", "AVANT_MUTATE_MAP=${dir}/map", "AVANT_MUTATE_FILTER=foo", "AVANT_COMPILER=${probe_path}", sub_bin]) {
+        t.check_eq(r_slash.status, 0, "std.testing testing_run (path with /) strips junit and mutate env vars: stdout=${r_slash.stdout} stderr=${r_slash.stderr}")
+      } else _ {
+        t.fail("failed to run test_std_testing_env_strip.bin with slash path")
+      }
+      if r_bare = process.output("/usr/bin/env", ["PATH=${bin_dir}:${old_path}", "AVANT_JUNIT_FRAGMENT=${dir}/bad.xml", "AVANT_MUTANT_ID=7", "AVANT_MUTATE_MAP=${dir}/map", "AVANT_MUTATE_FILTER=foo", "AVANT_COMPILER=avant-env-probe", sub_bin]) {
+        t.check_eq(r_bare.status, 0, "std.testing testing_run (bare PATH name) strips junit and mutate env vars: stdout=${r_bare.stdout} stderr=${r_bare.stderr}")
+      } else _ {
+        t.fail("failed to run test_std_testing_env_strip.bin with bare PATH name")
+      }
+    } else _ {
+      t.fail("failed to compile test_std_testing_env_strip.av")
+    }
+    nil
+  })
+
+  // 11. Duplicate non-_ binding and parameter names are rejected across all
+  // nine binding/parameter sites, while repeated _ is allowed everywhere.
+  t.test("duplicate-binding-and-param-names-rejected-while-underscore-allowed", () {
+    dup_cases = [
+      "enum P {\n  pair(Int, Int)\n}\n\nfn main {\n  p = P.pair(1, 2)\n  switch p {\n    case pair(x, x) { puts(x) }\n  }\n}\n",
+      "fn main {\n  f = (x: Int, x: Int) { x }\n  puts(f(1, 2))\n}\n",
+      "fn main {\n  f: fn(Int, Int): Int = (x, x) { x }\n  puts(f(1, 2))\n}\n",
+      "fn main {\n  _ = [1, 2].reduce(0, (x, x) { x })\n}\n",
+      "fn main {\n  [\"a\": 1].each((k, k) {\n    _ = k\n  })\n}\n",
+      "fn main {\n  xs = [1, 2]\n  xs.sort((x, x) { false })\n}\n",
+      "fn main {\n  _ = [1, 2].sorted((x, x) { false })\n}\n",
+      "fn main {\n  h = [\"a\": 1]\n  h.delete_if((k, k) { false })\n}\n",
+      "fn main {\n  (a, a) = (1, 2)\n  puts(a)\n}\n",
+      "fn main {\n  for (a, a) in [(1, 2)] {\n    puts(a)\n  }\n}\n"
+    ]
+    for i, src in dup_cases {
+      p_dup = "${dir}/dup_name_${i}.av"
+      _ = fs.write(p_dup, src)
+      if res = process.output(compiler, ["check", p_dup]) {
+        t.check(res.status > 0 && res.status < 128, "duplicate name case ${i} rejected: ${res.stderr}")
+        t.check(res.stderr.contains("duplicate"), "duplicate name case ${i} reports duplicate diagnostic: ${res.stderr}")
+      } else _ {
+        t.fail("failed to check dup_name_${i}.av")
+      }
+    }
+
+    p_wild = "${dir}/wildcard_dup_allowed.av"
+    _ = fs.write(p_wild, "enum P {\n  pair(Int, Int)\n}\n\nfn main {\n  p = P.pair(1, 2)\n  n = switch p {\n    case pair(_, _) { 10 }\n  }\n  f = (_: Int, _: Int) { 20 }\n  r = [1, 2].reduce(0, (_, _) { 30 })\n  cnt = 0\n  [\"a\": 1].each((_, _) {\n    cnt += 1\n  })\n  xs = [2, 1]\n  xs.sort((_, _) { false })\n  ys = [2, 1].sorted((_, _) { false })\n  h = [\"a\": 1]\n  h.delete_if((_, _) { false })\n  (_, _) = (1, 2)\n  for (_, _) in [(1, 2)] {\n    cnt += 1\n  }\n  puts(\"\${n}:\${f(1, 2)}:\${r}:\${cnt}:\${xs.size}:\${ys.size}:\${h.size}\")\n}\n")
+    if res = process.output(compiler, ["run", p_wild]) {
+      t.check_eq(res.status, 0, "wildcard_dup_allowed compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "10:20:30:2:2:2:1", "repeated _ bindings and parameters are allowed at every site")
+    } else _ {
+      t.fail("failed to run wildcard_dup_allowed.av")
+    }
+    nil
+  })
+
+  t.finish()
+}

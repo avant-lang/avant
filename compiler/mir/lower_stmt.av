@@ -37,9 +37,23 @@ pub fn (lw: MirLower) lower_body_in(body: Array(Stmt)) {
     }
     if i == body.size - 1 && st.kind == st_expr && lw.lw_ret != mt_void {
       if e = st.expr, et = e.ty, et.is_void() && e.kind == ex_switch {
-        // A last switch whose every arm leaves: a statement; nothing
-        // follows it.
+        // A last switch whose arms leave or yield Void: lower as a
+        // statement; if control falls through in a Void-union function,
+        // return the Void member after running deferred blocks.
         lw.lower_stmt(st)
+        if !lw.failed() && lw.open_now() {
+          if rt = lw.lw_ret_ty, rt.is_union() && rt.includes_void() {
+            v = lw.coerce(lw.lw_b.c_i32(0), ty_void(), rt, st.loc)
+            if !lw.failed() {
+              lw.at(st.loc)
+              lw.lw_b.assign(lw.lw_b.pl(0), lw.lw_b.rv_use(v))
+              lw.unpin_all_scoped()
+              if lw.open_now() {
+                lw.ret_fn()
+              }
+            }
+          }
+        }
         return
       }
       if e = st.expr, ast_is_exit_call(e) {
@@ -50,12 +64,12 @@ pub fn (lw: MirLower) lower_body_in(body: Array(Stmt)) {
       if e = st.expr {
         lw.cov_stmt(st)
         v = lw.lower_ret_value(e)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return
         }
         lw.at(st.loc)
         lw.lw_b.assign(lw.lw_b.pl(0), lw.lw_b.rv_use(v))
-        lw.unpin_all()
+        lw.unpin_all_scoped()
         if lw.open_now() {
           lw.ret_fn()
         }
@@ -129,7 +143,7 @@ pub fn (lw: MirLower) lower_stmt(st: Stmt) {
       return
     }
     lw.at(st.loc)
-    lw.unpin_loop()
+    lw.unpin_loop_scoped()
     if !lw.open_now() {
       return
     }
@@ -207,7 +221,7 @@ pub fn (lw: MirLower) lower_assign(st: Stmt) {
       if v = st.value {
         if st.op == tk_eq {
           val = lw.lower_coerced(v, ty, tt)
-          if lw.failed() {
+          if lw.failed() || !lw.open_now() {
             return
           }
           k = lw.var_get(t.ident, ty)
@@ -223,7 +237,7 @@ pub fn (lw: MirLower) lower_assign(st: Stmt) {
         }
         cur = lw.snap(lw.lw_b.copy_local(k2), v)
         rhs = lw.lower_expr(v)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return
         }
         r = lw.compound_arith(st, ty, cur, rhs, v)
@@ -263,10 +277,13 @@ pub fn (lw: MirLower) compound_arith(st: Stmt, ty: Int, cur: MOperand, rhs: MOpe
 // back end's emit_stmt case 2 and the tail value: emit_coerce to return_type).
 pub fn (lw: MirLower) lower_ret_value(e: Expr): MOperand {
   v = lw.lower_expr(e)
+  if lw.failed() || !lw.open_now() {
+    return v
+  }
   if rt = lw.lw_ret_ty, t = e.ty {
     v = lw.coerce(v, t, rt, e.loc)
   }
-  if lw.lw_main && lw.lw_ret == mt_int && !lw.failed() {
+  if lw.lw_main && lw.lw_ret == mt_int && !lw.failed() && lw.open_now() {
     return lw.exit_status(v, e.loc)
   }
   v
@@ -295,7 +312,7 @@ pub fn (lw: MirLower) lower_return(st: Stmt) {
   }
   if e = st.expr {
     v = lw.lower_ret_value(e)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return
     }
     lw.at(st.loc)
@@ -304,7 +321,7 @@ pub fn (lw: MirLower) lower_return(st: Stmt) {
     } else if lw.lw_main {
       lw.lw_b.assign(lw.lw_b.pl(0), lw.lw_b.rv_use(lw.lw_b.c_i32(0)))
     }
-    lw.unpin_all()
+    lw.unpin_all_scoped()
     if lw.open_now() {
       lw.ret_fn()
     }
@@ -314,7 +331,7 @@ pub fn (lw: MirLower) lower_return(st: Stmt) {
   if lw.lw_main {
     lw.lw_b.assign(lw.lw_b.pl(0), lw.lw_b.rv_use(lw.lw_b.c_i32(0)))
   }
-  lw.unpin_all()
+  lw.unpin_all_scoped()
   if lw.open_now() {
     lw.ret_fn()
   }
@@ -373,6 +390,58 @@ pub fn (lw: MirLower) run_defer(st: Stmt) {
   lw.lower_stmts(st.body)
 }
 
+// Runs the pin-stack entry at `pin_index`. If it is a `defer` registered
+// outside one or more enclosing switch arms that shadowed outer variables,
+// temporarily restores those outer bindings while lowering the deferred body.
+pub fn (lw: MirLower) unpin_at(pin_index: Int) {
+  h = lw.lw_ffi.pins[pin_index]
+  if lw.lw_bind_saves.size == 0 || !(h <= mir_defer_base() && !mir_is_walk_entry(h)) {
+    lw.unpin(h)
+    return
+  }
+  popped_saves: Array(MirBindSave) = []
+  popped_pins: Array(Int) = []
+  arm_saves: Array(MirBindSave) = []
+  while lw.lw_bind_saves.size > 0 && lw.lw_bind_save_pins[lw.lw_bind_save_pins.size - 1] > pin_index {
+    top = lw.lw_bind_saves.size - 1
+    sv = lw.lw_bind_saves[top]
+    pn = lw.lw_bind_save_pins[top]
+    lw.lw_bind_saves.pop()
+    lw.lw_bind_save_pins.pop()
+    popped_saves.push(sv)
+    popped_pins.push(pn)
+    arm_saves.push(lw.swap_scoped(sv))
+  }
+  lw.unpin(h)
+  k = popped_saves.size - 1
+  while k >= 0 {
+    lw.restore_scoped(arm_saves[k])
+    lw.lw_bind_saves.push(popped_saves[k])
+    lw.lw_bind_save_pins.push(popped_pins[k])
+    k -= 1
+  }
+}
+
+// Unwinds every open pin/defer entry before a function return, restoring
+// outer shadowed switch-arm bindings for any outer `defer`.
+pub fn (lw: MirLower) unpin_all_scoped {
+  i = lw.lw_ffi.pins.size - 1
+  while i >= 0 {
+    lw.unpin_at(i)
+    i -= 1
+  }
+}
+
+// Unwinds pin/defer entries opened inside the innermost loop before `break`
+// or `continue`, restoring outer shadowed switch-arm bindings for any outer `defer`.
+pub fn (lw: MirLower) unpin_loop_scoped {
+  i = lw.lw_ffi.pins.size - 1
+  while i >= 0 && lw.lw_ffi.pin_depth[i] == lw.lw_heads.size {
+    lw.unpin_at(i)
+    i -= 1
+  }
+}
+
 pub fn (lw: MirLower) lower_if(st: Stmt) {
   if st.pre.size > 0 {
     lw.lower_if_general(st, 0, -1, nil)
@@ -384,26 +453,54 @@ pub fn (lw: MirLower) lower_if(st: Stmt) {
   }
   if c = st.cond {
     cv = lw.lower_expr(c)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return
     }
     bt = lw.lw_b.block()
     bf = lw.lw_b.block()
-    join = if st.else_body.size > 0 || lw.lw_cov.on { lw.lw_b.block() } else { bf }
+    has_else = st.else_body.size > 0 || lw.lw_cov.on
+    join = if has_else { lw.lw_b.block() } else { bf }
     lw.at(st.loc)
     lw.lw_b.branch(cv, bt, bf)
+    any_joined = false
     lw.lw_b.at(bt)
     lw.cov_branch(st.loc)
     lw.lower_stmts(st.then_body)
+    if lw.open_now() {
+      any_joined = true
+    }
     lw.goto_if_open(join, st.loc)
-    if st.else_body.size > 0 || lw.lw_cov.on {
+    if has_else {
       lw.lw_b.at(bf)
       lw.cov_branch(st.loc)
       lw.lower_stmts(st.else_body)
+      if lw.open_now() {
+        any_joined = true
+      }
       lw.goto_if_open(join, st.loc)
     }
     lw.lw_b.at(join)
+    if has_else && !any_joined && !lw.failed() {
+      lw.at(st.loc)
+      lw.lw_b.unreachable()
+    }
   }
+}
+
+pub fn (lw: MirLower) block_has_pred(from_bb: Int, target: Int): Bool {
+  blks = lw.lw_b.func.blocks
+  i = from_bb
+  while i < blks.size {
+    if t = blks[i].term {
+      for dst in t.targets {
+        if dst == target {
+          return true
+        }
+      }
+    }
+    i += 1
+  }
+  false
 }
 
 pub fn (lw: MirLower) goto_if_open(bb: Int, loc: Location) {
@@ -420,7 +517,7 @@ pub fn (lw: MirLower) lower_while(st: Stmt) {
     return
   }
   mk = -1
-  if mir_stmt_walk_marked(st, lw.lw_m.verdicts) {
+  if mir_stmt_walk_marked(st, lw.lw_m.verdicts || lw.lw_m.has_finalizers) {
     // The walk's mark (lower_arr.av), on the hidden local holding the
     // walked Array.
     if pt = st.pre[0].target, v = st.pre[0].value {
@@ -433,18 +530,27 @@ pub fn (lw: MirLower) lower_while(st: Stmt) {
         lw.refuse(st.loc, "a walk without its array's local")
         return
       }
-      mk = lw.walk_mark_begin(true, h, st.loc, st.walk_proven)
+      mk = lw.walk_mark_begin(true, h, st.loc, st.walk_proven && !lw.lw_m.has_finalizers)
     }
   }
   head = lw.lw_b.block()
+  body = lw.lw_b.block()
+  exit = lw.lw_b.block()
   lw.at(st.loc)
   lw.lw_b.goto(head)
   lw.lw_b.at(head)
-  body = lw.lw_b.block()
-  exit = lw.lw_b.block()
   if c = st.cond {
     cv = lw.lower_expr(c)
     if lw.failed() {
+      return
+    }
+    if !lw.open_now() {
+      lw.at(st.loc)
+      lw.lw_b.at(body)
+      lw.lw_b.unreachable()
+      lw.lw_b.at(exit)
+      lw.lw_b.unreachable()
+      lw.walk_mark_end(mk, st.loc)
       return
     }
     lw.at(st.loc)
@@ -454,6 +560,10 @@ pub fn (lw: MirLower) lower_while(st: Stmt) {
   }
   if st.latch > 0 && (st.for_kind == 1 || st.for_kind == 2) {
     lw.lower_latched(st, head, body, exit)
+    if !lw.failed() && !lw.block_has_pred(head, exit) {
+      lw.at(st.loc)
+      lw.lw_b.unreachable()
+    }
     lw.walk_mark_end(mk, st.loc)
     return
   }
@@ -466,6 +576,10 @@ pub fn (lw: MirLower) lower_while(st: Stmt) {
   lw.lw_heads.pop()
   lw.lw_exits.pop()
   lw.lw_b.at(exit)
+  if !lw.failed() && !lw.block_has_pred(head, exit) {
+    lw.at(st.loc)
+    lw.lw_b.unreachable()
+  }
   lw.walk_mark_end(mk, st.loc)
 }
 
@@ -520,7 +634,10 @@ pub fn (lw: MirLower) lower_switch(e: Expr): MOperand {
   }
   if c = e.cond {
     cv = lw.lower_expr(c)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() && rty != mt_void {
+        return lw.lw_b.copy_local(lw.lw_b.temp(rty))
+      }
       return lw.lw_b.c_i32(0)
     }
     if ct0 = c.ty, ct0.is_string() {
@@ -662,6 +779,7 @@ pub fn (lw: MirLower) lower_switch(e: Expr): MOperand {
       wb.at(wide_bl[wk])
       lw.at(e.loc)
     }
+    any_joined = false
     if trap >= 0 {
       lw.enum_switch_on(cv, enum_ty, e, values, targets, arms, trap, pre)
     } else if on_bool {
@@ -674,8 +792,14 @@ pub fn (lw: MirLower) lower_switch(e: Expr): MOperand {
           t_false = targets[bi]
         }
       }
+      if t_true == join || t_false == join {
+        any_joined = true
+      }
       lw.lw_b.branch(cv, t_true, t_false)
     } else {
+      if other == join {
+        any_joined = true
+      }
       lw.lw_b.switch_on(cv, values, targets, other)
     }
     for i in 0..e.cases.size {
@@ -689,24 +813,35 @@ pub fn (lw: MirLower) lower_switch(e: Expr): MOperand {
       }
       lw.lw_b.at(arms[i])
       lw.lower_arm(e.cases[i].body, dest, e)
+      if !lw.failed() && lw.open_now() {
+        any_joined = true
+      }
       lw.goto_if_open(join, e.cases[i].loc)
     }
     if (e.has_else || lw.lw_cov.on) && trap < 0 {
       lw.lw_b.at(other)
       lw.cov_branch(e.loc)
       lw.lower_arm(e.else_body, dest, e)
+      if !lw.failed() && lw.open_now() {
+        any_joined = true
+      }
       lw.goto_if_open(join, e.loc)
     }
     if et2 = enum_ty {
       if lw.lw_cov.on {
         // The coverage build's else block, never reached.
         lw.lw_b.at(other)
-        lw.lw_b.goto(join)
+        lw.at(e.loc)
+        lw.lw_b.unreachable()
       }
       lw.lw_b.at(trap)
       lw.enum_trap(cv, et2, e.loc)
     }
     lw.lw_b.at(join)
+    if !any_joined && !lw.failed() {
+      lw.at(e.loc)
+      lw.lw_b.unreachable()
+    }
     if dest >= 0 {
       return lw.lw_b.copy_local(dest)
     }
@@ -811,9 +946,11 @@ pub fn (lw: MirLower) lower_arm(body: Array(Stmt), dest: Int, sw: Expr) {
     return
   }
   // The arm's deferred blocks run once its value is in dest.
+  ready = lw.box_ready_copy()
   mark = lw.lw_ffi.pins.size
   lw.lower_arm_in(body, dest, sw)
   lw.scope_end(mark)
+  lw.lw_cl.box_ready = ready
 }
 
 pub fn (lw: MirLower) lower_arm_in(body: Array(Stmt), dest: Int, sw: Expr) {
@@ -821,13 +958,37 @@ pub fn (lw: MirLower) lower_arm_in(body: Array(Stmt), dest: Int, sw: Expr) {
     if lw.failed() || !lw.open_now() {
       return
     }
+    if i == body.size - 1 && st.kind == st_if && (st.has_else || st.else_body.size > 0) {
+      lw.cov_stmt(st)
+      lw.lower_if_general(st, 1, dest, sw.ty)
+      return
+    }
     if i == body.size - 1 && st.kind == st_expr && !ast_stmt_exits(st) {
+      if e = st.expr, et = e.ty, et.is_void() && e.kind == ex_switch {
+        lw.lower_stmt(st)
+        if !lw.failed() && lw.open_now() {
+          if want = sw.ty, want.is_union() && want.includes_void() {
+            v = lw.coerce(lw.lw_b.c_i32(0), ty_void(), want, st.loc)
+            if !lw.failed() {
+              lw.at(st.loc)
+              lw.lw_b.assign(lw.lw_b.pl(dest), lw.lw_b.rv_use(v))
+            }
+          } else {
+            lw.at(st.loc)
+            lw.lw_b.unreachable()
+          }
+        }
+        return
+      }
       if e = st.expr {
         v = lw.lower_expr(e)
+        if lw.failed() || !lw.open_now() {
+          return
+        }
         if t = e.ty, want = sw.ty {
           v = lw.coerce(v, t, want, e.loc)
         }
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return
         }
         lw.at(st.loc)
@@ -836,6 +997,16 @@ pub fn (lw: MirLower) lower_arm_in(body: Array(Stmt), dest: Int, sw: Expr) {
       }
     }
     lw.lower_stmt(st)
+  }
+  if !lw.failed() && lw.open_now() {
+    if want = sw.ty, want.is_union() && want.includes_void() {
+      loc = if body.size > 0 { body[body.size - 1].loc } else { sw.loc }
+      v = lw.coerce(lw.lw_b.c_i32(0), ty_void(), want, loc)
+      if !lw.failed() {
+        lw.at(loc)
+        lw.lw_b.assign(lw.lw_b.pl(dest), lw.lw_b.rv_use(v))
+      }
+    }
   }
 }
 
@@ -964,18 +1135,29 @@ pub fn (lw: MirLower) lower_str_switch(e: Expr, cv: MOperand, rty: Int): MOperan
       b.goto(arms[q])
     }
   }
+  any_joined = other == join
   for i4, c in e.cases {
     b.at(arms[i4])
     lw.lower_arm(c.body, dest, e)
+    if !lw.failed() && lw.open_now() {
+      any_joined = true
+    }
     lw.goto_if_open(join, c.loc)
   }
   if e.has_else || lw.lw_cov.on {
     b.at(other)
     lw.cov_branch(e.loc)
     lw.lower_arm(e.else_body, dest, e)
+    if !lw.failed() && lw.open_now() {
+      any_joined = true
+    }
     lw.goto_if_open(join, e.loc)
   }
   b.at(join)
+  if !any_joined && !lw.failed() {
+    lw.at(e.loc)
+    b.unreachable()
+  }
   if dest >= 0 {
     return b.copy_local(dest)
   }

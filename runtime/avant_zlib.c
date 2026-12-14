@@ -36,18 +36,6 @@ avant_int avant_zlib_take_status(void) {
   return code;
 }
 
-/* The collector records the allocation size. The string length is that
- * size minus the trailing NUL, so a compressBound slack is dropped by
- * shortening the object in place before it is observed: through
- * avant_gc_shrink (avant_gc.h), which leaves the
- * slack as a filler so that the collector can still walk the hole's
- * headers. */
-static void tag_len(char *out, size_t n) {
-  avant_gc_shrink(out, (uint64_t)n + 1);
-  out[n] = 0;
-  avant_str_tag(out);
-}
-
 static void write_len(uint8_t *p, size_t n) {
   p[0] = (uint8_t)((n >> 24) & 255);
   p[1] = (uint8_t)((n >> 16) & 255);
@@ -59,28 +47,44 @@ static uint32_t read_len(const uint8_t *p) {
   return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
+/* Compress into C heap memory first, then allocate an exact-sized Avant
+ * Bytes object so large compressed outputs never need in-place shrinking. */
+/* gc-lint: holds nothing (tmp is C heap memory; no heap ref across alloc). */
 char *avant_zlib_compress(const char *s) {
-  size_t n = avant_str_n(s);
+  size_t n = 0;
+  const char *src = avant_str_bytes(s, &n);
   uLong bound = compressBound((uLong)n);
   uLong dest_len = bound;
+  uint8_t *tmp;
   char *out;
   int rc;
   set_status(0);
-  /* RC1: the text is a handle across the allocation. */
-  AVANT_GC_SCOPE(1);
-  AVANT_GC_ROOT(0, &s);
-  avant_size_check((uint64_t)bound + 4, AVANT_SIZE_STRING);
-  out = (char *)avant_alloc((uint64_t)bound + 5, AVANT_TYPE_BYTES);
-  write_len((uint8_t *)out, n);
-  rc = compress((Bytef *)(out + 4), &dest_len, (const Bytef *)(s ? s : ""), (uLong)n);
-  if (rc == Z_MEM_ERROR) {
-    zlib_out_of_memory("compress");
-  }
-  if (rc != Z_OK) {
+  if ((uint64_t)bound + 4 > (uint64_t)AVANT_SIZE_MAX) {
     set_status(2);
     return avant_str_empty();
   }
-  tag_len(out, 4 + (size_t)dest_len);
+  tmp = (uint8_t *)malloc((size_t)bound);
+  if (!tmp) {
+    zlib_out_of_memory("compress");
+  }
+  rc = compress((Bytef *)tmp, &dest_len, (const Bytef *)(n ? src : ""), (uLong)n);
+  if (rc == Z_MEM_ERROR) {
+    free(tmp);
+    zlib_out_of_memory("compress");
+  }
+  if (rc != Z_OK || (uint64_t)dest_len + 4 > (uint64_t)AVANT_SIZE_MAX) {
+    free(tmp);
+    set_status(2);
+    return avant_str_empty();
+  }
+  out = (char *)avant_alloc((uint64_t)dest_len + 5, AVANT_TYPE_BYTES);
+  write_len((uint8_t *)out, n);
+  if (dest_len > 0) {
+    memcpy(out + 4, tmp, (size_t)dest_len);
+  }
+  out[4 + (size_t)dest_len] = 0;
+  avant_str_tag(out);
+  free(tmp);
   return out;
 }
 
@@ -223,6 +227,16 @@ char *avant_zlib_uncompress(const char *s) {
   out = avant_str_alloc((uint64_t)orig);
   p = (const uint8_t *)s;
   if (orig == 0) {
+    uint8_t dummy = 0;
+    dest_len = 0;
+    rc = uncompress(&dummy, &dest_len, p + 4, (uLong)(n - 4));
+    if (rc == Z_MEM_ERROR) {
+      zlib_out_of_memory("uncompress");
+    }
+    if (rc != Z_OK || dest_len != 0) {
+      set_status(1);
+      return avant_str_empty();
+    }
     out[0] = 0;
     avant_str_tag(out);
     return out;
@@ -309,6 +323,16 @@ avant_int avant_zlib_uncompress_into(const char *s, void *buf) {
   }
   need = at + (int32_t)orig;
   if (orig == 0) {
+    uint8_t dummy = 0;
+    dest_len = 0;
+    rc = uncompress(&dummy, &dest_len, p + 4, (uLong)(n - 4));
+    if (rc == Z_MEM_ERROR) {
+      zlib_out_of_memory("uncompress");
+    }
+    if (rc != Z_OK || dest_len != 0) {
+      set_status(1);
+      return 1;
+    }
     return 0;
   }
   kind = claim_kind(orig, n - 4);
@@ -428,12 +452,13 @@ char *avant_zlib_gzip_uncompress(const char *s) {
     return avant_str_empty();
   }
   size_t max_out = 268435456u; /* 256 MiB ceiling */
-  size_t cap = (n > max_out / 4u) ? max_out : (n * 4u + 256u);
+  size_t cap_lim = max_out + 1u;
+  size_t cap = (n > max_out / 4u) ? cap_lim : (n * 4u + 256u);
   if (cap < 256u) {
     cap = 256u;
   }
-  if (cap > max_out) {
-    cap = max_out;
+  if (cap > cap_lim) {
+    cap = cap_lim;
   }
   uint8_t *buf = (uint8_t *)malloc(cap);
   if (!buf) {
@@ -445,15 +470,15 @@ char *avant_zlib_gzip_uncompress(const char *s) {
   size_t made = 0;
   for (;;) {
     if (made == cap) {
-      if (cap >= max_out) {
+      if (cap >= cap_lim) {
         free(buf);
         inflateEnd(&zs);
         set_status(2);
         return avant_str_empty();
       }
       size_t ncap = cap * 2;
-      if (ncap > max_out) {
-        ncap = max_out;
+      if (ncap > cap_lim) {
+        ncap = cap_lim;
       }
       uint8_t *nbuf = (uint8_t *)realloc(buf, ncap);
       if (!nbuf) {
@@ -465,12 +490,28 @@ char *avant_zlib_gzip_uncompress(const char *s) {
       cap = ncap;
     }
     size_t avail = cap - made;
+    uInt out_chunk = avail > (size_t)UINT_MAX ? (uInt)UINT_MAX : (uInt)avail;
     zs.next_out = (Bytef *)(buf + made);
-    zs.avail_out = avail > (size_t)UINT_MAX ? (uInt)UINT_MAX : (uInt)avail;
+    zs.avail_out = out_chunk;
     rc = inflate(&zs, Z_NO_FLUSH);
-    made = (size_t)zs.total_out;
+    made += (size_t)(out_chunk - zs.avail_out);
+    if (made > max_out) {
+      free(buf);
+      inflateEnd(&zs);
+      set_status(2);
+      return avant_str_empty();
+    }
     if (rc == Z_STREAM_END) {
-      break;
+      if (zs.avail_in == 0) {
+        break;
+      }
+      if (inflateReset(&zs) != Z_OK) {
+        free(buf);
+        inflateEnd(&zs);
+        set_status(1);
+        return avant_str_empty();
+      }
+      continue;
     }
     if (rc == Z_MEM_ERROR) {
       free(buf);

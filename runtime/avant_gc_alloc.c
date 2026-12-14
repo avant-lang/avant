@@ -538,14 +538,21 @@ void gc_lazy_drop(void) {
 /* A block object's payload is made NBYTES long in place (avant_rt.h; the
  * rule above): the header's size, and the bytes freed after it written
  * as a filler header, a size and no flag, so that a walk of the hole's
- * headers passes over them. A large object's size is set and nothing
- * else (its pages are avant_gc_large_trim's). avant_gc.h. */
+ * headers passes over them. Large objects (AVANT_FLAG_LARGE) must use
+ * avant_gc_large_trim instead; mutating h->size here without updating
+ * LOS page accounting would leak trailing pages and corrupt run spans.
+ * avant_gc.h. */
 __attribute__((visibility("hidden"))) void avant_gc_shrink(void *payload, uint64_t nbytes) {
   AvantHeader *h = avant_header(payload);
-  size_t was = align_up(sizeof(AvantHeader) + (size_t)h->size);
-  size_t now = align_up(sizeof(AvantHeader) + (size_t)nbytes);
+  size_t was;
+  size_t now;
+  if ((h->flags & AVANT_FLAG_LARGE) || nbytes >= (uint64_t)h->size) {
+    return;
+  }
+  was = align_up(sizeof(AvantHeader) + (size_t)h->size);
+  now = align_up(sizeof(AvantHeader) + (size_t)nbytes);
   h->size = (uint32_t)nbytes;
-  if (!(h->flags & AVANT_FLAG_LARGE) && now < was) {
+  if (now < was) {
     AvantHeader *f = (AvantHeader *)((uint8_t *)h + now);
     f->size = (uint32_t)(was - now - sizeof(AvantHeader));
     f->type_id = AVANT_TYPE_BYTES;
@@ -1350,6 +1357,8 @@ void *avant_alloc(uint64_t nbytes, uint32_t type_id) {
     gc_tl_settle(&gc_thread);
     gc_fast_clear();
   }
+  /* avant_alloc() intentionally leaves gc_fin_pending for top-level drain points (avant_gc_collect, avant_gc_hold_end,
+   * avant_gc_finalizer_add, etc.) and never runs user finalizers synchronously, preventing Mutex self-deadlocks and container-growth re-entrancy. */
   gc_maybe_collect();
   shared = atomic_load_explicit(&g_avant_shared, memory_order_acquire) != 0;
   if (large) {

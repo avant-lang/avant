@@ -1,0 +1,244 @@
+// Regression tests covering bare implicit field reads inside spawn and
+// .parallel, captured struct receiver field write refusals inside spawn,
+// compile-time frozen Hash/Array mutator refusals through struct fields and
+// Hash indexing, monotonic condvar timed waits, negative Unix socket mode
+// rejection in HTTP listen_unix, close-delimited HTTPS responses with
+// Int.max response limit, and bindgen Int64 built-in type-name collision
+// guards.
+
+import std.fs
+import std.http
+import std.process
+import std.sync
+import std.testing
+import std.time
+import std.tls
+
+fn make_self_signed_cert(dir: String): Bool {
+  cert = "${dir}/cert.pem"
+  key = "${dir}/key.pem"
+  out = process.output("openssl", [
+    "req",
+    "-x509",
+    "-newkey",
+    "rsa:2048",
+    "-keyout",
+    key,
+    "-out",
+    cert,
+    "-days",
+    "1",
+    "-nodes",
+    "-subj",
+    "/CN=localhost",
+    "-addext",
+    "subjectAltName=DNS:localhost,IP:127.0.0.1",
+  ])
+  if r = out {
+    return r.status == 0
+  }
+  false
+}
+
+fn read_until_tls_header_end(conn: tls.Conn): String {
+  buf = Buf.new()
+  while buf.size < 65536 {
+    if n = conn.read_into(buf, 4096) {
+      if n == 0 {
+        break
+      }
+      s = buf.to_s()
+      if s.contains("\r\n\r\n") {
+        return s
+      }
+    } else _ {
+      break
+    }
+  }
+  buf.to_s()
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+  cert = "${dir}/cert.pem"
+  key = "${dir}/key.pem"
+  t.check(make_self_signed_cert(dir), "generated self-signed test cert")
+
+  // 1. Bare implicit field reads inside spawn and .parallel in methods.
+  t.test("bare-implicit-field-in-spawn-and-parallel", () {
+    p_ok = "${dir}/bare_field_spawn_parallel.av"
+    _ = fs.write(p_ok, "struct Counter {\n  pub n: Int\n\n  pub fn run_spawn: Int {\n    h = spawn {\n      n + 1\n    }\n    h.join() ?? 0\n  }\n\n  pub fn run_parallel: Array(Int) {\n    [1, 2, 3].parallel((x) { x + n })\n  }\n}\n\nfn main {\n  s1 = Counter { n: 41 }\n  s2 = Counter { n: 10 }\n  ys = s2.run_parallel()\n  puts(\"\${s1.run_spawn()}:\${ys[0]},\${ys[1]},\${ys[2]}\")\n}\n")
+    if res = process.output(compiler, ["run", p_ok]) {
+      t.check_eq(res.status, 0, "bare implicit field reads inside spawn and .parallel compile and run")
+      t.check_eq(res.stdout.strip(), "42:11,12,13", "spawn returns 42 and .parallel returns [11, 12, 13]")
+    } else _ {
+      t.fail("failed to run bare implicit field spawn/.parallel test")
+    }
+    nil
+  })
+
+  // 2. Captured struct receiver field writes refused inside spawn/.parallel.
+  t.test("captured-struct-self-write-in-spawn-refusal", () {
+    p_self = "${dir}/struct_spawn_self_write.av"
+    _ = fs.write(p_self, "struct S {\n  pub n: Int\n\n  pub fn bad: Int {\n    h = spawn {\n      self.n = 99\n      0\n    }\n    h.join() ?? 0\n  }\n}\n\nfn main {\n  s = S { n: 1 }\n  _ = s.bad()\n}\n")
+    t.rejects(p_self, "cannot assign to a field of a captured struct inside a spawned task")
+
+    p_compound = "${dir}/struct_spawn_self_compound.av"
+    _ = fs.write(p_compound, "struct S {\n  pub n: Int\n\n  pub fn bad: Int {\n    h = spawn {\n      self.n += 1\n      0\n    }\n    h.join() ?? 0\n  }\n}\n\nfn main {\n  s = S { n: 1 }\n  _ = s.bad()\n}\n")
+    t.rejects(p_compound, "cannot assign to a field of a captured struct inside a spawned task")
+
+    p_bare = "${dir}/struct_spawn_bare_write.av"
+    _ = fs.write(p_bare, "struct S {\n  pub n: Int\n\n  pub fn bad: Int {\n    h = spawn {\n      n = 99\n      0\n    }\n    h.join() ?? 0\n  }\n}\n\nfn main {\n  s = S { n: 1 }\n  _ = s.bad()\n}\n")
+    t.rejects(p_bare, "is a field of S")
+    nil
+  })
+
+  // 3. Compile-time frozen Hash/Array mutator refusals through struct fields and Hash indexing.
+  t.test("frozen-hash-array-mutator-through-field-and-index-refusal", () {
+    p_box_del = "${dir}/spawn_box_hash_delete.av"
+    _ = fs.write(p_box_del, "struct Box {\n  pub h: Hash(String, Int)\n}\n\nfn main {\n  b = Box { h: [\"a\": 1] }\n  hnd = spawn {\n    _ = b.h.delete(\"a\")\n    0\n  }\n  _ = hnd.join()\n}\n")
+    t.rejects(p_box_del, "cannot mutate captured")
+
+    p_box_clear_call = "${dir}/spawn_box_hash_clear_call.av"
+    _ = fs.write(p_box_clear_call, "struct Box {\n  pub h: Hash(String, Int)\n}\n\nfn main {\n  b = Box { h: [\"a\": 1] }\n  hnd = spawn {\n    b.h.clear()\n    0\n  }\n  _ = hnd.join()\n}\n")
+    t.rejects(p_box_clear_call, "cannot mutate captured")
+
+    p_box_inc = "${dir}/spawn_box_hash_inc.av"
+    _ = fs.write(p_box_inc, "struct Box {\n  pub h: Hash(String, Int)\n}\n\nfn main {\n  b = Box { h: [\"a\": 1] }\n  hnd = spawn {\n    _ = b.h.inc(\"a\", 1)\n    0\n  }\n  _ = hnd.join()\n}\n")
+    t.rejects(p_box_inc, "cannot mutate captured")
+
+    p_box_set = "${dir}/spawn_box_set_add.av"
+    _ = fs.write(p_box_set, "struct SBox {\n  pub s: Set(Int)\n}\n\nfn main {\n  b = SBox { s: Set(Int).new() }\n  hnd = spawn {\n    b.s.add(1)\n    0\n  }\n  _ = hnd.join()\n}\n")
+    t.rejects(p_box_set, "cannot mutate captured")
+
+    p_arr_box_call = "${dir}/spawn_arrbox_field_clear_call.av"
+    _ = fs.write(p_arr_box_call, "struct ArrBox {\n  pub arr: Array(Int)\n}\n\nfn main {\n  xs = [ArrBox { arr: [1, 2] }]\n  hnd = spawn {\n    xs[0].arr.clear()\n    0\n  }\n  _ = hnd.join()\n}\n")
+    t.rejects(p_arr_box_call, "cannot mutate captured")
+
+    p_arr_box_pop = "${dir}/spawn_arrbox_field_pop_call.av"
+    _ = fs.write(p_arr_box_pop, "struct ArrBox {\n  pub arr: Array(Int)\n}\n\nfn main {\n  xs = [ArrBox { arr: [1, 2] }]\n  hnd = spawn {\n    _ = xs[0].arr.pop()\n    0\n  }\n  _ = hnd.join()\n}\n")
+    t.rejects(p_arr_box_pop, "cannot mutate captured")
+
+    p_const_hash_del = "${dir}/spawn_const_class_hash_delete.av"
+    _ = fs.write(p_const_hash_del, "const class Cfg {\n  pub h: Hash(String, Int)\n\n  pub fn initialize(self.h) {}\n}\n\nfn main {\n  c = Cfg.new([\"a\": 1])\n  hnd = spawn {\n    _ = c.h.delete(\"a\")\n    0\n  }\n  _ = hnd.join()\n}\n")
+    t.rejects(p_const_hash_del, "cannot mutate captured")
+    nil
+  })
+
+  // 4. CLOCK_MONOTONIC condvar timed waits on Channel and Semaphore.
+  t.test("monotonic-condvar-timed-waits", () {
+    ch = sync.Channel(Int).new(1)
+    t0 = time.now().unix_ms()
+    got = ch.recv(40)
+    ch_elapsed = time.now().unix_ms() - t0
+    if _ = got {
+      t.fail("empty Channel.recv(40) unexpectedly received a value")
+    } else {
+      t.check(true, "empty Channel.recv(40) times out with nil")
+    }
+    t.check(ch_elapsed >= 20 && ch_elapsed < 500, "Channel.recv(40) waited in [20ms, 500ms) (${ch_elapsed}ms)")
+
+    sem = sync.Semaphore.new(0)
+    t1 = time.now().unix_ms()
+    acquired = sem.acquire_timeout(40)
+    sem_elapsed = time.now().unix_ms() - t1
+    t.check(!acquired, "empty Semaphore.acquire_timeout(40) returns false")
+    t.check(sem_elapsed >= 20 && sem_elapsed < 500, "Semaphore.acquire_timeout(40) waited in [20ms, 500ms) (${sem_elapsed}ms)")
+    nil
+  })
+
+  // 5. http.listen_unix negative mode rejection.
+  t.test("http-listen-unix-negative-mode-rejection", () {
+    sock_path = "${dir}/neg_mode.sock"
+    switch http.listen_unix(sock_path, mode: -1) {
+      case http.HttpError {
+        t.check(true, "http.listen_unix rejects mode: -1 with HttpError")
+      }
+      case srv: http.Server {
+        srv.close()
+        t.fail("http.listen_unix unexpectedly accepted mode: -1")
+      }
+    }
+    nil
+  })
+
+  // 6. tls.https_request close-delimited body with max_response: Int.max.
+  t.test("tls-https-close-delimited-max-response-int-max", () {
+    port_ch = sync.Channel(Int).new(1)
+    srv_h = spawn {
+      if tlst = tls.listen(0, cert, key) {
+        _ = port_ch.send(tlst.port())
+        if sc = tlst.accept() {
+          _ = read_until_tls_header_end(sc)
+          _ = sc.write("HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nhello-".bytes)
+          time.sleep_ms(20)
+          _ = sc.write("close-delimited-world".bytes)
+          sc.close()
+        }
+        tlst.close()
+      } else _ {
+        _ = port_ch.send(0)
+      }
+      0
+    }
+
+    port = port_ch.recv(3000) ?? 0
+    t.check(port > 0, "TLS listener bound for close-delimited HTTPS test")
+    if port > 0 {
+      url = "https://127.0.0.1:${port}/"
+      switch tls.https_request("GET", url, insecure: true, timeout_ms: 3000, max_response: 9223372036854775807) {
+        case e: tls.TlsError {
+          t.fail("tls.https_request with max_response: Int.max failed: ${e.message()}")
+        }
+        case resp: tls.HttpsResponse {
+          t.check_eq(resp.status, 200, "close-delimited HTTPS response status is 200")
+          body = String.from_utf8(resp.body) ?? ""
+          t.check_eq(body, "hello-close-delimited-world", "full multi-chunk close-delimited body received without truncation")
+        }
+      }
+    }
+    _ = srv_h.join()
+    nil
+  })
+
+  // 7. avant-bind Int64 built-in type-name collision guard.
+  t.test("bindgen-int64-builtin-collision", () {
+    bind_bin = "./runtime/build/avant-bind"
+    t.check(fs.exists(bind_bin), "avant-bind binary exists")
+
+    def_hdr = "${dir}/int64_def_collision.h"
+    _ = fs.write(def_hdr, "struct int64 {\n  int x;\n};\nenum int64_t {\n  A = 1\n};\nint ok_fn(int n);\n")
+    if bres = process.output(bind_bin, ["i64def", def_hdr]) {
+      t.check_eq(bres.status, 0, "avant-bind succeeds on struct int64 / enum int64_t collision header")
+      out = bres.stdout
+      t.check(!out.contains("struct Int64"), "avant-bind does not emit colliding struct Int64")
+      t.check(!out.contains("enum Int64"), "avant-bind does not emit colliding enum Int64")
+
+      av_path = "${dir}/int64_def_collision.av"
+      _ = fs.write(av_path, "${out}\nfn main {\n}\n")
+      if chk = process.output(compiler, ["check", av_path]) {
+        t.check_eq(chk.status, 0, "avant-bind Int64 struct/enum collision output passes avant check")
+      } else _ {
+        t.fail("failed to run avant check on bindgen Int64 collision output")
+      }
+    } else _ {
+      t.fail("failed to invoke avant-bind on int64_def_collision.h")
+    }
+
+    ptr_hdr = "${dir}/int64_ptr_collision.h"
+    _ = fs.write(ptr_hdr, "struct Int64;\nvoid take_i64(struct Int64 *p);\n")
+    if bres = process.output(bind_bin, ["i64ptr", ptr_hdr]) {
+      out = bres.stdout
+      combined = "${bres.stdout}\n${bres.stderr}"
+      t.check(bres.status != 0 && combined.contains("not a valid Avant identifier"), "avant-bind rejects opaque struct Int64 pointer parameter")
+      t.check(!out.contains("Ptr(Int64)"), "avant-bind does not emit colliding Ptr(Int64)")
+    } else _ {
+      t.fail("failed to invoke avant-bind on int64_ptr_collision.h")
+    }
+    nil
+  })
+
+  t.finish()
+}

@@ -31,8 +31,9 @@
 // a local of Array type the loop never writes and whose address is never
 // taken (a root slot the collector updates is such a local: the word is
 // read again after each collecting call, through the slot). Null: a
-// local read through in the loop's header block is read in the preheader
-// unguarded (the header would have read it there first); any other is
+// local read through in the loop's header block before any statement
+// that may trap or exit is read in the preheader unguarded (the header
+// would have read it there first); any other is
 // read in the preheader only when it is not null (else the local starts
 // as zero), and is a candidate only when every statement after which it
 // is read again follows, in the same iteration, a statement that reads
@@ -183,6 +184,29 @@ fn hd_derefs(st: MStmt, a: Int): Bool {
   false
 }
 
+// Whether a statement may trap or exit before later statements in the
+// same block run (so a dereference after it in a loop header cannot
+// justify an unguarded preheader load).
+fn hd_may_trap(st: MStmt): Bool {
+  if st.kind == msk_check_bounds || st.kind == msk_call {
+    return true
+  }
+  if st.kind == msk_assign {
+    if r = st.rv {
+      if r.kind == mrk_checked {
+        return true
+      }
+      if r.kind == mrk_unary && r.op == mop_neg_chk {
+        return true
+      }
+      if r.kind == mrk_binary && (r.op == mop_div || r.op == mop_rem || r.op == mop_shl || r.op == mop_shr) {
+        return true
+      }
+    }
+  }
+  false
+}
+
 // Whether place p writes the buffer or the size word of an Array (or a
 // part whose shape is not known).
 fn hd_place_writes_header(ts: MTypes, f: MFunc, p: MPlace): Bool {
@@ -259,7 +283,7 @@ fn hd_changes(m: MModule, f: MFunc, blk: MBlock, j: Int, keep: Array(Bool)): Boo
   if st.callee.starts_with("av.") {
     return true
   }
-  !mir_lv_keeps_sizes(st.callee)
+  !mir_lv_keeps_sizes_in(m, st.callee)
 }
 
 // Whether a loop's header compares with a small constant (`for k in
@@ -547,8 +571,12 @@ fn hd_hoist_one(m: MModule, f: MFunc, body: Array(Bool), hdr: Int, keep: Array(B
   ok = mir_bools(arrs.size, false)
   for q, arr in arrs {
     for st in f.blocks[hdr].stmts {
+      if hd_may_trap(st) {
+        break
+      }
       if hd_derefs(st, arr) {
         in_hdr[q] = true
+        break
       }
     }
   }

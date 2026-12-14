@@ -1,4 +1,5 @@
 #include <sys/stat.h>
+#include <sys/un.h>
 
 static void timers_close(AvantHttpServer *srv) {
   if (srv->ptimer) {
@@ -57,21 +58,39 @@ static ListenReg *g_listen_regs;
 static int g_listen_n;
 static int g_listen_cap;
 
-static int listen_port_taken(const char *host, int32_t port,
-                             AvantHttpServer *self) {
+/* Atomically checks whether (host, port) is already claimed by another
+ * server and, if not, reserves it for `srv` under g_listen_mu.
+ * Returns 0 on success, 1 if already taken, -1 on OOM. */
+static int listen_reg_reserve(const char *host, int32_t port,
+                              AvantHttpServer *srv) {
   int i;
-  int taken = 0;
   pthread_mutex_lock(&g_listen_mu);
   for (i = 0; i < g_listen_n; i++) {
-    if (g_listen_regs[i].srv != self &&
+    if (g_listen_regs[i].srv != srv &&
         g_listen_regs[i].port == port &&
         strcmp(g_listen_regs[i].host, host) == 0) {
-      taken = 1;
-      break;
+      pthread_mutex_unlock(&g_listen_mu);
+      return 1;
     }
   }
+  if (g_listen_n == g_listen_cap) {
+    int cap = g_listen_cap ? g_listen_cap * 2 : 8;
+    ListenReg *next = (ListenReg *)realloc(g_listen_regs,
+                                           (size_t)cap * sizeof(ListenReg));
+    if (!next) {
+      pthread_mutex_unlock(&g_listen_mu);
+      return -1;
+    }
+    g_listen_regs = next;
+    g_listen_cap = cap;
+  }
+  snprintf(g_listen_regs[g_listen_n].host,
+           sizeof(g_listen_regs[g_listen_n].host), "%s", host);
+  g_listen_regs[g_listen_n].port = port;
+  g_listen_regs[g_listen_n].srv = srv;
+  g_listen_n++;
   pthread_mutex_unlock(&g_listen_mu);
-  return taken;
+  return 0;
 }
 
 static void listen_reg_add(const char *host, int32_t port,
@@ -295,6 +314,15 @@ static int64_t http_container_memory(void) {
   return best;
 }
 
+static int http_str_has_nul(const char *s) {
+  if (!s) {
+    return 0;
+  }
+  size_t n = 0;
+  const char *p = avant_str_bytes(s, &n);
+  return p && n > 0 && memchr(p, 0, n) != NULL;
+}
+
 /* `loops` <= 0 means the runtime's chosen thread count. */
 void *avant_http_listen(const char *host, avant_int port, avant_int max_body,
                         avant_int loops, avant_int max_message) {
@@ -304,7 +332,7 @@ void *avant_http_listen(const char *host, avant_int port, avant_int max_body,
   set_status(0);
   /* A port is 0..65535 and the limits and loop count C ints: anything else
    * fails like a port that cannot be bound. */
-  if (port < 0 || port > 65535 || loops > 4096 || max_body > INT32_MAX || max_message > INT32_MAX) {
+  if (http_str_has_nul(host) || port < 0 || port > 65535 || loops > 4096 || max_body < 0 || max_body > INT32_MAX || max_message > INT32_MAX) {
     set_status(1);
     return NULL;
   }
@@ -337,11 +365,14 @@ void *avant_http_listen(const char *host, avant_int port, avant_int max_body,
     return NULL;
   }
   srv->nloops = n;
-  if (port != 0 && listen_port_taken(host, (int32_t)port, srv)) {
-    free(srv->loops);
-    free(srv);
-    set_status(1);
-    return NULL;
+  if (port != 0) {
+    int r = listen_reg_reserve(host, (int32_t)port, srv);
+    if (r != 0) {
+      free(srv->loops);
+      free(srv);
+      set_status(r < 0 ? 4 : 1);
+      return NULL;
+    }
   }
   for (i = 0; i < n; i++) {
     int32_t p = i == 0 ? (int32_t)port : srv->port;
@@ -356,7 +387,9 @@ void *avant_http_listen(const char *host, avant_int port, avant_int max_body,
           0, (struct us_socket_t *)srv->loops[0].listen);
     }
   }
-  listen_reg_add(host, srv->port, srv);
+  if (port == 0) {
+    listen_reg_add(host, srv->port, srv);
+  }
   srv_live_add(srv);
   return srv;
 }
@@ -365,7 +398,9 @@ void *avant_http_listen_unix(const char *path, avant_int max_body,
                              avant_int max_message) {
   AvantHttpServer *srv;
   set_status(0);
-  if (!path || !path[0] || max_body > INT32_MAX || max_message > INT32_MAX) {
+  if (!path || !path[0] || http_str_has_nul(path) ||
+      avant_str_n(path) >= sizeof(((struct sockaddr_un *)0)->sun_path) ||
+      max_body < 0 || max_body > INT32_MAX || max_message > INT32_MAX) {
     set_status(1);
     return NULL;
   }
@@ -396,7 +431,12 @@ void *avant_http_listen_unix(const char *path, avant_int max_body,
   srv->nloops = 1;
   {
     struct stat st_unix;
-    if (lstat(path, &st_unix) == 0 && S_ISSOCK(st_unix.st_mode)) {
+    if (lstat(path, &st_unix) == 0) {
+      if (!S_ISSOCK(st_unix.st_mode)) {
+        srv_teardown(srv);
+        set_status(1);
+        return NULL;
+      }
       unlink(path);
     }
   }
@@ -412,6 +452,9 @@ void *avant_http_listen_unix(const char *path, avant_int max_body,
 }
 
 static volatile sig_atomic_t g_prefork_stop = 0;
+static struct sigaction g_prefork_old_term;
+static struct sigaction g_prefork_old_int;
+static int g_prefork_armed = 0;
 
 static void prefork_sig_handler(int sig) {
   (void)sig;
@@ -425,8 +468,23 @@ void avant_http_prefork_arm_signals(void) {
   sa.sa_handler = prefork_sig_handler;
   sigemptyset(&sa.sa_mask);
   sa.sa_flags = 0; /* no SA_RESTART so waitpid wakes on SIGTERM/SIGINT */
-  sigaction(SIGTERM, &sa, NULL);
-  sigaction(SIGINT, &sa, NULL);
+  if (!g_prefork_armed) {
+    sigaction(SIGTERM, &sa, &g_prefork_old_term);
+    sigaction(SIGINT, &sa, &g_prefork_old_int);
+    g_prefork_armed = 1;
+  } else {
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+  }
+}
+
+void avant_http_prefork_disarm_signals(void) {
+  if (g_prefork_armed) {
+    sigaction(SIGTERM, &g_prefork_old_term, NULL);
+    sigaction(SIGINT, &g_prefork_old_int, NULL);
+    g_prefork_armed = 0;
+  }
+  g_prefork_stop = 0;
 }
 
 avant_int avant_http_prefork_stopped(void) {
@@ -440,6 +498,7 @@ avant_int avant_http_fork_worker(void) {
   if (p == 0) {
     signal(SIGTERM, SIG_DFL);
     signal(SIGINT, SIG_DFL);
+    g_prefork_armed = 0;
     g_prefork_stop = 0;
   }
   return (avant_int)p;
@@ -461,6 +520,9 @@ avant_int avant_http_wait_any(int32_t *out_status) {
       *out_status = 0;
     }
   }
+  if (p < 0) {
+    return errno == EINTR ? -1 : -2;
+  }
   return (avant_int)p;
 }
 
@@ -477,7 +539,10 @@ void avant_http_exit_worker(avant_int code) {
 
 avant_int avant_http_wait_any_nowait(int32_t *out_status) {
   int st = 0;
-  pid_t p = waitpid(-1, &st, WNOHANG);
+  pid_t p;
+  do {
+    p = waitpid(-1, &st, WNOHANG);
+  } while (p < 0 && errno == EINTR);
   if (out_status) {
     if (p > 0) {
       if (WIFEXITED(st)) {
@@ -490,6 +555,9 @@ avant_int avant_http_wait_any_nowait(int32_t *out_status) {
     } else {
       *out_status = 0;
     }
+  }
+  if (p < 0) {
+    return -2;
   }
   return (avant_int)p;
 }
@@ -505,7 +573,7 @@ void avant_http_sleep_ms(int32_t ms) {
 }
 
 int32_t avant_http_chmod_unix(const char *path, int32_t mode) {
-  if (!path || !path[0] || mode <= 0) {
+  if (!path || !path[0] || http_str_has_nul(path) || mode <= 0) {
     return -1;
   }
   return chmod(path, (mode_t)mode) == 0 ? 0 : -1;
@@ -756,19 +824,28 @@ static void loop_hand_over(AvantHttpServer *srv, HttpLoop *dead) {
  * limits) is the program's error: the text of its trap is returned
  * (this thread's buffer, read at once), and std.http raises it, naming
  * the program's call; NULL when the limit is set. */
+/* gc-lint: holds nothing (msg is C stack memory; name is not read after alloc). */
 const char *avant_http_set_limit(void *srvp, const char *name, avant_int which,
                                  avant_int a, avant_int b) {
   AvantHttpServer *srv = (AvantHttpServer *)srvp;
   long long top = (which == 3 || which == 4) ? (1LL << 62) : (which == 7 || which == 8) ? HTTP_IDLE_MAX_MS : INT32_MAX;
   if (a < 0 || b < 0 || a > top || b > INT32_MAX) {
-    static _Thread_local char msg[200];
+    char msg[200];
+    int k;
     if (which == 2) {
-      snprintf(msg, sizeof msg, "http.Server.%s(%lld, %lld): a limit is 0 (off) to %lld", name, (long long)a,
-               (long long)b, top);
+      k = snprintf(msg, sizeof msg, "http.Server.%s(%lld, %lld): a limit is 0 (off) to %lld", name, (long long)a,
+                   (long long)b, top);
     } else {
-      snprintf(msg, sizeof msg, "http.Server.%s(%lld): a limit is 0 (off) to %lld", name, (long long)a, top);
+      k = snprintf(msg, sizeof msg, "http.Server.%s(%lld): a limit is 0 (off) to %lld", name, (long long)a, top);
     }
-    return msg;
+    size_t mn = (k > 0) ? ((size_t)k < sizeof msg ? (size_t)k : sizeof msg - 1) : 0;
+    char *out = avant_str_alloc(mn);
+    if (mn > 0) {
+      memcpy(out, msg, mn);
+    }
+    out[mn] = 0;
+    avant_str_tag(out);
+    return out;
   }
   if (!srv) {
     return NULL;

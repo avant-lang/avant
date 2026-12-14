@@ -1,0 +1,214 @@
+// Regression tests covering opaque-call reachability across generic/specialized
+// owner names, short last-name module-qualified const immutability and range
+// steps, receiver re-typechecking preservation across method/operator/literal
+// rewrites, pinned builtin type-method and constructor fast paths, short
+// module-qualified function-value callbacks, nilable Set overload/inference
+// handling, typed lambda parameters in generic struct literals, private
+// interface witness rejection and private late opt-in visibility, aliased type
+// receiver diagnostics, and parser support for bindingless tuple/fn union case
+// labels, tuple-typed declarations in blocks, and multiline parenthesized
+// control-flow heads.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Opaque-call reachability must match generic base owner names against
+  // instantiated/specialized owner names in both directions so bounds checks
+  // are not unsoundly elided when gc.collect() is reachable.
+  t.test("opaque-generic-owner-matching", () {
+    p_gen_to_spec = "${dir}/opaque_gen_to_spec.av"
+    _ = fs.write(p_gen_to_spec, "import std.gc\n\nstruct Box(T) {\n  pub val: T\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    helper()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn helper {\n  b = Box { val: 1 }\n  b.run()\n}\n\nfn (b: Box(T)) run {\n  ext_run()\n}\n\nfn (b: Box(Int)) ext_run {\n  gc.collect()\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_gen_to_spec]) {
+      t.check_eq(dump_res.status, 0, "dump opaque_gen_to_spec succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("check.bounds"), "generic Box(T).run calling specialized Box(Int).ext_run preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump opaque_gen_to_spec.av")
+    }
+    if run_res = process.output(compiler, ["run", p_gen_to_spec]) {
+      t.check_eq(run_res.status, 0, "opaque_gen_to_spec runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "opaque_gen_to_spec prints expected values")
+    } else _ {
+      t.fail("failed to run opaque_gen_to_spec.av")
+    }
+
+    p_spec_to_gen = "${dir}/opaque_spec_to_gen.av"
+    _ = fs.write(p_spec_to_gen, "import std.gc\n\nstruct Box(T) {\n  pub val: T\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    helper()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn helper {\n  b = Box { val: 1 }\n  b.outer()\n}\n\nfn (b: Box(Int)) outer {\n  ext_run()\n}\n\nfn (b: Box(T)) ext_run {\n  gc.collect()\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_spec_to_gen]) {
+      t.check_eq(dump_res.status, 0, "dump opaque_spec_to_gen succeeds: ${dump_res.stderr}")
+      t.check(dump_res.stdout.contains("check.bounds"), "specialized Box(Int).outer calling generic Box(T).ext_run preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump opaque_spec_to_gen.av")
+    }
+    if run_res = process.output(compiler, ["run", p_spec_to_gen]) {
+      t.check_eq(run_res.status, 0, "opaque_spec_to_gen runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "opaque_spec_to_gen prints expected values")
+    } else _ {
+      t.fail("failed to run opaque_spec_to_gen.av")
+    }
+    nil
+  })
+
+  // 2. Short last-name module qualifiers must resolve exported constants for
+  // assignment immutability checks and constant range steps.
+  t.test("short-mod-const-immutability-and-step", () {
+    sub = "${dir}/short_mod_const"
+    _ = fs.make_dir("${sub}/pkg")
+    _ = fs.write("${sub}/pkg/m.av", "pub fn make_val: Int {\n  7\n}\n\npub const k = make_val()\npub const step = 2\n")
+
+    p_assign = "${sub}/assign_main.av"
+    _ = fs.write(p_assign, "import pkg.m\n\nfn main {\n  m.k = m.make_val()\n  puts(m.k)\n}\n")
+    if res = process.output(compiler, ["run", p_assign]) {
+      t.check(res.status > 0 && res.status < 128, "assigning to short-qualified module const fails at compile time: ${res.stderr}")
+      t.check(res.stderr.contains("is a constant and cannot be assigned"), "assigning to short-qualified module const reports const error: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run short_mod_const/assign_main.av")
+    }
+
+    p_step = "${sub}/step_main.av"
+    _ = fs.write(p_step, "import pkg.m\n\nfn main {\n  sum = 0\n  for i in 0..10 by m.step {\n    sum += i\n  }\n  puts(sum)\n}\n")
+    if res = process.output(compiler, ["run", p_step]) {
+      t.check_eq(res.status, 0, "for-range with short-qualified module const step compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "20", "for-range with m.step sums 0+2+4+6+8 = 20")
+    } else _ {
+      t.fail("failed to run short_mod_const/step_main.av")
+    }
+    nil
+  })
+
+  // 3. Rewrites that already checked a receiver or subexpression must not
+  // destructively re-typecheck it into a colliding local function in main.
+  t.test("no-destructive-recheck-of-checked-receivers", () {
+    sub = "${dir}/no_recheck"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/m.av", "pub enum Color {\n  red\n  wrong\n}\n\npub class Grid {\n  pub tag: Int\n  pub vals: Array(Int)\n\n  pub fn initialize(self.tag, self.vals) {}\n\n  pub fn [](idx: Int): Int {\n    self.vals[idx]\n  }\n\n  pub fn []=(idx: Int, v: Int) {\n    self.vals[idx] = v\n    puts(\"set:\${self.tag}:\${idx}:\${v}\")\n  }\n}\n\npub struct Vec {\n  pub x: Int\n\n  pub fn -: Int {\n    -self.x\n  }\n}\n\npub fn get_items: Array(Int) {\n  [30, 10, 20]\n}\n\npub fn get_set: Set(Int) {\n  s: Set(Int) = [10, 20]\n  s\n}\n\npub fn get_color: Color {\n  Color.red\n}\n\npub fn get_val: Int | String {\n  42\n}\n\npub fn get_grid: Grid {\n  Grid.new(1, [5, 7, 9])\n}\n\npub fn get_vec: Vec {\n  Vec { x: 11 }\n}\n\npub fn get_num: Int {\n  255\n}\n")
+
+    p_main = "${sub}/main.av"
+    _ = fs.write(p_main, "import m\n\nfn get_items: Array(Int) {\n  [999, 998]\n}\n\nfn get_set: Set(Int) {\n  s: Set(Int) = [999]\n  s\n}\n\nfn get_color: m.Color {\n  m.Color.wrong\n}\n\nfn get_val: Int | String {\n  999\n}\n\nfn get_grid: m.Grid {\n  m.Grid.new(999, [900, 901, 902])\n}\n\nfn get_vec: m.Vec {\n  m.Vec { x: 999 }\n}\n\nfn get_num: Int {\n  999\n}\n\nfn take_arr(xs: Array(Int | String)): String {\n  \"\${xs[0]}\"\n}\n\nfn take_hash(h: Hash(String, Int | String)): String {\n  if v = h.get(\"a\") {\n    \"\${v}\"\n  } else {\n    \"none\"\n  }\n}\n\nfn main {\n  m.get_items().sort_by((x) {\n    puts(\"k:\${x}\")\n    x\n  })\n\n  set_sum = 0\n  for x in m.get_set() {\n    set_sum += x\n  }\n  puts(\"set:\${set_sum}\")\n\n  puts(\"val_call:\${m.get_val().to_s()}\")\n  puts(\"grid_get:\${m.get_grid()[1]}\")\n  puts(\"vec_neg:\${-m.get_vec()}\")\n  m.get_grid()[1] = 9\n  puts(\"hex:\${m.get_num().to_s(16)}\")\n  puts(\"arr:\${take_arr([m.get_num()])}\")\n  puts(\"hash:\${take_hash([\"a\": m.get_num()])}\")\n  c = m.get_grid()\n  c[1] += 5\n}\n")
+    if res = process.output(compiler, ["run", p_main]) {
+      t.check_eq(res.status, 0, "all module-qualified receivers survive rewrites without rechecking: ${res.stderr}")
+      expected = "k:30\nk:10\nk:20\nset:30\nval_call:42\ngrid_get:7\nvec_neg:-11\nset:1:1:9\nhex:ff\narr:255\nhash:255\nset:1:1:12"
+      t.check_eq(res.stdout.strip(), expected, "all rewrite sites resolve m.* instead of colliding main.* sentinels")
+    } else _ {
+      t.fail("failed to run no_recheck/main.av")
+    }
+
+    p_paren = "${sub}/paren_main.av"
+    _ = fs.write(p_paren, "import m\n\nfn get_color: m.Color {\n  m.Color.wrong\n}\n\nfn get_val: Int | String {\n  999\n}\n\nfn main {\n  _ = m.get_color().name\n  _ = m.get_val().to_s\n}\n")
+    if res = process.output(compiler, ["run", p_paren]) {
+      t.check(res.status > 0 && res.status < 128, "bare enum/to_s field calls fail cleanly with parens hint: ${res.stderr}")
+      t.check(res.stderr.contains("write name()"), "m.get_color().name reports missing parentheses: ${res.stderr}")
+      t.check(res.stderr.contains("write to_s()"), "m.get_val().to_s reports missing parentheses: ${res.stderr}")
+      t.check(!res.stderr.contains("ambiguous call"), "paren_call_of does not re-check stripped module-qualified receivers: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run no_recheck/paren_main.av")
+    }
+    nil
+  })
+
+  // 4. Builtin type-method and constructor fast paths must honor pinned type
+  // aliases even when local variables shadow the underlying builtin type names.
+  t.test("pinned-builtin-type-method-and-constructor", () {
+    p_pin = "${dir}/pinned_builtin_alias.av"
+    _ = fs.write(p_pin, "type MyFloat = Float64\ntype MyBuf = Buf\n\nclass Fake {\n  pub fn initialize {}\n\n  pub fn from_bits(u: UInt64): Float64 {\n    99.0\n  }\n}\n\nfn main {\n  Float64 = Fake.new()\n  Buf = 42\n  f = MyFloat.from_bits(0u64)\n  b = MyBuf.new()\n  puts(\"\${f}:\${b.size}\")\n  _ = Float64\n  _ = Buf\n}\n")
+    if res = process.output(compiler, ["run", p_pin]) {
+      t.check_eq(res.status, 0, "aliased Float64.from_bits and Buf.new under local shadowing compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "0.0:0", "MyFloat.from_bits(0u64) returns 0.0 and MyBuf.new() creates empty Buf")
+    } else _ {
+      t.fail("failed to run pinned_builtin_alias.av")
+    }
+    nil
+  })
+
+  // 5. Short module-qualified callbacks, nilable Set overload/inference, typed
+  // lambda params in generic structs, private witness/opt-in visibility, and
+  // aliased type-receiver error reporting.
+  t.test("short-mod-callbacks-nilable-set-typed-lambda-witness-alias-diag", () {
+    // 5a. Short last-name module qualifiers in array callbacks and overloaded
+    // deferred function-value arguments.
+    sub_cb = "${dir}/short_mod_cb"
+    _ = fs.make_dir("${sub_cb}/pkg")
+    _ = fs.write("${sub_cb}/pkg/sub.av", "pub fn inc(x: Int): Int {\n  x + 1\n}\n\npub fn overloaded(x: Int): Int {\n  x * 10\n}\n\npub fn overloaded(x: String): String {\n  x\n}\n")
+    p_cb = "${sub_cb}/main.av"
+    _ = fs.write(p_cb, "import std.path\nimport pkg.sub\n\nfn apply(x: Int, f: fn(Int): Int): Int {\n  f(x)\n}\n\nfn main {\n  bs = [\"/a\", \"b\"].map(path.is_abs)\n  ns = [1, 2].map(sub.inc)\n  r = apply(3, sub.overloaded)\n  puts(\"\${bs[0]},\${bs[1]}|\${ns[0]},\${ns[1]}|\${r}\")\n}\n")
+    if res = process.output(compiler, ["run", p_cb]) {
+      t.check_eq(res.status, 0, "short module-qualified callbacks and deferred overloaded fn values compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "true,false|2,3|30", "path.is_abs, sub.inc, and sub.overloaded produce expected values")
+    } else _ {
+      t.fail("failed to run short_mod_cb/main.av")
+    }
+
+    // 5b. Nilable Set(T)? in prefer_array_literals and lit_fit_tys, plus typed
+    // lambda parameters in generic struct literals.
+    p_set_lam = "${dir}/nilable_set_and_typed_lambda.av"
+    _ = fs.write(p_set_lam, "fn pick(xs: Array(Int)): Int {\n  1\n}\n\nfn pick(xs: Set(Int)?): Int {\n  2\n}\n\nfn take_set(s: Set(T)?): Int {\n  if inner = s {\n    inner.size\n  } else {\n    0\n  }\n}\n\nstruct Mapper(T, U) {\n  pub f: fn(T): U\n}\n\nfn main {\n  p = pick([1, 2])\n  sz = take_set([1, 2])\n  m = Mapper { f: (x: Int) { x + 1 } }\n  puts(\"\${p}:\${sz}:\${m.f(41)}\")\n}\n")
+    if res = process.output(compiler, ["run", p_set_lam]) {
+      t.check_eq(res.status, 0, "nilable Set overload/inference and typed lambda in generic struct compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1:2:42", "pick prefers Array(Int), take_set infers Set(Int), and Mapper runs typed lambda")
+    } else _ {
+      t.fail("failed to run nilable_set_and_typed_lambda.av")
+    }
+
+    // 5c. Private method with matching params but different return type must
+    // be rejected rather than synthesizing a duplicate default method.
+    sub_priv = "${dir}/priv_witness_ret"
+    _ = fs.make_dir(sub_priv)
+    _ = fs.write("${sub_priv}/a.av", "pub struct Thing {\n  pub id: Int\n\n  fn tag: String {\n    \"secret\"\n  }\n}\n")
+    p_priv = "${sub_priv}/main.av"
+    _ = fs.write(p_priv, "import a\n\ninterface Tagged {\n  fn tag: Int {\n    42\n  }\n}\n\na.Thing: Tagged\n\nfn main {\n  puts(\"ok\")\n}\n")
+    if res = process.output(compiler, ["run", p_priv]) {
+      t.check(res.status > 0 && res.status < 128, "private same-params/different-return method fails interface opt-in cleanly: ${res.stderr}")
+      t.check(res.stderr.contains("is private"), "private same-params/different-return diagnostic reports private method: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run priv_witness_ret/main.av")
+    }
+
+    // 5d. Private late opt-in in module a must not expose synthesized default
+    // methods to unrelated module main.
+    sub_opt = "${dir}/priv_late_optin"
+    _ = fs.make_dir(sub_opt)
+    _ = fs.write("${sub_opt}/m.av", "pub interface Greet {\n  fn greet: String {\n    \"hi\"\n  }\n}\n\npub struct Person {\n  pub id: Int\n}\n")
+    _ = fs.write("${sub_opt}/a.av", "import m\n\nm.Person: m.Greet\n\npub fn touch: String {\n  p = m.Person { id: 1 }\n  p.greet()\n}\n")
+    p_opt = "${sub_opt}/main.av"
+    _ = fs.write(p_opt, "import m\nimport a\n\nfn main {\n  _ = a.touch()\n  p = m.Person { id: 1 }\n  puts(p.greet())\n}\n")
+    if res = process.output(compiler, ["run", p_opt]) {
+      t.check(res.status > 0 && res.status < 128, "private late opt-in default method is not callable from unrelated module: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run priv_late_optin/main.av")
+    }
+
+    // 5e. Type alias to module-qualified type reports missing type-level
+    // function rather than claiming the target needs its module's name.
+    p_rx = "${dir}/alias_type_receiver_diag.av"
+    _ = fs.write(p_rx, "import std.regex\n\ntype Rx = regex.Regex\n\nfn main {\n  Rx.foo()\n}\n")
+    if res = process.output(compiler, ["run", p_rx]) {
+      t.check(res.status > 0 && res.status < 128, "calling missing type method on aliased Regex fails at compile time: ${res.stderr}")
+      t.check(res.stderr.contains("has no type-level function foo"), "aliased Regex diagnostic reports missing type-level function: ${res.stderr}")
+      t.check(!res.stderr.contains("needs its module's name"), "aliased Regex diagnostic does not claim module qualification is missing: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run alias_type_receiver_diag.av")
+    }
+    nil
+  })
+
+  // 6. Parser support for bindingless tuple/fn union case labels, tuple-typed
+  // declarations inside blocks, and multiline parenthesized control-flow heads.
+  t.test("parser-union-labels-tuple-decls-multiline-heads", () {
+    p_parse = "${dir}/parser_hardening.av"
+    _ = fs.write(p_parse, "const flag = true\n\nfn classify(v: Int | (Int, String) | fn(Int): Int): Int {\n  switch v {\n    case (Int, String) {\n      1\n    }\n    case fn(Int): Int {\n      2\n    }\n    case Int {\n      3\n    }\n  }\n}\n\nfn main {\n  a = classify((1, \"hi\"))\n  b = classify((x: Int) { x + 1 })\n  c = classify(9)\n\n  sum = 0\n  if flag {\n    x: (Int, Int) = (10, 20)\n    sum = x.0 + x.1\n  }\n\n  ok = true\n  if (\n    ok\n  ) {\n    sum += 1\n  }\n\n  n = 0\n  while (\n    n < 3\n  ) {\n    n += 1\n  }\n\n  sw = switch (\n    n\n  ) {\n    case 3 {\n      7\n    }\n    else {\n      0\n    }\n  }\n\n  puts(\"\${a},\${b},\${c}|\${sum}|\${n}|\${sw}\")\n}\n")
+    if res = process.output(compiler, ["run", p_parse]) {
+      t.check_eq(res.status, 0, "bindingless tuple/fn case labels, block tuple decl, and multiline heads compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1,2,3|31|3|7", "parser hardening cases evaluate to expected results")
+    } else _ {
+      t.fail("failed to run parser_hardening.av")
+    }
+    nil
+  })
+
+  t.finish()
+}

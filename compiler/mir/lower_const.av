@@ -57,7 +57,9 @@ pub fn (lw: MirLower) const_global(d: ConstDef): Int {
     if mt < 0 {
       return -1
     }
-    lw.lw_m.globals.push(MGlobal.new(d.slot, mt, d.name))
+    g = MGlobal.new(d.slot, mt, d.name)
+    g.nonnull = !t.is_nil() && !t.includes_nil() && !t.includes_void()
+    lw.lw_m.globals.push(g)
     return mt
   }
   lw.refuse(d.loc, "the constant ${d.name} (no checked type)")
@@ -113,7 +115,18 @@ pub fn mir_const_holds_hash(t: Ty, seen: Set(String)): Bool {
     }
     return false
   }
+  // Defense-in-depth: const_type_problem (compiler/checker/const_values.av)
+  // already rejects inline arrays (T[N]) in const declarations.
+  if t.is_carray() {
+    if e = t.inner {
+      return mir_const_holds_hash(e, seen)
+    }
+    return false
+  }
   if t.is_union() {
+    if t.name.size > 0 && !seen.add("U:${canon_ty_key(t)}") {
+      return false
+    }
     for m in t.members {
       if mir_const_holds_hash(m, seen) {
         return true
@@ -121,8 +134,23 @@ pub fn mir_const_holds_hash(t: Ty, seen: Set(String)): Bool {
     }
     return false
   }
+  if t.is_adt() {
+    if !seen.add("A:${canon_ty_key(t)}") {
+      return false
+    }
+    if info = t.members_of {
+      for row in info.payloads {
+        for pt in row {
+          if mir_const_holds_hash(pt, seen) {
+            return true
+          }
+        }
+      }
+    }
+    return false
+  }
   if t.is_struct() || t.is_class() {
-    if !seen.add("${t.mod_name}.${t.show()}") {
+    if !seen.add(canon_ty_key(t)) {
       return false
     }
     for f in t.fields {
@@ -138,13 +166,27 @@ pub fn mir_const_holds_array(t: Ty, seen: Set(String)): Bool {
   if t.is_array() {
     return true
   }
+  // Defense-in-depth: const_type_problem (compiler/checker/const_values.av)
+  // already rejects inline arrays (T[N]) in const declarations.
+  if t.is_carray() {
+    if e = t.inner {
+      return mir_const_holds_array(e, seen)
+    }
+    return false
+  }
   if t.is_hash() {
+    if k = t.key, mir_const_holds_array(k, seen) {
+      return true
+    }
     if v = t.val {
       return mir_const_holds_array(v, seen)
     }
     return false
   }
   if t.is_union() {
+    if t.name.size > 0 && !seen.add("U:${canon_ty_key(t)}") {
+      return false
+    }
     for m in t.members {
       if mir_const_holds_array(m, seen) {
         return true
@@ -152,8 +194,23 @@ pub fn mir_const_holds_array(t: Ty, seen: Set(String)): Bool {
     }
     return false
   }
+  if t.is_adt() {
+    if !seen.add("A:${canon_ty_key(t)}") {
+      return false
+    }
+    if info = t.members_of {
+      for row in info.payloads {
+        for pt in row {
+          if mir_const_holds_array(pt, seen) {
+            return true
+          }
+        }
+      }
+    }
+    return false
+  }
   if t.is_struct() || t.is_class() {
-    if !seen.add("${t.mod_name}.${t.show()}") {
+    if !seen.add(canon_ty_key(t)) {
       return false
     }
     for f in t.fields {
@@ -210,6 +267,9 @@ pub fn (lw: MirLower) lower_const_inits {
       if lw.failed() {
         return
       }
+      if !lw.open_now() {
+        break
+      }
       lw.at(d.loc)
       fails = ty_failures(vt)
       if fails.size > 0 {
@@ -258,8 +318,10 @@ pub fn (lw: MirLower) lower_const_inits {
       }
     }
   }
-  none2: Array(MOperand) = []
-  b.call(-1, "avant_const_end", none2)
-  b.ret()
+  if lw.open_now() {
+    none2: Array(MOperand) = []
+    b.call(-1, "avant_const_end", none2)
+    b.ret()
+  }
   b.end_fn()
 }

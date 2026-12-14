@@ -207,13 +207,23 @@ fn ll_declarations(e: LlEmit, out: Buf) {
   scratch = MTypes.new()
   for name in names {
     if x = e.m.ext(name) {
-      // A libm row called as its intrinsic (ll_call), and a bit operation
-      // written as an instruction, need no declaration.
-      if ll_math_intrinsic(e.ts, x).size == 0 && !name.starts_with("avant_bits_") {
-        if ll_cabi_needed(e.ts, x.sig) {
-          out.push_str(ll_cabi_declare(e.ts, name, x.sig))
-        } else {
-          out.push_str(ll_declare(e.ts, name, x.sig, x.noreturn, e.m.rt.attrs_of(name)))
+      // A libm row called only as its intrinsic (ll_call), and a bit operation
+      // written as an instruction, need no declaration. If a libm name is also
+      // called directly with an alternate signature, declare it with that
+      // signature.
+      if !name.starts_with("avant_bits_") {
+        if ll_math_intrinsic(e.ts, x.name, x.sig).size == 0 {
+          if ll_cabi_needed(e.ts, x.sig) {
+            out.push_str(ll_cabi_declare(e.ts, name, x.sig))
+          } else {
+            out.push_str(ll_declare(e.ts, name, x.sig, x.noreturn, e.m.rt.attrs_of(name)))
+          }
+        } else if sig = e.called_externs.get(x.name) {
+          if ll_cabi_needed(e.ts, sig) {
+            out.push_str(ll_cabi_declare(e.ts, name, sig))
+          } else {
+            out.push_str(ll_declare(e.ts, name, sig, x.noreturn, e.m.rt.attrs_of(name)))
+          }
         }
       }
     } else if r = e.m.rt.find(name) {
@@ -438,6 +448,12 @@ fn ll_const_facts(e: LlEmit) {
     }
   }
   e.const_fields = fields
+  e.global_nonnull = Set(String).new()
+  for g in e.m.globals {
+    if g.nonnull {
+      e.global_nonnull.add(g.symbol)
+    }
+  }
 }
 
 // The locals of f holding a slot's address, and those holding the value
@@ -445,31 +461,32 @@ fn ll_const_facts(e: LlEmit) {
 // start-up reaches).
 fn ll_const_locals(e: LlEmit, f: MFunc) {
   e.cslots = Set(Int).new()
+  e.cslots_nonnull = Set(Int).new()
   e.cvals = Set(Int).new()
   if e.startup_reach.has(f.symbol) {
     return
   }
   slots = Set(Int).new()
-  vals = Set(Int).new()
+  nn_slots = Set(Int).new()
+  may_null = Set(Int).new()
   other = Set(Int).new()
   for blk in f.blocks {
     for st in blk.stmts {
       if st.kind == msk_assign {
         if pl = st.place, pl.proj.size == 0 {
-          kind = 0
+          is_glob = false
           if r = st.rv, r.kind == mrk_use {
-            if a = r.a {
-              if a.kind == mok_global {
-                kind = 1
-              } else if ap = a.place, ap.proj.size == 1 && ap.proj[0].kind == mpk_deref && slots.has(ap.local) {
-                kind = 2
+            if a = r.a, a.kind == mok_global {
+              is_glob = true
+              if e.global_nonnull.has(a.text) {
+                nn_slots.add(pl.local)
+              } else {
+                may_null.add(pl.local)
               }
             }
           }
-          if kind == 1 {
+          if is_glob {
             slots.add(pl.local)
-          } else if kind == 2 {
-            vals.add(pl.local)
           } else {
             other.add(pl.local)
           }
@@ -482,10 +499,41 @@ fn ll_const_locals(e: LlEmit, f: MFunc) {
   for k in slots {
     if !other.has(k) && !f.is_param(k) {
       e.cslots.add(k)
+      if nn_slots.has(k) && !may_null.has(k) {
+        e.cslots_nonnull.add(k)
+      }
+    }
+  }
+  if e.cslots.size == 0 {
+    return
+  }
+  vals = Set(Int).new()
+  vother = Set(Int).new()
+  for blk2 in f.blocks {
+    for st2 in blk2.stmts {
+      if st2.kind == msk_assign {
+        if pl2 = st2.place, pl2.proj.size == 0 {
+          is_val = false
+          if r2 = st2.rv, r2.kind == mrk_use {
+            if a2 = r2.a {
+              if ap2 = a2.place, ap2.proj.size == 1 && ap2.proj[0].kind == mpk_deref && e.cslots.has(ap2.local) {
+                is_val = true
+              }
+            }
+          }
+          if is_val {
+            vals.add(pl2.local)
+          } else {
+            vother.add(pl2.local)
+          }
+        }
+      } else if st2.kind == msk_call && st2.dest >= 0 {
+        vother.add(st2.dest)
+      }
     }
   }
   for k2 in vals {
-    if !other.has(k2) && !f.is_param(k2) {
+    if !vother.has(k2) && !f.is_param(k2) {
       e.cvals.add(k2)
     }
   }
@@ -977,10 +1025,13 @@ fn ll_call(e: LlEmit, st: MStmt) {
     if ll_cabi_needed(e.ts, sig) || ll_cabi_needed(e.ts, x.sig) {
       // An aggregate at the C boundary (emit_cabi.av); the
       // destination is written there.
+      if !e.called_externs.has(x.name) {
+        e.called_externs[x.name] = sig
+      }
       ll_cabi_call(e, st, x.name, sig)
       return
     }
-    intr = ll_math_intrinsic(e.ts, x)
+    intr = ll_math_intrinsic(e.ts, x.name, sig)
     bits = if intr.size == 0 { ll_bits_op(e, x.name, st.args) } else { "" }
     if intr.size > 0 {
       // The libm row as its LLVM intrinsic (no errno, so LLVM may
@@ -1033,6 +1084,8 @@ fn ll_call(e: LlEmit, st: MStmt) {
           site = e.site_ref()
         }
         args = "${args}i32 ${site}"
+      } else if !e.called_externs.has(x.name) {
+        e.called_externs[x.name] = sig
       }
       rt = ll_c_type(e.ts, ret)
       if s.varargs || sig != x.sig {
@@ -1055,8 +1108,8 @@ fn ll_call(e: LlEmit, st: MStmt) {
 // the host's libm). They give the same bits as libm on every input (sqrt
 // of a negative or a NaN is a NaN either way; Avant never reads errno,
 // the one difference).
-fn ll_math_intrinsic(ts: MTypes, x: MExtern): String {
-  s = ts.sigs[x.sig]
+fn ll_math_intrinsic(ts: MTypes, n: String, sig: Int): String {
+  s = ts.sigs[sig]
   if s.params.size < 1 || s.params.size > 2 || s.ret != mt_f64 || s.varargs {
     return ""
   }
@@ -1065,7 +1118,6 @@ fn ll_math_intrinsic(ts: MTypes, x: MExtern): String {
       return ""
     }
   }
-  n = x.name
   if s.params.size == 2 {
     if n == "pow" || n == "atan2" || n == "copysign" {
       return "llvm.${n}.f64"
@@ -1782,6 +1834,8 @@ fn ll_checked_verdict(e: LlEmit, op: Int, ty: Int, x: String, y: String, text: M
     mt = e.ts.get(ty)
     if mt.bits == 64 {
       min = "-9223372036854775808"
+    } else if mt.bits == 16 {
+      min = "-32768"
     } else if mt.bits == 8 {
       min = "-128"
     }
@@ -1827,6 +1881,8 @@ fn ll_checked(e: LlEmit, op: Int, ty: Int, x: String, y: String): String {
     width = mt.bits
     if width == 64 {
       min = "-9223372036854775808"
+    } else if width == 16 {
+      min = "-32768"
     } else if width == 8 {
       min = "-128"
     }

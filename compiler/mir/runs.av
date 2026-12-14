@@ -126,6 +126,9 @@ fn rn_index(f: MFunc, blk: MBlock, j: Int, out: Array(Int)): Bool {
             out[0] = v
             out[1] = 0
             out[2] = k
+            if v == i {
+              out[2] = j
+            }
             return true
           }
           return false
@@ -134,6 +137,15 @@ fn rn_index(f: MFunc, blk: MBlock, j: Int, out: Array(Int)): Bool {
           v = rn_local(r.a)
           if v < 0 || f.locals[v].ty != mt_i64 {
             return false
+          }
+          if v == i {
+            // In-place update (`_i = _i +- c`): treat `_i` at check j as offset 0
+            // so coalescing does not treat the updated value as `old(_i) +- c`
+            // and omit 0 from `[cmin, cmax]`.
+            out[0] = i
+            out[1] = 0
+            out[2] = j
+            return true
           }
           out[0] = v
           out[1] = c[0]
@@ -238,6 +250,10 @@ fn rn_size(m: MModule, f: MFunc, blk: MBlock, j: Int, out: Array(Int)): Bool {
 fn rn_keeps(m: MModule, f: MFunc, st: MStmt, keep: Array(Bool)): Bool {
   if st.kind == msk_assign {
     if p = st.place, p.last_deref() >= 0 {
+      pty = f.locals[p.local].ty
+      if m.types.is_ptr(pty) || m.types.is_addr(pty) {
+        return false
+      }
       return !rn_writes_size(m.types, f, p)
     }
     return true
@@ -254,7 +270,7 @@ fn rn_keeps(m: MModule, f: MFunc, st: MStmt, keep: Array(Bool)): Bool {
   if st.callee.starts_with("av.") {
     return false
   }
-  mir_lv_keeps_sizes(st.callee)
+  mir_lv_keeps_sizes_in(m, st.callee)
 }
 
 fn rn_writes_size(ts: MTypes, f: MFunc, p: MPlace): Bool {

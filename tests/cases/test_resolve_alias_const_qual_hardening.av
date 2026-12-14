@@ -1,0 +1,347 @@
+// Regression tests covering cross-module colliding field types in generic
+// structs/classes and C layouts, cross-module generic interface bounds,
+// scoped template/alias/interface resolution and opaque pointer pinning,
+// cross-module const classes holding opaque C pointers across concurrency
+// primitives, std.json decoding alongside user JsonError, private lib
+// isolation, qualified public type aliases, pointer casts to qualified C
+// layouts, selective-import comptime field reflection, and multi-segment
+// module path access.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1a. Cross-module colliding field types in generic structs, generic classes,
+  // and generic constructors resolve to the defining module's type.
+  t.test("cross-module-colliding-field-types-generic-struct-class", () {
+    sub = "${dir}/cross_mod_colliding_generic_fields"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub struct Item {\n  pub x: Int\n}\n\npub struct Pair(T) {\n  pub it: Item\n  pub v: T\n}\n\npub class Holder(T) {\n  pub it: Item\n  pub v: T\n\n  pub fn initialize(self.it, self.v) {}\n}\n\npub fn wrap(x: T): Pair(T) {\n  Pair(T) { it: Item { x: 42 }, v: x }\n}\n")
+    _ = fs.write("${sub}/b.av", "pub struct Item {\n  pub y: String\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import b\nimport a\n\nfn main {\n  bi = b.Item { y: \"b\" }\n  p = a.Pair(Int) { it: a.Item { x: 10 }, v: 20 }\n  h = a.Holder(String).new(a.Item { x: 30 }, \"hi\")\n  w = a.wrap(9)\n  puts(\"\${bi.y},\${p.it.x},\${p.v},\${h.it.x},\${h.v},\${w.it.x},\${w.v}\")\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "cross-module generic struct/class with colliding Item compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "b,10,20,30,hi,42,9", "a.Pair, a.Holder, and a.wrap produce expected values")
+    } else _ {
+      t.fail("failed to run cross_mod_colliding_generic_fields")
+    }
+    nil
+  })
+
+  // 1b. Colliding C layout Header across modules a and b where b defines
+  // Packet { h: Header } checks cleanly.
+  t.test("cross-module-colliding-c-layout-nested-field", () {
+    sub = "${dir}/cross_mod_colliding_c_layout"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "lib la {\n  struct Header {\n    magic: Int32\n  }\n  fun make_a: Ptr(Header)\n}\n")
+    _ = fs.write("${sub}/b.av", "lib lb {\n  struct Header {\n    version: Int\n  }\n  struct Packet {\n    h: Header\n    len: Int32\n  }\n  fun make_pkt: Ptr(Packet)\n}\n\npub fn read_version(p: Ptr(Packet)): Int {\n  p.h.version\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\nimport b\n\nfn main {\n  _ = b.read_version\n}\n")
+    if res = process.output(compiler, ["check", main_p]) {
+      t.check_eq(res.status, 0, "colliding C layout Header with b.Packet { h: Header } checks cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check cross_mod_colliding_c_layout")
+    }
+    nil
+  })
+
+  // 2. Cross-module generic interface bounds distinguish a.Tag from a local
+  // main.Tag of the same name for both generic structs and generic functions.
+  t.test("cross-module-generic-interface-bound-collision-rejected", () {
+    sub1 = "${dir}/cross_mod_iface_bound_struct"
+    _ = fs.make_dir(sub1)
+    _ = fs.write("${sub1}/a.av", "pub interface Tag {\n  fn id: Int\n}\n\npub struct Box(T: Tag) {\n  pub v: T\n}\n\npub fn run(x: T: Tag): Int {\n  x.id()\n}\n")
+    main1 = "${sub1}/main.av"
+    _ = fs.write(main1, "import a\n\ninterface Tag {\n  fn other: String\n}\n\nstruct X: main.Tag {\n  pub fn other: String {\n    \"x\"\n  }\n}\n\nfn main {\n  b = a.Box(X) { v: X {} }\n  _ = b\n}\n")
+    if res = process.output(compiler, ["compile", main1, "${sub1}/out.bin"]) {
+      t.check(res.status > 0 && res.status < 128, "a.Box(X) with local Tag must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("Tag") && !res.stderr.contains("unknown type"), "compiler rejects a.Box(X) for not implementing a.Tag: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile cross_mod_iface_bound_struct")
+    }
+    sub2 = "${dir}/cross_mod_iface_bound_fn"
+    _ = fs.make_dir(sub2)
+    _ = fs.write("${sub2}/a.av", "pub interface Tag {\n  fn id: Int\n}\n\npub struct Box(T: Tag) {\n  pub v: T\n}\n\npub fn run(x: T: Tag): Int {\n  x.id()\n}\n")
+    main2 = "${sub2}/main.av"
+    _ = fs.write(main2, "import a\n\ninterface Tag {\n  fn other: String\n}\n\nstruct X: main.Tag {\n  pub fn other: String {\n    \"x\"\n  }\n}\n\nfn main {\n  puts(a.run(X {}))\n}\n")
+    if res = process.output(compiler, ["compile", main2, "${sub2}/out.bin"]) {
+      t.check(res.status > 0 && res.status < 128, "a.run(X {}) with local Tag must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("Tag") && !res.stderr.contains("unknown type"), "compiler rejects a.run(X {}) for not implementing a.Tag: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile cross_mod_iface_bound_fn")
+    }
+    nil
+  })
+
+  // 3a. Generic pub struct Box(T) in another module does not hijack a local
+  // non-generic struct Box used in a function parameter.
+  t.test("imported-generic-struct-does-not-hijack-local-concrete-struct", () {
+    sub = "${dir}/imported_generic_no_hijack"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub struct Box(T) {\n  pub v: T\n}\n")
+    _ = fs.write("${sub}/b.av", "import a\n\npub fn make: Int {\n  x = a.Box(Int) { v: 3 }\n  x.v\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import b\n\nstruct Box {\n  pub x: Int\n}\n\nfn take(bx: Box): Int {\n  bx.x\n}\n\nfn main {\n  puts(\"\${take(Box { x: 11 })},\${b.make()}\")\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "local non-generic Box parameter compiles and runs alongside a.Box(T): ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "11,3", "take(Box { x: 11 }) and b.make() return expected values")
+    } else _ {
+      t.fail("failed to run imported_generic_no_hijack")
+    }
+    nil
+  })
+
+  // 3b. Qualified type alias a.Token resolves cleanly even when module b
+  // defines a struct Token of the same name.
+  t.test("qualified-type-alias-with-colliding-struct-in-other-module", () {
+    sub = "${dir}/qualified_alias_colliding_struct"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub type Token = Int\n")
+    _ = fs.write("${sub}/b.av", "struct Token {\n  s: String\n}\n\npub fn ok: Int {\n  1\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\nimport b\n\nfn f(x: a.Token): Int {\n  x\n}\n\nfn main {\n  _ = b.ok()\n  puts(f(77))\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "fn f(x: a.Token): Int compiles and runs alongside b.Token: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "77", "f(77) returns 77")
+    } else _ {
+      t.fail("failed to run qualified_alias_colliding_struct")
+    }
+    nil
+  })
+
+  // 3c. Private interface R in an imported module does not shadow implicit
+  // generic type parameter R in main.
+  t.test("private-imported-interface-does-not-shadow-implicit-generic-param", () {
+    sub = "${dir}/private_iface_no_shadow_generic"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "interface R {\n  fn go: Int\n}\n\npub fn ok: Int {\n  1\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\n\nfn id(x: R): R {\n  x\n}\n\nfn main {\n  _ = a.ok()\n  puts(\"\${id(42)},\${id(\"ok\")}\")\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "fn id(x: R): R remains generic despite private a.R: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42,ok", "id works for both Int and String")
+    } else _ {
+      t.fail("failed to run private_iface_no_shadow_generic")
+    }
+    nil
+  })
+
+  // 3d. Private type alias Item = String in an imported module does not corrupt
+  // local struct Item when passed as a generic type argument.
+  t.test("private-imported-alias-does-not-corrupt-local-type-in-generic", () {
+    sub = "${dir}/private_alias_no_corrupt_pin"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "type Item = String\n\npub fn ok: Int {\n  1\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\n\nstruct Item {\n  pub x: Int\n}\n\nstruct Box(T) {\n  pub v: T\n}\n\nstruct Wrap {\n  pub b: Box(Item)\n}\n\nfn main {\n  _ = a.ok()\n  w = Wrap { b: Box(Item) { v: Item { x: 7 } } }\n  puts(w.b.v.x)\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "Box(Item) resolves local struct Item despite private a.Item alias: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "7", "w.b.v.x prints 7")
+    } else _ {
+      t.fail("failed to run private_alias_no_corrupt_pin")
+    }
+    nil
+  })
+
+  // 3e. Private type alias Secret in module a is rejected when referenced from
+  // main in both local annotations and struct fields.
+  t.test("private-imported-type-alias-rejected-in-annotation", () {
+    sub = "${dir}/private_alias_rejected"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "type Secret = Int\n\npub fn ok: Int {\n  1\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\n\nfn main {\n  _ = a.ok()\n  x: Secret = 1\n  _ = x\n}\n")
+    if res = process.output(compiler, ["compile", main_p, "${sub}/out.bin"]) {
+      t.check(res.status > 0 && res.status < 128, "referencing private a.Secret in local annotation must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.size > 0, "compiler emits diagnostic for private Secret")
+    } else _ {
+      t.fail("failed to compile private_alias_rejected")
+    }
+    sub2 = "${dir}/private_alias_rejected_field"
+    _ = fs.make_dir(sub2)
+    _ = fs.write("${sub2}/a.av", "type Secret = Int\n\npub fn ok: Int {\n  1\n}\n")
+    main2 = "${sub2}/main.av"
+    _ = fs.write(main2, "import a\n\nstruct S {\n  pub x: Secret\n}\n\nfn main {\n  _ = a.ok()\n  s = S { x: 1 }\n  puts(s.x)\n}\n")
+    if res = process.output(compiler, ["compile", main2, "${sub2}/out.bin"]) {
+      t.check(res.status > 0 && res.status < 128, "referencing private a.Secret in struct field must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E3001"), "type resolver rejects private Secret in struct field with E3001: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile private_alias_rejected_field")
+    }
+    nil
+  })
+
+  // 3f. An unrelated private type Id in module b (imported only by c) does not
+  // black out public type Id imported by main from module a.
+  t.test("unimported-colliding-alias-does-not-blackout-imported-public-alias", () {
+    sub = "${dir}/unimported_alias_no_blackout"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub type Id = Int\n")
+    _ = fs.write("${sub}/b.av", "type Id = String\n\npub fn ok: Int {\n  1\n}\n")
+    _ = fs.write("${sub}/c.av", "import b\n\npub fn use_b: Int {\n  b.ok()\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\nimport c\n\nstruct Holder {\n  pub id: Id\n}\n\nfn main {\n  _ = c.use_b()\n  x: Id = 5\n  h = Holder { id: x }\n  puts(h.id)\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "Holder.id and x: Id resolve to a.Id despite unrelated b.Id: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "5", "h.id prints 5")
+    } else _ {
+      t.fail("failed to run unimported_alias_no_blackout")
+    }
+    nil
+  })
+
+  // 3g. Local type alias Reader colliding with std.fs.Reader is accepted in a
+  // local struct field.
+  t.test("local-alias-colliding-with-stdlib-type-in-struct-field", () {
+    p = "${dir}/local_alias_stdlib_reader.av"
+    _ = fs.write(p, "import std.fs\n\ntype Reader = Int\n\nstruct S {\n  pub r: Reader\n}\n\nfn main {\n  s = S { r: 19 }\n  puts(s.r)\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "local alias Reader colliding with std.fs.Reader compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "19", "s.r prints 19")
+    } else _ {
+      t.fail("failed to run local_alias_stdlib_reader")
+    }
+    nil
+  })
+
+  // 3h. Passing a module-local opaque Ptr(Ctx) into another module's generic
+  // struct a.Box(Ptr(Ctx)) pins the caller's opaque Ctx cleanly.
+  t.test("cross-module-generic-instantiation-with-colliding-opaque-ptr", () {
+    sub = "${dir}/cross_mod_opaque_ptr_pin"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "lib LA {\n  fun fa(p: Ptr(Ctx))\n}\n\npub struct Box(T) {\n  pub p: T\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\n\nlib LM {\n  fun fm: Ptr(Ctx)\n}\n\nfn main {\n  b = a.Box(Ptr(Ctx)) { p: LM.fm() }\n  _ = b\n}\n")
+    if res = process.output(compiler, ["check", main_p]) {
+      t.check_eq(res.status, 0, "a.Box(Ptr(Ctx)) { p: LM.fm() } checks cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check cross_mod_opaque_ptr_pin")
+    }
+    nil
+  })
+
+  // 4. Cross-module pub const class holding Ptr(Conn) passes spawn capture,
+  // spawn return, .parallel return, and Mutex.with cleanly.
+  t.test("cross-module-const-class-with-opaque-ptr-in-concurrency", () {
+    sub = "${dir}/cross_mod_const_class_concurrency"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/ffi_mod.av", "lib c_conn {\n  fun open: Ptr(Conn)\n}\n\npub const class Client {\n  raw: Ptr(Conn)\n\n  fn initialize(self.raw) {}\n}\n\npub fn make: Client {\n  Client.new(c_conn.open())\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import std.sync\nimport ffi_mod\n\nfn main {\n  c = ffi_mod.make()\n  h1 = spawn { c }\n  _ = h1.join()\n  h2 = spawn { ffi_mod.make() }\n  _ = h2.join()\n  xs = [1].parallel((_) { ffi_mod.make() })\n  _ = xs\n  m = sync.Mutex.new(ffi_mod.make())\n  c2 = m.with((x) { x })\n  _ = c2\n}\n")
+    if res = process.output(compiler, ["check", main_p]) {
+      t.check_eq(res.status, 0, "cross-module pub const class with Ptr(Conn) checks in spawn, parallel, and Mutex.with: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check cross_mod_const_class_concurrency")
+    }
+    nil
+  })
+
+  // 5. std.json decoding compiles and runs when the caller defines its own
+  // struct JsonError.
+  t.test("std-json-decode-with-user-struct-json-error", () {
+    p = "${dir}/std_json_user_json_error.av"
+    _ = fs.write(p, "import std.json\n\nstruct JsonError {\n  pub code: Int\n}\n\nstruct Point {\n  pub x: Int\n}\n\nfn main {\n  _ = JsonError { code: 1 }\n  if p = json.decode(\"{\\\"x\\\":1}\", Point) {\n    puts(p.x)\n  } else e {\n    puts(\"err:\${e}\")\n  }\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "json.decode with user struct JsonError compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1", "json.decode decodes Point.x == 1")
+    } else _ {
+      t.fail("failed to run std_json_user_json_error")
+    }
+    nil
+  })
+
+  // 6. Private lib declarations in module a do not shadow caller functions or
+  // implicit self field receivers of the same name.
+  t.test("private-lib-does-not-shadow-caller-fn-or-field-receiver", () {
+    sub = "${dir}/private_lib_isolation"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "lib c {\n  fun abs(x: Int32): Int32\n}\n\nlib helper {\n  fun abs(x: Int32): Int32\n}\n\npub fn mag(x: Int): Int {\n  c.abs(x.to_i32()).to_i() + helper.abs(x.to_i32()).to_i()\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\n\nfn helper: Int {\n  1\n}\n\nstruct Client {\n  pub fn ping: Int {\n    7\n  }\n}\n\nstruct S {\n  c: Client\n\n  pub fn run: Int {\n    c.ping()\n  }\n}\n\nfn main {\n  s = S { c: Client {} }\n  puts(\"\${helper()},\${s.run()},\${a.mag(-2)}\")\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "private lib c and lib helper in a.av do not shadow main.helper or S.c: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1,7,4", "helper(), s.run(), and a.mag(-2) return expected values")
+    } else _ {
+      t.fail("failed to run private_lib_isolation")
+    }
+    nil
+  })
+
+  // 7a. Pointer casts p.as(mod_a.Pair) and p.as(Ptr(mod_a.Pair)) to a
+  // qualified C layout check cleanly.
+  t.test("ptr-as-qualified-c-layout-and-ptr", () {
+    sub = "${dir}/ptr_as_qualified_c_layout"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/mod_a.av", "lib la {\n  struct RawPair {\n    x: Int32\n    y: Int32\n  }\n  fun raw_ptr: Ptr(Void)\n}\n\npub type Pair = RawPair\n\npub fn get_raw: Ptr(Void) {\n  la.raw_ptr()\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import mod_a\n\nfn main {\n  p = mod_a.get_raw()\n  q1 = p.as(mod_a.Pair)\n  q2 = p.as(Ptr(mod_a.Pair))\n  _ = q1\n  _ = q2\n}\n")
+    if res = process.output(compiler, ["check", main_p]) {
+      t.check_eq(res.status, 0, "p.as(mod_a.Pair) and p.as(Ptr(mod_a.Pair)) check cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check ptr_as_qualified_c_layout")
+    }
+    nil
+  })
+
+  // 7b. Qualified public type aliases support struct construction, chained
+  // private intermediate aliases, class constructors, static methods, enum
+  // variants, and comptime .fields reflection.
+  t.test("qualified-pub-type-alias-construct-static-enum-comptime-fields", () {
+    sub = "${dir}/qualified_pub_alias_ops"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub struct S {\n  pub x: Int\n}\n\ntype Priv = S\npub type Alias = S\npub type Pub = Priv\n\npub class Box {\n  pub x: Int\n\n  pub fn initialize(self.x) {}\n}\n\npub type BoxAlias = Box\n\npub struct Num {\n  pub v: Int\n\n  pub fn self.zero: Num {\n    Num { v: 0 }\n  }\n}\n\npub type M = Num\n\npub enum Color {\n  red\n  blue\n}\n\npub type Hue = Color\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\n\ncomptime {\n  for f in Pub.fields {\n    quote {\n      fn #(f.name)(v: a.Pub): #(f.type) {\n        v.#(f.name)\n      }\n    }\n  }\n}\n\nfn main {\n  s1 = a.Alias { x: 33 }\n  s2 = a.Pub { x: 56 }\n  s3 = a.BoxAlias.new(1)\n  m0 = a.M.zero()\n  h = a.Hue.red\n  hc = switch h {\n    case red { 1 }\n    case blue { 2 }\n  }\n  puts(\"\${s1.x},\${x(s2)},\${s3.x},\${m0.v},\${hc}\")\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "qualified pub type alias operations and comptime Pub.fields compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "33,56,1,0,1", "a.Alias, a.Pub, a.BoxAlias.new, a.M.zero, a.Hue.red, and comptime x match expected values")
+    } else _ {
+      t.fail("failed to run qualified_pub_alias_ops")
+    }
+    nil
+  })
+
+  // 7c. Selective imports resolve comptime Item.fields without ambiguity when
+  // another selectively imported module also defines Item.
+  t.test("selective-import-comptime-fields-no-ambiguity", () {
+    sub = "${dir}/selective_import_comptime_fields"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub struct Item {\n  pub x: Int\n  pub y: Int\n}\n")
+    _ = fs.write("${sub}/b.av", "pub struct Item {\n  pub z: String\n}\n\npub struct Pair {\n  pub k: Int\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a { Item }\nimport b { Pair }\n\ncomptime {\n  for f in Item.fields {\n    quote {\n      fn #(f.name)(it: a.Item): #(f.type) {\n        it.#(f.name)\n      }\n    }\n  }\n}\n\nfn main {\n  it = a.Item { x: 3, y: 4 }\n  p = Pair { k: 5 }\n  puts(\"\${x(it)},\${y(it)},\${p.k}\")\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "selective import comptime Item.fields compiles and runs without ambiguity: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "3,4,5", "comptime getters and b.Pair return expected values")
+    } else _ {
+      t.fail("failed to run selective_import_comptime_fields")
+    }
+    nil
+  })
+
+  // 7d. Multi-segment module paths support static methods, function values,
+  // runtime constant reads, and compile-time constant expressions.
+  t.test("multi-segment-module-path-static-fn-value-const", () {
+    sub = "${dir}/multi_segment_mod_path"
+    _ = fs.make_dir(sub)
+    _ = fs.make_dir("${sub}/a")
+    _ = fs.write("${sub}/a/b.av", "pub const limit = 10\n\npub class Box {\n  pub v: Int\n\n  pub fn initialize(self.v) {}\n}\n\npub fn inc(n: Int): Int {\n  n + 1\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a.b\n\nconst double = a.b.limit * 2\n\nfn main {\n  bx = a.b.Box.new(1)\n  f = a.b.inc\n  x = a.b.limit\n  puts(\"\${bx.v},\${f(4)},\${x},\${double}\")\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "multi-segment a.b static method, fn value, and const compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1,5,10,20", "a.b.Box.new(1), a.b.inc(4), a.b.limit, and double return expected values")
+    } else _ {
+      t.fail("failed to run multi_segment_mod_path")
+    }
+    nil
+  })
+
+  t.finish()
+}

@@ -1,0 +1,166 @@
+// Regression tests covering implicit-field spawn freeze tracking for arrays and
+// hashes; struct receiver lambdas mutating class fields and heap array
+// elements; cross-module transitive pub type aliases for sync.Callback.from_ptr;
+// parenless and parenthesized array ordering methods on generic structs and
+// classes defining compare; Array.unique on unit enums with custom equals and
+// hash (and rejection without hash); comptime .fields reflection through
+// concrete and chained aliases of generic structs; and copy-element mutation
+// rejection when interpolating or printing Error structs with mutating message
+// methods.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Mutating an implicit Array or Hash field on self while self is borrowed
+  // by a live spawn must be rejected at compile time.
+  t.test("implicit-field-spawn-freeze-rejected", () {
+    p1 = "${dir}/implicit_field_spawn_array.av"
+    _ = fs.write(p1, "struct Holder {\n  pub xs: Array(Int)\n\n  pub fn run {\n    h = spawn {\n      self.xs.size\n    }\n    xs.push(4)\n    _ = h.join()\n  }\n}\n\nfn main {\n  h = Holder { xs: [1, 2, 3] }\n  h.run()\n}\n")
+    if res = process.output(compiler, ["check", p1]) {
+      t.check(res.status > 0 && res.status < 128, "mutating implicit Array field while self is borrowed by spawn must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("cannot mutate self while a spawn using it is running") && !res.stderr.contains("internal error"), "checker rejects implicit Array field mutation under spawn freeze cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check implicit_field_spawn_array")
+    }
+
+    p2 = "${dir}/implicit_field_spawn_hash.av"
+    _ = fs.write(p2, "struct MapHolder {\n  pub m: Hash(String, Int)\n\n  pub fn run {\n    h = spawn {\n      self.m.size\n    }\n    m.delete(\"a\")\n    _ = h.join()\n  }\n}\n\nfn main {\n  mh = MapHolder { m: [\"a\": 1] }\n  mh.run()\n}\n")
+    if res = process.output(compiler, ["check", p2]) {
+      t.check(res.status > 0 && res.status < 128, "mutating implicit Hash field while self is borrowed by spawn must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("cannot mutate self while a spawn using it is running") && !res.stderr.contains("internal error"), "checker rejects implicit Hash field mutation under spawn freeze cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check implicit_field_spawn_hash")
+    }
+    nil
+  })
+
+  // 2. A lambda inside a struct method may mutate fields of a class field and
+  // elements of a heap Array field without being refused as a copy write.
+  t.test("struct-receiver-lambda-mutates-class-and-array-fields", () {
+    p = "${dir}/struct_lambda_heap_mutation.av"
+    _ = fs.write(p, "class Box {\n  pub val: Int\n\n  pub fn initialize(self.val) {}\n}\n\nstruct Holder {\n  pub box: Box\n  pub arr: Array(Int)\n\n  pub fn update {\n    f = () {\n      self.box.val = 10\n      self.arr[0] = 20\n    }\n    f()\n  }\n}\n\nfn main {\n  h = Holder { box: Box.new(1), arr: [2] }\n  h.update()\n  puts(\"\${h.box.val},\${h.arr[0]}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "struct method lambda mutating class field and Array element compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "10,20", "mutations through class field and heap Array are visible after update()")
+    } else _ {
+      t.fail("failed to run struct_lambda_heap_mutation")
+    }
+    nil
+  })
+
+  // 3. Cross-module transitive pub type alias to sync.Callback works with
+  // from_ptr without the caller importing std.sync or the payload module.
+  t.test("cross-module-transitive-callback-alias-from-ptr", () {
+    sub = "${dir}/cross_mod_cb_alias"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub struct Data {\n  pub x: Int\n}\n")
+    _ = fs.write("${sub}/b.av", "import std.sync\nimport a\n\npub type CbAlias = sync.Callback\npub type DataCb = CbAlias(a.Data)\n\npub fn make_cb: DataCb {\n  DataCb.new(a.Data { x: 42 })\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import b\n\nfn main {\n  cb = b.make_cb()\n  raw = cb.ptr()\n  d = DataCb.from_ptr(raw)\n  puts(d.x)\n  cb.close()\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "cross-module transitive Callback alias from_ptr compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42", "DataCb.from_ptr recovers Data { x: 42 }")
+    } else _ {
+      t.fail("failed to run cross_mod_cb_alias")
+    }
+    nil
+  })
+
+  // 4. Generic struct and generic class defining compare are recognized as
+  // ordered for parenless .sorted/.min/.max/.sort (reporting missing parens
+  // rather than unordered element type) and run cleanly when parenthesized.
+  t.test("generic-struct-and-class-compare-parenless-array-order", () {
+    defs = "struct Box(T) {\n  pub v: T\n\n  pub fn compare(other: Box(T)): Int {\n    if self.v < other.v {\n      -1\n    } else if self.v > other.v {\n      1\n    } else {\n      0\n    }\n  }\n}\n\nclass Cell(T) {\n  pub v: T\n\n  pub fn initialize(self.v) {}\n\n  pub fn compare(other: Cell(T)): Int {\n    if self.v < other.v {\n      -1\n    } else if self.v > other.v {\n      1\n    } else {\n      0\n    }\n  }\n}\n\n"
+    p1 = "${dir}/generic_compare_parenless_order.av"
+    _ = fs.write(p1, "${defs}fn main {\n  bs = [Box { v: 3 }, Box { v: 1 }, Box { v: 2 }]\n  _ = bs.sorted\n  _ = bs.min\n  _ = bs.max\n  bs.sort\n  cs = [Cell.new(30), Cell.new(10), Cell.new(20)]\n  _ = cs.sorted\n  _ = cs.min\n  _ = cs.max\n  cs.sort\n}\n")
+    if res = process.output(compiler, ["check", p1]) {
+      t.check(res.status > 0 && res.status < 128, "parenless .sorted/.min/.max/.sort require parens (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("write sorted()") && res.stderr.contains("write min()") && res.stderr.contains("write max()") && res.stderr.contains("write sort()") && !res.stderr.contains("needs an ordered element type"), "generic struct and class compare are recognized as ordered: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check generic_compare_parenless_order")
+    }
+
+    p2 = "${dir}/generic_compare_order_run.av"
+    _ = fs.write(p2, "${defs}fn main {\n  bs = [Box { v: 3 }, Box { v: 1 }, Box { v: 2 }]\n  bs_sorted = bs.sorted()\n  bmin = bs.min() ?? Box { v: -1 }\n  bmax = bs.max() ?? Box { v: -1 }\n  bs.sort()\n  cs = [Cell.new(30), Cell.new(10), Cell.new(20)]\n  cs_sorted = cs.sorted()\n  cmin = cs.min() ?? Cell.new(-1)\n  cmax = cs.max() ?? Cell.new(-1)\n  cs.sort()\n  puts(\"\${bs_sorted[0].v},\${bmin.v},\${bmax.v},\${bs[2].v}|\${cs_sorted[0].v},\${cmin.v},\${cmax.v},\${cs[2].v}\")\n}\n")
+    if res = process.output(compiler, ["run", p2]) {
+      t.check_eq(res.status, 0, "generic struct and class compare with .sorted()/.min()/.max()/.sort() compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1,1,3,3|10,10,30,30", "generic struct and class ordering verbs return expected values")
+    } else _ {
+      t.fail("failed to run generic_compare_order_run")
+    }
+    nil
+  })
+
+  // 5. Unit enum with custom equals and hash deduplicates via custom equals in
+  // Array.unique(), while custom equals without hash is rejected cleanly.
+  t.test("unit-enum-custom-equals-unique", () {
+    p1 = "${dir}/unit_enum_custom_eq_hash_unique.av"
+    _ = fs.write(p1, "enum Tag {\n  a\n  b\n  c\n\n  pub fn equals(other: Tag): Bool {\n    sa = switch self {\n      case a { 0 }\n      case b { 0 }\n      case c { 1 }\n    }\n    sb = switch other {\n      case a { 0 }\n      case b { 0 }\n      case c { 1 }\n    }\n    sa == sb\n  }\n\n  pub fn hash(h: Hasher) {\n    v = switch self {\n      case a { 0 }\n      case b { 0 }\n      case c { 1 }\n    }\n    h.add(v)\n  }\n}\n\nfn main {\n  u = [Tag.a, Tag.b, Tag.c, Tag.a, Tag.b].unique()\n  puts(\"\${u.size}:\${u[0]},\${u[1]}\")\n}\n")
+    if res = process.output(compiler, ["run", p1]) {
+      t.check_eq(res.status, 0, "Array.unique() on unit enum with custom equals and hash compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2:a,c", "Array.unique() deduplicates Tag.a and Tag.b via custom equals")
+    } else _ {
+      t.fail("failed to run unit_enum_custom_eq_hash_unique")
+    }
+
+    p2 = "${dir}/unit_enum_custom_eq_no_hash_unique.av"
+    _ = fs.write(p2, "enum Tag {\n  a\n  b\n\n  pub fn equals(other: Tag): Bool {\n    _ = other\n    true\n  }\n}\n\nfn main {\n  _ = [Tag.a, Tag.b].unique()\n}\n")
+    if res = process.output(compiler, ["check", p2]) {
+      t.check(res.status > 0 && res.status < 128, "unit enum with custom equals and no hash must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("defines equals but no hash"), "rejection reports missing hash cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check unit_enum_custom_eq_no_hash_unique")
+    }
+    nil
+  })
+
+  // 6. comptime .fields reflection substitutes type parameters through concrete
+  // and 2-hop aliases of generic structs.
+  t.test("comptime-fields-generic-alias-and-chained-alias", () {
+    p = "${dir}/comptime_fields_generic_alias.av"
+    _ = fs.write(p, "struct Box(T) {\n  pub val: T\n}\n\ntype IntBox = Box(Int)\ntype IntBox2 = IntBox\n\ncomptime {\n  for f in IntBox.fields {\n    quote {\n      fn get_one(b: IntBox): #(f.type) {\n        b.#(f.name)\n      }\n    }\n  }\n}\n\ncomptime {\n  for f in IntBox2.fields {\n    quote {\n      fn get_two(b: IntBox2): #(f.type) {\n        b.#(f.name)\n      }\n    }\n  }\n}\n\nfn main {\n  b1 = IntBox { val: 7 }\n  b2 = IntBox2 { val: 9 }\n  puts(\"\${get_one(b1)},\${get_two(b2)}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "comptime .fields on generic struct alias and 2-hop alias compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "7,9", "substituted field type Int produces 7,9")
+    } else _ {
+      t.fail("failed to run comptime_fields_generic_alias")
+    }
+    nil
+  })
+
+  // 7. Interpolating an Error struct whose message method mutates self on a
+  // copy loop element must be rejected at compile time.
+  t.test("error-struct-interp-mutating-message-copy-rejected", () {
+    p = "${dir}/error_struct_interp_copy_mut.av"
+    _ = fs.write(p, "struct MyErr: Error {\n  pub count: Int = 0\n\n  pub fn message: String {\n    self.count += 1\n    \"err:\${self.count}\"\n  }\n}\n\nfn main {\n  m = [\"a\": MyErr {}]\n  for k, e in m {\n    _ = k\n    s = \"\${e}\"\n    _ = s\n  }\n}\n")
+    if res = process.output(compiler, ["check", p]) {
+      t.check(res.status > 0 && res.status < 128, "interpolating Error struct with mutating message on copy element must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("this call changes a copy") && !res.stderr.contains("internal error"), "checker rejects mutating Error message via interpolation on copy element cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check error_struct_interp_copy_mut")
+    }
+    nil
+  })
+
+  // 8. Passing an Error struct whose message method mutates self on a copy
+  // loop element to puts must be rejected at compile time.
+  t.test("error-struct-puts-mutating-message-copy-rejected", () {
+    p = "${dir}/error_struct_puts_copy_mut.av"
+    _ = fs.write(p, "struct MyErr: Error {\n  pub count: Int = 0\n\n  pub fn message: String {\n    self.count += 1\n    \"err:\${self.count}\"\n  }\n}\n\nfn main {\n  m = [\"a\": MyErr {}]\n  for k, e in m {\n    _ = k\n    puts(e)\n  }\n}\n")
+    if res = process.output(compiler, ["check", p]) {
+      t.check(res.status > 0 && res.status < 128, "puts(e) on Error struct with mutating message on copy element must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("this call changes a copy") && !res.stderr.contains("internal error"), "checker rejects mutating Error message via puts on copy element cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check error_struct_puts_copy_mut")
+    }
+    nil
+  })
+
+  t.finish()
+}

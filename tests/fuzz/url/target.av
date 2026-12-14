@@ -70,7 +70,9 @@ fn one(data: Bytes) {
       if _ = http_parse_url(r) {
         reread = true
       }
-      kit.check(reread || loc.starts_with("http://") || loc.starts_with("//"), "a relative redirect resolved to a URL the splitter refuses")
+      abs_http = (loc.size >= 7 && loc[..7].eq_ignore_ascii_case("http://")) ||
+      (loc.size >= 8 && loc[..8].eq_ignore_ascii_case("https://"))
+      kit.check(reread || abs_http || loc.starts_with("//"), "a relative redirect resolved to a URL the splitter refuses")
     }
   }
 }

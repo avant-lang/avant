@@ -37,6 +37,7 @@ import typed_ir
 import checker.names
 import checker
 import checker.match
+import checker.places
 
 // Why the struct key (or a field of one, named by path) cannot be a
 // Hash key, or "". A struct key's hash is derived from its fields the
@@ -55,7 +56,26 @@ pub fn (checker_self: Checker) hash_key_problem(ty: Ty, seen: Array(String), pat
 
 // The same for a Set's element (what is "a Set element") or a Hash's key.
 pub fn (checker_self: Checker) key_problem(ty: Ty, seen: Array(String), path: String, what: String): String {
-  if ty.is_integer() || ty.is_bool() || ty.is_enum() || ty.is_string() || ty.is_var() {
+  if ty.is_integer() || ty.is_bool() || ty.is_string() || ty.is_var() {
+    return ""
+  }
+  if ty.is_enum() {
+    if checker_self.has_foreign_key_method(ty) {
+      return "cannot use foreign type ${ty.show()} with module-local equals/hash as ${what}; wrap it in a local struct"
+    }
+    priv = checker_self.private_key_method_problem(ty, what)
+    if priv.size > 0 {
+      return priv
+    }
+    if checker_self.own_op(ty, "==") {
+      if sig = checker_self.own_hash(ty) {
+        return ""
+      }
+      return "${ty.show()} defines its own ==, so it cannot be ${what} without its own hash: equal values must hash alike; add fn hash(h: Hasher) feeding it the fields equals compares"
+    }
+    if sig = checker_self.own_hash(ty) {
+      return "${ty.show()} defines its own hash, so it cannot be ${what} without its own ==: a hash agrees with an equality; add fn equals(other: ${ty.show()}): Bool comparing the values hash adds"
+    }
     return ""
   }
   if ty.is_float() {
@@ -64,11 +84,21 @@ pub fn (checker_self: Checker) key_problem(ty: Ty, seen: Array(String), path: St
   if !ty.is_struct() {
     return "${what}'s fields are integers, Bools, enums, Strings or structs of those, not ${ty.show()} (${path}): key by a struct of the other fields, or keep this one out of the key (a value beside it)"
   }
+  if checker_self.has_foreign_key_method(ty) {
+    return "cannot use foreign type ${ty.show()} with module-local equals/hash as ${what}; wrap it in a local struct"
+  }
+  priv = checker_self.private_key_method_problem(ty, what)
+  if priv.size > 0 {
+    return priv
+  }
   if checker_self.own_op(ty, "==") {
     if sig = checker_self.own_hash(ty) {
       return ""
     }
     return "${ty.show()} defines its own ==, so it cannot be ${what} without its own hash: equal values must hash alike; add fn hash(h: Hasher) feeding it the fields equals compares"
+  }
+  if sig = checker_self.own_hash(ty) {
+    return "${ty.show()} defines its own hash, so it cannot be ${what} without its own ==: a hash agrees with an equality; add fn equals(other: ${ty.show()}): Bool comparing the values hash adds"
   }
   if seen.has(ty_seen_key(ty)) {
     return ""
@@ -102,13 +132,20 @@ pub fn (checker_self: Checker) check_hash_key_uses {
   }
 }
 
+fn method_vis_mod(ms: FuncSig): String {
+  if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
+}
+
+fn is_hasher_sig(ms: FuncSig): Bool {
+  ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void()
+}
+
 // Whether ty (a struct or class) has a method of this name that the
 // program wrote (not one the checker derived: derive_eq_method's ==,
 // derive_hash_method's hash).
 pub fn (checker_self: Checker) own_op(ty: Ty, name: String): Bool {
-  for mi in checker_self.method_indices_named(name) {
-    ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && !ms.node.lazy {
+  for ms in checker_self.visible_instance_methods(ty, name) {
+    if !ms.node.lazy {
       return true
     }
   }
@@ -117,9 +154,8 @@ pub fn (checker_self: Checker) own_op(ty: Ty, name: String): Bool {
 
 // The struct's hash method, written by the program: `fn hash(h: Hasher)`.
 pub fn (checker_self: Checker) own_hash(ty: Ty): FuncSig? {
-  for mi in checker_self.method_indices_named("hash") {
-    ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && !ms.node.lazy && ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void() {
+  for ms in checker_self.visible_instance_methods(ty, "hash") {
+    if !ms.node.lazy && is_hasher_sig(ms) {
       return ms
     }
   }
@@ -128,9 +164,90 @@ pub fn (checker_self: Checker) own_hash(ty: Ty): FuncSig? {
 
 // The struct's hash method, its own or the one derive_hash_method wrote.
 pub fn (checker_self: Checker) hash_method(ty: Ty): FuncSig? {
-  for mi in checker_self.method_indices_named("hash") {
-    ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && ms.params.size == 1 && ms.params[0].is_hasher() && ms.ret.is_void() {
+  for ms in checker_self.visible_instance_methods(ty, "hash") {
+    if is_hasher_sig(ms) {
+      return ms
+    }
+  }
+  nil
+}
+
+// The hash method ty already has in its own module (regardless of
+// visibility from current_module) or a derived hash, to avoid
+// synthesizing a duplicate and to diagnose private owner-module hash
+// methods cleanly in check_hasher_method.
+pub fn (checker_self: Checker) hash_method_in_owner_mod(ty: Ty): FuncSig? {
+  for ms in checker_self.instance_methods_of(ty, "hash") {
+    if is_hasher_sig(ms) && (ms.node.lazy || method_vis_mod(ms) == ty.mod_name) {
+      return ms
+    }
+  }
+  nil
+}
+
+// Whether ty has a visible non-lazy == or hash method defined outside
+// ty's own module. Using such a foreign type as a Hash key or Set element
+// would break cross-module coherence because the runtime dispatches key
+// hash/equality by type alone.
+pub fn (checker_self: Checker) has_foreign_key_method(ty: Ty): Bool {
+  for ms in checker_self.visible_instance_methods(ty, "==") {
+    if !ms.node.lazy && method_vis_mod(ms) != ty.mod_name {
+      return true
+    }
+  }
+  for ms in checker_self.visible_instance_methods(ty, "hash") {
+    if !ms.node.lazy && is_hasher_sig(ms) && method_vis_mod(ms) != ty.mod_name {
+      return true
+    }
+  }
+  false
+}
+
+// Whether ty has a non-lazy method of this name defined in ty's own
+// module (regardless of visibility from current_module).
+pub fn (checker_self: Checker) own_op_in_owner_mod(ty: Ty, name: String): Bool {
+  for ms in checker_self.instance_methods_of(ty, name) {
+    if !ms.node.lazy && method_vis_mod(ms) == ty.mod_name {
+      return true
+    }
+  }
+  false
+}
+
+// Why ty cannot be used as a Hash key or Set element because its owner
+// module defines a private equals or hash method, or "".
+pub fn (checker_self: Checker) private_key_method_problem(ty: Ty, what: String): String {
+  if !checker_self.own_op(ty, "==") && checker_self.own_op_in_owner_mod(ty, "==") {
+    return "method ${ty.show()}.equals of module ${ty.mod_name} is private to its module; mark it pub to use ${ty.show()} as ${what}"
+  }
+  has_vis_hash = false
+  if _ = checker_self.own_hash(ty) {
+    has_vis_hash = true
+  }
+  if !has_vis_hash {
+    if h = checker_self.hash_method_in_owner_mod(ty), !h.node.lazy {
+      return "method ${ty.show()}.hash of module ${ty.mod_name} is private to its module; mark it pub to use ${ty.show()} as ${what}"
+    }
+  }
+  ""
+}
+
+// Whether ty has a visible non-lazy method of this name defined in ty's
+// own module.
+pub fn (checker_self: Checker) own_owner_op(ty: Ty, name: String): Bool {
+  for ms in checker_self.visible_instance_methods(ty, name) {
+    if !ms.node.lazy && method_vis_mod(ms) == ty.mod_name {
+      return true
+    }
+  }
+  false
+}
+
+// The struct's or enum's visible non-lazy hash method defined in ty's own
+// module: `fn hash(h: Hasher)`.
+pub fn (checker_self: Checker) own_owner_hash(ty: Ty): FuncSig? {
+  for ms in checker_self.visible_instance_methods(ty, "hash") {
+    if !ms.node.lazy && is_hasher_sig(ms) && method_vis_mod(ms) == ty.mod_name {
       return ms
     }
   }
@@ -139,13 +256,20 @@ pub fn (checker_self: Checker) hash_method(ty: Ty): FuncSig? {
 
 // Whether a Hash keyed by ty (a struct the key rule accepts) hashes and
 // compares it by its type's methods (the runtime's _uk entries): ty, or a
-// struct among its fields at any depth, defines its own ==.
+// struct among its fields at any depth, defines its own owner-module ==
+// or hash.
 pub fn (checker_self: Checker) key_by_methods(ty: Ty, seen: Array(String)): Bool {
-  if !ty.is_struct() || seen.has(ty_seen_key(ty)) {
+  if !(ty.is_struct() || ty.is_enum()) || seen.has(ty_seen_key(ty)) {
     return false
   }
-  if checker_self.own_op(ty, "==") {
+  if checker_self.own_owner_op(ty, "==") {
     return true
+  }
+  if _ = checker_self.own_owner_hash(ty) {
+    return true
+  }
+  if ty.is_enum() {
+    return false
   }
   seen.push(ty_seen_key(ty))
   for f in ty.fields {
@@ -185,7 +309,16 @@ pub fn (checker_self: Checker) key_fns(key: Ty, loc: Location) {
 // and no hash is refused (equal values must hash alike). seen holds the
 // structs being looked into.
 pub fn (checker_self: Checker) hash_add_problem(ty: Ty, seen: Array(String)): String {
-  if ty.is_integer() || ty.is_bool() || ty.is_enum() || ty.is_string() || ty.is_var() {
+  if ty.is_integer() || ty.is_bool() || ty.is_string() || ty.is_var() {
+    return ""
+  }
+  if ty.is_enum() {
+    if checker_self.own_op(ty, "==") {
+      if _ = checker_self.own_hash(ty) {
+        return ""
+      }
+      return "${ty.show()} defines equals but no hash: equal values must hash alike; add fn hash(h: Hasher) feeding it the fields equals compares"
+    }
     return ""
   }
   if ty.is_float() {
@@ -247,6 +380,23 @@ pub fn (checker_self: Checker) check_hasher_method(expr: Expr): Ty {
       expr.args = args
       expr.callee = "hash"
       expr.resolved = sig.node.emit_name
+    } else if hidden = checker_self.hash_method_in_owner_mod(v) {
+      vis_m = if hidden.node.vis_mod.size > 0 { hidden.node.vis_mod } else { hidden.node.mod_name }
+      checker_self.fail(expr.loc, "method ${v.show()}.hash of module ${vis_m} is private to its module; mark it pub")
+      return checker_self.t_void()
+    }
+  } else if v.is_enum() {
+    if sig = checker_self.own_hash(v), h = expr.receiver {
+      args: Array(Expr) = []
+      args.push(h)
+      expr.receiver = expr.args[0]
+      expr.args = args
+      expr.callee = "hash"
+      expr.resolved = sig.node.emit_name
+    } else if hidden = checker_self.hash_method_in_owner_mod(v) {
+      vis_m = if hidden.node.vis_mod.size > 0 { hidden.node.vis_mod } else { hidden.node.mod_name }
+      checker_self.fail(expr.loc, "method ${v.show()}.hash of module ${vis_m} is private to its module; mark it pub")
+      return checker_self.t_void()
     }
   }
   checker_self.t_void()
@@ -258,6 +408,9 @@ pub fn (checker_self: Checker) check_hasher_method(expr: Expr): Ty {
 // hash_add_problem.
 pub fn (checker_self: Checker) derive_hash_method(sty: Ty, loc: Location) {
   if sig = checker_self.hash_method(sty) {
+    return
+  }
+  if _ = checker_self.hash_method_in_owner_mod(sty) {
     return
   }
   sloc = loc
@@ -343,18 +496,28 @@ pub fn (checker_self: Checker) spell_method(fnn: Function) {
 // gets the internal `<` the order machinery calls (`self.compare(other)
 // < 0`, lazy, as derive_eq_method writes ==), so >, <=, >=, sort,
 // sorted, min and max follow compare and cannot disagree with it.
+pub fn (checker_self: Checker) has_lt_in_mod(ty: Ty, mod_name: String): Bool {
+  for ms in checker_self.instance_methods_of(ty, "<") {
+    if method_vis_mod(ms) == mod_name {
+      return true
+    }
+  }
+  false
+}
+
 pub fn (checker_self: Checker) derive_orders {
   n = checker_self.methods.size
   i = 0
   while i < n {
     ms = checker_self.methods[i]
     i += 1
-    if ms.node.lazy || ms.name != "compare" || ms.params.size != 1 || !ms.ret.is_int() || ms.node.generic {
+    if ms.node.lazy || ms.node.type_method || ms.name != "compare" || ms.params.size != 1 || !ms.ret.is_int() || ms.node.generic {
       continue
     }
-    if oty = checker_self.resolver.get_named_in(ms.node.owner_mod, ms.owner) {
-      if (oty.is_struct() || oty.is_class()) && ms.params[0].same_as(oty) && !checker_self.user_op(oty, "<") {
-        checker_self.derive_lt_method(oty, ms.node.loc)
+    if oty = checker_self.resolver.get_named_for(ms.node.owner_mod, ms.owner) {
+      vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
+      if (oty.is_struct() || oty.is_class() || oty.is_adt() || oty.is_enum()) && ms.params[0].same_as(oty) && !checker_self.has_lt_in_mod(oty, vis_m) {
+        checker_self.derive_lt_method(oty, ms.node.loc, ms.node.mod_name, ms.node.vis, ms.node.vis_mod)
       }
     }
   }
@@ -364,28 +527,28 @@ pub fn (checker_self: Checker) derive_orders {
 // `fn compare` when derive_orders could not (an instance of a generic
 // struct, whose methods exist only once it is instantiated).
 pub fn (checker_self: Checker) has_order(ty: Ty, loc: Location): Bool {
-  if checker_self.user_op(ty, "<") {
+  if checker_self.visible_instance_methods(ty, "<").size > 0 {
     return true
   }
-  if !ty.is_struct() && !ty.is_class() {
+  if !ty.is_struct() && !ty.is_class() && !ty.is_adt() && !ty.is_enum() {
     return false
   }
-  for mi in checker_self.method_indices_named("compare") {
-    ms = checker_self.methods[mi]
-    if ms.is_method_of(ty) && !ms.node.lazy && ms.params.size == 1 && ms.ret.is_int() && ms.params[0].same_as(ty) {
-      checker_self.derive_lt_method(ty, loc)
+  for ms in checker_self.visible_instance_methods(ty, "compare") {
+    if !ms.node.lazy && ms.params.size == 1 && ms.ret.is_int() && ms.params[0].same_as(ty) {
+      checker_self.derive_lt_method(ty, loc, ms.node.mod_name, ms.node.vis, ms.node.vis_mod)
       return true
     }
   }
   false
 }
 
-pub fn (checker_self: Checker) derive_lt_method(sty: Ty, loc: Location) {
+pub fn (checker_self: Checker) derive_lt_method(sty: Ty, loc: Location, mod_name: String, vis: Bool, vis_mod: String) {
   fnn = Function.new(loc, "<")
   fnn.owner = sty.name
   fnn.owner_mod = sty.mod_name
-  fnn.mod_name = sty.mod_name
-  fnn.vis = true
+  fnn.mod_name = mod_name
+  fnn.vis = vis
+  fnn.vis_mod = vis_mod
   fnn.lazy = true
   fnn.return_type = TypeName.new(loc, "Bool")
   fnn.params.push(Param.new(loc, "other", ty_to_type_name(sty, loc)))
@@ -448,9 +611,17 @@ pub fn (checker_self: Checker) check_equals_call(expr: Expr, left: Ty): Ty {
 // declaration, as is a hash of another signature beside an equality.
 // Classes too (a class is never a key, but the pair is one protocol).
 pub fn (checker_self: Checker) check_hash_pairs {
-  for ms in checker_self.methods {
-    if !ms.node.lazy && ms.name == "==" {
-      hm = checker_self.named_method(ms.owner, ms.node.owner_mod, "hash")
+  checker_self.check_hash_pairs_from(0)
+}
+
+pub fn (checker_self: Checker) check_hash_pairs_from(start: Int) {
+  i = start
+  while i < checker_self.methods.size {
+    ms = checker_self.methods[i]
+    i += 1
+    vis_m = if ms.node.vis_mod.size > 0 { ms.node.vis_mod } else { ms.node.mod_name }
+    if !ms.node.lazy && !ms.node.type_method && ms.name == "==" {
+      hm = checker_self.named_method(ms.owner, ms.node.owner_mod, "hash", vis_m, false)
       if h = hm {
         if !(h.params.size == 1 && h.params[0].is_hasher() && h.ret.is_void()) {
           checker_self.fail(h.node.loc, "hash takes the Hasher: fn hash(h: Hasher)")
@@ -459,8 +630,8 @@ pub fn (checker_self: Checker) check_hash_pairs {
         checker_self.fail(ms.node.loc, "${ms.owner} defines equals but no hash: equal values must hash alike; add fn hash(h: Hasher) feeding it the fields equals compares")
       }
     }
-    if !ms.node.lazy && ms.name == "hash" && ms.params.size == 1 && ms.params[0].is_hasher() {
-      if e = checker_self.named_method(ms.owner, ms.node.owner_mod, "==") {
+    if !ms.node.lazy && !ms.node.type_method && ms.name == "hash" && ms.params.size == 1 && ms.params[0].is_hasher() {
+      if e = checker_self.named_method(ms.owner, ms.node.owner_mod, "==", vis_m, ms.node.has_body) {
       } else {
         checker_self.fail(ms.node.loc, "${ms.owner} defines hash but no equals: a hash agrees with an equality; add fn equals(other: ${ms.owner}): Bool comparing the values hash adds")
       }
@@ -468,22 +639,30 @@ pub fn (checker_self: Checker) check_hash_pairs {
   }
 }
 
-// The method of owner (of module owner_mod) with this name that the
-// program wrote, or nil.
-pub fn (checker_self: Checker) named_method(owner: String, owner_mod: String, name: String): FuncSig? {
-  for mi in checker_self.method_indices_named(name) {
-    ms = checker_self.methods[mi]
-    if ms.owner == owner && (owner_mod.size == 0 || ms.node.owner_mod.size == 0 || ms.node.owner_mod == owner_mod) && !ms.node.lazy {
+// The method of owner (of module owner_mod) with this name visible from
+// from_mod that the program wrote (or a derived == when allow_lazy is
+// true, e.g. for an interface default hash on a struct whose == was
+// derived structurally), or nil.
+pub fn (checker_self: Checker) named_method(owner: String, owner_mod: String, name: String, from_mod: String, allow_lazy: Bool): FuncSig? {
+  for ms in checker_self.named_instance_methods(owner, owner_mod, name, from_mod) {
+    if allow_lazy || !ms.node.lazy {
       return ms
     }
   }
   nil
 }
 
-// Whether ty (a struct or class) has a method of this name.
+// Whether ty (a struct or class) has a visible method of this name.
 pub fn (checker_self: Checker) user_op(ty: Ty, name: String): Bool {
-  for i in checker_self.method_indices_named(name) {
-    if checker_self.methods[i].is_method_of(ty) {
+  checker_self.visible_instance_methods(ty, name).size > 0
+}
+
+// Whether ty already has a method of this name in its own module
+// (regardless of visibility from current_module) or a derived method,
+// to avoid synthesizing a duplicate.
+pub fn (checker_self: Checker) user_op_in_owner_mod(ty: Ty, name: String): Bool {
+  for ms in checker_self.instance_methods_of(ty, name) {
+    if ms.node.lazy || method_vis_mod(ms) == ty.mod_name {
       return true
     }
   }
@@ -520,9 +699,17 @@ pub fn (checker_self: Checker) eq_missing(ty: Ty, seen: Array(String)): String {
     }
   }
   if ty.is_nilable() {
+    key = canon_ty_key(ty)
+    if seen.has(key) {
+      return ""
+    }
+    seen.push(key)
     return checker_self.eq_missing(ty_without_nil(ty), seen)
   }
   if ty.is_adt() {
+    if checker_self.user_op(ty, "==") {
+      return ""
+    }
     key = ty_seen_key(ty)
     if seen.has(key) {
       return ""
@@ -541,7 +728,7 @@ pub fn (checker_self: Checker) eq_missing(ty: Ty, seen: Array(String)): String {
     return ""
   }
   if ty.is_union() {
-    key = ty_seen_key(ty)
+    key = canon_ty_key(ty)
     if seen.has(key) {
       return ""
     }
@@ -569,9 +756,6 @@ pub fn (checker_self: Checker) eq_missing(ty: Ty, seen: Array(String)): String {
 
 // The refusal of == on ty, which has none (missing as eq_missing gave it).
 pub fn (checker_self: Checker) eq_refusal(ty: Ty, missing: String): String {
-  if ty.is_union() && !ty.is_nilable() {
-    return "${ty.show()} has no ==: take it apart with switch and compare its members"
-  }
   if ty.is_struct() {
     return "cannot compare ${ty.show()}: ${missing} has no ==; define fn equals(other: ${ty.show()}): Bool on ${ty.show()}"
   }
@@ -587,7 +771,7 @@ pub fn (checker_self: Checker) eq_refusal(ty: Ty, missing: String): String {
 // and lazy (lowered only when called). The caller has checked
 // eq_missing.
 pub fn (checker_self: Checker) derive_eq_method(sty: Ty, loc: Location) {
-  if checker_self.user_op(sty, "==") {
+  if checker_self.user_op(sty, "==") || checker_self.user_op_in_owner_mod(sty, "==") {
     return
   }
   sloc = loc
@@ -735,7 +919,7 @@ pub fn eq_template_source(name: String): String {
     return "fn __avant_eq_hash(a: Hash(K, V), b: Hash(K, V)): Bool {\n  if a.size != b.size {\n    return false\n  }\n  for k, v in a {\n    if w = b[k] {\n      if v != w {\n        return false\n      }\n    } else {\n      return false\n    }\n  }\n  true\n}\n"
   }
   if name == "__avant_eq_hash_nil" {
-    return "fn __avant_eq_hash_nil(a: Hash(K, V), b: Hash(K, V)): Bool {\n  if a.size != b.size {\n    return false\n  }\n  for k, v in a {\n    if !b.has(k) {\n      return false\n    }\n    w: V = b[k]\n    if v != w {\n      return false\n    }\n  }\n  true\n}\n"
+    return "fn __avant_eq_hash_nil(a: Hash(K, V), b: Hash(K, V)): Bool {\n  if a.size != b.size {\n    return false\n  }\n  for k, v in a {\n    if !b.has(k) {\n      return false\n    }\n    vv: V? = v\n    if vv != b[k] {\n      return false\n    }\n  }\n  true\n}\n"
   }
   if name == "__avant_eq_set" {
     return "fn __avant_eq_set(a: Set(T), b: Set(T)): Bool {\n  if a.size != b.size {\n    return false\n  }\n  for v in a {\n    if !b.has(v) {\n      return false\n    }\n  }\n  true\n}\n"
@@ -757,8 +941,9 @@ pub fn eq_template_source(name: String): String {
 }
 
 pub fn (checker_self: Checker) eq_template(name: String): FuncSig? {
+  mod = if checker_self.current_module.size > 0 { checker_self.current_module } else { checker_self.root_module }
   for sig in checker_self.functions {
-    if sig.name == name && sig.node.generic {
+    if sig.name == name && sig.node.generic && sig.node.mod_name == mod {
       return sig
     }
   }
@@ -771,38 +956,44 @@ pub fn (checker_self: Checker) eq_template(name: String): FuncSig? {
     return nil
   }
   fnn = p.functions[0]
-  fnn.mod_name = checker_self.root_module
+  fnn.mod_name = mod
+  fnn.type_params = collect_fn_type_params(fnn, Hash(String, Int).new())
   checker_self.program.functions.push(fnn)
   saved = checker_self.current_module
   checker_self.current_module = fnn.mod_name
   checker_self.register_function(fnn)
   checker_self.current_module = saved
   for sig2 in checker_self.functions {
-    if sig2.name == name && sig2.node.generic {
+    if sig2.name == name && sig2.node.generic && sig2.node.mod_name == mod {
       return sig2
     }
   }
   nil
 }
 
-pub fn union_eq_key(ty: Ty): String {
-  raw = "${ty.mod_name}_${mangle_ty(ty)}"
+pub fn union_eq_sanitize(raw: String): String {
   b = Buf.new()
   for c in raw.bytes {
-    if c == 95 || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) {
+    if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) {
       b.push_byte(c)
     } else {
-      b.push_str("_")
+      b.push_str("_${c}_")
     }
   }
   b.to_s()
 }
 
+pub fn union_eq_key(ty: Ty): String {
+  union_eq_sanitize(canon_ty_key(ty))
+}
+
 // Derived `a == b` for a multi-member union (including recursive aliases
 // like `type AnyData = Nil | Bool | Int | String | Array(AnyData) | Hash(String, AnyData)`):
-// registered once before its body is checked so recursive members call it.
+// registered once per calling module before its body is checked so recursive
+// members call it while preserving per-module visibility of member `==`.
 pub fn (checker_self: Checker) derive_union_eq(ty: Ty, loc: Location): String {
-  name = "__avant_eq_union__${union_eq_key(ty)}"
+  mod = if checker_self.current_module.size > 0 { checker_self.current_module } else { checker_self.root_module }
+  name = "__avant_eq_union__${union_eq_sanitize(mod)}__${union_eq_key(ty)}"
   for sig in checker_self.functions {
     if sig.name == name {
       return name
@@ -846,7 +1037,7 @@ pub fn (checker_self: Checker) derive_union_eq(ty: Ty, loc: Location): String {
     return ""
   }
   fnn = p.functions[0]
-  fnn.mod_name = checker_self.root_module
+  fnn.mod_name = if checker_self.current_module.size > 0 { checker_self.current_module } else { checker_self.root_module }
   fnn.loc = loc
   to: Array(TypeName) = []
   for t in to_tys {
@@ -899,7 +1090,7 @@ pub fn (checker_self: Checker) eq_by_function(expr: Expr, ty: Ty): Bool {
       arg = k
     }
     if v = ty.val {
-      if v.includes_nil() {
+      if v.includes_nil() || ty_failures(v).size > 0 {
         name = "__avant_eq_hash_nil"
       }
       subst.push(arg)
@@ -936,7 +1127,7 @@ pub fn (checker_self: Checker) check_agg_compare(expr: Expr, r: Expr, op: Int, o
     arg_tys.push(right)
     none: Ty? = nil
     rs: Array(Expr) = [r]
-    if sig = checker_self.match_method(left.name, opname, arg_tys, none, expr.loc, left.name, left.mod_name, checker_self.int_literal_flags(rs)) {
+    if sig = checker_self.match_method_args(left.name, opname, arg_tys, none, expr.loc, left.name, left.mod_name, checker_self.int_literal_flags(rs), rs) {
       // A literal operand takes the parameter's type (`v + 2` with an
       // Int32 parameter), as a method's literal argument does.
       got = checker_self.fit_call_arg(r, right, sig.params[0])
@@ -944,6 +1135,9 @@ pub fn (checker_self: Checker) check_agg_compare(expr: Expr, r: Expr, op: Int, o
         checker_self.fail(r.loc, "${left.show()}.${opname} takes ${sig.params[0].show()}, got ${got.show()}")
       }
       expr.resolved = sig.node.emit_name
+      if recv = binary_op_receiver(expr) {
+        checker_self.note_copy_call(expr, recv)
+      }
       return sig.ret
     }
     return checker_self.t_int()
@@ -951,7 +1145,7 @@ pub fn (checker_self: Checker) check_agg_compare(expr: Expr, r: Expr, op: Int, o
   if !checker_self.eq_is_compare(op) {
     return nil
   }
-  right = checker_self.check_expr_flag(r, left.is_adt(), left)
+  right = checker_self.check_expr_flag(r, left.is_adt() || left.is_enum(), left)
   if checker_self.has_err() {
     return checker_self.t_bool()
   }
@@ -962,6 +1156,10 @@ pub fn (checker_self: Checker) check_agg_compare(expr: Expr, r: Expr, op: Int, o
   if op == tk_eq_eq || op == tk_not_eq {
     if !checker_self.user_op(left, "==") {
       if left.is_class() {
+        if checker_self.user_op_in_owner_mod(left, "==") {
+          checker_self.fail(expr.loc, "method ${left.show()}.equals of module ${left.mod_name} is private to its module; mark it pub")
+          return checker_self.t_bool()
+        }
         // Identity: the lowering compares the references.
         return checker_self.t_bool()
       }
@@ -976,6 +1174,9 @@ pub fn (checker_self: Checker) check_agg_compare(expr: Expr, r: Expr, op: Int, o
     if checker_self.resolve_compare(expr, left, right, "==") {
       if op == tk_not_eq {
         expr.op_form = op_not
+      }
+      if recv = binary_op_receiver(expr) {
+        checker_self.note_copy_call(expr, recv)
       }
     }
     return checker_self.t_bool()
@@ -995,6 +1196,9 @@ pub fn (checker_self: Checker) check_agg_compare(expr: Expr, r: Expr, op: Int, o
       case tk_greater_eq {
         expr.op_form = op_not
       }
+    }
+    if recv = binary_op_receiver(expr) {
+      checker_self.note_copy_call(expr, recv)
     }
   }
   checker_self.t_bool()
@@ -1035,7 +1239,7 @@ pub fn (checker_self: Checker) user_order_call(expr: Expr, array: Ty): Ty? {
   if _ = expr.block {
     return nil
   }
-  if e = array.inner, e.is_agg() && checker_self.has_order(e, expr.loc) {
+  if e = array.inner, (e.is_agg() || e.is_adt() || e.is_enum()) && checker_self.has_order(e, expr.loc) {
     if name == "sort" || name == "sorted" {
       blk = Block.new(expr.loc)
       blk.params.push("__avant_a")
@@ -1081,6 +1285,10 @@ pub fn (checker_self: Checker) search_by_eq(expr: Expr, e: Ty) {
   if e.is_integer() || e.is_float() || e.is_bool() || e.is_string() {
     return
   }
+  if (e.is_class() || e.is_enum()) && !checker_self.user_op(e, "==") && checker_self.user_op_in_owner_mod(e, "==") {
+    checker_self.fail(expr.loc, "method ${e.show()}.equals of module ${e.mod_name} is private to its module; mark it pub")
+    return
+  }
   if e.is_class() && !checker_self.user_op(e, "==") {
     return
   }
@@ -1115,8 +1323,8 @@ pub fn (checker_self: Checker) search_by_eq(expr: Expr, e: Ty) {
 
 // Whether the elements of an array of type array order by a user <.
 pub fn (checker_self: Checker) user_ordered(array: Ty): Bool {
-  if e = array.inner, e.is_agg() {
-    return checker_self.user_op(e, "<")
+  if e = array.inner, e.is_agg() || e.is_adt() || e.is_enum() {
+    return checker_self.has_order(e, Location.new("", 0, 0, 0))
   }
   false
 }

@@ -18,6 +18,7 @@
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Minimal blocking TCP and Unix domain socket runtime for std.net.
@@ -25,6 +26,8 @@
 
 typedef struct {
   int fd;
+  int64_t read_timeout_ms;
+  int64_t write_timeout_ms;
 } AvantNetConn;
 
 typedef struct {
@@ -47,41 +50,87 @@ static void net_set_errno(const char *op, int err) {
   snprintf(g_net_err, sizeof(g_net_err), "%s: %s", op, strerror(err));
 }
 
+#define AVANT_NET_MAX_TIMEOUT_MS 3153600000000LL
+
+static int64_t net_clamp_timeout_ms(int64_t ms) {
+  if (ms > AVANT_NET_MAX_TIMEOUT_MS) {
+    return AVANT_NET_MAX_TIMEOUT_MS;
+  }
+  return ms;
+}
+
 static int net_set_timeout_opt(int fd, int optname, int64_t ms) {
   struct timeval tv;
   if (ms <= 0) {
     tv.tv_sec = 0;
     tv.tv_usec = 0;
   } else {
+    ms = net_clamp_timeout_ms(ms);
     tv.tv_sec = (time_t)(ms / 1000);
     tv.tv_usec = (suseconds_t)((ms % 1000) * 1000);
   }
   return setsockopt(fd, SOL_SOCKET, optname, &tv, sizeof(tv));
 }
 
-static int net_connect_fd_timeout(int fd, const struct sockaddr *sa, socklen_t salen, int64_t timeout_ms) {
+static struct timespec net_deadline_after_ms(int64_t ms) {
+  struct timespec dl;
+  if (ms < 0) {
+    ms = 0;
+  } else {
+    ms = net_clamp_timeout_ms(ms);
+  }
+  clock_gettime(CLOCK_MONOTONIC, &dl);
+  dl.tv_sec += (time_t)(ms / 1000);
+  dl.tv_nsec += (long)((ms % 1000) * 1000000L);
+  if (dl.tv_nsec >= 1000000000L) {
+    dl.tv_sec += 1;
+    dl.tv_nsec -= 1000000000L;
+  }
+  return dl;
+}
+
+static int64_t net_remaining_ms(const struct timespec *dl) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  int64_t sec = (int64_t)(dl->tv_sec - now.tv_sec);
+  int64_t nsec = (int64_t)(dl->tv_nsec - now.tv_nsec);
+  int64_t ms = sec * 1000LL + nsec / 1000000LL;
+  if (ms == 0 && (sec > 0 || (sec == 0 && nsec > 0))) {
+    return 1;
+  }
+  return ms;
+}
+
+static int net_connect_fd_timeout(int fd, const struct sockaddr *sa, socklen_t salen, const struct timespec *deadline) {
+  if (deadline != NULL && net_remaining_ms(deadline) <= 0) {
+    errno = ETIMEDOUT;
+    return -1;
+  }
   int flags = fcntl(fd, F_GETFL, 0);
   if (flags < 0) {
     return -1;
   }
-  if (timeout_ms > 0) {
+  if (deadline != NULL) {
     if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
       return -1;
     }
   }
   int rc = connect(fd, sa, salen);
   if (rc == 0) {
-    if (timeout_ms > 0) {
+    if (deadline != NULL) {
       (void)fcntl(fd, F_SETFL, flags);
     }
     return 0;
   }
-  if (timeout_ms <= 0 || errno != EINPROGRESS) {
+  if (errno != EINPROGRESS && errno != EINTR) {
     int saved = errno;
-    if (timeout_ms > 0) {
+    if (deadline != NULL) {
       (void)fcntl(fd, F_SETFL, flags);
     }
     errno = saved;
+    return -1;
+  }
+  if (deadline == NULL && errno == EINPROGRESS) {
     return -1;
   }
   struct pollfd pfd;
@@ -89,12 +138,28 @@ static int net_connect_fd_timeout(int fd, const struct sockaddr *sa, socklen_t s
   pfd.events = POLLOUT;
   pfd.revents = 0;
   int prc;
-  do {
-    prc = poll(&pfd, 1, (int)(timeout_ms > 2147483647 ? 2147483647 : timeout_ms));
-  } while (prc < 0 && errno == EINTR);
+  for (;;) {
+    int poll_ms = -1;
+    if (deadline != NULL) {
+      int64_t rem = net_remaining_ms(deadline);
+      if (rem <= 0) {
+        (void)fcntl(fd, F_SETFL, flags);
+        errno = ETIMEDOUT;
+        return -1;
+      }
+      poll_ms = rem > 2147483647LL ? 2147483647 : (int)rem;
+    }
+    prc = poll(&pfd, 1, poll_ms);
+    if (prc < 0 && errno == EINTR) {
+      continue;
+    }
+    break;
+  }
   if (prc <= 0) {
     int saved = (prc == 0) ? ETIMEDOUT : errno;
-    (void)fcntl(fd, F_SETFL, flags);
+    if (deadline != NULL) {
+      (void)fcntl(fd, F_SETFL, flags);
+    }
     errno = saved;
     return -1;
   }
@@ -102,11 +167,15 @@ static int net_connect_fd_timeout(int fd, const struct sockaddr *sa, socklen_t s
   socklen_t len = sizeof(so_err);
   if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &len) < 0) {
     int saved = errno;
-    (void)fcntl(fd, F_SETFL, flags);
+    if (deadline != NULL) {
+      (void)fcntl(fd, F_SETFL, flags);
+    }
     errno = saved;
     return -1;
   }
-  (void)fcntl(fd, F_SETFL, flags);
+  if (deadline != NULL) {
+    (void)fcntl(fd, F_SETFL, flags);
+  }
   if (so_err != 0) {
     errno = so_err;
     return -1;
@@ -140,7 +209,7 @@ void *avant_net_tcp_connect(const char *host, int64_t port, int64_t timeout_ms) 
   }
   size_t hlen = 0;
   const char *hp = avant_str_bytes(host, &hlen);
-  if (hlen == 0 || hlen >= 256) {
+  if (hlen == 0 || hlen >= 256 || memchr(hp, 0, hlen) != NULL) {
     net_set_err("invalid host");
     g_net_status = -1;
     return NULL;
@@ -151,6 +220,10 @@ void *avant_net_tcp_connect(const char *host, int64_t port, int64_t timeout_ms) 
   char pbuf[16];
   snprintf(pbuf, sizeof(pbuf), "%lld", (long long)port);
 
+  /* Connect, listen, and accept entry points are declared `fun blocking` in
+   * lib/std/net.av, so the FFI wrapper already yields the worker pool slot via
+   * avant_blocking_begin() before entering C; only read/write (which pin GC
+   * Bytes/Buf arguments in C) call avant_task_run_give()/take() directly. */
   avant_gc_native_begin();
   struct addrinfo hints;
   memset(&hints, 0, sizeof(hints));
@@ -166,13 +239,19 @@ void *avant_net_tcp_connect(const char *host, int64_t port, int64_t timeout_ms) 
   }
   int fd = -1;
   int last_errno = ECONNREFUSED;
+  struct timespec deadline;
+  const struct timespec *dl_ptr = NULL;
+  if (timeout_ms > 0) {
+    deadline = net_deadline_after_ms(timeout_ms);
+    dl_ptr = &deadline;
+  }
   for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
     int s = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
     if (s < 0) {
       last_errno = errno;
       continue;
     }
-    if (net_connect_fd_timeout(s, ai->ai_addr, ai->ai_addrlen, timeout_ms) == 0) {
+    if (net_connect_fd_timeout(s, ai->ai_addr, ai->ai_addrlen, dl_ptr) == 0) {
       int one = 1;
       (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
       fd = s;
@@ -180,6 +259,9 @@ void *avant_net_tcp_connect(const char *host, int64_t port, int64_t timeout_ms) 
     }
     last_errno = errno;
     close(s);
+    if (dl_ptr != NULL && last_errno == ETIMEDOUT && net_remaining_ms(dl_ptr) <= 0) {
+      break;
+    }
   }
   freeaddrinfo(res);
   avant_gc_native_end();
@@ -189,7 +271,7 @@ void *avant_net_tcp_connect(const char *host, int64_t port, int64_t timeout_ms) 
     g_net_status = -1;
     return NULL;
   }
-  AvantNetConn *c = (AvantNetConn *)malloc(sizeof(AvantNetConn));
+  AvantNetConn *c = (AvantNetConn *)calloc(1, sizeof(AvantNetConn));
   if (!c) {
     close(fd);
     net_set_err("out of memory");
@@ -206,7 +288,7 @@ void *avant_net_unix_connect(const char *path, int64_t timeout_ms) {
   size_t plen = 0;
   const char *pp = path ? avant_str_bytes(path, &plen) : NULL;
   struct sockaddr_un addr;
-  if (!pp || plen == 0 || plen >= sizeof(addr.sun_path)) {
+  if (!pp || plen == 0 || plen >= sizeof(addr.sun_path) || memchr(pp, 0, plen) != NULL) {
     net_set_err("invalid unix socket path");
     g_net_status = -1;
     return NULL;
@@ -216,6 +298,7 @@ void *avant_net_unix_connect(const char *path, int64_t timeout_ms) {
   memcpy(addr.sun_path, pp, plen);
   addr.sun_path[plen] = 0;
 
+  /* Pool slot already yielded by `fun blocking` in lib/std/net.av (avant_blocking_begin). */
   avant_gc_native_begin();
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fd < 0) {
@@ -224,7 +307,13 @@ void *avant_net_unix_connect(const char *path, int64_t timeout_ms) {
     avant_gc_native_end();
     return NULL;
   }
-  if (net_connect_fd_timeout(fd, (struct sockaddr *)&addr, sizeof(addr), timeout_ms) < 0) {
+  struct timespec deadline;
+  const struct timespec *dl_ptr = NULL;
+  if (timeout_ms > 0) {
+    deadline = net_deadline_after_ms(timeout_ms);
+    dl_ptr = &deadline;
+  }
+  if (net_connect_fd_timeout(fd, (struct sockaddr *)&addr, sizeof(addr), dl_ptr) < 0) {
     int saved = errno;
     close(fd);
     net_set_errno("unix connect", saved);
@@ -234,7 +323,7 @@ void *avant_net_unix_connect(const char *path, int64_t timeout_ms) {
   }
   avant_gc_native_end();
 
-  AvantNetConn *c = (AvantNetConn *)malloc(sizeof(AvantNetConn));
+  AvantNetConn *c = (AvantNetConn *)calloc(1, sizeof(AvantNetConn));
   if (!c) {
     close(fd);
     net_set_err("out of memory");
@@ -255,7 +344,7 @@ void *avant_net_tcp_listen(const char *host, int64_t port) {
   }
   size_t hlen = 0;
   const char *hp = avant_str_bytes(host, &hlen);
-  if (hlen >= 256) {
+  if (hlen >= 256 || (hlen > 0 && memchr(hp, 0, hlen) != NULL)) {
     net_set_err("invalid host");
     g_net_status = -1;
     return NULL;
@@ -270,6 +359,10 @@ void *avant_net_tcp_listen(const char *host, int64_t port) {
   char pbuf[16];
   snprintf(pbuf, sizeof(pbuf), "%lld", (long long)port);
 
+  /* Connect, listen, and accept entry points are declared `fun blocking` in
+   * lib/std/net.av, so the FFI wrapper already yields the worker pool slot via
+   * avant_blocking_begin() before entering C; only read/write (which pin GC
+   * Bytes/Buf arguments in C) call avant_task_run_give()/take() directly. */
   avant_gc_native_begin();
   struct addrinfo hints;
   memset(&hints, 0, sizeof(hints));
@@ -288,7 +381,7 @@ void *avant_net_tcp_listen(const char *host, int64_t port) {
   int bound_port = (int)port;
   int last_errno = EADDRINUSE;
   for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
-    int s = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
+    int s = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC | SOCK_NONBLOCK, ai->ai_protocol);
     if (s < 0) {
       last_errno = errno;
       continue;
@@ -345,17 +438,42 @@ void *avant_net_tcp_accept_timeout(void *l_ptr, int64_t timeout_ms) {
     g_net_status = -1;
     return NULL;
   }
+  /* Pool slot already yielded by `fun blocking` in lib/std/net.av (avant_blocking_begin). */
   avant_gc_native_begin();
+  struct timespec deadline = {0, 0};
   if (timeout_ms >= 0) {
+    deadline = net_deadline_after_ms(timeout_ms);
+  }
+  int fd = -1;
+  int saved = 0;
+  for (;;) {
+    fd = accept4(l->fd, NULL, NULL, SOCK_CLOEXEC);
+    if (fd >= 0) {
+      break;
+    }
+    saved = errno;
+    if (saved == EINTR) {
+      continue;
+    }
+    if (saved != EAGAIN && saved != EWOULDBLOCK) {
+      break;
+    }
+    int poll_ms = -1;
+    if (timeout_ms >= 0) {
+      int64_t rem = net_remaining_ms(&deadline);
+      if (rem <= 0) {
+        avant_gc_native_end();
+        net_set_err("accept timed out");
+        g_net_status = -1;
+        return NULL;
+      }
+      poll_ms = rem > 2147483647LL ? 2147483647 : (int)rem;
+    }
     struct pollfd pfd;
     pfd.fd = l->fd;
     pfd.events = POLLIN;
     pfd.revents = 0;
-    int poll_ms = timeout_ms > 2147483647LL ? 2147483647 : (int)timeout_ms;
-    int pr;
-    do {
-      pr = poll(&pfd, 1, poll_ms);
-    } while (pr < 0 && errno == EINTR);
+    int pr = poll(&pfd, 1, poll_ms);
     if (pr == 0) {
       avant_gc_native_end();
       net_set_err("accept timed out");
@@ -364,17 +482,15 @@ void *avant_net_tcp_accept_timeout(void *l_ptr, int64_t timeout_ms) {
     }
     if (pr < 0) {
       int saved_p = errno;
+      if (saved_p == EINTR) {
+        continue;
+      }
       avant_gc_native_end();
       net_set_errno("tcp accept poll", saved_p);
       g_net_status = -1;
       return NULL;
     }
   }
-  int fd;
-  do {
-    fd = accept4(l->fd, NULL, NULL, SOCK_CLOEXEC);
-  } while (fd < 0 && errno == EINTR);
-  int saved = errno;
   avant_gc_native_end();
 
   if (fd < 0) {
@@ -384,7 +500,7 @@ void *avant_net_tcp_accept_timeout(void *l_ptr, int64_t timeout_ms) {
   }
   int one = 1;
   (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-  AvantNetConn *c = (AvantNetConn *)malloc(sizeof(AvantNetConn));
+  AvantNetConn *c = (AvantNetConn *)calloc(1, sizeof(AvantNetConn));
   if (!c) {
     close(fd);
     net_set_err("out of memory");
@@ -424,8 +540,9 @@ void *avant_net_unix_listen(const char *path) {
   }
   memcpy(addr.sun_path, pp, plen);
   addr.sun_path[plen] = '\0';
+  /* Pool slot already yielded by `fun blocking` in lib/std/net.av (avant_blocking_begin). */
   avant_gc_native_begin();
-  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
   int saved = 0;
   if (fd >= 0) {
     struct stat st;
@@ -467,17 +584,42 @@ void *avant_net_unix_accept(void *l_ptr, int64_t timeout_ms) {
     g_net_status = -1;
     return NULL;
   }
+  /* Pool slot already yielded by `fun blocking` in lib/std/net.av (avant_blocking_begin). */
   avant_gc_native_begin();
+  struct timespec deadline = {0, 0};
   if (timeout_ms >= 0) {
+    deadline = net_deadline_after_ms(timeout_ms);
+  }
+  int fd = -1;
+  int saved = 0;
+  for (;;) {
+    fd = accept4(l->fd, NULL, NULL, SOCK_CLOEXEC);
+    if (fd >= 0) {
+      break;
+    }
+    saved = errno;
+    if (saved == EINTR) {
+      continue;
+    }
+    if (saved != EAGAIN && saved != EWOULDBLOCK) {
+      break;
+    }
+    int poll_ms = -1;
+    if (timeout_ms >= 0) {
+      int64_t rem = net_remaining_ms(&deadline);
+      if (rem <= 0) {
+        avant_gc_native_end();
+        net_set_err("accept timed out");
+        g_net_status = -1;
+        return NULL;
+      }
+      poll_ms = rem > 2147483647LL ? 2147483647 : (int)rem;
+    }
     struct pollfd pfd;
     pfd.fd = l->fd;
     pfd.events = POLLIN;
     pfd.revents = 0;
-    int poll_ms = timeout_ms > 2147483647LL ? 2147483647 : (int)timeout_ms;
-    int pr;
-    do {
-      pr = poll(&pfd, 1, poll_ms);
-    } while (pr < 0 && errno == EINTR);
+    int pr = poll(&pfd, 1, poll_ms);
     if (pr == 0) {
       avant_gc_native_end();
       net_set_err("accept timed out");
@@ -486,24 +628,22 @@ void *avant_net_unix_accept(void *l_ptr, int64_t timeout_ms) {
     }
     if (pr < 0) {
       int saved_p = errno;
+      if (saved_p == EINTR) {
+        continue;
+      }
       avant_gc_native_end();
       net_set_errno("unix accept poll", saved_p);
       g_net_status = -1;
       return NULL;
     }
   }
-  int fd;
-  do {
-    fd = accept4(l->fd, NULL, NULL, SOCK_CLOEXEC);
-  } while (fd < 0 && errno == EINTR);
-  int saved = errno;
   avant_gc_native_end();
   if (fd < 0) {
     net_set_errno("unix accept", saved);
     g_net_status = -1;
     return NULL;
   }
-  AvantNetConn *c = (AvantNetConn *)malloc(sizeof(AvantNetConn));
+  AvantNetConn *c = (AvantNetConn *)calloc(1, sizeof(AvantNetConn));
   if (!c) {
     close(fd);
     net_set_err("out of memory");
@@ -541,11 +681,31 @@ int64_t avant_net_write_bytes(void *conn_ptr, const char *data) {
     return 0;
   }
   avant_pin((void *)data);
+  avant_task_run_give();
   avant_gc_native_begin();
+  int64_t orig_timeout = c->write_timeout_ms;
+  int has_deadline = orig_timeout > 0;
+  struct timespec deadline = {0, 0};
+  if (has_deadline) {
+    deadline = net_deadline_after_ms(orig_timeout);
+  }
+  int timeout_adjusted = 0;
+  int first_iter = 1;
   size_t sent = 0;
   int failed = 0;
   int saved = 0;
   while (sent < n) {
+    if (!first_iter && has_deadline) {
+      int64_t rem = net_remaining_ms(&deadline);
+      if (rem <= 0) {
+        saved = ETIMEDOUT;
+        failed = 1;
+        break;
+      }
+      (void)net_set_timeout_opt(c->fd, SO_SNDTIMEO, rem);
+      timeout_adjusted = 1;
+    }
+    first_iter = 0;
     ssize_t w = send(c->fd, p + sent, n - sent, MSG_NOSIGNAL);
     if (w < 0 && errno == EINTR) {
       continue;
@@ -557,7 +717,11 @@ int64_t avant_net_write_bytes(void *conn_ptr, const char *data) {
     }
     sent += (size_t)w;
   }
+  if (timeout_adjusted) {
+    (void)net_set_timeout_opt(c->fd, SO_SNDTIMEO, orig_timeout);
+  }
   avant_gc_native_end();
+  avant_task_run_take();
   avant_unpin((void *)data);
   if (failed) {
     net_set_errno("write", saved);
@@ -588,13 +752,39 @@ char *avant_net_read_bytes(void *conn_ptr, int64_t max_n) {
     g_net_status = -1;
     return avant_str_empty();
   }
+  avant_task_run_give();
   avant_gc_native_begin();
+  int64_t orig_timeout = c->read_timeout_ms;
+  int has_deadline = orig_timeout > 0;
+  struct timespec deadline = {0, 0};
+  if (has_deadline) {
+    deadline = net_deadline_after_ms(orig_timeout);
+  }
+  int timeout_adjusted = 0;
   ssize_t got;
-  do {
+  int saved = 0;
+  for (;;) {
     got = recv(c->fd, buf, want, 0);
-  } while (got < 0 && errno == EINTR);
-  int saved = errno;
+    if (got < 0 && errno == EINTR) {
+      if (has_deadline) {
+        int64_t rem = net_remaining_ms(&deadline);
+        if (rem <= 0) {
+          saved = ETIMEDOUT;
+          break;
+        }
+        (void)net_set_timeout_opt(c->fd, SO_RCVTIMEO, rem);
+        timeout_adjusted = 1;
+      }
+      continue;
+    }
+    saved = errno;
+    break;
+  }
+  if (timeout_adjusted) {
+    (void)net_set_timeout_opt(c->fd, SO_RCVTIMEO, orig_timeout);
+  }
   avant_gc_native_end();
+  avant_task_run_take();
   if (got < 0) {
     if (buf != stack_buf) {
       free(buf);
@@ -643,13 +833,39 @@ int64_t avant_net_read_into(void *conn_ptr, void *buf_obj, int64_t max_n) {
     return -1;
   }
   avant_pin(dst);
+  avant_task_run_give();
   avant_gc_native_begin();
+  int64_t orig_timeout = c->read_timeout_ms;
+  int has_deadline = orig_timeout > 0;
+  struct timespec deadline = {0, 0};
+  if (has_deadline) {
+    deadline = net_deadline_after_ms(orig_timeout);
+  }
+  int timeout_adjusted = 0;
   ssize_t got;
-  do {
+  int saved = 0;
+  for (;;) {
     got = recv(c->fd, dst + cur, want, 0);
-  } while (got < 0 && errno == EINTR);
-  int saved = errno;
+    if (got < 0 && errno == EINTR) {
+      if (has_deadline) {
+        int64_t rem = net_remaining_ms(&deadline);
+        if (rem <= 0) {
+          saved = ETIMEDOUT;
+          break;
+        }
+        (void)net_set_timeout_opt(c->fd, SO_RCVTIMEO, rem);
+        timeout_adjusted = 1;
+      }
+      continue;
+    }
+    saved = errno;
+    break;
+  }
+  if (timeout_adjusted) {
+    (void)net_set_timeout_opt(c->fd, SO_RCVTIMEO, orig_timeout);
+  }
   avant_gc_native_end();
+  avant_task_run_take();
   avant_unpin(dst);
   if (got < 0) {
     net_set_errno("read_into", saved);
@@ -671,11 +887,13 @@ int64_t avant_net_set_read_timeout(void *conn_ptr, int64_t ms) {
     g_net_status = -1;
     return -1;
   }
-  if (net_set_timeout_opt(c->fd, SO_RCVTIMEO, ms) < 0) {
+  int64_t clamped = (ms > 0) ? net_clamp_timeout_ms(ms) : 0;
+  if (net_set_timeout_opt(c->fd, SO_RCVTIMEO, clamped) < 0) {
     net_set_errno("set_read_timeout", errno);
     g_net_status = -1;
     return -1;
   }
+  c->read_timeout_ms = clamped;
   return 0;
 }
 
@@ -688,11 +906,13 @@ int64_t avant_net_set_write_timeout(void *conn_ptr, int64_t ms) {
     g_net_status = -1;
     return -1;
   }
-  if (net_set_timeout_opt(c->fd, SO_SNDTIMEO, ms) < 0) {
+  int64_t clamped = (ms > 0) ? net_clamp_timeout_ms(ms) : 0;
+  if (net_set_timeout_opt(c->fd, SO_SNDTIMEO, clamped) < 0) {
     net_set_errno("set_write_timeout", errno);
     g_net_status = -1;
     return -1;
   }
+  c->write_timeout_ms = clamped;
   return 0;
 }
 

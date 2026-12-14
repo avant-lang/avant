@@ -1,0 +1,220 @@
+// Regression tests covering visibility and import enforcement for generic and
+// qualified type aliases; module const shadowing of imported modules, union
+// type aliases, enums, and C layout types; pending-spawn branch isolation and
+// merge in if, switch, defer, and fallible-else blocks; and generic struct
+// literal inference with zero-initialized inline C-array fields.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Visibility and import enforcement for generic and qualified type aliases.
+  t.test("generic-and-qualified-type-alias-visibility", () {
+    sub1 = "${dir}/alias_vis_priv_generic_class"
+    _ = fs.make_dir(sub1)
+    _ = fs.write("${sub1}/secret.av", "class PrivBox(T) {\n  pub x: T\n\n  pub fn initialize(self.x) {}\n}\n")
+    p1 = "${sub1}/main.av"
+    _ = fs.write(p1, "import secret\n\ntype Bypass = secret.PrivBox\n\nfn main {\n  b = Bypass(Int).new(42)\n  puts(b.x)\n}\n")
+    if res = process.output(compiler, ["check", p1]) {
+      t.check(res.status > 0 && res.status < 128, "aliasing private generic class secret.PrivBox must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "private generic class alias rejection is clean: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check alias_vis_priv_generic_class")
+    }
+
+    sub2 = "${dir}/alias_vis_priv_nongeneric_alias"
+    _ = fs.make_dir(sub2)
+    _ = fs.write("${sub2}/m.av", "type Priv = Int\n")
+    p2 = "${sub2}/main.av"
+    _ = fs.write(p2, "import m\n\ntype Leak = m.Priv\n\nfn main {\n  x: Leak = 1\n  _ = x\n}\n")
+    if res = process.output(compiler, ["check", p2]) {
+      t.check(res.status > 0 && res.status < 128, "aliasing private non-generic type alias m.Priv must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "private non-generic alias rejection is clean: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check alias_vis_priv_nongeneric_alias")
+    }
+
+    sub3 = "${dir}/alias_vis_priv_generic_alias_ctor"
+    _ = fs.make_dir(sub3)
+    _ = fs.write("${sub3}/m.av", "pub class Box(T) {\n  pub x: T\n\n  pub fn initialize(self.x) {}\n}\n\ntype PrivBox = Box\n")
+    p3 = "${sub3}/main.av"
+    _ = fs.write(p3, "import m\n\nfn main {\n  _ = m.PrivBox(Int).new(1)\n}\n")
+    if res = process.output(compiler, ["check", p3]) {
+      t.check(res.status > 0 && res.status < 128, "constructing through private generic alias m.PrivBox(Int).new must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "private generic alias constructor rejection is clean: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check alias_vis_priv_generic_alias_ctor")
+    }
+
+    sub4 = "${dir}/alias_vis_pub_generic_alias_ok"
+    _ = fs.make_dir(sub4)
+    _ = fs.write("${sub4}/m.av", "class PrivBox(T) {\n  pub x: T\n\n  pub fn initialize(self.x) {}\n}\n\npub type PubBox = PrivBox\n")
+    p4 = "${sub4}/main.av"
+    _ = fs.write(p4, "import m\n\nfn main {\n  b = m.PubBox(Int).new(42)\n  puts(b.x)\n}\n")
+    if res = process.output(compiler, ["run", p4]) {
+      t.check_eq(res.status, 0, "constructing through pub type alias m.PubBox(Int).new compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42", "m.PubBox(Int).new(42).x prints 42")
+    } else _ {
+      t.fail("failed to run alias_vis_pub_generic_alias_ok")
+    }
+    nil
+  })
+
+  // 2. Module const shadowing of imported modules, union aliases, enums, and C
+  // layout types.
+  t.test("module-const-shadows-imports-aliases-enums-and-c-layouts", () {
+    p1 = "${dir}/const_shadows_std_time.av"
+    _ = fs.write(p1, "import std.time\n\nstruct Fake {\n  pub fn now: Int {\n    42\n  }\n}\n\nconst time = Fake {}\n\nfn main {\n  puts(time.now())\n}\n")
+    if res = process.output(compiler, ["run", p1]) {
+      t.check_eq(res.status, 0, "const time shadowing import std.time compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42", "time.now() resolves to const time")
+    } else _ {
+      t.fail("failed to run const_shadows_std_time")
+    }
+
+    sub2 = "${dir}/const_shadows_local_mod_fn"
+    _ = fs.make_dir(sub2)
+    _ = fs.write("${sub2}/m.av", "pub fn foo: Int {\n  1\n}\n")
+    p2 = "${sub2}/main.av"
+    _ = fs.write(p2, "import m\n\nstruct Fake {\n  pub fn foo: Int {\n    2\n  }\n}\n\nconst m = Fake {}\n\nfn main {\n  puts(m.foo())\n}\n")
+    if res = process.output(compiler, ["run", p2]) {
+      t.check_eq(res.status, 0, "const m shadowing imported module function compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2", "m.foo() resolves to const m")
+    } else _ {
+      t.fail("failed to run const_shadows_local_mod_fn")
+    }
+
+    sub3 = "${dir}/const_shadows_local_mod_const"
+    _ = fs.make_dir(sub3)
+    _ = fs.write("${sub3}/m.av", "pub const x = 1\n")
+    p3 = "${sub3}/main.av"
+    _ = fs.write(p3, "import m\n\nstruct Fake {\n  pub x: Int = 99\n}\n\nconst m = Fake {}\n\nfn main {\n  puts(m.x)\n}\n")
+    if res = process.output(compiler, ["run", p3]) {
+      t.check_eq(res.status, 0, "const m shadowing imported module const compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "99", "m.x resolves to const m")
+    } else _ {
+      t.fail("failed to run const_shadows_local_mod_const")
+    }
+
+    sub4 = "${dir}/const_shadows_union_alias"
+    _ = fs.make_dir(sub4)
+    _ = fs.write("${sub4}/m.av", "pub type Val = Int | String\n")
+    p4 = "${sub4}/main.av"
+    _ = fs.write(p4, "import m\n\nstruct Fake {\n  pub Val: Int = 42\n}\n\nconst m = Fake {}\n\nfn main {\n  puts(m.Val.to_s())\n}\n")
+    if res = process.output(compiler, ["run", p4]) {
+      t.check_eq(res.status, 0, "const m shadowing imported union type alias compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42", "m.Val.to_s() resolves to const m")
+    } else _ {
+      t.fail("failed to run const_shadows_union_alias")
+    }
+
+    sub5 = "${dir}/const_shadows_enum"
+    _ = fs.make_dir(sub5)
+    _ = fs.write("${sub5}/m.av", "pub enum Color {\n  red\n  green\n}\n")
+    p5 = "${sub5}/main.av"
+    _ = fs.write(p5, "import m\n\nstruct FakeColor {\n  pub red: Int = 99\n}\n\nstruct Fake {\n  pub Color: FakeColor = FakeColor {}\n}\n\nconst m = Fake {}\n\nfn main {\n  puts(m.Color.red)\n}\n")
+    if res = process.output(compiler, ["run", p5]) {
+      t.check_eq(res.status, 0, "const m shadowing imported enum compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "99", "m.Color.red resolves to const m")
+    } else _ {
+      t.fail("failed to run const_shadows_enum")
+    }
+
+    sub6 = "${dir}/const_shadows_c_layout"
+    _ = fs.make_dir(sub6)
+    _ = fs.write("${sub6}/m.av", "pub lib mem {\n  struct Pair {\n    x: Int32\n    y: Int32\n  }\n}\n")
+    p6 = "${sub6}/main.av"
+    _ = fs.write(p6, "import m\n\nstruct FakePair {\n  pub size: Int = 99\n}\n\nstruct Fake {\n  pub Pair: FakePair = FakePair {}\n}\n\nconst m = Fake {}\n\nfn main {\n  puts(m.Pair.size)\n}\n")
+    if res = process.output(compiler, ["run", p6]) {
+      t.check_eq(res.status, 0, "const m shadowing imported C layout struct compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "99", "m.Pair.size resolves to const m")
+    } else _ {
+      t.fail("failed to run const_shadows_c_layout")
+    }
+    nil
+  })
+
+  // 3. Pending-spawn branch isolation and merge: joining in one branch must
+  // not unfreeze a sibling branch or defer, while spawning in one branch must
+  // not freeze a mutually exclusive branch or post-diverging-else continuation.
+  t.test("pending-spawn-branch-isolation-and-merge-rejected", () {
+    p1 = "${dir}/pending_spawn_if_else_join.av"
+    _ = fs.write(p1, "import std.sync\n\nfn main {\n  xs = [1, 2, 3]\n  mu = sync.Mutex.new(0)\n  _ = mu.with((_) {\n    h = spawn { xs.size }\n    if false {\n      _ = h.join()\n      1\n    } else {\n      xs.push(4)\n      2\n    }\n  })\n}\n")
+    if res = process.output(compiler, ["check", p1]) {
+      t.check(res.status > 0 && res.status < 128, "joining in if-branch must not unfreeze else-branch mutation (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("cannot mutate xs") && !res.stderr.contains("internal error"), "reports E4000 cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_spawn_if_else_join")
+    }
+
+    p2 = "${dir}/pending_spawn_if_chained_cond_join.av"
+    _ = fs.write(p2, "import std.sync\n\nfn main {\n  xs = [1, 2, 3]\n  mu = sync.Mutex.new(0)\n  _ = mu.with((_) {\n    h = spawn { xs.size }\n    if false, _ = h.join() {\n      1\n    } else {\n      xs.push(4)\n      2\n    }\n  })\n}\n")
+    if res = process.output(compiler, ["check", p2]) {
+      t.check(res.status > 0 && res.status < 128, "joining in short-circuited if-condition must not unfreeze else-branch mutation (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("cannot mutate xs") && !res.stderr.contains("internal error"), "reports E4000 cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_spawn_if_chained_cond_join")
+    }
+
+    p3 = "${dir}/pending_spawn_switch_partial_join_defer.av"
+    _ = fs.write(p3, "import std.sync\n\nfn main {\n  xs = [1, 2, 3]\n  mu = sync.Mutex.new(0)\n  _ = mu.with((_) {\n    defer {\n      xs.push(4)\n    }\n    h = spawn { xs.size }\n    switch false {\n      case true {\n        _ = h.join()\n        1\n      }\n      case false {\n        2\n      }\n    }\n  })\n}\n")
+    if res = process.output(compiler, ["check", p3]) {
+      t.check(res.status > 0 && res.status < 128, "joining in only one switch arm must not unfreeze deferred mutation (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("cannot mutate xs") && !res.stderr.contains("internal error"), "reports E4000 cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_spawn_switch_partial_join_defer")
+    }
+    nil
+  })
+
+  t.test("pending-spawn-branch-isolation-and-merge-accepted", () {
+    p1 = "${dir}/pending_spawn_if_else_disjoint.av"
+    _ = fs.write(p1, "fn run(cond: Bool): Int {\n  xs = [1, 2]\n  if cond {\n    h = spawn { xs.size }\n    _ = h\n    0\n  } else {\n    xs.push(1)\n    xs.size\n  }\n}\n\nfn main {\n  puts(run(false))\n}\n")
+    if res = process.output(compiler, ["run", p1]) {
+      t.check_eq(res.status, 0, "spawn in if-branch must not freeze else-branch mutation: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "3", "else branch mutates xs cleanly")
+    } else _ {
+      t.fail("failed to run pending_spawn_if_else_disjoint")
+    }
+
+    p2 = "${dir}/pending_spawn_switch_disjoint.av"
+    _ = fs.write(p2, "fn run(k: Int): Int {\n  xs = [1, 2]\n  switch k {\n    case 0 {\n      h = spawn { xs.size }\n      _ = h\n      0\n    }\n    else {\n      xs.push(1)\n      xs.size\n    }\n  }\n}\n\nfn main {\n  puts(run(1))\n}\n")
+    if res = process.output(compiler, ["run", p2]) {
+      t.check_eq(res.status, 0, "spawn in switch arm must not freeze else arm mutation: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "3", "else switch arm mutates xs cleanly")
+    } else _ {
+      t.fail("failed to run pending_spawn_switch_disjoint")
+    }
+
+    p3 = "${dir}/pending_spawn_fallible_else_return.av"
+    _ = fs.write(p3, "struct E: Error {\n  pub fn message: String {\n    \"err\"\n  }\n}\n\nfn f(ok: Bool): Int | E {\n  if ok {\n    10\n  } else {\n    E {}\n  }\n}\n\nfn run(ok: Bool): Int {\n  xs = [1, 2]\n  if v = f(ok) {\n    xs.push(v)\n  } else e {\n    _ = e\n    h = spawn { xs.size }\n    _ = h\n    return 0\n  }\n  xs.push(1)\n  xs.size\n}\n\nfn main {\n  puts(run(true))\n}\n")
+    if res = process.output(compiler, ["run", p3]) {
+      t.check_eq(res.status, 0, "spawn inside diverging if-else-error block must not freeze continuation: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "4", "continuation mutates xs cleanly")
+    } else _ {
+      t.fail("failed to run pending_spawn_fallible_else_return")
+    }
+    nil
+  })
+
+  // 4. Generic struct literal type inference with omitted zero-initialized
+  // inline C-array fields.
+  t.test("generic-struct-literal-omitted-inline-c-array-field", () {
+    p = "${dir}/generic_struct_inline_c_array.av"
+    _ = fs.write(p, "struct S(T) {\n  pub x: T\n  pub buf: Int[4]\n}\n\nfn main {\n  s = S { x: 7 }\n  puts(\"\${s.x},\${s.buf[0]}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "generic struct literal omitting inline C-array field compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "7,0", "S { x: 7 } infers S(Int) and zero-initializes buf")
+    } else _ {
+      t.fail("failed to run generic_struct_inline_c_array")
+    }
+    nil
+  })
+
+  t.finish()
+}

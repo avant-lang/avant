@@ -1,0 +1,141 @@
+import std.testing
+import std.fs
+import std.process
+import std.sync { Mutex }
+
+struct InnerCount {
+  pub n: Int = 0
+
+  fn bump {
+    self.n = self.n + 1
+  }
+}
+
+class ExtRegBox {
+  pub a: Int = 0
+}
+
+fn (me: ExtRegBox) initialize(v: Int) {
+  me.a = v
+}
+
+const class ExtConstBox {
+  pub a: Int = 0
+  pub inn: InnerCount = InnerCount { n: 0 }
+}
+
+fn (me: ExtConstBox) initialize(v: Int) {
+  me.a = v
+  me.inn.bump()
+}
+
+class ExtZeroBox {
+  pub a: Int = 0
+}
+
+fn (me: ExtZeroBox) initialize {
+  me.a = 9
+}
+
+class ExtNeedBox {
+  pub xs: Array(Int)
+}
+
+fn (me: ExtNeedBox) initialize(v: Array(Int)) {
+  me.xs = v
+}
+
+class ExtRefBox {
+  pub label: String
+}
+
+fn (me: ExtRefBox) initialize(s: String) {
+  me.label = s
+}
+
+class ExtHandleBox {
+  pub m: Mutex(Int)
+}
+
+fn (me: ExtHandleBox) initialize(v: Int) {
+  me.m = Mutex.new(v)
+}
+
+fn compiler_path: String {
+  if c = process.env("AVANT_COMPILER"), c.size > 0 {
+    return c
+  }
+  "./bin/avant-c-llvm"
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = compiler_path()
+  dir = t.temp_dir()
+
+  t.test("same-module out-of-body initialize runs for regular, const, zero-arg, required-field, ref-arg, and handle classes", () {
+    rb = ExtRegBox.new(7)
+    t.check_eq(rb.a, 7, "regular class out-of-body initialize(v) sets field")
+
+    cb = ExtConstBox.new(11)
+    t.check_eq(cb.a, 11, "const class out-of-body initialize(v) sets field")
+    t.check_eq(cb.inn.n, 1, "const class out-of-body initialize(v) mutates nested struct")
+
+    zb = ExtZeroBox.new()
+    t.check_eq(zb.a, 9, "zero-arg out-of-body initialize runs during .new()")
+
+    nb = ExtNeedBox.new([1, 2, 3])
+    t.check_eq(nb.xs.size, 3, "required field initialized by out-of-body initialize")
+
+    rf = ExtRefBox.new("hello")
+    t.check_eq(rf.label, "hello", "ref-arg out-of-body initialize works with inline ctor")
+
+    h1 = spawn {
+      cb.a + cb.inn.n
+    }
+    r1 = h1.join() else _e {
+      t.fail("spawn on ExtConstBox failed")
+      return nil
+    }
+    t.check_eq(r1, 12, "const class with out-of-body initialize crosses spawn")
+
+    hb = ExtHandleBox.new(42)
+    h2 = spawn {
+      hb.m.with (x) {
+        x + 1
+      }
+    }
+    r2 = h2.join() else _e {
+      t.fail("spawn on ExtHandleBox failed")
+      return nil
+    }
+    t.check_eq(r2, 43, "handle class with out-of-body initialize crosses spawn")
+    nil
+  })
+
+  t.test("out-of-body initialize missing-path and cross-module constructor isolation refusals", () {
+    p_miss = "${dir}/missing_path.av"
+    _ = fs.write(p_miss, "class NeedMiss {\n  pub xs: Array(Int)\n}\n\nfn (me: NeedMiss) initialize(flag: Bool) {\n  if flag {\n    me.xs = [1]\n  }\n}\n\nfn main {\n  _ = NeedMiss.new(true)\n}\n")
+    if res = process.output(compiler, ["check", p_miss]) {
+      t.check(res.status > 0 && res.status < 128, "partial out-of-body initialize is rejected: ${res.stderr}")
+      t.check(res.stderr.contains("not set on every path through initialize"), "partial out-of-body initialize reports missing path: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run check on missing_path.av")
+    }
+
+    sub = "${dir}/cross_mod_init"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub class Foo {\n  pub v: Int = 10\n}\n")
+    _ = fs.write("${sub}/main.av", "import a\n\nfn (f: a.Foo) initialize(x: Int) {\n  f.v = x\n}\n\nfn main {\n  f = a.Foo.new(7)\n  puts(f.v)\n}\n")
+    if res = process.output(compiler, ["check", "${sub}/main.av"]) {
+      t.check(res.status > 0 && res.status < 128, "cross-module external initialize(x) does not hijack a.Foo.new(7): ${res.stderr}")
+      t.check(res.stderr.contains("Foo.new takes no arguments"), "cross-module a.Foo.new(7) reports arity error instead of MIR V7: ${res.stderr}")
+      t.check(!res.stderr.contains("V7:"), "cross-module a.Foo.new(7) does not reach MIR verifier: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run check on cross_mod_init/main.av")
+    }
+    nil
+  })
+
+  t.finish()
+}

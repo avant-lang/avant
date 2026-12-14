@@ -39,6 +39,9 @@ pub fn (lw: MirLower) lower_args(args: Array(Expr)): Array(MOperand) {
   out: Array(MOperand) = []
   for i, arg in args {
     o = lw.lower_expr(arg)
+    if lw.failed() || !lw.open_now() {
+      break
+    }
     j = i + 1
     while j < args.size {
       o = lw.snap(o, args[j])
@@ -110,7 +113,10 @@ pub fn (lw: MirLower) lower_call(e: Expr): MOperand {
     if recv.kind == ex_name && recv.ident == "Float64" && e.callee == "from_bits" && e.args.size == 1 && e.resolved.size == 0 {
       // Float64.from_bits(u): a bitcast of the 64 bits.
       u = lw.lower_expr(e.args[0])
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
+        if !lw.failed() {
+          return lw.lw_b.copy_local(lw.lw_b.temp(mt_f64))
+        }
         return zero
       }
       lw.at(e.loc)
@@ -118,7 +124,7 @@ pub fn (lw: MirLower) lower_call(e: Expr): MOperand {
       args0.push(u)
       return lw.call_to(mt_f64, "avant_bits_u64_to_f64", args0)
     }
-    if recv.kind == ex_name && recv.ident == "String" && e.callee == "from_utf8" && e.args.size == 1 {
+    if recv.kind == ex_name && recv.ident == "String" && e.callee == "from_utf8" && e.args.size == 1 && e.resolved.size == 0 {
       // String.from_utf8(bytes) (builtins.av emit_from_utf8): the
       // runtime's string with an ok flag, as String?.
       return lw.lower_opt_cstr(e, "avant_str_from_utf8")
@@ -127,7 +133,13 @@ pub fn (lw: MirLower) lower_call(e: Expr): MOperand {
       // `v.as(T)`: the same address, as a Ptr(T).
       if t = e.ty {
         o = lw.lower_expr(recv)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
+          if !lw.failed() {
+            dty = lw.ty_at(t, e.loc, "a pointer cast")
+            if !lw.failed() {
+              return lw.lw_b.copy_local(lw.lw_b.temp(dty))
+            }
+          }
           return zero
         }
         lw.at(e.loc)
@@ -137,14 +149,17 @@ pub fn (lw: MirLower) lower_call(e: Expr): MOperand {
     if e.resolved == "carray.to_s" {
       return lw.lower_carray_to_s(e, recv)
     }
-    if recv.kind == ex_name && ((recv.ident == "String" && (e.args.size == 1 || e.args.size == 2)) || (recv.ident == "Bytes" && e.args.size == 2)) && e.callee == "from_c" {
+    if recv.kind == ex_name && ((recv.ident == "String" && (e.args.size == 1 || e.args.size == 2)) || (recv.ident == "Bytes" && e.args.size == 2)) && e.callee == "from_c" && e.resolved.size == 0 {
       return lw.lower_from_c(e, recv.ident)
     }
-    if recv.kind == ex_name && recv.ident == "String" && e.callee == "from_code_point" && e.args.size == 1 {
+    if recv.kind == ex_name && recv.ident == "String" && e.callee == "from_code_point" && e.args.size == 1 && e.resolved.size == 0 {
       // String.from_code_point(n): the runtime's UTF-8 of one code point
       // (it traps outside them).
       ops = lw.lower_args(e.args)
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
+        if !lw.failed() {
+          return lw.lw_b.copy_local(lw.lw_b.temp(mt_str))
+        }
         return zero
       }
       lw.at(e.loc)
@@ -176,7 +191,10 @@ pub fn (lw: MirLower) lower_call(e: Expr): MOperand {
       }
       if rt.is_nilable() && (e.callee == "is_nil" || e.callee == "is_some") && e.args.size == 0 && e.resolved.size == 0 {
         v = lw.lower_expr(recv)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
+          if !lw.failed() {
+            return lw.lw_b.c_bool(false)
+          }
           return zero
         }
         lw.at(e.loc)
@@ -187,7 +205,10 @@ pub fn (lw: MirLower) lower_call(e: Expr): MOperand {
       if rt.is_enum() && e.callee == "to_i" && e.args.size == 0 && e.resolved.size == 0 {
         // `t.to_i`: the value, extended to an Int.
         v = lw.lower_expr(recv)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
+          if !lw.failed() {
+            return lw.lw_b.copy_local(lw.lw_b.temp(mt_int))
+          }
           return zero
         }
         lw.at(e.loc)
@@ -202,8 +223,18 @@ pub fn (lw: MirLower) lower_call(e: Expr): MOperand {
       if rt.is_float() && e.args.size == 1 && e.resolved.size == 0 && float_math_binary(e.callee).size > 0 {
         // `x.pow(y)`, `y.atan2(x)`: the C library's two-argument call.
         x = lw.lower_expr(recv)
+        if lw.failed() || !lw.open_now() {
+          if !lw.failed() {
+            return lw.lw_b.copy_local(lw.lw_b.temp(mt_f64))
+          }
+          return zero
+        }
+        x = lw.snap(x, e.args[0])
         y = lw.lower_expr(e.args[0])
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
+          if !lw.failed() {
+            return lw.lw_b.copy_local(lw.lw_b.temp(mt_f64))
+          }
           return zero
         }
         lw.at(e.loc)
@@ -247,44 +278,46 @@ pub fn (lw: MirLower) lower_call(e: Expr): MOperand {
     return zero
   }
   c = e.callee
-  if c == "puts" {
-    if e.args.size == 1 {
-      return lw.lower_puts(e.args[0], false, e.loc)
+  if e.resolved.size == 0 {
+    if c == "puts" {
+      if e.args.size == 1 {
+        return lw.lower_puts(e.args[0], false, e.loc)
+      }
     }
-  }
-  if (c == "puts" || c == "eputs") && e.args.size == 0 {
-    lw.at(e.loc)
-    return lw.lower_out_str(lw.lw_b.str_const(""), c == "puts", 3)
-  }
-  if (c == "print" || c == "eputs" || c == "eprint") && e.args.size == 1 {
-    how = if c == "eputs" { 3 } else if c == "eprint" { 2 } else { 0 }
-    return lw.lower_out(e.args[0], how, e.loc)
-  }
-  if c == "exit" && e.args.size == 1 && !e.indirect {
-    return lw.lower_exit(e)
-  }
-  if c == "panic" && e.args.size == 1 && !e.indirect {
-    return lw.lower_panic(e)
-  }
-  // The 64-bit clock: monotonic milliseconds and microseconds as Int.
-  if c == "now_ms" || c == "now_us" {
-    lw.at(e.loc)
-    none: Array(MOperand) = []
-    unit = if c == "now_us" { "us" } else { "ms" }
-    return lw.call_to(mt_i64, "avant_clock_${unit}", none)
-  }
-  if mir_str_builtin_arity(c) == e.args.size {
-    return lw.lower_str_builtin(e, c)
-  }
-  if got = lw.heap_builtin(e, c) {
-    return got
-  }
-  if got2 = lw.io_builtin(e, c) {
-    return got2
-  }
-  if mir_other_builtin(c) {
-    lw.refuse(e.loc, "the builtin ${c}")
-    return zero
+    if (c == "puts" || c == "eputs") && e.args.size == 0 {
+      lw.at(e.loc)
+      return lw.lower_out_str(lw.lw_b.str_const(""), c == "puts", 3)
+    }
+    if (c == "print" || c == "eputs" || c == "eprint") && e.args.size == 1 {
+      how = if c == "eputs" { 3 } else if c == "eprint" { 2 } else { 0 }
+      return lw.lower_out(e.args[0], how, e.loc)
+    }
+    if c == "exit" && e.args.size == 1 && !e.indirect {
+      return lw.lower_exit(e)
+    }
+    if c == "panic" && e.args.size == 1 && !e.indirect {
+      return lw.lower_panic(e)
+    }
+    // The 64-bit clock: monotonic milliseconds and microseconds as Int.
+    if c == "now_ms" || c == "now_us" {
+      lw.at(e.loc)
+      none: Array(MOperand) = []
+      unit = if c == "now_us" { "us" } else { "ms" }
+      return lw.call_to(mt_i64, "avant_clock_${unit}", none)
+    }
+    if mir_str_builtin_arity(c) == e.args.size {
+      return lw.lower_str_builtin(e, c)
+    }
+    if got = lw.heap_builtin(e, c) {
+      return got
+    }
+    if got2 = lw.io_builtin(e, c) {
+      return got2
+    }
+    if mir_other_builtin(c) {
+      lw.refuse(e.loc, "the builtin ${c}")
+      return zero
+    }
   }
   name = e.resolved
   if name.size == 0 {
@@ -293,7 +326,10 @@ pub fn (lw: MirLower) lower_call(e: Expr): MOperand {
   if sym = lw.lw_fn_syms.get(name), fs = lw.lw_syms.find_fn(name) {
     ret = lw.ty_at(fs.ret, e.loc, "a call result")
     args = lw.lower_args_in(e.args, fs.params, e.int_bits, e.arg_order)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() && ret != mt_void {
+        return lw.lw_b.copy_local(lw.lw_b.temp(ret))
+      }
       return zero
     }
     lw.at(e.loc)
@@ -316,7 +352,7 @@ pub fn (lw: MirLower) lower_puts(arg: Expr, unsigned: Bool, loc: Location): MOpe
   b = lw.lw_b
   ty = lw.ety(arg)
   v = lw.lower_expr(arg)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
     return b.c_i32(0)
   }
   lw.at(loc)
@@ -359,7 +395,7 @@ pub fn (lw: MirLower) lower_out(arg: Expr, how: Int, loc: Location): MOperand {
   b = lw.lw_b
   ty = lw.ety(arg)
   v = lw.lower_expr(arg)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
     return b.c_i32(0)
   }
   lw.at(loc)
@@ -407,7 +443,7 @@ pub fn (lw: MirLower) lower_out_str(v: MOperand, puts: Bool, how: Int): MOperand
 pub fn (lw: MirLower) lower_exit(e: Expr): MOperand {
   b = lw.lw_b
   v = lw.lower_expr(e.args[0])
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
     return b.c_i32(0)
   }
   if lw.ety(e.args[0]) != mt_int {
@@ -424,7 +460,7 @@ pub fn (lw: MirLower) lower_exit(e: Expr): MOperand {
 pub fn (lw: MirLower) lower_panic(e: Expr): MOperand {
   b = lw.lw_b
   v = lw.lower_expr(e.args[0])
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
     return b.c_i32(0)
   }
   lw.at(e.loc)
@@ -491,7 +527,13 @@ pub fn (lw: MirLower) lower_field(e: Expr): MOperand {
     ck = lw.c_field_scalar(e)
     if ck > 0 {
       p = lw.place_of(e)
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
+        if !lw.failed() {
+          fty = lw.ety(e)
+          if !lw.failed() && fty != mt_void {
+            return lw.lw_b.copy_local(lw.lw_b.temp(fty))
+          }
+        }
         return lw.lw_b.c_i32(0)
       }
       lw.at(e.loc)
@@ -500,7 +542,13 @@ pub fn (lw: MirLower) lower_field(e: Expr): MOperand {
     }
     if et = lw.c_field_enum(e) {
       p2 = lw.place_of(e)
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
+        if !lw.failed() {
+          fty2 = lw.ety(e)
+          if !lw.failed() && fty2 != mt_void {
+            return lw.lw_b.copy_local(lw.lw_b.temp(fty2))
+          }
+        }
         return lw.lw_b.c_i32(0)
       }
       lw.at(e.loc)
@@ -519,7 +567,13 @@ pub fn (lw: MirLower) lower_field(e: Expr): MOperand {
       // A `String` field of C memory: through avant_c_str, so the
       // program keeps a string with its length (lower_ffi.av
       // c_string_owned).
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
+        if !lw.failed() {
+          fty3 = lw.ety(e)
+          if !lw.failed() && fty3 != mt_void {
+            return lw.lw_b.copy_local(lw.lw_b.temp(fty3))
+          }
+        }
         return got
       }
       v = lw.lw_b.temp(lw.ety(e))
@@ -543,7 +597,10 @@ pub fn (lw: MirLower) member(obj: Expr, ot: Ty, name: String, e: Expr): MOperand
   from = lw.ety(obj)
   ty = lw.ety(e)
   v = lw.lower_expr(obj)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() && ty != mt_void {
+      return b.copy_local(b.temp(ty))
+    }
     return b.c_i32(0)
   }
   lw.at(e.loc)
@@ -778,10 +835,14 @@ pub fn (lw: MirLower) enum_const(t: Ty, member: String): MOperand {
 // as 0 or 1, an enum as its integer).
 pub fn (lw: MirLower) lower_hasher_add(e: Expr, recv: Expr): MOperand {
   b = lw.lw_b
-  h = lw.lower_expr(recv)
   arg = e.args[0]
+  h = lw.lower_expr(recv)
+  if lw.failed() || !lw.open_now() {
+    return b.c_i32(0)
+  }
+  h = lw.snap(h, arg)
   v = lw.lower_expr(arg)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
     return b.c_i32(0)
   }
   lw.at(e.loc)

@@ -125,6 +125,8 @@ pub fn pkg_parse_string(s: String, err: String): String {
       n = t[i + 1]
       if n == 110 {
         b.push_byte(10)
+      } else if n == 114 {
+        b.push_byte(13)
       } else if n == 116 {
         b.push_byte(9)
       } else {
@@ -155,7 +157,7 @@ pub fn pkg_string_closed(s: String): Bool {
       continue
     }
     if c == 34 {
-      return true
+      return i == t.size - 1
     }
     i += 1
   }
@@ -223,7 +225,7 @@ pub fn pkg_apply_pair(m: PkgManifest, dep_idx: Int, key: String, val: String, pa
     }
     if k == "rev" || k == "tag" || k == "branch" {
       dep.rev = pkg_parse_string(val, "")
-      if dep.rev.size == 0 {
+      if dep.rev.size == 0 || dep.rev[0] == 45 {
         m.err = "${path}:${line_no}: dependency ${dep.name} has a bad ${k} value"
         return false
       }
@@ -1140,12 +1142,14 @@ pub fn pkg_dep_set(dir: String): DepSet {
           set.fail(man_path, "avant.toml fetches ${name} from ${d.git}, avant.lock from ${ent.git} (${fetch_hint})")
           return set
         }
-        if ent.rev.size > 0 && d.rev != ent.rev {
-          set.fail(man_path, "avant.toml asks for ${name} at ${d.rev}, avant.lock was fetched at ${ent.rev} (${fetch_hint})")
-          return set
-        }
         if pkg_is_sha(d.rev) && !pkg_same_sha(d.rev, ent.sha) {
           set.fail(man_path, "avant.toml pins ${name} at ${d.rev}, avant.lock at ${ent.sha} (${fetch_hint})")
+          return set
+        }
+        if d.rev != ent.rev {
+          want_rev = if d.rev.size > 0 { d.rev } else { "HEAD" }
+          got_rev = if ent.rev.size > 0 { ent.rev } else { "HEAD" }
+          set.fail(man_path, "avant.toml asks for ${name} at ${want_rev}, avant.lock was fetched at ${got_rev} (${fetch_hint})")
           return set
         }
       }

@@ -1,0 +1,366 @@
+// Regression tests covering macro hygiene and comptime splicing on call-head
+// expressions, default-argument and shadow-rename traversal on call-head
+// expressions, constant-folding validation of module-qualified expressions,
+// frozen constant Array and Hash enforcement through C-array fields, Hasher
+// function-reference rejections, value-only type (Void, Opaque, CLayout)
+// rejections across generic instantiations, array literals, optional nil-join,
+// spawn, Array.reduce, Array.map, and Array.parallel, and TLS 1.2
+// renegotiation refusal.
+
+import std.fs
+import std.process
+import std.sync
+import std.testing
+import std.tls
+
+fn make_self_signed_cert(dir: String): Bool {
+  cert = "${dir}/cert.pem"
+  key = "${dir}/key.pem"
+  out = process.output("openssl", [
+    "req",
+    "-x509",
+    "-newkey",
+    "rsa:2048",
+    "-keyout",
+    key,
+    "-out",
+    cert,
+    "-days",
+    "1",
+    "-nodes",
+    "-subj",
+    "/CN=localhost",
+    "-addext",
+    "subjectAltName=DNS:localhost,IP:127.0.0.1",
+  ])
+  if r = out {
+    return r.status == 0
+  }
+  false
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Macro quote hygiene renames local variables passed as arguments in call-head expressions.
+  t.test("quote-hygiene-call-head-arg-rename", () {
+    p = "${dir}/quote_call_head_arg.av"
+    _ = fs.write(p, "struct Box {\n  pub n: Int\n}\n\nfn make(v: Int): Box {\n  Box { n: v }\n}\n\nfn main {\n  x = 100\n  out = [0]\n  quote {\n    x = 1\n    out[0] = make(x).n\n  }\n  puts(\"\${x}:\${out[0]}\")\n}\n")
+    if r = process.output(compiler, ["run", p]) {
+      t.check_eq(r.status, 0, "quote call-head arg compiles and runs: ${r.stderr}")
+      t.check_eq(r.stdout.strip(), "100:1", "quote call-head arg uses quote-local x")
+    } else _ {
+      t.fail("failed to run quote_call_head_arg")
+    }
+    nil
+  })
+
+  // 2. Macro quote hygiene renames receiver chain and arguments in call-head expressions.
+  t.test("quote-hygiene-call-head-receiver-chain-rename", () {
+    p = "${dir}/quote_call_head_recv.av"
+    _ = fs.write(p, "struct Box {\n  pub n: Int\n}\n\nstruct Holder {\n  pub base: Int\n\n  pub fn get(v: Int): Box {\n    Box { n: self.base + v }\n  }\n}\n\nfn main {\n  b = Holder { base: 100 }\n  x = 200\n  out = [0]\n  quote {\n    b = Holder { base: 1 }\n    x = 2\n    out[0] = b.get(x).n\n  }\n  puts(\"\${b.base}:\${x}:\${out[0]}\")\n}\n")
+    if r = process.output(compiler, ["run", p]) {
+      t.check_eq(r.status, 0, "quote call-head receiver chain compiles and runs: ${r.stderr}")
+      t.check_eq(r.stdout.strip(), "100:200:3", "quote call-head receiver chain uses quote-local b and x")
+    } else _ {
+      t.fail("failed to run quote_call_head_recv")
+    }
+    nil
+  })
+
+  // 3. Macro quote hygiene preserves call arguments when renaming a quote-local lambda.
+  t.test("quote-hygiene-local-lambda-call-head", () {
+    p = "${dir}/quote_local_lambda.av"
+    _ = fs.write(p, "struct Box {\n  pub n: Int\n}\n\nfn main {\n  out = [0]\n  quote {\n    f = (v: Int) {\n      Box { n: v }\n    }\n    x = 7\n    out[0] = f(x).n\n  }\n  puts(out[0])\n}\n")
+    if r = process.output(compiler, ["run", p]) {
+      t.check_eq(r.status, 0, "quote local lambda call-head compiles and runs: ${r.stderr}")
+      t.check_eq(r.stdout.strip(), "7", "quote local lambda call-head produces 7")
+    } else _ {
+      t.fail("failed to run quote_local_lambda")
+    }
+    nil
+  })
+
+  // 4. Comptime splice fills type arguments on call-head expressions.
+  t.test("comptime-splice-call-head-type-args", () {
+    p = "${dir}/comptime_type_args.av"
+    _ = fs.write(p, "class Box(T) {\n  pub val: T\n\n  pub fn initialize(v: T) {\n    self.val = v\n  }\n\n  pub fn get: T {\n    self.val\n  }\n}\n\nstruct Pair {\n  pub a: Int\n  pub b: String\n}\n\ncomptime {\n  for f in Pair.fields {\n    quote {\n      fn #(f.name)(v: #(f.type)): #(f.type) {\n        Box(#(f.type)).new(v).get()\n      }\n    }\n  }\n}\n\nfn main {\n  puts(\"\${a(42)}:\${b(\"ok\")}\")\n}\n")
+    if r = process.output(compiler, ["run", p]) {
+      t.check_eq(r.status, 0, "comptime type_args splice compiles and runs: ${r.stderr}")
+      t.check_eq(r.stdout.strip(), "42:ok", "comptime type_args splice produces expected values")
+    } else _ {
+      t.fail("failed to run comptime_type_args")
+    }
+    nil
+  })
+
+  // 5a. Default argument rewriting renames parameter arguments inside call-head expressions.
+  t.test("default-arg-rewrite-call-head-arg", () {
+    p = "${dir}/default_arg_call_head.av"
+    _ = fs.write(p, "struct Box {\n  pub val: Int\n}\n\nfn wrap(v: Int): Box {\n  Box { val: v }\n}\n\nfn main {\n  x = 100\n  _ = x\n  puts(f(7))\n}\n\nfn f(x: Int, y: Int = wrap(x).val): Int {\n  y\n}\n")
+    if r = process.output(compiler, ["run", p]) {
+      t.check_eq(r.status, 0, "default arg call-head compiles and runs: ${r.stderr}")
+      t.check_eq(r.stdout.strip(), "7", "default arg call-head binds parameter x, not caller x")
+    } else _ {
+      t.fail("failed to run default_arg_call_head")
+    }
+    nil
+  })
+
+  // 5b. Default argument rewriting renames parameter receivers and arguments inside call-head expressions.
+  t.test("default-arg-rewrite-call-head-receiver", () {
+    p = "${dir}/default_arg_recv.av"
+    _ = fs.write(p, "struct Box {\n  pub val: Int\n}\n\nclass Holder {\n  pub base: Int = 0\n\n  pub fn get(v: Int): Box {\n    Box { val: self.base + v }\n  }\n}\n\nfn make_holder(n: Int): Holder {\n  h = Holder.new()\n  h.base = n\n  h\n}\n\nfn main {\n  h = make_holder(100)\n  x = 200\n  _ = h\n  _ = x\n  puts(g(make_holder(5), 2))\n}\n\nfn g(h: Holder, x: Int, y: Int = h.get(x).val): Int {\n  y\n}\n")
+    if r = process.output(compiler, ["run", p]) {
+      t.check_eq(r.status, 0, "default arg receiver chain compiles and runs: ${r.stderr}")
+      t.check_eq(r.stdout.strip(), "7", "default arg receiver chain binds parameters h and x, not caller h and x")
+    } else _ {
+      t.fail("failed to run default_arg_recv")
+    }
+    nil
+  })
+
+  // 6a. Shadow renaming traverses arguments inside call-head expressions in shadowing loops.
+  t.test("shadow-rename-call-head-arg-in-loop", () {
+    p = "${dir}/shadow_loop_arg.av"
+    _ = fs.write(p, "struct Box {\n  pub val: Int\n}\n\nfn wrap(v: Int): Box {\n  Box { val: v }\n}\n\nfn main {\n  x = 100\n  sum = 0\n  for x in 0..3 {\n    sum += wrap(x).val\n  }\n  puts(\"\${x}:\${sum}\")\n}\n")
+    if r = process.output(compiler, ["run", p]) {
+      t.check_eq(r.status, 0, "shadow loop call-head compiles and runs: ${r.stderr}")
+      t.check_eq(r.stdout.strip(), "100:3", "shadow loop call-head sums loop variable 0+1+2=3")
+    } else _ {
+      t.fail("failed to run shadow_loop_arg")
+    }
+    nil
+  })
+
+  // 6b. Shadow renaming traverses receiver chain and arguments in shadowing loops.
+  t.test("shadow-rename-call-head-receiver-chain", () {
+    p = "${dir}/shadow_block_recv.av"
+    _ = fs.write(p, "struct Box {\n  pub val: Int\n}\n\nstruct Holder {\n  pub base: Int\n\n  pub fn get(v: Int): Box {\n    Box { val: self.base + v }\n  }\n}\n\nfn main {\n  b = Holder { base: 100 }\n  x = 200\n  sum = 0\n  for b in [Holder { base: 10 }] {\n    for x in 0..3 {\n      sum += b.get(x).val\n    }\n  }\n  puts(\"\${b.base}:\${x}:\${sum}\")\n}\n")
+    if r = process.output(compiler, ["run", p]) {
+      t.check_eq(r.status, 0, "shadow block receiver chain compiles and runs: ${r.stderr}")
+      t.check_eq(r.stdout.strip(), "100:200:33", "shadow block receiver chain uses inner b and x")
+    } else _ {
+      t.fail("failed to run shadow_block_recv")
+    }
+    nil
+  })
+
+  // 7. Constant folding rejects module call-head expressions instead of silently folding module constants.
+  t.test("const-fold-rejects-module-call-head-field", () {
+    m_path = "${dir}/m_const_mod.av"
+    _ = fs.write(m_path, "pub const x = 5\n")
+    p = "${dir}/const_bad_mod_call.av"
+    _ = fs.write(p, "import m_const_mod\n\nconst y = m_const_mod(nonexistent).x\n\nfn main {\n  puts(y)\n}\n")
+    t.rejects(p, "unknown function m_const_mod")
+    nil
+  })
+
+  // 8. Startup const containing an Array inside a C-array field is rejected as a C value.
+  t.test("const-carray-holds-array-rejected", () {
+    p = "${dir}/const_carray_array.av"
+    _ = fs.write(p, "struct Holder {\n  pub xs: Array(Int)?[2]\n}\n\nfn make_holder: Holder {\n  Holder { xs: [[1, 2], nil] }\n}\n\nconst holder = make_holder()\n\nfn main {\n  if a = holder.xs[0] {\n    puts(a[0])\n  }\n}\n")
+    t.rejects(p, "a C value")
+    nil
+  })
+
+  // 9. Startup const containing a Hash inside a C-array field is rejected as a C value.
+  t.test("const-carray-holds-hash-rejected", () {
+    p = "${dir}/const_carray_hash.av"
+    _ = fs.write(p, "struct Holder {\n  pub hs: Hash(String, Int)?[2]\n}\n\nfn make_holder: Holder {\n  m = Hash(String, Int).new()\n  m[\"k\"] = 1\n  Holder { hs: [m, nil] }\n}\n\nconst holder = make_holder()\n\nfn main {\n  if h = holder.hs[0] {\n    puts(h[\"k\"] ?? 0)\n  }\n}\n")
+    t.rejects(p, "a C value")
+    nil
+  })
+
+  // 10a. Bare function reference to a function taking Hasher is rejected.
+  t.test("hasher-bare-fn-ref-rejected", () {
+    p = "${dir}/hasher_bare_fn_ref.av"
+    _ = fs.write(p, "fn helper(h: Hasher) {\n  h.add(1)\n}\n\nfn main {\n  f = helper\n  _ = f\n}\n")
+    t.rejects(p, "a function type cannot hold a Hasher")
+    nil
+  })
+
+  // 10b. Module-qualified function reference to a function taking Hasher is rejected.
+  t.test("hasher-qualified-fn-ref-rejected", () {
+    hm_path = "${dir}/hmod_fn_ref.av"
+    _ = fs.write(hm_path, "pub fn helper(h: Hasher) {\n  h.add(1)\n}\n")
+    p = "${dir}/hasher_qual_fn_ref.av"
+    _ = fs.write(p, "import hmod_fn_ref\n\nfn main {\n  f = hmod_fn_ref.helper\n  _ = f\n}\n")
+    t.rejects(p, "a function type cannot hold a Hasher")
+    nil
+  })
+
+  // 11a. Generic function instantiation returning Opaque is rejected.
+  t.test("generic-fn-return-opaque-rejected", () {
+    p = "${dir}/gen_fn_opaque.av"
+    _ = fs.write(p, "lib c {\n  fun make_h: Ptr(Opaque)\n}\n\nfn get_t(p: Ptr(T)): T {\n  _ = p\n  panic(\"unreachable\")\n}\n\nfn main {\n  p = c.make_h()\n  _ = get_t(p)\n}\n")
+    t.rejects(p, "Opaque is opaque; use Ptr(Opaque)")
+    nil
+  })
+
+  // 11b. Generic function instantiation returning CLayout is rejected.
+  t.test("generic-fn-return-clayout-rejected", () {
+    p = "${dir}/gen_fn_clayout.av"
+    _ = fs.write(p, "lib c {\n  struct Inner {\n    a: Int32\n  }\n  fun make_i: Ptr(Inner)\n}\n\nfn get_t(p: Ptr(T)): T {\n  _ = p\n  panic(\"unreachable\")\n}\n\nfn main {\n  p = c.make_i()\n  _ = get_t(p)\n}\n")
+    t.rejects(p, "is a C layout; use Ptr(")
+    nil
+  })
+
+  // 11c. Generic method instantiation returning Opaque is rejected.
+  t.test("generic-method-return-opaque-rejected", () {
+    p = "${dir}/gen_method_opaque.av"
+    _ = fs.write(p, "lib c {\n  fun make_h: Ptr(Opaque)\n}\n\nclass Box {\n  pub fn get_t(p: Ptr(T)): T {\n    _ = p\n    panic(\"unreachable\")\n  }\n}\n\nfn main {\n  p = c.make_h()\n  b = Box.new()\n  _ = b.get_t(p)\n}\n")
+    t.rejects(p, "Opaque is opaque; use Ptr(Opaque)")
+    nil
+  })
+
+  // 11d. Generic method instantiation returning CLayout is rejected.
+  t.test("generic-method-return-clayout-rejected", () {
+    p = "${dir}/gen_method_clayout.av"
+    _ = fs.write(p, "lib c {\n  struct Inner {\n    a: Int32\n  }\n  fun make_i: Ptr(Inner)\n}\n\nclass Box {\n  pub fn get_t(p: Ptr(T)): T {\n    _ = p\n    panic(\"unreachable\")\n  }\n}\n\nfn main {\n  p = c.make_i()\n  b = Box.new()\n  _ = b.get_t(p)\n}\n")
+    t.rejects(p, "is a C layout; use Ptr(")
+    nil
+  })
+
+  // 12a. Inferred array literal containing Void is rejected.
+  t.test("array-literal-void-rejected", () {
+    p = "${dir}/arr_lit_void.av"
+    _ = fs.write(p, "fn noop {\n}\n\nfn main {\n  xs = [noop()]\n  _ = xs\n}\n")
+    t.rejects(p, "Void is not a value")
+    nil
+  })
+
+  // 12b. Inferred array literal containing CLayout is rejected.
+  t.test("array-literal-clayout-rejected", () {
+    p = "${dir}/arr_lit_clayout.av"
+    _ = fs.write(p, "lib c {\n  struct Inner {\n    a: Int32\n  }\n  struct Outer {\n    inner: Inner\n  }\n  fun make_outer: Ptr(Outer)\n}\n\nfn main {\n  p = c.make_outer()\n  _ = [p.inner].size\n}\n")
+    t.rejects(p, "is a C layout; use Ptr(")
+    nil
+  })
+
+  // 13. Conditional nil-join producing CLayout? is rejected.
+  t.test("nil-join-clayout-rejected", () {
+    p = "${dir}/nil_join_clayout.av"
+    _ = fs.write(p, "lib c {\n  struct Inner {\n    a: Int32\n  }\n  struct Outer {\n    inner: Inner\n  }\n  fun make_outer: Ptr(Outer)\n}\n\nfn main {\n  p = c.make_outer()\n  cond = true\n  _ = (if cond {\n    p.inner\n  } else {\n    nil\n  }).is_nil()\n}\n")
+    t.rejects(p, "is a C layout; use Ptr(")
+    nil
+  })
+
+  // 14a. Spawn block returning CLayout (JoinHandle(CLayout)) is rejected.
+  t.test("spawn-clayout-rejected", () {
+    p = "${dir}/spawn_clayout.av"
+    _ = fs.write(p, "lib c {\n  struct Inner {\n    a: Int32\n  }\n  struct Outer {\n    inner: Inner\n  }\n  fun make_outer: Ptr(Outer)\n}\n\nfn main {\n  p = c.make_outer()\n  h = spawn {\n    p.inner\n  }\n  _ = h\n}\n")
+    t.rejects(p, "is a C layout; use Ptr(")
+    nil
+  })
+
+  // 14b. Positive control: spawn block returning Void still compiles and joins cleanly.
+  t.test("positive-spawn-void-succeeds", () {
+    p = "${dir}/pos_spawn_void.av"
+    _ = fs.write(p, "fn noop {\n}\n\nfn main {\n  h = spawn {\n    noop()\n  }\n  _ = h.join()\n  puts(\"ok\")\n}\n")
+    if r = process.output(compiler, ["run", p]) {
+      t.check_eq(r.status, 0, "spawn returning Void compiles and runs: ${r.stderr}")
+      t.check_eq(r.stdout.strip(), "ok", "spawn returning Void joins cleanly")
+    } else _ {
+      t.fail("failed to run pos_spawn_void")
+    }
+    nil
+  })
+
+  // 15a. Array.reduce with Void accumulator is rejected.
+  t.test("array-reduce-void-rejected", () {
+    p = "${dir}/reduce_void.av"
+    _ = fs.write(p, "fn noop {\n}\n\nfn main {\n  _ = [1, 2].reduce(noop(), (acc, x) {\n    _ = x\n    acc\n  })\n}\n")
+    t.rejects(p, "Void is not a value")
+    nil
+  })
+
+  // 15b. Array.reduce with CLayout accumulator is rejected.
+  t.test("array-reduce-clayout-rejected", () {
+    p = "${dir}/reduce_clayout.av"
+    _ = fs.write(p, "lib c {\n  struct Inner {\n    a: Int32\n  }\n  struct Outer {\n    inner: Inner\n  }\n  fun make_outer: Ptr(Outer)\n}\n\nfn main {\n  p = c.make_outer()\n  _ = [1, 2].reduce(p.inner, (acc, x) {\n    _ = x\n    acc\n  })\n}\n")
+    t.rejects(p, "is a C layout; use Ptr(")
+    nil
+  })
+
+  // 15c. Array.map returning CLayout is rejected.
+  t.test("array-map-clayout-rejected", () {
+    p = "${dir}/map_clayout.av"
+    _ = fs.write(p, "lib c {\n  struct Inner {\n    a: Int32\n  }\n  struct Outer {\n    inner: Inner\n  }\n  fun make_outer: Ptr(Outer)\n}\n\nfn main {\n  p = c.make_outer()\n  _ = [1].map (i) {\n    _ = i\n    p.inner\n  }.size\n}\n")
+    t.rejects(p, "is a C layout; use Ptr(")
+    nil
+  })
+
+  // 16a. Array.parallel returning Nil without an explicit optional return type is rejected.
+  t.test("array-parallel-nil-rejected", () {
+    p = "${dir}/parallel_nil.av"
+    _ = fs.write(p, "fn main {\n  _ = [1, 2].parallel (x) {\n    _ = x\n    nil\n  }\n}\n")
+    t.rejects(p, "parallel block cannot return Nil")
+    nil
+  })
+
+  // 16b. Array.parallel returning CLayout is rejected.
+  t.test("array-parallel-clayout-rejected", () {
+    p = "${dir}/parallel_clayout.av"
+    _ = fs.write(p, "lib c {\n  struct Inner {\n    a: Int32\n  }\n  struct Outer {\n    inner: Inner\n  }\n  fun make_outer: Ptr(Outer)\n}\n\nfn main {\n  p = c.make_outer()\n  _ = [1].parallel (i) {\n    _ = i\n    p.inner\n  }.size\n}\n")
+    t.rejects(p, "is a C layout; use Ptr(")
+    nil
+  })
+
+  // 17. TLS 1.2 server rejects client-initiated renegotiation (SSL_OP_NO_RENEGOTIATION).
+  t.test("tls-listen-rejects-client-renegotiation", () {
+    cert = "${dir}/cert.pem"
+    key = "${dir}/key.pem"
+    t.check(make_self_signed_cert(dir), "generated self-signed cert")
+    if lst = tls.listen(0, cert, key) {
+      port = lst.port()
+      ch = sync.Channel(String).new(1)
+      h = spawn {
+        cmd = "printf 'R\\n' | openssl s_client -tls1_2 -connect 127.0.0.1:${port} -CAfile ${cert} 2>&1"
+        if r = process.output("sh", ["-c", cmd]) {
+          _ = ch.send(r.stdout + r.stderr)
+        } else _ {
+          _ = ch.send("EXEC_ERR")
+        }
+        0
+      }
+      server_rejected = false
+      if sc = lst.accept() {
+        switch sc.read(128) {
+          case tls.TlsError {
+            server_rejected = true
+          }
+          else {
+            server_rejected = false
+          }
+        }
+        sc.close()
+      }
+      _ = h.join()
+      lst.close()
+      client_out = ch.recv() ?? ""
+      t.check(server_rejected, "server read must reject TLS 1.2 client-initiated renegotiation")
+      t.check(client_out.contains("no renegotiation"), "openssl s_client must observe no renegotiation alert")
+    } else {
+      t.fail("tls.listen failed")
+    }
+    nil
+  })
+
+  // Positive control: reading frozen const Array/Hash inside a struct without mutating succeeds.
+  t.test("positive-const-struct-array-hash-read-only", () {
+    p = "${dir}/pos_const_struct_read.av"
+    _ = fs.write(p, "struct Holder {\n  pub xs: Array(Int)\n  pub hs: Hash(String, Int)\n}\n\nfn make_holder: Holder {\n  m = Hash(String, Int).new()\n  m[\"k\"] = 7\n  Holder { xs: [3, 4], hs: m }\n}\n\nconst holder = make_holder()\n\nfn main {\n  puts(\"\${holder.xs[1]}:\${holder.hs[\"k\"] ?? 0}\")\n}\n")
+    if r = process.output(compiler, ["run", p]) {
+      t.check_eq(r.status, 0, "read-only const struct Array/Hash compiles and runs: ${r.stderr}")
+      t.check_eq(r.stdout.strip(), "4:7", "read-only const struct Array/Hash returns expected values")
+    } else _ {
+      t.fail("failed to run pos_const_struct_read")
+    }
+    nil
+  })
+
+  t.finish()
+}

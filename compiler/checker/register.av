@@ -34,8 +34,9 @@ pub fn (checker_self: Checker) symbol_table: SymbolTable {
     i += 1
   }
   for sig in checker_self.methods {
+    om = if sig.node.owner_mod.size > 0 { sig.node.owner_mod } else { sig.node.mod_name }
     if sig.node.generic {
-    } else if !checker_self.resolver.has_template(sig.owner) {
+    } else if !checker_self.resolver.template_in(om, sig.owner) {
       table.add_method(sig)
     }
   }
@@ -67,7 +68,7 @@ pub fn (checker_self: Checker) count_named_methods(owner: String, name: String, 
   n = 0
   for i in checker_self.method_indices_named(name) {
     sig = checker_self.methods[i]
-    if sig.owner == owner && sig.node.owner_mod == owner_mod {
+    if sig.owner == owner && sig.node.owner_mod == owner_mod && !sig.node.type_method {
       n += 1
     }
   }
@@ -111,7 +112,57 @@ pub fn (checker_self: Checker) find_instance(emit: String): Function? {
   nil
 }
 
+pub fn (checker_self: Checker) emit_name_taken(emit: String): Bool {
+  for inst in checker_self.instances {
+    if inst.emit_name == emit {
+      return true
+    }
+  }
+  for f in checker_self.functions {
+    if !f.node.generic && f.node.emit_name == emit {
+      return true
+    }
+  }
+  for m in checker_self.methods {
+    if !m.node.generic && m.node.emit_name == emit {
+      return true
+    }
+  }
+  for cdef in checker_self.program.classes {
+    if cdef.type_params.size > 0 {
+      continue
+    }
+    ctor = "${cdef.name}__new"
+    if _ = checker_self.resolver.collide.get(cdef.name) {
+      ctor = "${mod_emit_prefix(cdef.mod_name)}__${cdef.name}__new"
+    }
+    if ctor == emit {
+      return true
+    }
+  }
+  false
+}
+
 pub fn (checker_self: Checker) assign_emit_names {
+  used = Set(String).new()
+  for cdef in checker_self.program.classes {
+    if cdef.type_params.size > 0 {
+      continue
+    }
+    ctor = "${cdef.name}__new"
+    if _ = checker_self.resolver.collide.get(cdef.name) {
+      ctor = "${mod_emit_prefix(cdef.mod_name)}__${cdef.name}__new"
+    }
+    used.add(ctor)
+  }
+  for inst in checker_self.instances {
+    if inst.emit_name.size > 0 {
+      used.add(inst.emit_name)
+    }
+  }
+  if checker_self.functions.size > 0 && !checker_self.functions[0].node.generic && checker_self.functions[0].node.emit_name.size > 0 {
+    used.add(checker_self.functions[0].node.emit_name)
+  }
   for i in 1..checker_self.functions.size {
     sig = checker_self.functions[i]
     if !sig.node.generic {
@@ -139,7 +190,7 @@ pub fn (checker_self: Checker) assign_emit_names {
           return
         }
       }
-      if name == "run" {
+      if name == "run" && !checker_self.root_has_main() {
         nroot = 0
         for j in checker_self.fn_indices_named(name) {
           other = checker_self.functions[j]
@@ -207,11 +258,16 @@ pub fn (checker_self: Checker) assign_emit_names {
       if sig.node.vis && sig.node.mod_name.size > 0 && checker_self.pub_twin_elsewhere(sig) {
         base = "${sig.node.mod_name}__${name}"
       }
-      if g <= 1 {
-        sig.node.emit_name = base
-      } else {
-        sig.node.emit_name = sig_mangle(base, sig.params)
+      cand = if g <= 1 { base } else { sig_mangle(base, sig.params) }
+      if used.has(cand) {
+        en = 1
+        while used.has("${cand}__e${en}") {
+          en += 1
+        }
+        cand = "${cand}__e${en}"
       }
+      used.add(cand)
+      sig.node.emit_name = cand
     }
   }
   for sig in checker_self.methods {
@@ -219,7 +275,7 @@ pub fn (checker_self: Checker) assign_emit_names {
       name = sig.name
       owner = sig.owner
       owner_mod = sig.node.owner_mod
-      if name == "initialize" {
+      if name == "initialize" && !sig.node.type_method {
         if checker_self.count_named_methods(owner, name, owner_mod) > 1 {
           checker_self.fail(sig.node.loc, "initialize cannot be overloaded")
           return
@@ -239,11 +295,16 @@ pub fn (checker_self: Checker) assign_emit_names {
       shown = checker_self.container_emit_owner(sig, shown)
       sanitized = emit_op_name(name)
       mbase = checker_self.method_emit_base(sig, "${shown}__${sanitized}")
-      if n <= 1 {
-        sig.node.emit_name = mbase
-      } else {
-        sig.node.emit_name = sig_mangle(mbase, sig.params)
+      cand = if n <= 1 { mbase } else { sig_mangle(mbase, sig.params) }
+      if used.has(cand) {
+        en = 1
+        while used.has("${cand}__e${en}") {
+          en += 1
+        }
+        cand = "${cand}__e${en}"
       }
+      used.add(cand)
+      sig.node.emit_name = cand
     }
   }
 }
@@ -262,9 +323,13 @@ pub fn (checker_self: Checker) check: Program {
   checker_self.clear_poison()
   checker_self.note_consts()
   checker_self.check_enum_consts()
+  checker_self.check_reserved_names()
+  checker_self.clear_poison()
   checker_self.check_type_names()
   checker_self.clear_poison()
   checker_self.check_aliases()
+  checker_self.clear_poison()
+  checker_self.check_decl_type_visibility()
   checker_self.clear_poison()
   checker_self.spell_protocols()
   checker_self.clear_poison()
@@ -298,6 +363,7 @@ pub fn (checker_self: Checker) check: Program {
   checker_self.adopt_new_types()
   checker_self.clear_poison()
   checker_self.check_hash_pairs()
+  hash_pairs_done = checker_self.methods.size
   checker_self.clear_poison()
   checker_self.derive_orders()
   checker_self.clear_poison()
@@ -311,14 +377,16 @@ pub fn (checker_self: Checker) check: Program {
   checker_self.clear_poison()
   checker_self.assign_emit_names()
   checker_self.clear_poison()
-  checker_self.check_field_defaults()
+  fns = program_all_functions(checker_self.program)
+  checker_self.adopt_pending = true
+  // The constants computed before main, each value checked in the
+  // order they are computed, before any body or field default reads one
+  // (checker/const_values.av).
+  checker_self.check_const_inits()
   if checker_self.any_err() {
     return checker_self.program
   }
-  // The constants computed before main, each value checked in the
-  // order they are computed, before any body reads one
-  // (checker/const_values.av).
-  checker_self.check_const_inits()
+  checker_self.check_field_defaults()
   if checker_self.any_err() {
     return checker_self.program
   }
@@ -348,23 +416,38 @@ pub fn (checker_self: Checker) check: Program {
     checker_self.fail(checker_self.program.loc, "program needs fn main or fn run")
     return checker_self.program
   }
-  fns = program_all_functions(checker_self.program)
-  checker_self.adopt_pending = true
   for fnn in fns {
     if !fnn.generic {
       checker_self.check_function(fnn)
     }
   }
-  for f in checker_self.pending {
-    mark = checker_self.errors.items.size
-    checker_self.check_function(f)
-    checker_self.move_instance_errors(f, mark)
+  pi = 0
+  while true {
+    while pi < checker_self.pending.size {
+      f = checker_self.pending[pi]
+      pi += 1
+      mark = checker_self.errors.items.size
+      checker_self.check_function(f)
+      checker_self.move_instance_errors(f, mark)
+    }
+    // Generic class and struct instances made while checking the bodies
+    // get their cloned field defaults typed by their fields too (the
+    // first pass ran before they existed), so no back end sees an
+    // untyped default. Loop to a fixpoint because checking a field
+    // default may itself instantiate further generic types or functions.
+    prev_pending = checker_self.pending.size
+    prev_classes = checker_self.program.classes.size
+    prev_structs = checker_self.program.structs.size
+    checker_self.clear_poison()
+    checker_self.check_field_defaults()
+    if checker_self.pending.size == prev_pending && checker_self.program.classes.size == prev_classes && checker_self.program.structs.size == prev_structs {
+      break
+    }
   }
-  // Generic class instances made while checking the bodies get their
-  // cloned field defaults typed by their fields too (the first pass ran
-  // before they existed), so no back end sees an untyped default.
+  // Check equals/hash pairing on generic struct and class instances
+  // instantiated after the initial pass.
   checker_self.clear_poison()
-  checker_self.check_field_defaults()
+  checker_self.check_hash_pairs_from(hash_pairs_done)
   // No field is read unset (checker/init.av).
   checker_self.clear_poison()
   checker_self.check_inits()
@@ -380,14 +463,15 @@ pub fn (checker_self: Checker) check: Program {
   // initialize (checker/spawn.av).
   checker_self.clear_poison()
   checker_self.check_const_class_decls(fns)
+  // A fn value that crossed a thread boundary captures only shareable,
+  // non-reassigned values (checker/spawn.av). Run before check_handle_classes
+  // so handle classes captured inside shared lambdas are also checked.
+  checker_self.clear_poison()
+  checker_self.check_shared_fns(fns)
   // A class that crossed a task as a handle keeps its fields
   // (checker/spawn.av).
   checker_self.clear_poison()
   checker_self.check_handle_classes(fns)
-  // A fn value that crossed a thread boundary captures only shareable,
-  // non-reassigned values (checker/spawn.av).
-  checker_self.clear_poison()
-  checker_self.check_shared_fns(fns)
   // A method that changes its receiver, called on a block parameter that
   // is a copy (checker/places.av).
   checker_self.clear_poison()
@@ -401,6 +485,83 @@ pub fn (checker_self: Checker) check: Program {
   checker_self.clear_poison()
   checker_self.check_const_values(fns)
   checker_self.program
+}
+
+// Reject user-written declarations whose names collide with compiler-internal
+// prefixes (`__avant_*`) or generated init symbols (`__consts`).
+pub fn (checker_self: Checker) check_reserved_name(name: String, loc: Location): Bool {
+  if loc.path.starts_with("<") {
+    return false
+  }
+  if name.starts_with("__avant_") {
+    checker_self.fail(loc, "names starting with __avant_ are reserved for the compiler")
+    return true
+  }
+  if name == "__consts" {
+    checker_self.fail(loc, "the name __consts is reserved for the compiler")
+    return true
+  }
+  false
+}
+
+pub fn (checker_self: Checker) reserved_fn_exempt(fnn: Function): Bool {
+  if fnn.synthetic {
+    return true
+  }
+  if fnn.mod_name == "std.sync" && (fnn.name == "__avant_heal" || fnn.name == "__avant_mutex_poisoned") {
+    return true
+  }
+  if fnn.mod_name == "task" && fnn.name == "__avant_task_error" {
+    return true
+  }
+  false
+}
+
+pub fn (checker_self: Checker) check_reserved_names {
+  for sdef in checker_self.program.structs {
+    _ = checker_self.check_reserved_name(sdef.name, sdef.loc)
+    for m in sdef.methods {
+      if !checker_self.reserved_fn_exempt(m) {
+        _ = checker_self.check_reserved_name(m.name, m.loc)
+      }
+    }
+  }
+  for cdef in checker_self.program.classes {
+    _ = checker_self.check_reserved_name(cdef.name, cdef.loc)
+    for m in cdef.methods {
+      if !checker_self.reserved_fn_exempt(m) {
+        _ = checker_self.check_reserved_name(m.name, m.loc)
+      }
+    }
+  }
+  for idef in checker_self.program.interfaces {
+    _ = checker_self.check_reserved_name(idef.name, idef.loc)
+    for m in idef.methods {
+      if !checker_self.reserved_fn_exempt(m) {
+        _ = checker_self.check_reserved_name(m.name, m.loc)
+      }
+    }
+  }
+  for al in checker_self.program.aliases {
+    _ = checker_self.check_reserved_name(al.name, al.loc)
+  }
+  for c in checker_self.program.consts {
+    _ = checker_self.check_reserved_name(c.name, c.loc)
+  }
+  for lb in checker_self.program.libs {
+    _ = checker_self.check_reserved_name(lb.name, lb.loc)
+    for lay in lb.layouts {
+      _ = checker_self.check_reserved_name(lay.name, lay.loc)
+    }
+    for fd in lb.funs {
+      _ = checker_self.check_reserved_name(fd.name, fd.loc)
+    }
+  }
+  for fnn in checker_self.program.functions {
+    if !checker_self.reserved_fn_exempt(fnn) {
+      _ = checker_self.check_reserved_name(fnn.name, fnn.loc)
+    }
+  }
 }
 
 // A type's name starts with a capital letter,
@@ -435,14 +596,17 @@ pub fn (checker_self: Checker) check_aliases {
     checker_self.note_type_owner(al.name, al.mod_name, al.vis)
   }
   saved = checker_self.current_module
+  saved_scope = checker_self.resolver.scope_mod
   for al2 in checker_self.program.aliases {
     checker_self.clear_poison()
     checker_self.current_module = al2.mod_name
+    checker_self.resolver.scope_mod = al2.mod_name
     probe = TypeName.new(al2.loc, al2.name)
     probe.mod_name = al2.mod_name
     if g = checker_self.resolver.generic_alias_target(probe) {
       // An alias of a generic type names the generic, resolved with each
-      // use's type arguments.
+      // use's type arguments; still verify the target itself is visible here.
+      _ = checker_self.type_part_seen(clone_type_name(al2.target))
       continue
     }
     mark = checker_self.err_count()
@@ -453,12 +617,16 @@ pub fn (checker_self: Checker) check_aliases {
     }
   }
   checker_self.current_module = saved
+  checker_self.resolver.scope_mod = saved_scope
 }
 
 pub fn (checker_self: Checker) check_type_name(name: String, loc: Location, what: String) {
   // A generic type's instance carries a name the compiler made (its
   // origin is the declaration, checked itself).
   if t = checker_self.resolver.get_named(name), t.origin.size > 0 {
+    return
+  }
+  if name.starts_with("__avant_") || name == "__consts" {
     return
   }
   if name.size > 0 && !(name[0] >= 65 && name[0] <= 90) {
@@ -519,6 +687,9 @@ pub fn (checker_self: Checker) register_lib_in(lib_def: LibDef) {
           } else if mty.is_opaque() || mty.is_clayout() {
             checker_self.fail(cfun.params[k].loc, "C callback parameter cannot be ${mty.show()} by value")
             return
+          } else if mty.is_struct() {
+            checker_self.fail(cfun.params[k].loc, "a C callback cannot take or return a struct by value; pass Ptr(${mty.show()}) instead")
+            return
           } else if !checker_self.fun_union_ok(mty, cfun.params[k].loc) {
             return
           }
@@ -529,6 +700,9 @@ pub fn (checker_self: Checker) register_lib_in(lib_def: LibDef) {
             bad = true
           } else if r.is_opaque() || r.is_clayout() {
             checker_self.fail(cfun.params[k].loc, "C callback return cannot be ${r.show()} by value")
+            return
+          } else if r.is_struct() {
+            checker_self.fail(cfun.params[k].loc, "a C callback cannot take or return a struct by value; pass Ptr(${r.show()}) instead")
             return
           } else if !checker_self.fun_union_ok(r, cfun.params[k].loc) {
             return
@@ -612,13 +786,56 @@ pub fn (checker_self: Checker) register_lib_in(lib_def: LibDef) {
   }
 }
 
+// Whether two C-ABI types match, including C scalar widths at the top level
+// and nested inside pointers, C arrays, callback function types, and unions.
+pub fn c_ty_same(a: Ty, b: Ty): Bool {
+  if !a.same_as(b) || a.c_scalar != b.c_scalar {
+    return false
+  }
+  if a.is_ptr() || a.is_carray() {
+    if ai = a.inner, bi = b.inner {
+      return c_ty_same(ai, bi)
+    }
+    return false
+  }
+  if a.is_fn() {
+    if a.members.size != b.members.size {
+      return false
+    }
+    for i, m in a.members {
+      if !c_ty_same(m, b.members[i]) {
+        return false
+      }
+    }
+    if ai = a.inner, bi = b.inner {
+      return c_ty_same(ai, bi)
+    }
+    return false
+  }
+  if a.is_union() {
+    if a.rec && b.rec {
+      return true
+    }
+    if a.members.size != b.members.size {
+      return false
+    }
+    for i, m in a.members {
+      if !c_ty_same(m, b.members[i]) {
+        return false
+      }
+    }
+    return true
+  }
+  true
+}
+
 // Whether two bindings of one C name declare one signature.
 pub fn c_sigs_same(ap: Array(Ty), ar: Ty, bp: Array(Ty), br: Ty): Bool {
-  if ap.size != bp.size || !ar.same_as(br) {
+  if ap.size != bp.size || !c_ty_same(ar, br) {
     return false
   }
   for i, a in ap {
-    if !a.same_as(bp[i]) {
+    if !c_ty_same(a, bp[i]) {
       return false
     }
   }
@@ -717,6 +934,17 @@ pub fn (checker_self: Checker) entry_module(fnn: Function): Bool {
   checker_self.root_module.size == 0 || fnn.mod_name.size == 0 || fnn.mod_name == checker_self.root_module
 }
 
+// Whether the root module defines a top-level `main` function (which takes
+// precedence over `run` as the program entry point).
+pub fn (checker_self: Checker) root_has_main: Bool {
+  for f in checker_self.program.functions {
+    if f.name == "main" && !fn_is_method(f) && checker_self.entry_module(f) {
+      return true
+    }
+  }
+  false
+}
+
 pub fn (checker_self: Checker) register_function(fnn: Function) {
   if is_op_fn_name(fnn.name) {
     checker_self.fail(fnn.loc, "operator methods need a receiver")
@@ -744,7 +972,7 @@ pub fn (checker_self: Checker) register_function(fnn: Function) {
     checker_self.fail(fnn.loc, shadow)
     return
   }
-  if id = checker_self.lib_names.get(fnn.name) {
+  if id = checker_self.lib_names.get(fnn.name), checker_self.lib_is_visible(fnn.name, fnn.mod_name) {
     checker_self.fail(fnn.loc, "function ${fnn.name} collides with a lib")
     return
   }
@@ -760,14 +988,14 @@ pub fn (checker_self: Checker) register_function(fnn: Function) {
   if checker_self.has_err() {
     return
   }
-  tparams = collect_fn_type_params(fnn, checker_self.resolver.named)
+  tparams = if fnn.type_params.size > 0 { fnn.type_params } else { collect_fn_type_params(fnn, checker_self.resolver.named_visible_in(fnn.mod_name)) }
   if fnn.name == "main" {
     if tparams.size > 0 {
       checker_self.fail(fnn.loc, "main cannot be generic")
       return
     }
   }
-  if fnn.name == "run" && checker_self.entry_module(fnn) {
+  if fnn.name == "run" && checker_self.entry_module(fnn) && !checker_self.root_has_main() {
     if tparams.size > 0 {
       checker_self.fail(fnn.loc, "run cannot be generic")
       return
@@ -828,7 +1056,7 @@ pub fn (checker_self: Checker) register_function(fnn: Function) {
     checker_self.ensure_pub_sig(fnn.return_type, ret, fnn.loc, fnn)
   }
   checker_self.current_module = saved_mod
-  if fnn.name == "main" || (fnn.name == "run" && checker_self.entry_module(fnn)) {
+  if fnn.name == "main" || (fnn.name == "run" && checker_self.entry_module(fnn) && !checker_self.root_has_main()) {
     if ret.is_void() {
     } else if !ret.is_int() {
       checker_self.fail(fnn.loc, checker_self.entry_rule_text(fnn.name, ret.show()))
@@ -885,7 +1113,7 @@ pub fn (checker_self: Checker) ptr_method_ok(ty: Ty): Bool {
 
 pub fn (checker_self: Checker) method_owner_name(ty: Ty): String {
   if ty.is_ptr() {
-    return mangle_ty(ty)
+    return canon_ty_key(ty)
   }
   ty.name
 }
@@ -911,10 +1139,16 @@ pub fn (checker_self: Checker) register_method(fnn: Function) {
   owner_ty = checker_self.t_int()
   owner_key = ""
   has_owner = false
-  tparams = collect_fn_type_params(fnn, checker_self.resolver.named)
+  tparams = collect_fn_type_params(fnn, checker_self.resolver.named_visible_in(fnn.mod_name))
   checker_self.resolver.set_tparams(tparams)
   if fnn.owner.size > 0 {
-    if found = checker_self.lookup_named_type(fnn.owner, fnn.loc, "") {
+    owner_mod_hint = if fnn.owner_mod.size > 0 { fnn.owner_mod } else { fnn.mod_name }
+    if found = checker_self.resolver.get_named_in(owner_mod_hint, fnn.owner) {
+      owner_ty = found
+      owner_key = found.name
+      fnn.owner_mod = found.mod_name
+      has_owner = true
+    } else if found = checker_self.lookup_named_type(fnn.owner, fnn.loc, "") {
       owner_ty = found
       owner_key = found.name
       fnn.owner_mod = found.mod_name
@@ -990,7 +1224,7 @@ pub fn (checker_self: Checker) register_method(fnn: Function) {
     checker_self.current_module = saved_mod
     return
   }
-  if fnn.name == "to_s" && owner_ty.error_mark {
+  if fnn.name == "to_s" && owner_ty.error_mark && !fnn.type_method {
     // An error's text is its message and its cause (`"${e}"`, e.to_s).
     checker_self.fail(fnn.loc, "${owner_ty.show()} is marked Error: its text, in interpolation and from to_s, is its message and its cause; define message instead of to_s")
     checker_self.resolver.clear_tparams()
@@ -1018,7 +1252,7 @@ pub fn (checker_self: Checker) register_method(fnn: Function) {
       field_owner = inner
     }
   }
-  if field_ty = field_owner.field_named(fnn.name) {
+  if field_ty = field_owner.field_named(fnn.name), !fnn.type_method {
     checker_self.fail(fnn.loc, "${field_owner.show()}.${fnn.name} is both a field and a method: rename one")
     checker_self.resolver.clear_tparams()
     checker_self.current_module = saved_mod
@@ -1092,7 +1326,7 @@ pub fn (checker_self: Checker) register_method(fnn: Function) {
     checker_self.ensure_pub_sig(fnn.return_type, ret, fnn.loc, fnn)
   }
   checker_self.current_module = saved_mod
-  if fnn.name == "initialize" {
+  if fnn.name == "initialize" && !fnn.type_method {
     if !ret.is_void() {
       checker_self.fail(fnn.loc, "initialize cannot return a value")
       return
@@ -1146,13 +1380,15 @@ pub fn (checker_self: Checker) register_method(fnn: Function) {
 // program type's method is part of that type, seen wherever the type is
 // when pub: two modules' methods meet unless both are private.
 pub fn (checker_self: Checker) methods_meet(a: Function, b: Function): Bool {
-  if a.mod_name == b.mod_name {
+  vis_a = if a.vis_mod.size > 0 { a.vis_mod } else { a.mod_name }
+  vis_b = if b.vis_mod.size > 0 { b.vis_mod } else { b.mod_name }
+  if vis_a == vis_b {
     return true
   }
   if builtin_owner_name(a.owner) {
     return false
   }
-  a.vis || b.vis || a.name == "initialize"
+  a.vis || b.vis || (a.name == "initialize" && !a.type_method && !b.type_method)
 }
 
 pub fn (checker_self: Checker) adopt_one_struct(sdef: StructDef) {
@@ -1199,7 +1435,7 @@ pub fn (checker_self: Checker) adopt_one_class(cdef: ClassDef) {
       checker_self.fail(cdef.loc, "${name} collides with the synthesized constructor")
       return
     }
-    if id = checker_self.method_index.get(name) {
+    if checker_self.has_ctor_collision(cdef, name) {
       checker_self.fail(cdef.loc, "${name} collides with the synthesized constructor")
     }
   }
@@ -1257,7 +1493,7 @@ pub fn (checker_self: Checker) container_emit_owner(sig: FuncSig, shown: String)
       return mangle_ty(checker_self.recv_ty_of(sig.node))
     }
   }
-  shown
+  sanitize_emit_owner(shown)
 }
 
 pub fn (checker_self: Checker) method_emit_base(sig: FuncSig, base: String): String {
@@ -1279,8 +1515,14 @@ pub fn (checker_self: Checker) assign_one_method_emit(sig: FuncSig) {
       n += 1
     }
   }
-  if name == "initialize" {
-    if n > 1 {
+  if name == "initialize" && !sig.node.type_method {
+    init_n = 0
+    for other in checker_self.methods {
+      if !other.node.generic && !other.node.type_method && other.owner == owner && other.node.owner_mod == sig.node.owner_mod && other.name == name {
+        init_n += 1
+      }
+    }
+    if init_n > 1 {
       checker_self.fail(sig.node.loc, "initialize cannot be overloaded")
       return
     }
@@ -1290,16 +1532,37 @@ pub fn (checker_self: Checker) assign_one_method_emit(sig: FuncSig) {
   if flag = checker_self.resolver.collide.get(owner) {
     shown = "${mod_emit_prefix(sig.node.owner_mod)}__${owner}"
   }
-  for other in checker_self.methods {
-    if !other.node.generic && other.owner == owner && other.node.owner_mod == sig.node.owner_mod && other.name == name {
-      obase = checker_self.method_emit_base(other, "${checker_self.container_emit_owner(other, shown)}__${sanitized}")
-      if n <= 1 {
-        other.node.emit_name = obase
-      } else {
-        other.node.emit_name = sig_mangle(obase, other.params)
+  if !sig.node.generic {
+    obase = checker_self.method_emit_base(sig, "${checker_self.container_emit_owner(sig, shown)}__${sanitized}")
+    cand = if n <= 1 { obase } else { sig_mangle(obase, sig.params) }
+    // Preserve existing methods' emit_name (call sites may already reference
+    // them); only assign and disambiguate the newly added method.
+    sig.node.emit_name = ""
+    if checker_self.emit_name_taken(cand) {
+      mn = 1
+      while checker_self.emit_name_taken("${cand}__m${mn}") {
+        mn += 1
       }
+      cand = "${cand}__m${mn}"
+    }
+    sig.node.emit_name = cand
+  }
+}
+
+pub fn (checker_self: Checker) has_ctor_collision(cdef: ClassDef, name: String): Bool {
+  base = "${cdef.name}__new"
+  if !checker_self.method_index.has(base) && !checker_self.method_index.has(name) {
+    return false
+  }
+  for m in checker_self.methods {
+    if m.node.owner_mod != cdef.mod_name {
+      continue
+    }
+    if (m.name == "new" && m.owner == cdef.name) || "${m.owner}__${m.name}" == base || m.node.emit_name == name {
+      return true
     }
   }
+  false
 }
 
 pub fn (checker_self: Checker) reserve_constructors {
@@ -1314,7 +1577,7 @@ pub fn (checker_self: Checker) reserve_constructors {
     if taken = checker_self.find_fn(name) {
       checker_self.fail(cdef.loc, "${name} collides with the synthesized constructor")
     }
-    if id = checker_self.method_index.get(name) {
+    if checker_self.has_ctor_collision(cdef, name) {
       checker_self.fail(cdef.loc, "${name} collides with the synthesized constructor")
     }
   }
@@ -1324,6 +1587,12 @@ pub fn (checker_self: Checker) check_field_defaults {
   saved = checker_self.self_ty
   saved_name = checker_self.self_name
   saved_try = checker_self.try_in
+  saved_mod = checker_self.current_module
+  saved_fn = checker_self.current_fn
+  saved_consumes = checker_self.consumes
+  saved_cn = checker_self.consume_names
+  saved_ct = checker_self.consume_tys
+  saved_cl = checker_self.consume_locs
   checker_self.self_ty = nil
   checker_self.self_name = ""
   checker_self.ctx.in_default = true
@@ -1346,11 +1615,23 @@ pub fn (checker_self: Checker) check_field_defaults {
             continue
           }
           if want = ty.field_named(field.name) {
+            fnn = Function.new(default.loc, "default_${defn.name}_${field.name}")
+            fnn.mod_name = defn.mod_name
+            fnn.body.push(stmt_expr(default.loc, default))
+            checker_self.current_fn = fnn
+            checker_self.consumes = []
+            checker_self.consume_names = []
+            checker_self.consume_tys = []
+            checker_self.consume_locs = []
             checker_self.push_scope()
             got = checker_self.check_expr_as(default, want)
             if !ty_assignable(got, want) {
               checker_self.fail(default.loc, "cannot assign ${checker_self.show_beside(got, want)} to ${checker_self.show_beside(want, got)}")
             }
+            if checker_self.consumes.size > 0 && !checker_self.has_err() {
+              checker_self.check_consumes(fnn.body)
+            }
+            field.default_box_names = fnn.box_names
             checker_self.pop_scope()
           }
         }
@@ -1373,10 +1654,21 @@ pub fn (checker_self: Checker) check_field_defaults {
             continue
           }
           if swant = sty.field_named(sfield.name) {
+            sfnn = Function.new(sd.loc, "default_${sdef.name}_${sfield.name}")
+            sfnn.mod_name = sdef.mod_name
+            sfnn.body.push(stmt_expr(sd.loc, sd))
+            checker_self.current_fn = sfnn
+            checker_self.consumes = []
+            checker_self.consume_names = []
+            checker_self.consume_tys = []
+            checker_self.consume_locs = []
             checker_self.push_scope()
             sgot = checker_self.check_expr_as(sd, swant)
             if !ty_assignable(sgot, swant) {
               checker_self.fail(sd.loc, "cannot assign ${checker_self.show_beside(sgot, swant)} to ${checker_self.show_beside(swant, sgot)}")
+            }
+            if checker_self.consumes.size > 0 && !checker_self.has_err() {
+              checker_self.check_consumes(sfnn.body)
             }
             checker_self.pop_scope()
           }
@@ -1389,6 +1681,12 @@ pub fn (checker_self: Checker) check_field_defaults {
   checker_self.ctx.in_default = false
   checker_self.ctx.default_owner = nil
   checker_self.try_in = saved_try
+  checker_self.current_module = saved_mod
+  checker_self.current_fn = saved_fn
+  checker_self.consumes = saved_consumes
+  checker_self.consume_names = saved_cn
+  checker_self.consume_tys = saved_ct
+  checker_self.consume_locs = saved_cl
 }
 
 // The name index of the function or method just pushed: a signature's
@@ -1442,7 +1740,49 @@ pub fn (checker_self: Checker) method_indices_named(name: String): Array(Int) {
 // other union is a tag and a payload in Avant: C would read or write one
 // of the two words as if it were the value (`Int?` gave
 // 72340172838076673 for twice 21), so it is refused.
+pub fn (checker_self: Checker) fun_struct_c_ok(ty: Ty, loc: Location, seen: Set(String)): Bool {
+  key = "${ty.mod_name}.${ty.name}"
+  if seen.has(key) {
+    return true
+  }
+  seen.add(key)
+  for f in ty.fields {
+    cur = f.ty
+    while cur.is_carray() {
+      if inner = cur.inner {
+        cur = inner
+      } else {
+        break
+      }
+    }
+    if cur.is_adt() {
+      checker_self.fail(loc, "a fun signature cannot use ${ty.show()}: field ${f.name} is ${f.ty.show()}, and an enum with payloads cannot cross a C fun boundary")
+      return false
+    }
+    if cur.is_union() && !ty_opt_ref(cur).is_some() {
+      checker_self.fail(loc, "a fun signature cannot use ${ty.show()}: field ${f.name} is ${f.ty.show()}, and a tagged union cannot cross a C fun boundary")
+      return false
+    }
+    if cur.is_struct() && !checker_self.fun_struct_c_ok(cur, loc, seen) {
+      return false
+    }
+  }
+  true
+}
+
 pub fn (checker_self: Checker) fun_union_ok(ty: Ty, loc: Location): Bool {
+  if ty.is_hasher() {
+    checker_self.fail(loc, hasher_held_text("a fun signature"))
+    return false
+  }
+  if ty.is_adt() {
+    checker_self.fail(loc, "a fun signature cannot use ${ty.show()}: an enum with payloads cannot cross a C fun boundary")
+    return false
+  }
+  if ty.is_struct() {
+    seen = Set(String).new()
+    return checker_self.fun_struct_c_ok(ty, loc, seen)
+  }
   if !ty.is_union() {
     return true
   }

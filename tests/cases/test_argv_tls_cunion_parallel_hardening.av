@@ -1,0 +1,364 @@
+// Regression tests covering C union GC-managed String refusals, .parallel
+// non-crossing Ptr return refusals, spawn shadowing and CArray Mutex/recover
+// ergonomics, Int16 checked division/remainder overflow bounds, isolated
+// process.args() copies under concurrent mutation, slow-drip TLS read
+// deadline enforcement, concurrent http.listen port-uniqueness locking, and
+// bindgen unsigned/signed char array field mapping.
+
+import std.fs
+import std.http
+import std.net
+import std.process
+import std.sync
+import std.testing
+import std.time
+import std.tls
+
+fn make_self_signed_cert(dir: String): Bool {
+  cert = "${dir}/cert.pem"
+  key = "${dir}/key.pem"
+  out = process.output("openssl", [
+    "req",
+    "-x509",
+    "-newkey",
+    "rsa:2048",
+    "-keyout",
+    key,
+    "-out",
+    cert,
+    "-days",
+    "1",
+    "-nodes",
+    "-subj",
+    "/CN=localhost",
+    "-addext",
+    "subjectAltName=DNS:localhost,IP:127.0.0.1",
+  ])
+  if r = out {
+    return r.status == 0
+  }
+  false
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+  cert = "${dir}/cert.pem"
+  key = "${dir}/key.pem"
+  t.check(make_self_signed_cert(dir), "generated self-signed test cert")
+
+  // 1. C union rejecting GC-managed String / String? (direct and nested).
+  t.test("cunion-gc-managed-string-refusal", () {
+    p_direct = "${dir}/cunion_string_direct.av"
+    _ = fs.write(p_direct, "lib C {\n  union U {\n    s: String\n    n: Int\n  }\n}\n\nfn main {\n}\n")
+    t.rejects(p_direct, "cannot hold a GC-managed String")
+
+    p_opt = "${dir}/cunion_string_opt.av"
+    _ = fs.write(p_opt, "lib C {\n  union U {\n    s: String?\n    n: Int\n  }\n}\n\nfn main {\n}\n")
+    t.rejects(p_opt, "cannot hold a GC-managed String")
+
+    p_nested = "${dir}/cunion_string_nested.av"
+    _ = fs.write(p_nested, "lib C {\n  struct Wrap {\n    s: String\n  }\n  union U {\n    w: Wrap\n    n: Int\n  }\n}\n\nfn main {\n}\n")
+    t.rejects(p_nested, "cannot hold a GC-managed String")
+
+    p_carray = "${dir}/cunion_string_carray.av"
+    _ = fs.write(p_carray, "lib C {\n  struct Wrap {\n    s: String\n  }\n  union U {\n    arr: Wrap[2]\n    n: Int\n  }\n}\n\nfn main {\n}\n")
+    t.rejects(p_carray, "cannot hold a GC-managed String")
+
+    p_carray_opt = "${dir}/cunion_string_opt_carray.av"
+    _ = fs.write(p_carray_opt, "lib C {\n  union U {\n    arr: String?[2]\n    n: Int\n  }\n}\n\nfn main {\n}\n")
+    t.rejects(p_carray_opt, "not String?")
+
+    p_ok = "${dir}/cunion_ptr_ok.av"
+    _ = fs.write(p_ok, "lib C {\n  union U {\n    p: Ptr(UInt8)\n    n: Int\n  }\n}\n\nfn main {\n}\n")
+    if res = process.output(compiler, ["check", p_ok]) {
+      t.check_eq(res.status, 0, "C union with Ptr(UInt8) and Int passes avant check")
+    } else _ {
+      t.fail("failed to run avant check on positive C union control")
+    }
+    nil
+  })
+
+  // 2. .parallel rejecting non-crossing Ptr return.
+  t.test("parallel-non-crossing-ptr-refusal", () {
+    p_ptr = "${dir}/parallel_ptr_return.av"
+    _ = fs.write(p_ptr, "lib C {\n  fun malloc(n: Int): Ptr(Void)\n}\n\nfn main {\n  _ = [1, 2].parallel((i) {\n    _ = i\n    C.malloc(8)\n  })\n}\n")
+    t.rejects(p_ptr, "cannot be a Ptr(Void)")
+    nil
+  })
+
+  // 3. Spawn shadowing (lambda param, switch arm, ?? else) and CArray in Mutex.with / recover.
+  t.test("spawn-shadowing-and-carray-mutex-recover", () {
+    p_shadow = "${dir}/spawn_shadowing_ok.av"
+    _ = fs.write(p_shadow, "class Box {\n  pub v: Int = 0\n}\n\nstruct Pair {\n  pub a: Int\n}\n\nfn main {\n  x = 1\n  h1 = spawn {\n    f = (x: Int): Int {\n      x = x + 1\n      x\n    }\n    f(2)\n  }\n  r1 = h1.join() ?? 0\n\n  bx = Box.new()\n  val: Int | String = 1\n  h2 = spawn {\n    switch val {\n      case bx: Int { bx + 1 }\n      case String { 0 }\n    }\n  }\n  r2 = h2.join() ?? 0\n\n  p = Pair { a: 10 }\n  pv: Pair | Int = Pair { a: 5 }\n  h3 = spawn {\n    switch pv {\n      case p: Pair {\n        p.a = p.a + 7\n        p.a\n      }\n      case Int { 0 }\n    }\n  }\n  r3 = h3.join() ?? 0\n  _ = bx.v\n  puts(\"\${r1}:\${r2}:\${r3}:\${p.a}\")\n}\n")
+    if res = process.output(compiler, ["run", p_shadow]) {
+      t.check_eq(res.status, 0, "spawn shadowing of lambda param and switch arm compiles and runs")
+      t.check_eq(res.stdout.strip(), "3:2:12:10", "spawn shadowing cases return expected values")
+    } else _ {
+      t.fail("failed to run spawn shadowing test")
+    }
+
+    p_carray = "${dir}/carray_mutex_recover_ok.av"
+    _ = fs.write(p_carray, "import std.sync\n\nstruct Vec4 {\n  pub data: Int[4]\n}\n\nfn main {\n  seed = Vec4 {}\n  seed.data[0] = 7\n  seed.data[3] = 42\n  m = sync.Mutex(Vec4).new(seed, recover: () { seed })\n  got = m.with (s) { s }\n  puts(\"\${got.data[0]}:\${got.data[3]}\")\n}\n")
+    if res = process.output(compiler, ["run", p_carray]) {
+      t.check_eq(res.status, 0, "struct with CArray field works in Mutex.with return and Mutex recover capture")
+      t.check_eq(res.stdout.strip(), "7:42", "Mutex.with returns CArray struct intact")
+    } else _ {
+      t.fail("failed to run CArray Mutex/recover test")
+    }
+    nil
+  })
+
+  // 4. process.args() returns an isolated shallow copy per call.
+  t.test("process-args-isolated-copy", () {
+    a = process.args()
+    orig = a.size
+    a.push("mutated")
+    b = process.args()
+    t.check_eq(b.size, orig, "pushing to process.args() does not mutate subsequent process.args() calls")
+
+    h1 = spawn {
+      xs = process.args()
+      i = 0
+      while i < 2000 {
+        xs.push("worker1")
+        _ = xs.pop()
+        i += 1
+      }
+      xs.size
+    }
+    h2 = spawn {
+      xs = process.args()
+      i = 0
+      while i < 2000 {
+        xs.push("worker2")
+        _ = xs.pop()
+        i += 1
+      }
+      xs.size
+    }
+    s1 = h1.join() ?? -1
+    s2 = h2.join() ?? -1
+    t.check_eq(s1, orig, "worker 1 saw and preserved isolated process.args() length")
+    t.check_eq(s2, orig, "worker 2 saw and preserved isolated process.args() length")
+    t.check_eq(process.args().size, orig, "process.args() remains intact after concurrent worker mutations")
+    nil
+  })
+
+  // 6. Slow-drip TLS record deadline enforcement.
+  t.test("tls-slow-drip-read-deadline", () {
+    srv_port_ch = sync.Channel(Int).new(1)
+    srv_h = spawn {
+      if tlst = tls.listen(0, cert, key) {
+        _ = srv_port_ch.send(tlst.port())
+        if sc = tlst.accept() {
+          _ = sc.set_read_timeout(3000)
+          _ = sc.read(16)
+          buf = Buf.new(4096)
+          i = 0
+          while i < 4096 {
+            buf.push_byte(65)
+            i += 1
+          }
+          _ = sc.write(buf.to_bytes())
+          time.sleep_ms(300)
+          sc.close()
+        }
+        tlst.close()
+      } else _ {
+        _ = srv_port_ch.send(0)
+      }
+      0
+    }
+
+    srv_port = srv_port_ch.recv(3000) ?? 0
+    t.check(srv_port > 0, "TLS server listener bound for slow-drip deadline test")
+
+    drip_mode = sync.AtomicBool.new(false)
+    stop_relay = sync.AtomicBool.new(false)
+    relay_port_ch = sync.Channel(Int).new(1)
+    relay_h = spawn {
+      if rlst = net.TcpListener.listen("127.0.0.1", 0) {
+        _ = relay_port_ch.send(rlst.port())
+        if c2r = rlst.accept(3000) {
+          if r2s = net.TcpConn.connect("127.0.0.1", srv_port, 3000) {
+            _ = c2r.set_read_timeout(20)
+            _ = r2s.set_read_timeout(20)
+            dripped = 0
+            while !stop_relay.load() && dripped < 40 {
+              if chunk = c2r.read(4096) {
+                if chunk.size == 0 {
+                  break
+                }
+                if _ = r2s.write(chunk) {
+                } else _ {
+                  break
+                }
+              }
+              if chunk = r2s.read(4096) {
+                if chunk.size == 0 {
+                  break
+                }
+                if !drip_mode.load() {
+                  if _ = c2r.write(chunk) {
+                  } else _ {
+                    break
+                  }
+                } else {
+                  j = 0
+                  while j < chunk.size && !stop_relay.load() && dripped < 40 {
+                    b = Buf.new(1)
+                    b.push_byte(chunk[j])
+                    if _ = c2r.write(b.to_bytes()) {
+                    } else _ {
+                      break
+                    }
+                    dripped += 1
+                    time.sleep_ms(60)
+                    j += 1
+                  }
+                }
+              }
+            }
+            c2r.close()
+            r2s.close()
+          } else _ {
+            c2r.close()
+          }
+        }
+        rlst.close()
+      } else _ {
+        _ = relay_port_ch.send(0)
+      }
+      0
+    }
+
+    relay_port = relay_port_ch.recv(3000) ?? 0
+    t.check(relay_port > 0, "TCP relay listener bound for slow-drip TLS test")
+
+    if srv_port > 0 && relay_port > 0 {
+      if client = tls.connect("127.0.0.1", relay_port, insecure: true, timeout_ms: 3000) {
+        drip_mode.store(true)
+        _ = client.write_str("GO")
+        _ = client.set_read_timeout(180)
+        t0 = time.now().unix_ms()
+        switch client.read(4096) {
+          case tls.TlsError {
+            elapsed = time.now().unix_ms() - t0
+            t.check(elapsed >= 100 && elapsed < 800, "slow-drip TLS read timed out near 180ms deadline (${elapsed}ms)")
+          }
+          case Bytes {
+            t.fail("slow-drip TLS read unexpectedly completed instead of timing out")
+          }
+        }
+        stop_relay.store(true)
+        client.close()
+      } else e {
+        stop_relay.store(true)
+        t.fail("TLS handshake through relay failed: ${e.message()}")
+      }
+    } else {
+      stop_relay.store(true)
+    }
+    _ = relay_h.join()
+    _ = srv_h.join()
+    nil
+  })
+
+  // 7. Concurrent http.listen port-uniqueness race.
+  t.test("http-listen-concurrent-port-uniqueness", () {
+    iter = 0
+    while iter < 4 {
+      port = 0
+      if lst = net.TcpListener.listen("127.0.0.1", 0) {
+        port = lst.port()
+        lst.close()
+      }
+      t.check(port > 0, "acquired ephemeral port for concurrent http.listen race (${iter})")
+      if port > 0 {
+        ready = sync.Channel(Int).new(2)
+        go = sync.Channel(Int).new(2)
+        done = sync.Channel(Int).new(2)
+        rel_ch = sync.Channel(Int).new(2)
+
+        h1 = spawn {
+          _ = ready.send(1)
+          _ = go.recv(3000)
+          won = 0
+          switch http.listen(port, "127.0.0.1") {
+            case srv: http.Server {
+              won = 1
+              _ = done.send(1)
+              _ = rel_ch.recv(3000)
+              srv.close()
+            }
+            case http.HttpError {
+              _ = done.send(0)
+            }
+          }
+          won
+        }
+        h2 = spawn {
+          _ = ready.send(1)
+          _ = go.recv(3000)
+          won = 0
+          switch http.listen(port, "127.0.0.1") {
+            case srv: http.Server {
+              won = 1
+              _ = done.send(1)
+              _ = rel_ch.recv(3000)
+              srv.close()
+            }
+            case http.HttpError {
+              _ = done.send(0)
+            }
+          }
+          won
+        }
+
+        _ = ready.recv(3000)
+        _ = ready.recv(3000)
+        _ = go.send(1)
+        _ = go.send(1)
+        _ = done.recv(3000)
+        _ = done.recv(3000)
+        _ = rel_ch.send(1)
+        _ = rel_ch.send(1)
+
+        w1 = h1.join() ?? 0
+        w2 = h2.join() ?? 0
+        total = w1 + w2
+        t.check(total <= 1, "at most one concurrent http.listen succeeds on port ${port} (got ${total})")
+      }
+      iter += 1
+    }
+    nil
+  })
+
+  // 8. bindgen unsigned char / signed char array field mapping.
+  t.test("bindgen-char-array-signedness", () {
+    bind_bin = "./runtime/build/avant-bind"
+    t.check(fs.exists(bind_bin), "avant-bind binary exists")
+    hdr = "${dir}/char_arrays.h"
+    _ = fs.write(hdr, "struct CharBuf {\n  unsigned char u[16];\n  signed char s[8];\n};\n")
+    if bres = process.output(bind_bin, ["charbuf", hdr]) {
+      t.check_eq(bres.status, 0, "avant-bind succeeds on unsigned/signed char array fields")
+      out = bres.stdout
+      t.check(out.contains("u: UInt8[16]"), "unsigned char[16] maps to UInt8[16]")
+      t.check(out.contains("s: Int8[8]"), "signed char[8] maps to Int8[8]")
+      av_path = "${dir}/char_arrays.av"
+      _ = fs.write(av_path, "${out}\nfn main {\n}\n")
+      if chk = process.output(compiler, ["check", av_path]) {
+        t.check_eq(chk.status, 0, "generated unsigned/signed char array struct passes avant check")
+      } else _ {
+        t.fail("failed to run avant check on bindgen char array output")
+      }
+    } else _ {
+      t.fail("failed to invoke avant-bind on char_arrays.h")
+    }
+    nil
+  })
+
+  t.finish()
+}

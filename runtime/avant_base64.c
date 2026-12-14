@@ -4,6 +4,7 @@
 #define BASE64_STATIC_DEFINE
 #include "libbase64.h"
 
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,35 +29,54 @@ static const int b64_force[] = {BASE64_FORCE_PLAIN, BASE64_FORCE_SSSE3, BASE64_F
                                 BASE64_FORCE_SSE42, BASE64_FORCE_AVX, BASE64_FORCE_AVX2};
 /* -1 until read; then the forced codec's index, or 6 for the library's choice. */
 static int b64_forced = -1;
+static pthread_once_t b64_once = PTHREAD_ONCE_INIT;
+
+static void b64_init_once(void) {
+  int k = 6;
+  char bad[64];
+  bad[0] = 0;
+  pthread_mutex_lock(&avant_env_mu);
+  {
+    const char *v = getenv("AVANT_BASE64_CODEC");
+    if (v && v[0]) {
+      int i;
+      k = -1;
+      for (i = 0; i < 6; i++) {
+        if (strcmp(v, b64_names[i]) == 0) {
+          k = i;
+        }
+      }
+      if (k < 0) {
+        snprintf(bad, sizeof bad, "%s", v);
+      }
+    }
+  }
+  pthread_mutex_unlock(&avant_env_mu);
+  if (k < 0) {
+    fprintf(stderr, "avant runtime: AVANT_BASE64_CODEC=%s names no codec this runtime builds (plain, ssse3, sse41, sse42, avx, avx2)\n", bad);
+    exit(2);
+  }
+  /* Warm up libbase64's global codec dispatch table once under pthread_once
+   * so concurrent encode/decode calls only perform read-only loads. */
+  struct base64_state st;
+  base64_stream_encode_init(&st, k < 6 ? b64_force[k] : 0);
+  __atomic_store_n(&b64_forced, k, __ATOMIC_RELEASE);
+}
 
 static int b64_codec_forced(void) {
   int k = __atomic_load_n(&b64_forced, __ATOMIC_ACQUIRE);
   if (k >= 0) {
     return k;
   }
-  k = 6;
-  const char *v = getenv("AVANT_BASE64_CODEC");
-  if (v && v[0]) {
-    int i;
-    k = -1;
-    for (i = 0; i < 6; i++) {
-      if (strcmp(v, b64_names[i]) == 0) {
-        k = i;
-      }
-    }
-    if (k < 0) {
-      fprintf(stderr, "avant runtime: AVANT_BASE64_CODEC=%s names no codec this runtime builds (plain, ssse3, sse41, sse42, avx, avx2)\n", v);
-      exit(2);
-    }
-  }
-  __atomic_store_n(&b64_forced, k, __ATOMIC_RELEASE);
-  return k;
+  pthread_once(&b64_once, b64_init_once);
+  return __atomic_load_n(&b64_forced, __ATOMIC_ACQUIRE);
 }
 
-/* The flags every call passes: 0, or the forced codec's. */
+/* Ensures libbase64's codec is initialized once; returns 0 so libbase64
+ * never rewrites its global codec struct on subsequent calls. */
 static int b64_flags(void) {
-  int k = b64_codec_forced();
-  return k < 6 ? b64_force[k] : 0;
+  (void)b64_codec_forced();
+  return 0;
 }
 
 /* The codec the calls use, as an index of b64_names: the forced one, else
@@ -138,6 +158,15 @@ static size_t decoded_len(const unsigned char *p, size_t n) {
   return out_n;
 }
 
+static int b64_std_val(unsigned char c) {
+  if (c >= 'A' && c <= 'Z') return (int)(c - 'A');
+  if (c >= 'a' && c <= 'z') return (int)(c - 'a') + 26;
+  if (c >= '0' && c <= '9') return (int)(c - '0') + 52;
+  if (c == '+') return 62;
+  if (c == '/') return 63;
+  return -1;
+}
+
 /* Decodes into out, which holds cap bytes. Returns 1 and sets *wrote on
  * success. Input whose length is not a multiple of four is invalid. */
 static int decode_write(char *out, size_t cap, const unsigned char *p, size_t n, size_t *wrote) {
@@ -154,6 +183,20 @@ static int decode_write(char *out, size_t cap, const unsigned char *p, size_t n,
   }
   if (base64_decode((const char *)p, n, out, &o, b64_flags()) != 1 || o > cap) {
     return 0;
+  }
+  /* RFC 4648 §3.5: reject non-zero trailing padding bits. */
+  if (p[n - 1] == '=') {
+    if (p[n - 2] == '=') {
+      int v = b64_std_val(p[n - 3]);
+      if (v < 0 || (v & 0x0F) != 0) {
+        return 0;
+      }
+    } else {
+      int v = b64_std_val(p[n - 2]);
+      if (v < 0 || (v & 0x03) != 0) {
+        return 0;
+      }
+    }
   }
   *wrote = o;
   return 1;

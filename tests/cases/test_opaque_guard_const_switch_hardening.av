@@ -1,0 +1,274 @@
+// Regression tests covering opaque local collection across ADT payload
+// binders, else-guard binders, parameter/field defaults, and unabsorbed
+// container lambdas; guarded external methods on Buf inside Mutex.with;
+// startup const initialization ordering through puts/print/eputs/eprint;
+// value switch arm divergence with shadowed panic/exit and nested leaving
+// control flow; and visibility of synthesized interface default methods and
+// compare-derived ordering operators across modules.
+
+import std.fs
+import std.process
+import std.testing
+
+fn mir_main_has_bounds_check(dump: String): Bool {
+  parts = dump.split("\nfn main(")
+  if parts.size < 2 {
+    return false
+  }
+  rest = parts[1]
+  end_parts = rest.split("\n}\n")
+  body = if end_parts.size > 0 {
+    end_parts[0]
+  } else {
+    rest
+  }
+  body.contains("check.bounds")
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Opaque local collection must track ADT payload binders, else-guard
+  // failure binders, and locals inside parameter, struct-field, and
+  // class-field defaults across forward-declared helpers.
+  t.test("opaque-local-collection-binders-and-defaults", () {
+    p_adt = "${dir}/opaque_adt_binder.av"
+    _ = fs.write(p_adt, "import std.gc\n\nfn f {}\n\nenum Wrap {\n  hold(fn())\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    caller()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn caller {\n  w = Wrap.hold(() {\n    gc.collect()\n  })\n  switch w {\n    case hold(f) {\n      f()\n    }\n  }\n}\n")
+    if res = process.output(compiler, ["dump", p_adt]) {
+      t.check_eq(res.status, 0, "dump opaque_adt_binder succeeds: ${res.stderr}")
+      t.check(mir_main_has_bounds_check(res.stdout), "ADT payload binder shadowing pure fn preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump opaque_adt_binder")
+    }
+    if res = process.output(compiler, ["run", p_adt]) {
+      t.check_eq(res.status, 0, "opaque_adt_binder runs cleanly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "10\n20\n30", "opaque_adt_binder prints 10, 20, 30")
+    } else _ {
+      t.fail("failed to run opaque_adt_binder")
+    }
+
+    p_else = "${dir}/opaque_else_guard_binder.av"
+    _ = fs.write(p_else, "import std.gc\n\nfn e {\n  gc.collect()\n}\n\nstruct MyErr: Error {\n  pub msg: String\n\n  pub fn message: String {\n    self.msg\n  }\n}\n\nfn may_fail(ok: Bool): Int | MyErr {\n  if ok {\n    1\n  } else {\n    MyErr { msg: \"fail\" }\n  }\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    _ = trigger(true)\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn trigger(ok: Bool): Int {\n  v = may_fail(ok) else e {\n    _ = e.msg\n    return 0\n  }\n  v\n}\n")
+    if res = process.output("/usr/bin/env", ["-u", "AVANT_CHECK_VERDICTS", compiler, "dump", p_else]) {
+      t.check_eq(res.status, 0, "dump opaque_else_guard_binder succeeds: ${res.stderr}")
+      t.check(!mir_main_has_bounds_check(res.stdout), "else-guard binder shadowing opaque fn is tracked as local rather than calling outer fn")
+    } else _ {
+      t.fail("failed to dump opaque_else_guard_binder")
+    }
+
+    p_pdef = "${dir}/opaque_param_default_local.av"
+    _ = fs.write(p_pdef, "import std.gc\n\nfn f {}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    caller()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn caller {\n  trigger()\n}\n\nfn trigger(x: Int = if true {\n  f: fn() = () {\n    gc.collect()\n  }\n  f()\n  1\n} else {\n  0\n}) {\n  _ = x\n}\n")
+    if res = process.output(compiler, ["dump", p_pdef]) {
+      t.check_eq(res.status, 0, "dump opaque_param_default_local succeeds: ${res.stderr}")
+      t.check(mir_main_has_bounds_check(res.stdout), "param default local shadowing pure fn preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump opaque_param_default_local")
+    }
+
+    p_sdef = "${dir}/opaque_struct_default_local.av"
+    _ = fs.write(p_sdef, "fn f {}\n\nstruct Box(T) {\n  pub x: Int = if true {\n    f: fn() = () {}\n    f()\n    1\n  } else {\n    0\n  }\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    caller()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn caller {\n  _ = Box(Int) {}\n}\n")
+    if res = process.output(compiler, ["dump", p_sdef]) {
+      t.check_eq(res.status, 0, "dump opaque_struct_default_local succeeds: ${res.stderr}")
+      t.check(mir_main_has_bounds_check(res.stdout), "struct field default local shadowing pure fn preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump opaque_struct_default_local")
+    }
+
+    p_cdef = "${dir}/opaque_class_default_local.av"
+    _ = fs.write(p_cdef, "fn f {}\n\nclass Box(T) {\n  pub x: Int = if true {\n    f: fn() = () {}\n    f()\n    1\n  } else {\n    0\n  }\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    caller()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn caller {\n  _ = Box(Int).new()\n}\n")
+    if res = process.output(compiler, ["dump", p_cdef]) {
+      t.check_eq(res.status, 0, "dump opaque_class_default_local succeeds: ${res.stderr}")
+      t.check(mir_main_has_bounds_check(res.stdout), "class field default local shadowing pure fn preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump opaque_class_default_local")
+    }
+    nil
+  })
+
+  // 2. Opaque unabsorbed lambda local collection must track lambda params and
+  // body locals in Array.each, Array.map, and Array.new lambdas inside
+  // forward-declared helpers.
+  t.test("opaque-unabsorbed-lambda-local-collection", () {
+    p_each = "${dir}/opaque_each_param.av"
+    _ = fs.write(p_each, "import std.gc\n\nfn f {}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    caller()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn caller {\n  ys: Array(fn()) = [() {\n    gc.collect()\n  }]\n  ys.each((f) {\n    f()\n  })\n}\n")
+    if res = process.output(compiler, ["dump", p_each]) {
+      t.check_eq(res.status, 0, "dump opaque_each_param succeeds: ${res.stderr}")
+      t.check(mir_main_has_bounds_check(res.stdout), "Array.each lambda param shadowing pure fn preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump opaque_each_param")
+    }
+
+    p_map = "${dir}/opaque_map_local.av"
+    _ = fs.write(p_map, "import std.gc\n\nfn f {}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    caller()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn caller {\n  ys: Array(fn()) = [() {\n    gc.collect()\n  }]\n  _ = ys.map((cb) {\n    f = cb\n    f()\n    0\n  })\n}\n")
+    if res = process.output(compiler, ["dump", p_map]) {
+      t.check_eq(res.status, 0, "dump opaque_map_local succeeds: ${res.stderr}")
+      t.check(mir_main_has_bounds_check(res.stdout), "Array.map lambda body local shadowing pure fn preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump opaque_map_local")
+    }
+
+    p_new = "${dir}/opaque_array_new_local.av"
+    _ = fs.write(p_new, "import std.gc\n\nfn f {}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    caller()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn caller {\n  _ = Array(Int).new(1, (i) {\n    f: fn() = () {\n      gc.collect()\n    }\n    f()\n    i\n  })\n}\n")
+    if res = process.output(compiler, ["dump", p_new]) {
+      t.check_eq(res.status, 0, "dump opaque_array_new_local succeeds: ${res.stderr}")
+      t.check(mir_main_has_bounds_check(res.stdout), "Array.new lambda body local shadowing pure fn preserves check.bounds in MIR")
+    } else _ {
+      t.fail("failed to dump opaque_array_new_local")
+    }
+    nil
+  })
+
+  // 3. Guarded external methods on Buf inside Mutex(Buf).with must be checked
+  // for receiver escape.
+  t.test("guarded-external-methods-on-buf", () {
+    p_escape = "${dir}/buf_mutex_escape.av"
+    _ = fs.write(p_escape, "import std.sync\n\nfn (b: Buf) stash_self(out: Array(Buf)) {\n  out.push(b)\n}\n\nfn main {\n  m = sync.Mutex(Buf).new(Buf.new())\n  out: Array(Buf) = []\n  m.with (b) {\n    b.stash_self(out)\n  }\n}\n")
+    if res = process.output(compiler, ["check", p_escape]) {
+      t.check(res.status > 0 && res.status < 128, "escaping guarded Buf via external method must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "guarded Buf escape rejection is clean: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check buf_mutex_escape")
+    }
+
+    p_ok = "${dir}/buf_mutex_safe_ext.av"
+    _ = fs.write(p_ok, "import std.sync\n\nfn (b: Buf) byte_count: Int {\n  b.size\n}\n\nfn main {\n  m = sync.Mutex(Buf).new(Buf.new())\n  n = m.with (b) {\n    b.push_byte(65)\n    b.byte_count()\n  }\n  puts(n)\n}\n")
+    if res = process.output(compiler, ["run", p_ok]) {
+      t.check_eq(res.status, 0, "non-escaping external method on guarded Buf runs cleanly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1", "non-escaping external method on guarded Buf prints 1")
+    } else _ {
+      t.fail("failed to run buf_mutex_safe_ext")
+    }
+    nil
+  })
+
+  // 4. Startup const initialization ordering must track implicit to_s calls
+  // inside puts, print, eputs, and eprint.
+  t.test("const-ordering-tracks-print-builtins", () {
+    builtins = ["puts", "print", "eputs", "eprint"]
+    for bname in builtins {
+      p = "${dir}/const_order_${bname}.av"
+      _ = fs.write(p, "struct K {\n  pub fn to_s: String {\n    later[0].to_s()\n  }\n}\n\nfn init_early: Int {\n  ${bname}(K {})\n  1\n}\n\nconst early = init_early()\nconst later = [1, 2]\n\nfn main {\n  puts(early)\n}\n")
+      if res = process.output(compiler, ["check", p]) {
+        t.check(res.status > 0 && res.status < 128, "const forward ref via ${bname}(x) must be rejected (status=${res.status}): ${res.stderr}")
+        t.check(res.stderr.contains("computed after it") && !res.stderr.contains("internal error"), "const forward ref via ${bname}(x) reports computed after it: ${res.stderr}")
+      } else _ {
+        t.fail("failed to check const_order_${bname}")
+      }
+    }
+    nil
+  })
+
+  // 5. Value switch arm divergence must respect shadowed panic/exit and
+  // recognize nested leaving if/switch statements.
+  t.test("value-switch-arm-divergence", () {
+    p_shadow_panic = "${dir}/switch_shadow_panic.av"
+    _ = fs.write(p_shadow_panic, "fn pick(flag: Bool): Int {\n  switch flag {\n    case true {\n      panic = (s: String) {\n        _ = s\n      }\n      panic(\"nope\")\n    }\n    case false {\n      42\n    }\n  }\n}\n\nfn main {\n  puts(pick(true))\n}\n")
+    if res = process.output(compiler, ["check", p_shadow_panic]) {
+      t.check(res.status > 0 && res.status < 128, "value switch arm ending in shadowed local panic() must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "shadowed local panic() rejection is clean: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check switch_shadow_panic")
+    }
+
+    p_shadow_exit = "${dir}/switch_shadow_exit.av"
+    _ = fs.write(p_shadow_exit, "fn pick(flag: Bool): Int {\n  switch flag {\n    case true {\n      exit = (code: Int) {\n        _ = code\n      }\n      exit(1)\n    }\n    case false {\n      42\n    }\n  }\n}\n\nfn main {\n  puts(pick(true))\n}\n")
+    if res = process.output(compiler, ["check", p_shadow_exit]) {
+      t.check(res.status > 0 && res.status < 128, "value switch arm ending in shadowed local exit() must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "shadowed local exit() rejection is clean: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check switch_shadow_exit")
+    }
+
+    p_binder_panic = "${dir}/switch_binder_shadow_panic.av"
+    _ = fs.write(p_binder_panic, "fn pick(u: fn(String) | Int): Int {\n  switch u {\n    case panic: fn(String) {\n      panic(\"nope\")\n    }\n    case n: Int {\n      n\n    }\n  }\n}\n\nfn main {\n  puts(pick((s: String) {\n    _ = s\n  }))\n}\n")
+    if res = process.output(compiler, ["check", p_binder_panic]) {
+      t.check(res.status > 0 && res.status < 128, "value switch arm with case binder shadowing panic() must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "case binder shadowing panic() rejection is clean: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check switch_binder_shadow_panic")
+    }
+
+    p_nested = "${dir}/switch_nested_leaving.av"
+    _ = fs.write(p_nested, "fn pick_if(x: Int, flag: Bool): Int {\n  switch x {\n    case 0 {\n      if flag {\n        return 10\n      } else {\n        return 20\n      }\n    }\n    else {\n      30\n    }\n  }\n}\n\nfn pick_elif(x: Int, y: Int): Int {\n  switch x {\n    case 0 {\n      if y == 1 {\n        return 100\n      } else if y == 2 {\n        return 200\n      } else {\n        return 250\n      }\n    }\n    else {\n      300\n    }\n  }\n}\n\nfn main {\n  puts(\"\${pick_if(0, true)},\${pick_if(0, false)},\${pick_if(1, true)},\${pick_elif(0, 1)},\${pick_elif(0, 2)},\${pick_elif(0, 3)},\${pick_elif(1, 1)}\")\n}\n")
+    if res = process.output(compiler, ["run", p_nested]) {
+      t.check_eq(res.status, 0, "value switch arms with nested leaving if/else compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "10,20,30,100,200,250,300", "nested leaving if/else return expected values")
+    } else _ {
+      t.fail("failed to run switch_nested_leaving")
+    }
+    nil
+  })
+
+  // 6. Synthesized interface default methods and compare-derived < operators
+  // must preserve private visibility across module boundaries.
+  t.test("synthesized-method-visibility-across-modules", () {
+    sub_iface_struct = "${dir}/vis_priv_iface_default_struct"
+    _ = fs.make_dir(sub_iface_struct)
+    _ = fs.write("${sub_iface_struct}/m.av", "interface Secret {\n  fn secret_val: Int {\n    99\n  }\n}\n\npub struct Item: Secret {\n  pub x: Int = 1\n}\n\npub fn same_mod_val(it: Item): Int {\n  it.secret_val()\n}\n")
+    p_is_bad = "${sub_iface_struct}/main_bad.av"
+    _ = fs.write(p_is_bad, "import m\n\nfn main {\n  it = m.Item {}\n  puts(it.secret_val())\n}\n")
+    if res = process.output(compiler, ["check", p_is_bad]) {
+      t.check(res.status > 0 && res.status < 128, "calling private interface default method on pub struct from another module must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "private interface default method on struct rejection is clean: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check vis_priv_iface_default_struct bad")
+    }
+    p_is_ok = "${sub_iface_struct}/main_ok.av"
+    _ = fs.write(p_is_ok, "import m\n\nfn main {\n  it = m.Item {}\n  puts(m.same_mod_val(it))\n}\n")
+    if res = process.output(compiler, ["run", p_is_ok]) {
+      t.check_eq(res.status, 0, "calling private interface default method inside same module runs cleanly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "99", "same-module private interface default method prints 99")
+    } else _ {
+      t.fail("failed to run vis_priv_iface_default_struct ok")
+    }
+
+    sub_iface_class = "${dir}/vis_priv_iface_default_class"
+    _ = fs.make_dir(sub_iface_class)
+    _ = fs.write("${sub_iface_class}/m.av", "interface Secret {\n  fn secret_val: Int {\n    77\n  }\n}\n\npub class Holder: Secret {\n  pub x: Int = 1\n}\n")
+    p_ic_bad = "${sub_iface_class}/main_bad.av"
+    _ = fs.write(p_ic_bad, "import m\n\nfn main {\n  h = m.Holder.new()\n  puts(h.secret_val())\n}\n")
+    if res = process.output(compiler, ["check", p_ic_bad]) {
+      t.check(res.status > 0 && res.status < 128, "calling private interface default method on pub class from another module must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "private interface default method on class rejection is clean: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check vis_priv_iface_default_class bad")
+    }
+
+    sub_cmp_struct = "${dir}/vis_priv_compare_struct"
+    _ = fs.make_dir(sub_cmp_struct)
+    _ = fs.write("${sub_cmp_struct}/m.av", "pub struct Score {\n  pub v: Int\n\n  fn compare(other: Score): Int {\n    self.v - other.v\n  }\n}\n\npub fn less_in_mod(a: Score, b: Score): Bool {\n  a < b\n}\n")
+    p_cs_bad = "${sub_cmp_struct}/main_bad.av"
+    _ = fs.write(p_cs_bad, "import m\n\nfn main {\n  a = m.Score { v: 1 }\n  b = m.Score { v: 2 }\n  puts(a < b)\n}\n")
+    if res = process.output(compiler, ["check", p_cs_bad]) {
+      t.check(res.status > 0 && res.status < 128, "calling < derived from private compare on pub struct from another module must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "private compare-derived < on struct rejection is clean: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check vis_priv_compare_struct bad")
+    }
+    p_cs_ok = "${sub_cmp_struct}/main_ok.av"
+    _ = fs.write(p_cs_ok, "import m\n\nfn main {\n  a = m.Score { v: 1 }\n  b = m.Score { v: 2 }\n  puts(\"\${m.less_in_mod(a, b)},\${m.less_in_mod(b, a)}\")\n}\n")
+    if res = process.output(compiler, ["run", p_cs_ok]) {
+      t.check_eq(res.status, 0, "calling < derived from private compare inside same module runs cleanly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "true,false", "same-module compare-derived < prints true,false")
+    } else _ {
+      t.fail("failed to run vis_priv_compare_struct ok")
+    }
+
+    sub_cmp_class = "${dir}/vis_priv_compare_class"
+    _ = fs.make_dir(sub_cmp_class)
+    _ = fs.write("${sub_cmp_class}/m.av", "pub class Rank {\n  pub v: Int\n\n  pub fn initialize(self.v) {}\n\n  fn compare(other: Rank): Int {\n    self.v - other.v\n  }\n}\n")
+    p_cc_bad = "${sub_cmp_class}/main_bad.av"
+    _ = fs.write(p_cc_bad, "import m\n\nfn main {\n  a = m.Rank.new(1)\n  b = m.Rank.new(2)\n  puts(a < b)\n}\n")
+    if res = process.output(compiler, ["check", p_cc_bad]) {
+      t.check(res.status > 0 && res.status < 128, "calling < derived from private compare on pub class from another module must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "private compare-derived < on class rejection is clean: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check vis_priv_compare_class bad")
+    }
+    nil
+  })
+
+  t.finish()
+}

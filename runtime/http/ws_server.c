@@ -212,6 +212,7 @@ static AvantWsConn *ws_record_take(void) {
   ws->frag_len = 0;
   ws->frag_cap = 0;
   ws->frag_opcode = -1;
+  ws->frag_frames = 0;
   ws->out_head = NULL;
   ws->out_tail = NULL;
   ws->out_bytes = 0;
@@ -260,6 +261,7 @@ static void ws_record_release(AvantWsConn *ws) {
   ws->frag = NULL;
   ws->frag_len = 0;
   ws->frag_cap = 0;
+  ws->frag_frames = 0;
   free(ws->path);
   ws->path = NULL;
   ws_set_dead(ws);
@@ -797,8 +799,12 @@ avant_int avant_ws_send_bytes_by_id(avant_int id, const char *data) {
   return ws_send_common(NULL, id, 0, data);
 }
 
+static int ws_close_code_valid(int code);
+
 int32_t avant_ws_close_conn(void *srvp, avant_int id, avant_int code,
                             const char *reason);
+
+static int ws_close_code_valid(int code);
 
 int32_t avant_ws_close_conn(void *srvp, avant_int id, avant_int code,
                             const char *reason) {
@@ -809,7 +815,13 @@ int32_t avant_ws_close_conn(void *srvp, avant_int id, avant_int code,
   size_t payload_len;
   int ok;
   reason = avant_str_bytes(reason, &reason_len);
-  if (reason_len > 123) { reason_len = 123; }
+  if (reason_len > 123) {
+    reason_len = 123;
+    while (reason_len > 0 && (((unsigned char)reason[reason_len] & 0xc0) == 0x80)) {
+      reason_len--;
+    }
+  }
+  if (!ws_close_code_valid((int)code)) { code = 1000; }
   payload[0] = (unsigned char)(code >> 8);
   payload[1] = (unsigned char)code;
   if (reason_len > 0) { memcpy(payload + 2, reason, reason_len); }
@@ -899,7 +911,13 @@ avant_int avant_ws_close_direct(void *handle, avant_int id, avant_int code,
   }
   if (ws->dead || ws->close_sent) { return 0; }
   reason = avant_str_bytes(reason, &reason_len);
-  if (reason_len > 123) { reason_len = 123; }
+  if (reason_len > 123) {
+    reason_len = 123;
+    while (reason_len > 0 && (((unsigned char)reason[reason_len] & 0xc0) == 0x80)) {
+      reason_len--;
+    }
+  }
+  if (!ws_close_code_valid((int)code)) { code = 1000; }
   payload[0] = (unsigned char)(code >> 8);
   payload[1] = (unsigned char)code;
   if (reason_len > 0) { memcpy(payload + 2, reason, reason_len); }
@@ -981,13 +999,14 @@ ws_frame_length(const unsigned char *buf, size_t len, size_t *payload_len,
   if (*payload_len == 126) {
     if (len < 4) { return 0; }
     *payload_len = ((size_t)buf[2] << 8) | buf[3];
+    if (*payload_len < 126) { return -1; }
     *header_len = 4;
   } else if (*payload_len == 127) {
     uint64_t v = 0;
     int j;
     if (len < 10) { return 0; }
     for (j = 0; j < 8; j++) { v = (v << 8) | buf[2 + j]; }
-    if (v > (uint64_t)1 << 62) { return -1; }
+    if (v < 65536 || v > (uint64_t)1 << 62) { return -1; }
     *payload_len = (size_t)v;
     *header_len = 10;
   }
@@ -1078,11 +1097,12 @@ static int ws_close_payload(const unsigned char *payload, size_t n, int *code,
 static void ws_process(Conn *conn, struct us_socket_t *s) {
   AvantWsConn *ws = conn->ws;
   AvantHttpServer *srv = conn->srv;
+  size_t off = 0;
   if (!ws) { return; }
   (void)s;
-  while (!ws->dead) {
-    unsigned char *buf = (unsigned char *)conn->buf;
-    size_t len = conn->len;
+  while (!ws->dead && off < conn->len) {
+    unsigned char *buf = (unsigned char *)conn->buf + off;
+    size_t len = conn->len - off;
     int opcode, st;
     size_t payload_len, header_len, frame_len, i;
     unsigned char mask[4];
@@ -1092,7 +1112,7 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
                        (size_t)srv->max_message, 1, &f);
     if (st != WS_FRAME_WHOLE) {
       if (st != WS_FRAME_PARTIAL) { ws_fail(ws, st); }
-      return;
+      break;
     }
     opcode = f.opcode;
     payload_len = f.payload_len;
@@ -1126,7 +1146,7 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
       const char *reason;
       size_t reason_len;
       st = ws_close_payload(payload, payload_len, &code, &reason, &reason_len);
-      if (st) { ws_fail(ws, st); return; }
+      if (st) { ws_fail(ws, st); break; }
       ws->close_received = 1;
       ws->received_code = code;
       ws_set_dead(ws);
@@ -1137,22 +1157,23 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
       if (!ws->close_sent) {
         ws_close_from_owner(ws, payload, payload_len);
       }
-      if (conn->len > frame_len) {
-        memmove(conn->buf, conn->buf + frame_len, conn->len - frame_len);
-      }
-      conn->len -= frame_len;
-      return;
+      off += frame_len;
+      break;
     } else if (opcode == 0 || f.fin) {
       const char *msg = (const char *)payload;
       size_t msg_len = payload_len;
       int msg_opcode = opcode;
       if (opcode == 0) {
+        if (++ws->frag_frames > 1024u) {
+          ws_fail(ws, 1009);
+          break;
+        }
         if (ws->frag_len + payload_len > ws->frag_cap) {
           size_t want = ws->frag_cap ? ws->frag_cap * 2 : 1024;
           char *next;
           while (want < ws->frag_len + payload_len) { want *= 2; }
           next = (char *)realloc(ws->frag, want);
-          if (!next) { ws_fail(ws, 1009); return; }
+          if (!next) { ws_fail(ws, 1009); break; }
           ws->frag = next;
           ws->frag_cap = want;
         }
@@ -1169,7 +1190,7 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
       } else if (msg_opcode == 1 &&
                  !ws_utf8_valid((const unsigned char *)msg, msg_len)) {
         ws_fail(ws, 1007);
-        return;
+        break;
       } else {
         ws_dispatch_event(ws, 1, msg_opcode == 1, msg, msg_len, 0, NULL, 0);
       }
@@ -1179,13 +1200,14 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
         ws->frag_len = 0;
         ws->frag_cap = 0;
         ws->frag_opcode = -1;
+        ws->frag_frames = 0;
       }
     } else {
       /* First fragment of a fragmented message. */
       if (payload_len > 0) {
         if (payload_len > ws->frag_cap) {
           char *next = (char *)malloc(payload_len);
-          if (!next) { ws_fail(ws, 1009); return; }
+          if (!next) { ws_fail(ws, 1009); break; }
           free(ws->frag);
           ws->frag = next;
           ws->frag_cap = payload_len;
@@ -1194,12 +1216,20 @@ static void ws_process(Conn *conn, struct us_socket_t *s) {
       }
       ws->frag_len = payload_len;
       ws->frag_opcode = opcode;
+      ws->frag_frames = 1;
     }
-    if (conn->len > frame_len) {
-      memmove(conn->buf, conn->buf + frame_len, conn->len - frame_len);
+    off += frame_len;
+  }
+  if (off > 0) {
+    if (conn->len > off) {
+      memmove(conn->buf, conn->buf + off, conn->len - off);
     }
-    conn->len -= frame_len;
-    if (conn->len == 0) { return; }
+    conn->len -= off;
+    if (conn->len == 0 && conn->cap > HTTP_BUF_KEEP) {
+      free(conn->buf);
+      conn->buf = NULL;
+      conn->cap = 0;
+    }
   }
 }
 
@@ -1222,13 +1252,17 @@ avant_int avant_http_req_ws_upgrade(void *reqp, avant_int route) {
   size_t path_len = 0;
   if (!req->is_ws || req->upgraded) { return 0; }
   ws = ws_record_take();
-  if (!ws) { return 0; }
+  if (!ws) {
+    us_socket_close(0, req->sock, 0, NULL);
+    return 0;
+  }
   while (path_len < req->target_len && req->target[path_len] != '?') {
     path_len++;
   }
   ws->path = (char *)malloc(path_len + 1);
   if (!ws->path) {
     ws_record_release(ws);
+    us_socket_close(0, req->sock, 0, NULL);
     return 0;
   }
   memcpy(ws->path, req->target, path_len);
@@ -1243,6 +1277,7 @@ avant_int avant_http_req_ws_upgrade(void *reqp, avant_int route) {
   if (response_len < 0 ||
       us_socket_write(0, req->sock, response, response_len, 0) != response_len) {
     ws_record_release(ws);
+    us_socket_close(0, req->sock, 0, NULL);
     return 0;
   }
   ws->srv = srv;

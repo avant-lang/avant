@@ -127,13 +127,17 @@ static void st_thread_exit(void *alt) {
 
 static void st_install(void) {
   struct sigaction sa;
-  const char *dump = getenv("AVANT_CRASH_STACK");
   if (pthread_key_create(&st_key, st_thread_exit) != 0) {
     return;
   }
-  if (dump && dump[0] && strlen(dump) < sizeof st_dump_dir - 64) {
-    memcpy(st_dump_dir, dump, strlen(dump) + 1);
+  pthread_mutex_lock(&avant_env_mu);
+  {
+    const char *dump = getenv("AVANT_CRASH_STACK");
+    if (dump && dump[0] && strlen(dump) < sizeof st_dump_dir - 64) {
+      memcpy(st_dump_dir, dump, strlen(dump) + 1);
+    }
   }
+  pthread_mutex_unlock(&avant_env_mu);
   memset(&sa, 0, sizeof sa);
   sa.sa_sigaction = on_fault;
   sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
@@ -327,10 +331,14 @@ static int exe_open(Exe *e) {
     return 0;
   }
   if (!rd(e->fd, &eh, sizeof eh, 0) || memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 || eh.e_ident[EI_CLASS] != ELFCLASS64) {
+    close(e->fd);
+    e->fd = -1;
     return 0;
   }
   for (i = 0; i < eh.e_shnum; i++) {
     if (!rd(e->fd, &sh, sizeof sh, eh.e_shoff + (uint64_t)i * eh.e_shentsize)) {
+      close(e->fd);
+      e->fd = -1;
       return 0;
     }
     if (sh.sh_type == SHT_SYMTAB && sh.sh_entsize == sizeof(Elf64_Sym)) {
@@ -338,6 +346,8 @@ static int exe_open(Exe *e) {
       e->sym_off = sh.sh_offset;
       e->sym_size = sh.sh_size;
       if (!rd(e->fd, &strs, sizeof strs, eh.e_shoff + (uint64_t)sh.sh_link * eh.e_shentsize)) {
+        close(e->fd);
+        e->fd = -1;
         return 0;
       }
       e->str_off = strs.sh_offset;
@@ -352,7 +362,12 @@ static int exe_open(Exe *e) {
       }
     }
   }
-  return e->sym_size > 0 && exe_bias(e);
+  if (!(e->sym_size > 0 && exe_bias(e))) {
+    close(e->fd);
+    e->fd = -1;
+    return 0;
+  }
+  return 1;
 }
 
 static int exe_has(const Exe *e, uintptr_t pc) {
@@ -1088,12 +1103,18 @@ static void on_fault(int sig, siginfo_t *si, void *ucv) {
  * thread's mapped stack bounds and resolves return addresses via the
  * executable's own ELF symbol table. */
 __attribute__((no_sanitize("address"))) void avant_stack_print_backtrace(void) {
-  const char *bt = getenv("AVANT_BACKTRACE");
+  int suppress;
   Exe e;
   uintptr_t fp;
   int steps = 0;
   int shown = 0;
-  if (bt && bt[0] == '0' && bt[1] == '\0') {
+  pthread_mutex_lock(&avant_env_mu);
+  {
+    const char *bt = getenv("AVANT_BACKTRACE");
+    suppress = bt && bt[0] == '0' && bt[1] == '\0';
+  }
+  pthread_mutex_unlock(&avant_env_mu);
+  if (suppress) {
     return;
   }
   if (!exe_open(&e)) {

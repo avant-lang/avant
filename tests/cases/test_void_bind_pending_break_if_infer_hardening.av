@@ -1,0 +1,152 @@
+// Regression tests covering rejection of Void variable bindings in switch
+// cases; monotonic pending-spawn tracking across loops and closures;
+// pending-spawn propagation across break and continue in switch, if, and else
+// guards; Void | Error tail if/else expressions in functions, lambdas, and
+// switch arms; empty collection literal inference in generic free functions
+// and methods; and concurrent fs.temp_dir calls during process exit.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Void case binding must be rejected, while bare case Void is accepted.
+  t.test("void-case-binding-rejected-and-bare-void-accepted", () {
+    p1 = "${dir}/void_case_bind.av"
+    _ = fs.write(p1, "struct MyErr: Error {\n  pub msg: String\n\n  pub fn message: String {\n    self.msg\n  }\n}\n\nfn f(fail: Bool): Void | MyErr {\n  if fail {\n    return MyErr { msg: \"boom\" }\n  }\n}\n\nfn main {\n  switch f(false) {\n    case v: Void {\n      puts(\"ok\")\n    }\n    case e: MyErr {\n      puts(e.message())\n    }\n  }\n}\n")
+    if res = process.output(compiler, ["check", p1]) {
+      t.check(res.status > 0 && res.status < 128, "binding Void in switch case must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("cannot bind a Void value") && !res.stderr.contains("internal error"), "reports cannot bind a Void value cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check void_case_bind")
+    }
+
+    p2 = "${dir}/void_case_bare.av"
+    _ = fs.write(p2, "struct MyErr: Error {\n  pub msg: String\n\n  pub fn message: String {\n    self.msg\n  }\n}\n\nfn f(fail: Bool): Void | MyErr {\n  if fail {\n    return MyErr { msg: \"boom\" }\n  }\n}\n\nfn run_one(fail: Bool): String {\n  switch f(fail) {\n    case Void {\n      \"ok\"\n    }\n    case e: MyErr {\n      e.message()\n    }\n  }\n}\n\nfn main {\n  puts(\"\${run_one(false)},\${run_one(true)}\")\n}\n")
+    if res = process.output(compiler, ["run", p2]) {
+      t.check_eq(res.status, 0, "bare case Void compiles and runs cleanly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "ok,boom", "bare case Void matches Void and case e: MyErr matches MyErr")
+    } else _ {
+      t.fail("failed to run void_case_bare")
+    }
+    nil
+  })
+
+  // 2. Monotonic pending-spawn tracking across loops and closures when an
+  // outer handle is joined in the same body.
+  t.test("pending-spawn-monotonic-loop-and-closure", () {
+    p1 = "${dir}/pending_monotonic_while.av"
+    _ = fs.write(p1, "fn main {\n  xs = [1, 2, 3]\n  ys = [10, 20]\n  h = spawn { ys[0] }\n  i = 0\n  while i < 2 {\n    _ = h.join()\n    xs.push(4)\n    _ = spawn { xs[0] }\n    i += 1\n  }\n}\n")
+    if res = process.output(compiler, ["check", p1]) {
+      t.check(res.status > 0 && res.status < 128, "while loop joining outer spawn then mutating and spawning on xs must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("cannot mutate xs") && !res.stderr.contains("internal error"), "reports E4000 cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_monotonic_while")
+    }
+
+    p2 = "${dir}/pending_monotonic_each.av"
+    _ = fs.write(p2, "fn main {\n  xs = [1, 2, 3]\n  ys = [10, 20]\n  h = spawn { ys[0] }\n  [0, 1].each (i) {\n    _ = i\n    _ = h.join()\n    xs.push(4)\n    _ = spawn { xs[0] }\n  }\n}\n")
+    if res = process.output(compiler, ["check", p2]) {
+      t.check(res.status > 0 && res.status < 128, "closure joining outer spawn then mutating and spawning on xs must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("cannot mutate xs") && !res.stderr.contains("internal error"), "reports E4000 cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_monotonic_each")
+    }
+    nil
+  })
+
+  // 3. Pending-spawn tracking across break and continue in switch, if, and
+  // else guards inside loops.
+  t.test("pending-spawn-break-and-continue-tracking", () {
+    p1 = "${dir}/pending_switch_break.av"
+    _ = fs.write(p1, "fn run(k: Int) {\n  xs = [1, 2, 3]\n  i = 0\n  while i < 2 {\n    switch k {\n      case 1 {\n        h = spawn { xs.size }\n        _ = h\n        break\n      }\n      else {}\n    }\n    i += 1\n  }\n  xs.push(4)\n}\n\nfn main {\n  run(1)\n}\n")
+    if res = process.output(compiler, ["check", p1]) {
+      t.check(res.status > 0 && res.status < 128, "spawn followed by break in switch arm must keep xs frozen after loop (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("cannot mutate xs") && !res.stderr.contains("internal error"), "reports E4000 cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_switch_break")
+    }
+
+    p2 = "${dir}/pending_if_continue.av"
+    _ = fs.write(p2, "fn run(flag: Bool) {\n  xs = [1, 2, 3]\n  i = 0\n  while i < 2 {\n    xs.push(4)\n    i += 1\n    if flag {\n      h = spawn { xs.size }\n      _ = h\n      continue\n    }\n  }\n}\n\nfn main {\n  run(true)\n}\n")
+    if res = process.output(compiler, ["check", p2]) {
+      t.check(res.status > 0 && res.status < 128, "spawn followed by continue in if branch must reject mutation on next iteration (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("cannot mutate xs") && !res.stderr.contains("internal error"), "reports E4000 cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_if_continue")
+    }
+
+    p3 = "${dir}/pending_else_guard_break.av"
+    _ = fs.write(p3, "struct MyErr: Error {\n  pub fn message: String {\n    \"err\"\n  }\n}\n\nfn maybe(ok: Bool): Int | MyErr {\n  if ok {\n    1\n  } else {\n    MyErr {}\n  }\n}\n\nfn run(ok: Bool) {\n  xs = [1, 2, 3]\n  i = 0\n  while i < 2 {\n    v = maybe(ok) else e {\n      _ = e\n      h = spawn { xs.size }\n      _ = h\n      break\n    }\n    _ = v\n    i += 1\n  }\n  xs.push(4)\n}\n\nfn main {\n  run(false)\n}\n")
+    if res = process.output(compiler, ["check", p3]) {
+      t.check(res.status > 0 && res.status < 128, "spawn followed by break in else guard must keep xs frozen after loop (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("cannot mutate xs") && !res.stderr.contains("internal error"), "reports E4000 cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_else_guard_break")
+    }
+    nil
+  })
+
+  // 4. Void | Error tail if/else expressions in functions, lambdas, and
+  // switch arms under AVANT_VERIFY=1 and --release.
+  t.test("void-error-tail-if-in-fn-lambda-and-switch", () {
+    p1 = "${dir}/void_error_tail_if.av"
+    _ = fs.write(p1, "struct MyErr: Error {\n  pub msg: String\n\n  pub fn message: String {\n    self.msg\n  }\n}\n\nfn f(b: Bool): Void | MyErr {\n  if b {\n    MyErr { msg: \"x\" }\n  } else {}\n}\n\nfn sw(u: Int | String): Void | MyErr {\n  switch u {\n    case n: Int {\n      if n < 0 {\n        MyErr { msg: \"neg\" }\n      } else {}\n    }\n    case s: String {\n      _ = s\n    }\n  }\n}\n\nfn describe(r: Void | MyErr): String {\n  r else e {\n    return e.message()\n  }\n  \"void\"\n}\n\nfn main {\n  lam: fn(Bool): Void | MyErr = (b) {\n    if b {\n      MyErr { msg: \"x\" }\n    } else {}\n  }\n  puts(\"\${describe(f(true))},\${describe(f(false))},\${describe(lam(true))},\${describe(lam(false))},\${describe(sw(-1))},\${describe(sw(1))},\${describe(sw(\"ok\"))}\")\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p1]) {
+      t.check_eq(res.status, 0, "Void | Error tail if/else compiles and runs under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "x,void,x,void,neg,void,void", "tail if/else returns MyErr and Void accurately under AVANT_VERIFY=1")
+    } else _ {
+      t.fail("failed to run void_error_tail_if under AVANT_VERIFY=1")
+    }
+
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", "--release", p1]) {
+      t.check_eq(res.status, 0, "Void | Error tail if/else compiles and runs under AVANT_VERIFY=1 --release: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "x,void,x,void,neg,void,void", "tail if/else returns MyErr and Void accurately under AVANT_VERIFY=1 --release")
+    } else _ {
+      t.fail("failed to run void_error_tail_if under AVANT_VERIFY=1 --release")
+    }
+    nil
+  })
+
+  // 5. Empty array and hash literal inference in generic free functions and
+  // methods, plus accurate empty-hash diagnostic formatting.
+  t.test("generic-fn-and-method-empty-collection-inference", () {
+    p1 = "${dir}/generic_empty_collection_infer.av"
+    _ = fs.write(p1, "fn mk(xs: Array(T), v: T): Array(T) {\n  xs.push(v)\n  xs\n}\n\nfn mkh(m: Hash(String, V), v: V): Hash(String, V) {\n  m[\"k\"] = v\n  m\n}\n\nclass Box(T) {\n  pub val: T\n\n  pub fn initialize(self.val) {}\n\n  pub fn foo(xs: Array(U), v: U): Int {\n    xs.push(v)\n    xs.size\n  }\n\n  pub fn bar(xs: Array(T)): Int {\n    xs.push(self.val)\n    xs.size\n  }\n}\n\nfn main {\n  a = mk([], 1)\n  h = mkh([:], 2)\n  b = Box(Int).new(3)\n  c1 = b.foo([], 1)\n  c2 = b.bar([])\n  puts(\"\${a[0]},\${h[\"k\"] ?? 0},\${c1},\${c2}\")\n}\n")
+    if res = process.output(compiler, ["run", p1]) {
+      t.check_eq(res.status, 0, "empty [] and [:] infer cleanly in generic functions and methods: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1,2,1,1", "inferred empty collections hold pushed values")
+    } else _ {
+      t.fail("failed to run generic_empty_collection_infer")
+    }
+
+    p2 = "${dir}/generic_empty_hash_uninferrable.av"
+    _ = fs.write(p2, "fn mkh(m: Hash(String, V)): Int {\n  m.size\n}\n\nfn main {\n  _ = mkh([:])\n}\n")
+    if res = process.output(compiler, ["check", p2]) {
+      t.check(res.status > 0 && res.status < 128, "uninferrable mkh([:]) must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("[:]") && !res.stderr.contains("[]") && !res.stderr.contains("internal error"), "reports [:] rather than [] in diagnostic: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check generic_empty_hash_uninferrable")
+    }
+    nil
+  })
+
+  // 6. Concurrent fs.temp_dir calls from background tasks during process exit.
+  t.test("concurrent-temp-dir-exit-safety", () {
+    p1 = "${dir}/concurrent_temp_dir_exit.av"
+    _ = fs.write(p1, "import std.fs\n\nfn main {\n  i = 0\n  while i < 4 {\n    _ = spawn {\n      j = 0\n      while j < 50 {\n        _ = fs.temp_dir()\n        j += 1\n      }\n    }\n    i += 1\n  }\n  d = fs.temp_dir()\n  if d.size > 0 {\n    puts(\"ok\")\n  }\n}\n")
+    if res = process.output(compiler, ["run", p1]) {
+      t.check_eq(res.status, 0, "background tasks calling fs.temp_dir during process exit succeed cleanly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "ok", "main obtains non-empty temp_dir and exits cleanly")
+    } else _ {
+      t.fail("failed to run concurrent_temp_dir_exit")
+    }
+    nil
+  })
+
+  t.finish()
+}

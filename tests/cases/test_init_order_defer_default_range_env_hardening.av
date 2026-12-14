@@ -1,0 +1,188 @@
+// Regression tests covering initialization escape ordering across named
+// arguments, method call argument-before-receiver evaluation, and self-field
+// cycles; definite initialization with out-of-order named arguments; deferred
+// mutations against pending spawns inside Mutex.with, spawn, switch, and
+// value-if blocks; parameter default shadowing; wide and near-Int.max upward
+// strided for-range loops; read-only iteration variables for Set and
+// Array.new; walked-collection mutation detection with custom receiver names;
+// and concurrent environment updates alongside subprocess spawning.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. const class initialize: escaping self via an earlier out-of-order named
+  // argument before a later source argument writes a field is rejected.
+  t.test("const-class-init-named-arg-order-escape-write-rejected", () {
+    p = "${dir}/const_init_named_arg_escape.av"
+    _ = fs.write(p, "import std.sync\n\nfn pair(a: Int = 0, b: Int = 0): Int {\n  a + b\n}\n\nconst class Box {\n  pub ch: sync.Channel(Box)\n  pub x: Int = 0\n\n  fn initialize(ch: sync.Channel(Box)) {\n    self.ch = ch\n    self.x = 1\n    _ = pair(b: if true {\n      _ = self.ch.send(self)\n      0\n    } else {\n      0\n    }, a: if true {\n      self.x = 2\n      1\n    } else {\n      0\n    })\n  }\n}\n\nfn main {\n  ch = sync.Channel(Box).new(1)\n  b = Box.new(ch)\n  puts(b.x)\n}\n")
+    t.rejects(p, "after self escapes initialize")
+    nil
+  })
+
+  // 2. const class initialize: escaping self in a method call argument before
+  // the receiver expression mutates a field is rejected (args evaluate before recv).
+  t.test("const-class-init-method-arg-before-recv-escape-rejected", () {
+    p = "${dir}/const_init_arg_before_recv_escape.av"
+    _ = fs.write(p, "class Other {\n  pub fn touch(v: Int): Int {\n    v\n  }\n}\n\nfn escape(b: Box): Int {\n  b.x\n}\n\nconst class Box {\n  pub x: Int = 0\n\n  fn initialize(other: Other) {\n    self.x = 1\n    _ = (if true {\n      self.x = 2\n      other\n    } else {\n      other\n    }).touch(escape(self))\n  }\n}\n\nfn main {\n  b = Box.new(Other.new())\n  puts(b.x)\n}\n")
+    t.rejects(p, "after self escapes initialize")
+    nil
+  })
+
+  // 3a. const class initialize: escaping self indirectly through a self-referencing
+  // field read before a subsequent field write is rejected.
+  t.test("const-class-init-self-cycle-field-read-escape-rejected", () {
+    p = "${dir}/const_init_self_cycle_escape.av"
+    _ = fs.write(p, "import std.sync\n\nconst class Bad {\n  pub me: Bad? = nil\n  pub x: Int = 0\n\n  fn initialize(ch: sync.Channel(Bad?)) {\n    self.me = self\n    _ = ch.send(self.me)\n    self.x = 42\n  }\n}\n\nfn main {\n  ch = sync.Channel(Bad?).new(1)\n  b = Bad.new(ch)\n  puts(b.x)\n}\n")
+    t.rejects(p, "after self escapes initialize")
+    nil
+  })
+
+  // 3b. Startup-const class initialize: escaping self indirectly through a
+  // self-referencing field read before a subsequent field write is rejected.
+  t.test("startup-const-init-self-cycle-field-read-escape-rejected", () {
+    p = "${dir}/startup_const_init_self_cycle_escape.av"
+    _ = fs.write(p, "fn observe(b: StartupBad?): Int {\n  _ = b\n  0\n}\n\nclass StartupBad {\n  pub me: StartupBad? = nil\n  pub x: Int = 0\n\n  fn initialize {\n    self.me = self\n    _ = observe(self.me)\n    self.x = 42\n  }\n}\n\nconst bad = StartupBad.new()\n\nfn main {\n  puts(bad.x)\n}\n")
+    t.rejects(p, "after self escapes initialize")
+    nil
+  })
+
+  // 4a. Definite initialization: out-of-order named arguments are walked in
+  // source order, so an uninitialized field in the first source argument is
+  // diagnosed before an uninitialized field in a later source argument.
+  t.test("init-named-arg-order-source-diagnostic", () {
+    p = "${dir}/init_named_arg_order_source.av"
+    _ = fs.write(p, "fn f(a: Array(Int) = [], b: Array(Int) = []): Int {\n  a.size + b.size\n}\n\nclass Box {\n  pub xs: Array(Int)\n  pub ys: Array(Int)\n\n  fn initialize {\n    _ = f(b: self.ys, a: self.xs)\n    self.xs = [1]\n    self.ys = [2]\n  }\n}\n\nfn main {\n  b = Box.new()\n  puts(b.xs.size + b.ys.size)\n}\n")
+    t.rejects(p, "field ys of Box is read in initialize before it is set")
+    nil
+  })
+
+  // 4b. Definite initialization: reading an uninitialized field in an earlier
+  // out-of-order named argument before a later source argument initializes it
+  // is rejected.
+  t.test("init-named-arg-order-read-before-set-rejected", () {
+    p = "${dir}/init_named_arg_order_read.av"
+    _ = fs.write(p, "fn f(a: Int = 0, b: Array(Int) = []): Int {\n  a + b.size\n}\n\nclass Box {\n  pub xs: Array(Int)\n\n  fn initialize {\n    _ = f(b: self.xs, a: if true {\n      self.xs = [1]\n      0\n    } else {\n      self.xs = [2]\n      0\n    })\n  }\n}\n\nfn main {\n  puts(Box.new().xs.size)\n}\n")
+    t.rejects(p, "field xs of Box is read in initialize before it is set")
+    nil
+  })
+
+  // 5a. Deferred mutation of a variable captured by a later pending spawn inside
+  // Mutex.with is rejected.
+  t.test("defer-pending-spawn-inside-mutex-with-rejected", () {
+    p = "${dir}/defer_pending_spawn_mutex_with.av"
+    _ = fs.write(p, "import std.sync\n\nfn main {\n  m = sync.Mutex(Int).new(0)\n  m.with (v) {\n    _ = v\n    xs = [1, 2]\n    defer {\n      xs.push(4)\n    }\n    h = spawn {\n      xs[0]\n    }\n    _ = h\n  }\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 5b. Deferred mutation of a variable captured by a later pending spawn inside
+  // an outer spawn body is rejected.
+  t.test("defer-pending-spawn-inside-spawn-rejected", () {
+    p = "${dir}/defer_pending_spawn_in_spawn.av"
+    _ = fs.write(p, "fn main {\n  outer = spawn {\n    xs = [1, 2]\n    defer {\n      xs.push(4)\n    }\n    h = spawn {\n      xs[0]\n    }\n    _ = h\n    0\n  }\n  _ = outer.join()\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 5c. Deferred mutation of a variable captured by a later pending spawn inside
+  // a statement switch arm is rejected.
+  t.test("defer-pending-spawn-inside-switch-arm-rejected", () {
+    p = "${dir}/defer_pending_spawn_switch.av"
+    _ = fs.write(p, "fn main {\n  k = 1\n  switch k {\n    case 1 {\n      xs = [1, 2]\n      defer {\n        xs.push(4)\n      }\n      h = spawn {\n        xs[0]\n      }\n      _ = h\n    }\n    else {}\n  }\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 5d. Deferred mutation of a variable captured by a later pending spawn inside
+  // a value-producing if branch is rejected.
+  t.test("defer-pending-spawn-inside-value-if-rejected", () {
+    p = "${dir}/defer_pending_spawn_value_if.av"
+    _ = fs.write(p, "fn main {\n  r = if true {\n    xs = [1, 2]\n    defer {\n      xs.push(4)\n    }\n    h = spawn {\n      xs[0]\n    }\n    _ = h\n    1\n  } else {\n    0\n  }\n  puts(r)\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 6. Parameter default expressions binding a local with the same name as an
+  // earlier parameter (via expression switch and statement switch) shadow the
+  // parameter instead of being rewritten to the argument expression.
+  t.test("param-default-shadowing-expr-and-stmt-switch", () {
+    p = "${dir}/param_default_shadow.av"
+    _ = fs.write(p, "fn opt: Int? {\n  42\n}\n\nfn f(x: Int, y: Int = switch opt() {\n  case x: Int { x }\n  else { 0 }\n}): Int {\n  y\n}\n\nfn g(x: Int, y: Int = if true {\n  r = 0\n  switch opt() {\n    case x: Int { r = x }\n    else {}\n  }\n  r\n} else {\n  0\n}): Int {\n  y\n}\n\nfn main {\n  puts(\"\${f(1)},\${g(1)}\")\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "param default shadowing runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "42,42", "bound names in parameter defaults shadow earlier parameter")
+    } else _ {
+      t.fail("failed to run param_default_shadow")
+    }
+    nil
+  })
+
+  // 7. Upward strided for-range loops handle wide signed spans and exclusive
+  // ranges near Int.max without signed overflow traps.
+  t.test("for-range-upward-stride-wide-and-near-int-max", () {
+    p = "${dir}/for_range_wide_near_max.av"
+    _ = fs.write(p, "fn main {\n  seen: Array(Int) = []\n  for i in (-5000000000000000000)..=5000000000000000000 by 2 {\n    seen.push(i)\n    if seen.size == 2 {\n      break\n    }\n  }\n  hi = 9223372036854775807\n  near: Array(Int) = []\n  for j in (hi - 1)..hi by 2 {\n    near.push(j)\n  }\n  puts(\"\${seen[0]},\${seen[1]},\${near.size},\${near[0]}\")\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "wide and near-Int.max strided for-range runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "-5000000000000000000,-4999999999999999998,1,9223372036854775806", "wide and near-Int.max strided for-range yields expected elements")
+    } else _ {
+      t.fail("failed to run for_range_wide_near_max")
+    }
+    nil
+  })
+
+  // 8a. Set.each rejects assigning to the block element parameter.
+  t.test("set-each-assign-param-rejected", () {
+    p = "${dir}/set_each_assign_param.av"
+    _ = fs.write(p, "fn main {\n  s: Set(Int) = [1, 2]\n  s.each (v) {\n    v = 2\n  }\n}\n")
+    t.rejects(p, "cannot assign to v")
+    nil
+  })
+
+  // 8b. for-in over a Set rejects assigning to the loop variable.
+  t.test("for-in-set-assign-var-rejected", () {
+    p = "${dir}/for_set_assign_var.av"
+    _ = fs.write(p, "fn main {\n  s: Set(Int) = [1, 2]\n  for v in s {\n    v = 2\n  }\n}\n")
+    t.rejects(p, "cannot assign to v")
+    nil
+  })
+
+  // 8c. Array.new initializer lambda rejects assigning to its index parameter.
+  t.test("array-new-lambda-assign-index-rejected", () {
+    p = "${dir}/array_new_assign_index.av"
+    _ = fs.write(p, "fn main {\n  xs = Array(Int).new(3, (i) {\n    i = 1\n    i\n  })\n  puts(xs.size)\n}\n")
+    t.rejects(p, "cannot assign to i")
+    nil
+  })
+
+  // 9. Mutating a walked field through a custom receiver name inside a for-in
+  // loop over the bare field name is rejected.
+  t.test("walked-collection-custom-receiver-mutation-rejected", () {
+    p = "${dir}/walked_custom_receiver_mut.av"
+    _ = fs.write(p, "struct Pt {\n  pub x: Int\n}\n\nclass Box {\n  pub items: Array(Pt) = []\n}\n\nfn (me: Box) f {\n  for p in items {\n    _ = p\n    me.items.push(Pt { x: 1 })\n  }\n}\n\nfn main {\n  b = Box.new()\n  b.items.push(Pt { x: 0 })\n  b.f()\n}\n")
+    t.rejects(p, "while walking it")
+    nil
+  })
+
+  // 10. Concurrent process.env_set/env_unset alongside process.output("true", [])
+  // completes cleanly without crashes or errors.
+  t.test("concurrent-env-update-and-process-output", () {
+    p = "${dir}/concurrent_env_process_output.av"
+    _ = fs.write(p, "import std.process\n\nfn main {\n  writer = spawn {\n    for i in 0..100 {\n      process.env_set(\"AVANT_ENV_PROC_STRESS\", \"v\${i}\")\n      if i % 3 == 0 {\n        process.env_unset(\"AVANT_ENV_PROC_STRESS\")\n      }\n    }\n    0\n  }\n  runner = spawn {\n    ok = 0\n    for i in 0..30 {\n      _ = i\n      if res = process.output(\"true\", []) {\n        if res.status == 0 {\n          ok += 1\n        }\n      }\n    }\n    ok\n  }\n  _ = writer.join()\n  ok = runner.join() ?? 0\n  process.env_unset(\"AVANT_ENV_PROC_STRESS\")\n  if ok == 30 {\n    puts(\"ok\")\n  } else {\n    puts(\"bad:\${ok}\")\n  }\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "concurrent env update and process.output exits 0: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "ok", "all 30 subprocess calls succeeded")
+    } else _ {
+      t.fail("failed to run concurrent_env_process_output")
+    }
+    nil
+  })
+
+  t.finish()
+}

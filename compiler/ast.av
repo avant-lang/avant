@@ -281,6 +281,10 @@ pub class Expr {
   pub cap_names: Array(String) = []
   pub cap_tys: Array(Ty) = []
   pub box_names: Array(String) = []
+  // The method receiver name captured by value in this lambda (empty when no
+  // receiver is captured by value, such as in plain functions even with a
+  // parameter named `self`).
+  pub cap_self_name: String = ""
   pub indirect: Bool = false
   pub type_call: Bool = false
   pub fn_ref: Bool = false
@@ -336,6 +340,19 @@ pub const op_fn = 1
 pub const op_swap = 2
 pub const op_not = 4
 
+// The receiver operand of an overloaded binary operator (`e.kind == ex_binary`
+// with `e.resolved.size > 0`), or nil when the operator is lowered as a free
+// function (`op_fn`).
+pub fn binary_op_receiver(e: Expr): Expr? {
+  if e.kind != ex_binary || e.resolved.size == 0 || (e.op_form & op_fn) != 0 {
+    return nil
+  }
+  if (e.op_form & op_swap) != 0 {
+    return e.right
+  }
+  e.left
+}
+
 pub class Stmt {
   pub kind: Int = 0
   pub proven: Bool = false
@@ -360,6 +377,7 @@ pub class Stmt {
   pub op: Int = 0
   pub then_body: Array(Stmt) = []
   pub else_body: Array(Stmt) = []
+  pub has_else: Bool = false
   pub body: Array(Stmt) = []
   pub pre: Array(Stmt) = []
   // A `for` loop's parts (the parser): 1 a range's loop, 2 an array's,
@@ -389,6 +407,14 @@ pub class Stmt {
   // lowering then leaves out the walk's mark. False, the default, keeps
   // the mark.
   pub walk_proven: Bool = false
+  // Compiler-generated statement or binding (for-loop internals, tuple
+  // destructuring temps, optional-chaining temps, error-chain bindings),
+  // distinguishing compiler-created locals from user-written names.
+  pub synthetic: Bool = false
+  // Expected tuple element count (> 0) for a synthetic tuple-destructuring
+  // binding (`(a, b) = expr` or `for (a, b) in xs`), preserved across macro
+  // hygiene renaming.
+  pub tuple_arity: Int = 0
 
   fn initialize(self.kind, self.loc) {
   }
@@ -407,6 +433,9 @@ pub class Field {
   // A C layout's fixed array `T[N]`: N as written (an integer literal or
   // a module constant's name), nil for every other field.
   pub count: Expr? = nil
+  // Local names captured by a lambda inside this field's default expression
+  // (populated by check_field_defaults, boxed in the constructor).
+  pub default_box_names: Array(String) = []
 
   fn initialize(self.loc, self.name, self.type) {
   }
@@ -441,6 +470,8 @@ pub class Function {
   pub vis: Bool = false
   pub type_method: Bool = false
   pub mod_name: String = ""
+  pub vis_mod: String = ""
+  pub inst_caller_mod: String = ""
   pub owner_mod: String = ""
   pub name_splice: Expr? = nil
   pub box_names: Array(String) = []
@@ -471,6 +502,9 @@ pub class Function {
   // shown in messages as written (checker/entry.av).
   pub entry_void: Bool = false
   pub entry_shown: String = ""
+  // Compiler-generated function or method (for example the synthesized
+  // error text helper), exempt from reserved-prefix checks.
+  pub synthetic: Bool = false
 
   fn initialize(self.loc, self.name) {
     self.emit_name = name
@@ -706,6 +740,8 @@ pub class AliasDef {
 
 pub class Program {
   pub loc: Location
+  // Holds both structs and enums (sdef.enum_of != nil); passes such as
+  // check_value_cycles (compiler/resolve.av) visit enums through this list.
   pub structs: Array(StructDef) = []
   pub classes: Array(ClassDef) = []
   pub functions: Array(Function) = []
@@ -728,6 +764,7 @@ pub class Program {
   pub re2c_ids: Hash(String, Int) = Hash(String, Int).new()
   pub re2c_groups: Array(Int) = []
   pub re2c_obj: String = ""
+  pub has_finalizers: Bool = false
 
   fn initialize(self.loc) {
   }
@@ -859,7 +896,7 @@ pub fn subst_type_name(tn: TypeName, from: Array(String), to: Array(TypeName)): 
     }
     return out
   }
-  if tn.args.size == 0 {
+  if tn.args.size == 0 && tn.mod_name.size == 0 && !tn.pinned {
     for i, name in from {
       if tn.name == name {
         rep = clone_type_name(to[i])
@@ -932,6 +969,9 @@ pub fn type_name_unbound_names(tn: TypeName, named: Hash(String, Int), into: Arr
     return
   }
   if tn.name.size == 0 {
+    return
+  }
+  if tn.mod_name.size > 0 || tn.pinned {
     return
   }
   // Only a single capital letter is an implicit type parameter: any
@@ -1009,12 +1049,13 @@ pub fn ast_is_ctor_call(e: Expr): Bool {
 // Whether e is a call of a builtin that never returns, exit(status) or
 // panic(message): a block whose last statement it is leaves, as one
 // ending in return. A local function value of that name is called
-// indirectly and is not it.
+// indirectly and is not it; before type checking sets e.indirect, the
+// checker must also check scope shadowing (expr_is_exit_call / stmt_exits).
 pub fn ast_is_exit_call(e: Expr): Bool {
   if e.kind != ex_call || !(e.callee == "exit" || e.callee == "panic") || e.indirect || e.args.size != 1 {
     return false
   }
-  if e.receiver.is_some() {
+  if e.receiver.is_some() || e.resolved.size > 0 || e.type_call || e.lib_name.size > 0 || !e.block.is_nil() {
     return false
   }
   true
@@ -1029,6 +1070,28 @@ pub fn ast_stmt_exits(st: Stmt): Bool {
     }
   }
   false
+}
+
+pub fn is_builtin_spawn_call(e: Expr): Bool {
+  e.kind == ex_call && e.callee == "spawn" && e.receiver.is_nil() && !e.method_call && !e.indirect && !e.type_call && e.lib_name.size == 0 && e.block.is_some()
+}
+
+// The class's constructor `initialize`, if it has one: either declared inside
+// `cdef.methods` or as an out-of-body `fn (me: C) initialize(...)` in the same
+// module (`prog.functions`). Cross-module external `initialize` methods are
+// ordinary methods, not constructors.
+pub fn class_initialize_of(prog: Program, cdef: ClassDef): Function? {
+  for m in cdef.methods {
+    if m.name == "initialize" && !m.type_method {
+      return m
+    }
+  }
+  for f in prog.functions {
+    if f.name == "initialize" && !f.type_method && f.owner == cdef.name && f.mod_name == cdef.mod_name && (f.owner_mod == cdef.mod_name || f.owner_mod.size == 0) {
+      return f
+    }
+  }
+  nil
 }
 
 pub fn clone_expr(e: Expr): Expr {
@@ -1114,6 +1177,7 @@ pub fn clone_expr(e: Expr): Expr {
   out.cap_names.concat(e.cap_names)
   out.cap_tys.concat(e.cap_tys)
   out.box_names.concat(e.box_names)
+  out.cap_self_name = e.cap_self_name
   if t = e.elem_type {
     out.elem_type = clone_type_name(t)
   }
@@ -1133,6 +1197,7 @@ pub fn clone_stmt(s: Stmt): Stmt {
   out = Stmt.new(s.kind, s.loc)
   out.bind = s.bind
   out.else_bind = s.else_bind
+  out.has_else = s.has_else
   out.loop_head = s.loop_head
   out.opt_chain = s.opt_chain
   out.defer_expr = s.defer_expr
@@ -1168,6 +1233,8 @@ pub fn clone_stmt(s: Stmt): Stmt {
   out.step = s.step
   out.latch = s.latch
   out.lead = s.lead
+  out.synthetic = s.synthetic
+  out.tuple_arity = s.tuple_arity
   if t = s.declared {
     out.declared = clone_type_name(t)
   }
@@ -1200,11 +1267,14 @@ pub fn clone_function(fnn: Function): Function {
   out.vis = fnn.vis
   out.type_method = fnn.type_method
   out.mod_name = fnn.mod_name
+  out.vis_mod = fnn.vis_mod
+  out.inst_caller_mod = fnn.inst_caller_mod
   out.owner_mod = fnn.owner_mod
   out.as_value = fnn.as_value
   out.lazy = fnn.lazy
   out.shown_name = fnn.shown_name
   out.has_body = fnn.has_body
+  out.synthetic = fnn.synthetic
   out.box_names.concat(fnn.box_names)
   if sp = fnn.name_splice {
     out.name_splice = clone_expr(sp)
@@ -1303,6 +1373,7 @@ pub fn subst_type_in_stmt(s: Stmt, from: Array(String), to: Array(TypeName)) {
   if x = s.cond {
     subst_type_in_expr(x, from, to)
   }
+  subst_type_in_stmts(s.pre, from, to)
   subst_type_in_stmts(s.then_body, from, to)
   subst_type_in_stmts(s.else_body, from, to)
   subst_type_in_stmts(s.body, from, to)
@@ -1347,18 +1418,71 @@ pub fn arg_frame_name(frame: UInt64, j: Int): String {
 // named at its first use, so the caller can tell which were used.
 pub fn rewrite_expr_names(e: Expr, from: Array(String), to: Array(Expr)): Expr {
   if e.kind == ex_name {
+    ai = 0
+    while ai < e.args.size {
+      e.args[ai] = rewrite_expr_names(e.args[ai], from, to)
+      ai += 1
+    }
+    if e.mod_name.size > 0 {
+      dot = 0
+      while dot < e.mod_name.size && e.mod_name[dot] != 46 {
+        dot += 1
+      }
+      head = if dot < e.mod_name.size { e.mod_name[0..dot] } else { e.mod_name }
+      for j, name in from {
+        if head == name {
+          t = to[j]
+          if t.ident.size == 0 {
+            t.ident = arg_frame_name(t.int_bits, t.op)
+          }
+          // arg_frame_name contains '.', which type_app_as_call would split if
+          // stored in mod_name. A parameter name shadows any module, so turn
+          // the receiver chain into an explicit ex_call.
+          path = Expr.new(ex_name, t.loc)
+          path.ident = t.ident
+          if dot < e.mod_name.size {
+            for seg in e.mod_name[dot + 1..].split(".") {
+              fa = Expr.new(ex_field, e.loc)
+              fa.object = path
+              fa.ident = seg
+              path = fa
+            }
+          }
+          call = Expr.new(ex_call, e.loc)
+          call.callee = e.ident
+          call.receiver = path
+          call.args.concat(e.args)
+          call.field_names.concat(e.field_names)
+          return call
+        }
+      }
+      return e
+    }
     for i, name in from {
       if e.ident == name {
         t = to[i]
         if t.ident.size == 0 {
           t.ident = arg_frame_name(t.int_bits, t.op)
         }
-        c = Expr.new(ex_name, t.loc)
+        c = clone_expr(e)
+        c.loc = t.loc
         c.ident = t.ident
         return c
       }
     }
     return e
+  }
+  if e.kind == ex_call && e.receiver.is_nil() && e.mod_name.size == 0 && e.callee.size > 0 {
+    for i, name in from {
+      if e.callee == name {
+        t = to[i]
+        if t.ident.size == 0 {
+          t.ident = arg_frame_name(t.int_bits, t.op)
+        }
+        e.callee = t.ident
+        break
+      }
+    }
   }
   if x = e.left {
     e.left = rewrite_expr_names(x, from, to)
@@ -1380,29 +1504,9 @@ pub fn rewrite_expr_names(e: Expr, from: Array(String), to: Array(Expr)): Expr {
   }
   if b = e.block {
     // A block's own parameter hides an outer name of the same spelling.
-    hidden = false
-    for bp in b.params {
-      for fname in from {
-        if bp == fname {
-          hidden = true
-        }
-      }
-    }
-    if hidden {
-      from2: Array(String) = []
-      to2: Array(Expr) = []
-      for k, name in from {
-        keep = true
-        for bp in b.params {
-          if bp == name {
-            keep = false
-          }
-        }
-        if keep {
-          from2.push(name)
-          to2.push(to[k])
-        }
-      }
+    from2: Array(String) = []
+    to2: Array(Expr) = []
+    if rewrite_drop_names(from, to, b.params, from2, to2) {
       rewrite_stmt_names_body(b.body, from2, to2)
     } else {
       rewrite_stmt_names_body(b.body, from, to)
@@ -1432,10 +1536,75 @@ pub fn rewrite_expr_names(e: Expr, from: Array(String), to: Array(Expr)): Expr {
     }
   }
   for c in e.cases {
-    rewrite_stmt_names_body(c.body, from, to)
+    binds: Array(String) = []
+    for lb in c.labels {
+      if lb.bind.size > 0 && lb.bind != "_" {
+        binds.push(lb.bind)
+      }
+      for bn in lb.binds {
+        if bn.size > 0 && bn != "_" {
+          binds.push(bn)
+        }
+      }
+    }
+    from2: Array(String) = []
+    to2: Array(Expr) = []
+    if rewrite_drop_names(from, to, binds, from2, to2) {
+      rewrite_stmt_names_body(c.body, from2, to2)
+    } else {
+      rewrite_stmt_names_body(c.body, from, to)
+    }
   }
-  rewrite_stmt_names_body(e.else_body, from, to)
+  if expr_is_else_guard(e) && e.ident.size > 0 && e.ident != "_" {
+    from2: Array(String) = []
+    to2: Array(Expr) = []
+    if rewrite_drop_names(from, to, [e.ident], from2, to2) {
+      rewrite_stmt_names_body(e.else_body, from2, to2)
+    } else {
+      rewrite_stmt_names_body(e.else_body, from, to)
+    }
+  } else {
+    rewrite_stmt_names_body(e.else_body, from, to)
+  }
   e
+}
+
+fn rewrite_drop_names(from: Array(String), to: Array(Expr), hide: Array(String), out_from: Array(String), out_to: Array(Expr)): Bool {
+  if from.size == 0 || hide.size == 0 {
+    return false
+  }
+  hidden = false
+  for h in hide {
+    if h.size == 0 || h == "_" {
+      continue
+    }
+    for fname in from {
+      if h == fname {
+        hidden = true
+        break
+      }
+    }
+    if hidden {
+      break
+    }
+  }
+  if !hidden {
+    return false
+  }
+  for k, name in from {
+    keep = true
+    for h in hide {
+      if h == name {
+        keep = false
+        break
+      }
+    }
+    if keep {
+      out_from.push(name)
+      out_to.push(to[k])
+    }
+  }
+  true
 }
 
 pub fn rewrite_stmt_names_body(body: Array(Stmt), from: Array(String), to: Array(Expr)) {
@@ -1445,6 +1614,97 @@ pub fn rewrite_stmt_names_body(body: Array(Stmt), from: Array(String), to: Array
 }
 
 pub fn rewrite_stmt_names(s: Stmt, from: Array(String), to: Array(Expr)) {
+  if s.kind == st_while && s.for_kind > 0 {
+    // A `for` loop's header expressions (range bounds / iterable / step)
+    // evaluate in the outer scope, while its own loop bindings shadow outer
+    // names in the loop condition, downward setup, and body.
+    inner_binds: Array(String) = []
+    if s.pre.size > 0 {
+      if t = s.pre[0].target, !s.pre[0].synthetic && t.ident.size > 0 && t.ident != "_" {
+        inner_binds.push(t.ident)
+      }
+    }
+    if s.pre.size > 1 {
+      if t = s.pre[1].target, !s.pre[1].synthetic && t.ident.size > 0 && t.ident != "_" {
+        inner_binds.push(t.ident)
+      }
+    }
+    bi = 0
+    while bi < s.body.size && (s.body[bi].for_kind == 4 || s.body[bi].for_kind == 5) {
+      if bt = s.body[bi].target, !s.body[bi].synthetic && bt.ident.size > 0 && bt.ident != "_" {
+        inner_binds.push(bt.ident)
+      }
+      bi += 1
+    }
+    sub_from = from
+    sub_to = to
+    df: Array(String) = []
+    dt: Array(Expr) = []
+    if rewrite_drop_names(from, to, inner_binds, df, dt) {
+      sub_from = df
+      sub_to = dt
+    }
+    if x = s.expr {
+      s.expr = rewrite_expr_names(x, from, to)
+    }
+    for pi, ps in s.pre {
+      if pi < 2 {
+        if pv = ps.value {
+          ps.value = rewrite_expr_names(pv, from, to)
+        }
+      } else {
+        rewrite_stmt_names(ps, sub_from, sub_to)
+      }
+    }
+    if x = s.cond {
+      s.cond = rewrite_expr_names(x, sub_from, sub_to)
+    }
+    rewrite_stmt_names_body(s.body, sub_from, sub_to)
+    rewrite_stmt_names_body(s.else_body, from, to)
+    return
+  }
+  if s.kind == st_if || s.kind == st_while {
+    cur_from = from
+    cur_to = to
+    for pre in s.pre {
+      rewrite_stmt_names(pre, cur_from, cur_to)
+      if pre.bind.size > 0 && pre.bind != "_" {
+        nf: Array(String) = []
+        nt: Array(Expr) = []
+        if rewrite_drop_names(cur_from, cur_to, [pre.bind], nf, nt) {
+          cur_from = nf
+          cur_to = nt
+        }
+      }
+    }
+    if x = s.cond {
+      s.cond = rewrite_expr_names(x, cur_from, cur_to)
+    }
+    bind_from = cur_from
+    bind_to = cur_to
+    if s.bind.size > 0 && s.bind != "_" {
+      bf: Array(String) = []
+      bt: Array(Expr) = []
+      if rewrite_drop_names(cur_from, cur_to, [s.bind], bf, bt) {
+        bind_from = bf
+        bind_to = bt
+      }
+    }
+    rewrite_stmt_names_body(s.then_body, bind_from, bind_to)
+    rewrite_stmt_names_body(s.body, bind_from, bind_to)
+    if s.else_bind.size > 0 && s.else_bind != "_" {
+      ef: Array(String) = []
+      et: Array(Expr) = []
+      if rewrite_drop_names(from, to, [s.else_bind], ef, et) {
+        rewrite_stmt_names_body(s.else_body, ef, et)
+      } else {
+        rewrite_stmt_names_body(s.else_body, from, to)
+      }
+    } else {
+      rewrite_stmt_names_body(s.else_body, from, to)
+    }
+    return
+  }
   if x = s.expr {
     s.expr = rewrite_expr_names(x, from, to)
   }
@@ -1457,6 +1717,7 @@ pub fn rewrite_stmt_names(s: Stmt, from: Array(String), to: Array(Expr)) {
   if x = s.cond {
     s.cond = rewrite_expr_names(x, from, to)
   }
+  rewrite_stmt_names_body(s.pre, from, to)
   rewrite_stmt_names_body(s.then_body, from, to)
   rewrite_stmt_names_body(s.else_body, from, to)
   rewrite_stmt_names_body(s.body, from, to)

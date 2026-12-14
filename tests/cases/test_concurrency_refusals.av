@@ -1,0 +1,1166 @@
+// Regression tests for compiler frontend, concurrency isolation,
+// const immutability, handle/pointer sharing, InitWalk, and FFI refusals.
+
+import std.testing
+import std.fs
+import std.process
+
+fn reject_case(t: testing.Test, dir: String, name: String, src: String, expected: String) {
+  p = "${dir}/${name}.av"
+  _ = fs.write(p, src)
+  t.rejects(p, expected)
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+
+  t.test("mutex-with-isolation-escapes", () {
+    dir = t.temp_dir()
+
+    // Returning a const class holding an Array out of Mutex.with:
+    reject_case(t, dir, "mutex_return_const_class_array", """
+      import std.sync
+      const class Holder {
+        pub xs: Array(Int)
+        fn initialize(self.xs) {}
+      }
+      class State {
+        pub h: Holder
+        fn initialize(self.h) {}
+      }
+      fn main {
+        m = sync.Mutex.new(State.new(Holder.new([1, 2])))
+        leaked = m.with((s) { s.h })
+        puts(leaked.xs.size)
+      }
+    """, "Mutex.with")
+
+    // Escaping guarded reference via lambda:
+    reject_case(t, dir, "mutex_escape_lambda", """
+      import std.sync
+      class Box { pub xs: Array(Int) = [1] }
+      fn main {
+        m = sync.Mutex.new(Box.new())
+        f = m.with((b) {
+          () { b.xs.size }
+        })
+        puts(f())
+      }
+    """, "Mutex.with")
+
+    // Escaping guarded reference via fn-typed parameter:
+    reject_case(t, dir, "mutex_escape_fn_param", """
+      import std.sync
+      class Box { pub xs: Array(Int) = [1] }
+      fn invoke(f: fn(Array(Int)), a: Array(Int)) {
+        f(a)
+      }
+      fn main {
+        m = sync.Mutex.new(Box.new())
+        saved: Array(Int) = []
+        cb = (a: Array(Int)) { saved = a }
+        m.with((b) {
+          invoke(cb, b.xs)
+        })
+        puts(saved.size)
+      }
+    """, "Mutex.with")
+
+    // Escaping guarded reference via fn-typed return:
+    reject_case(t, dir, "mutex_escape_fn_return", """
+      import std.sync
+      class Box { pub xs: Array(Int) = [1] }
+      fn make_reader(a: Array(Int)): fn(): Int {
+        () { a.size }
+      }
+      fn main {
+        m = sync.Mutex.new(Box.new())
+        f = m.with((b) {
+          make_reader(b.xs)
+        })
+        puts(f())
+      }
+    """, "Mutex.with")
+
+    // Escaping guarded reference via struct wrapping fn:
+    reject_case(t, dir, "mutex_escape_struct_fn", """
+      import std.sync
+      class Box { pub xs: Array(Int) = [1] }
+      struct Reader {
+        pub f: fn(): Int
+      }
+      fn make_struct(a: Array(Int)): Reader {
+        Reader { f: () { a.size } }
+      }
+      fn main {
+        m = sync.Mutex.new(Box.new())
+        r = m.with((b) {
+          make_struct(b.xs)
+        })
+        puts(r.f())
+      }
+    """, "Mutex.with")
+
+    // Extracting guarded Array via switch on ADT payload inside Mutex.with:
+    reject_case(t, dir, "mutex_escape_adt_switch", """
+      import std.sync
+      enum Payload {
+        items(Array(Int))
+        empty
+      }
+      class Box {
+        pub p: Payload
+        fn initialize(self.p) {}
+      }
+      fn main {
+        m = sync.Mutex.new(Box.new(Payload.items([1, 2])))
+        out: Array(Int) = []
+        m.with((b) {
+          switch b.p {
+            case items(xs) { out = xs }
+            case empty {}
+          }
+        })
+        puts(out.size)
+      }
+    """, "Mutex.with")
+
+    // Renamed receiver (external method) escaping guarded field:
+    reject_case(t, dir, "mutex_escape_renamed_receiver", """
+      import std.sync
+      class Box { pub xs: Array(Int) = [1] }
+      fn (me: Box) leak_items: Array(Int) {
+        me.xs
+      }
+      fn main {
+        m = sync.Mutex.new(Box.new())
+        got = m.with((b) { b.leak_items() })
+        puts(got.size)
+      }
+    """, "Mutex.with")
+
+    // Multi-hop returned guarded method escaping Mutex.with:
+    reject_case(t, dir, "mutex_escape_multi_hop", """
+      import std.sync
+      class Inner { pub xs: Array(Int) = [1] }
+      class Outer {
+        pub inner: Inner = Inner.new()
+        pub fn get_inner: Inner { self.inner }
+      }
+      fn (me: Outer) hop: Array(Int) {
+        me.get_inner().xs
+      }
+      fn main {
+        m = sync.Mutex.new(Outer.new())
+        got = m.with((o) { o.hop() })
+        puts(got.size)
+      }
+    """, "Mutex.with")
+
+    // Storing a closure capturing guarded state into an outer variable:
+    reject_case(t, dir, "mutex_store_closure_outer", """
+      import std.sync
+      class Box { pub n: Int = 1 }
+      fn main {
+        m = sync.Mutex.new(Box.new())
+        saved: fn(): Int = () { 0 }
+        m.with((b) {
+          saved = () { b.n }
+        })
+        puts(saved())
+      }
+    """, "Mutex.with")
+
+    // Escaping guarded value in top-level defer inside Mutex.with:
+    reject_case(t, dir, "mutex_escape_defer_top", """
+      import std.sync
+      class Box { pub xs: Array(Int) = [1] }
+      fn main {
+        m = sync.Mutex.new(Box.new())
+        out: Array(Int) = []
+        m.with((b) {
+          defer { out = b.xs }
+          _ = b.xs.size
+        })
+        puts(out.size)
+      }
+    """, "Mutex.with")
+
+    // Escaping guarded value in defer inside nested block inside Mutex.with:
+    reject_case(t, dir, "mutex_escape_defer_nested", """
+      import std.sync
+      class Box { pub xs: Array(Int) = [1] }
+      fn main {
+        m = sync.Mutex.new(Box.new())
+        out: Array(Int) = []
+        m.with((b) {
+          if true {
+            defer { out = b.xs }
+            _ = b.xs.size
+          }
+        })
+        puts(out.size)
+      }
+    """, "Mutex.with")
+
+    // Escaping guarded value via Array.new builder return inside Mutex.with:
+    reject_case(t, dir, "mutex_escape_array_new", """
+      import std.sync
+      class Box { pub xs: Array(Int) = [1] }
+      fn main {
+        m = sync.Mutex.new(Box.new())
+        leaked = m.with((b) {
+          Array(Array(Int)).new(1, (i) {
+            _ = i
+            b.xs
+          })
+        })
+        puts(leaked.size)
+      }
+    """, "Mutex.with")
+
+    // Escaping guarded ref via if tail in trailing block:
+    reject_case(t, dir, "mutex_escape_if_tail_trailing", """
+      import std.sync
+      class Box { pub xs: Array(Int) = [1] }
+      fn run_it(f: fn(): Array(Int)): Array(Int) { f() }
+      fn main {
+        m = sync.Mutex.new(Box.new())
+        leaked = m.with((b) {
+          run_it () {
+            if true { b.xs } else { [0] }
+          }
+        })
+        puts(leaked.size)
+      }
+    """, "Mutex.with")
+
+    // Escaping guarded ref via else-guard failure binding:
+    reject_case(t, dir, "mutex_escape_else_guard", """
+      import std.sync
+      class Bad: Error {
+        pub message: String = "bad"
+        pub xs: Array(Int)
+        fn initialize(self.xs) {}
+      }
+      class Box {
+        pub err: Bad
+        fn initialize(self.err) {}
+        pub fn fail_it: Int | Bad { self.err }
+      }
+      fn main {
+        m = sync.Mutex.new(Box.new(Bad.new([1])))
+        out: Array(Int) = []
+        m.with((b) {
+          n = b.fail_it() else e {
+            out = e.xs
+            return
+          }
+          _ = n
+        })
+        puts(out.size)
+      }
+    """, "Mutex.with")
+
+    // Escaping guarded ref via if-bind:
+    reject_case(t, dir, "mutex_escape_if_bind", """
+      import std.sync
+      class Box { pub xs: Array(Int)? = [1] }
+      fn main {
+        m = sync.Mutex.new(Box.new())
+        out: Array(Int) = []
+        m.with((b) {
+          if a = b.xs {
+            out = a
+          }
+        })
+        puts(out.size)
+      }
+    """, "Mutex.with")
+
+    // Escaping guarded ref via switch arm local:
+    reject_case(t, dir, "mutex_escape_switch_arm_local", """
+      import std.sync
+      class Box { pub v: Int | Array(Int) = [1] }
+      fn main {
+        m = sync.Mutex.new(Box.new())
+        out: Array(Int) = []
+        m.with((b) {
+          switch b.v {
+            case a: Array(Int) {
+              local_ref = a
+              out = local_ref
+            }
+            case Int {}
+          }
+        })
+        puts(out.size)
+      }
+    """, "Mutex.with")
+
+    // Escaping guarded ref via early return inside switch:
+    reject_case(t, dir, "mutex_escape_early_return_switch", """
+      import std.sync
+      class Box { pub v: Int | Array(Int) = [1] }
+      fn main {
+        m = sync.Mutex.new(Box.new())
+        leaked = m.with((b): Array(Int) {
+          switch b.v {
+            case a: Array(Int) { return a }
+            case Int { return [0] }
+          }
+          [0]
+        })
+        puts(leaked.size)
+      }
+    """, "Mutex.with")
+
+    // Escaping guarded ref via early return inside else:
+    reject_case(t, dir, "mutex_escape_early_return_else", """
+      import std.sync
+      class Box { pub xs: Array(Int) = [1] }
+      fn main {
+        m = sync.Mutex.new(Box.new())
+        leaked = m.with((b): Array(Int) {
+          if false {
+            return [0]
+          } else {
+            return b.xs
+          }
+          [0]
+        })
+        puts(leaked.size)
+      }
+    """, "Mutex.with")
+
+    // Escaping guarded ref via early return of Array.new:
+    reject_case(t, dir, "mutex_escape_early_return_array_new", """
+      import std.sync
+      class Box { pub xs: Array(Int) = [1] }
+      fn main {
+        m = sync.Mutex.new(Box.new())
+        leaked = m.with((b): Array(Array(Int)) {
+          if true {
+            return Array(Array(Int)).new(1, (i) {
+              _ = i
+              b.xs
+            })
+          }
+          [[0]]
+        })
+        puts(leaked.size)
+      }
+    """, "Mutex.with")
+
+    // Calling parenless method on guarded receiver inside method body:
+    reject_case(t, dir, "mutex_parenless_method_leak", """
+      import std.sync
+      class Box {
+        pub xs: Array(Int) = [1]
+        pub fn items: Array(Int) { self.xs }
+        pub fn leak: Array(Int) { self.items }
+      }
+      fn main {
+        m = sync.Mutex.new(Box.new())
+        leaked = m.with((b) { b.leak() })
+        puts(leaked.size)
+      }
+    """, "parentheses")
+
+    // Calling initialize directly on guarded receiver inside Mutex.with:
+    reject_case(t, dir, "mutex_direct_initialize", """
+      import std.sync
+      class Box {
+        pub n: Int
+        fn initialize(self.n) {}
+      }
+      fn main {
+        m = sync.Mutex.new(Box.new(1))
+        m.with((b) {
+          b.initialize(2)
+        })
+      }
+    """, "initialize")
+
+    // Inserting guarded mutable value as Hash key inside Mutex.with:
+    reject_case(t, dir, "mutex_hash_key_escape", """
+      import std.sync
+      struct Key {
+        pub xs: Array(Int)
+        pub fn hash(h: Hasher) { h.add(self.xs.size) }
+        pub fn equals(other: Key): Bool { self.xs.size == other.xs.size }
+      }
+      class Box { pub k: Key = Key { xs: [1] } }
+      fn main {
+        m = sync.Mutex.new(Box.new())
+        h = Hash(Key, Int).new()
+        m.with((b) {
+          h[b.k] = 1
+        })
+        puts(h.size)
+      }
+    """, "Mutex.with")
+
+    // Inserting guarded mutable value into Set.add inside Mutex.with:
+    reject_case(t, dir, "mutex_set_add_escape", """
+      import std.sync
+      struct Key {
+        pub xs: Array(Int)
+        pub fn hash(h: Hasher) { h.add(self.xs.size) }
+        pub fn equals(other: Key): Bool { self.xs.size == other.xs.size }
+      }
+      class Box { pub k: Key = Key { xs: [1] } }
+      fn main {
+        m = sync.Mutex.new(Box.new())
+        s = Set(Key).new()
+        m.with((b) {
+          _ = s.add(b.k)
+        })
+        puts(s.size)
+      }
+    """, "Mutex.with")
+    nil
+  })
+
+  t.test("const-class-and-startup-const-immutability", () {
+    dir = t.temp_dir()
+
+    // const class implicit-field mutation:
+    reject_case(t, dir, "const_class_implicit_field_mut", """
+      struct Point { pub x: Int = 0 }
+      const class Cfg {
+        pub pos: Point = Point { x: 0 }
+        pub fn bump {
+          pos.x = 2
+        }
+      }
+      fn main {
+        c = Cfg.new()
+        c.bump()
+      }
+    """, "const class")
+
+    // const class renamed receiver mutation:
+    reject_case(t, dir, "const_class_renamed_recv_mut", """
+      const class Cfg {
+        pub n: Int = 1
+      }
+      fn (me: Cfg) bump {
+        me.n = 2
+      }
+      fn main {
+        c = Cfg.new()
+        c.bump()
+      }
+    """, "const class")
+
+    // Generic const class method mutation on 2nd instantiation:
+    reject_case(t, dir, "const_class_generic_second_inst_mut", """
+      const class Holder(T) {
+        pub val: T
+        fn initialize(self.val) {}
+        pub fn replace(v: T) {
+          self.val = v
+        }
+      }
+      fn main {
+        a = Holder(Int).new(1)
+        b = Holder(String).new("ok")
+        b.replace("bad")
+        puts(a.val)
+      }
+    """, "const class")
+
+    // const class post-init nested struct write:
+    reject_case(t, dir, "const_class_nested_struct_write", """
+      struct Point { pub x: Int = 0 }
+      const class Cfg { pub pos: Point = Point { x: 0 } }
+      fn main {
+        c = Cfg.new()
+        c.pos.x = 7
+      }
+    """, "const class")
+
+    // const class mutating struct method:
+    reject_case(t, dir, "const_class_mutating_struct_method", """
+      struct Counter {
+        pub n: Int = 0
+        pub fn inc { self.n += 1 }
+      }
+      const class Cfg { pub c: Counter = Counter { n: 0 } }
+      fn main {
+        cfg = Cfg.new()
+        cfg.c.inc()
+      }
+    """, "const class")
+
+    // const class inline C-array write:
+    reject_case(t, dir, "const_class_inline_carray_write", """
+      const class Fixed {
+        pub buf: Int[4]
+        fn initialize {
+          self.buf[0] = 1
+        }
+        pub fn smash {
+          self.buf[0] = 99
+        }
+      }
+      fn main {
+        f = Fixed.new()
+        f.smash()
+      }
+    """, "const class")
+
+    // const class lambda mutating self in initialize:
+    reject_case(t, dir, "const_class_lambda_in_init", """
+      const class Cfg {
+        pub n: Int = 0
+        fn initialize {
+          f = () { self.n = 5 }
+          f()
+        }
+      }
+      fn main {
+        _ = Cfg.new()
+      }
+    """, "const class")
+
+    // const class spawn in initialize reading self before all fields are set:
+    reject_case(t, dir, "const_class_spawn_in_init", """
+      const class Cfg {
+        pub a: Int
+        pub b: Array(Int)
+        fn initialize {
+          self.a = 1
+          h = spawn { self.a }
+          self.b = [2]
+          _ = h.join()
+        }
+      }
+      fn main {
+        _ = Cfg.new()
+      }
+    """, "before")
+
+    // Mutable class inside ADT in top-level const:
+    reject_case(t, dir, "const_mutable_class_in_adt", """
+      class Counter {
+        pub n: Int = 0
+        pub fn inc { self.n += 1 }
+      }
+      enum Wrap {
+        one(Counter)
+        none
+      }
+      const w = Wrap.one(Counter.new())
+      fn main {
+        c = Counter.new()
+        c.inc()
+        _ = w
+      }
+    """, "constant w")
+
+    // Top-level const of Mutex:
+    reject_case(t, dir, "const_mutex", """
+      import std.sync
+      const m = sync.Mutex.new(1)
+      fn main {
+        _ = m
+      }
+    """, "constant m")
+
+    // Top-level const of Channel:
+    reject_case(t, dir, "const_channel", """
+      import std.sync
+      const ch = sync.Channel(Int).new(1)
+      fn main {
+        _ = ch
+      }
+    """, "constant ch")
+
+    // Top-level const of AtomicInt:
+    reject_case(t, dir, "const_atomic_int", """
+      import std.sync
+      const ai = sync.AtomicInt.new(0)
+      fn main {
+        _ = ai
+      }
+    """, "constant ai")
+
+    // Startup const initializer with mutable capture in closure:
+    reject_case(t, dir, "const_init_mutable_capture", """
+      class Counter { pub n: Int = 0 }
+      fn make_cb: fn(): Int {
+        c = Counter.new()
+        () {
+          c.n += 1
+          c.n
+        }
+      }
+      const cb = make_cb()
+      fn main {
+        puts(cb())
+      }
+    """, "constant cb")
+
+    // Startup const order: referencing a later startup const from a class field default:
+    reject_case(t, dir, "const_order_field_default", """
+      class Holder {
+        pub n: Int = get_later()
+      }
+      fn get_later: Int { later }
+      const first = Holder.new()
+      const later = [1].size
+      fn main {
+        puts(first.n)
+      }
+    """, "computed after")
+    nil
+  })
+
+  t.test("handles-pointers-spawn-and-shared-closures", () {
+    dir = t.temp_dir()
+
+    // Mutable handle inside Mutex(Box(Handle)):
+    reject_case(t, dir, "mutable_handle_in_mutex_box", """
+      import std.sync
+      class MyHandle {
+        pub m: sync.Mutex(Int) = sync.Mutex.new(0)
+        pub fn replace {
+          self.m = sync.Mutex.new(1)
+        }
+      }
+      class Box {
+        pub h: MyHandle = MyHandle.new()
+      }
+      fn main {
+        h = MyHandle.new()
+        h.replace()
+        mx = sync.Mutex.new(Box.new())
+        t = spawn {
+          mx.with((b) { b.h.m.with((v) { v }) })
+        }
+        _ = t.join()
+      }
+    """, "assigned")
+
+    // Mutable handle wrapped in a class sent on Channel:
+    reject_case(t, dir, "mutable_handle_wrapped_channel", """
+      import std.sync
+      class MyHandle {
+        pub ch: sync.Channel(Int) = sync.Channel(Int).new(1)
+        pub fn swap {
+          self.ch = sync.Channel(Int).new(2)
+        }
+      }
+      const class Wrap {
+        pub h: MyHandle
+        fn initialize(self.h) {}
+      }
+      fn main {
+        h = MyHandle.new()
+        h.swap()
+        ch = sync.Channel(Wrap).new(1)
+        _ = ch.send(Wrap.new(MyHandle.new()))
+      }
+    """, "assigned")
+
+    // Mutable handle wrapped in a class captured by spawn:
+    reject_case(t, dir, "mutable_handle_wrapped_spawn", """
+      import std.sync
+      class MyHandle {
+        pub m: sync.Mutex(Int) = sync.Mutex.new(0)
+        pub fn swap {
+          self.m = sync.Mutex.new(1)
+        }
+      }
+      const class Wrap {
+        pub h: MyHandle
+        fn initialize(self.h) {}
+      }
+      fn main {
+        h = MyHandle.new()
+        h.swap()
+        w = Wrap.new(MyHandle.new())
+        t = spawn {
+          w.h.m.with((v) { v })
+        }
+        _ = t.join()
+      }
+    """, "assigned")
+
+    // Mutable handle inside struct Hash key sent across spawn:
+    reject_case(t, dir, "handle_hash_key_spawn", """
+      import std.sync
+      class MyHandle {
+        pub m: sync.Mutex(Int) = sync.Mutex.new(0)
+        pub fn swap { self.m = sync.Mutex.new(1) }
+      }
+      struct Key {
+        pub h: MyHandle
+        pub fn hash(hr: Hasher) { hr.add(1) }
+        pub fn equals(other: Key): Bool {
+          _ = other
+          true
+        }
+      }
+      fn main {
+        h = MyHandle.new()
+        h.swap()
+        mp = Hash(Key, Int).new()
+        t = spawn { mp.size }
+        _ = t.join()
+      }
+    """, "cannot")
+
+    // fn() in Set rejected:
+    reject_case(t, dir, "set_of_fn_spawn", """
+      fn main {
+        s = Set(fn(): Int).new()
+        t = spawn { s.size }
+        _ = t.join()
+      }
+    """, "Set element")
+
+    // Mutable handle returned from a function and sent across spawn:
+    reject_case(t, dir, "mutable_handle_st_return", """
+      import std.sync
+      class MyHandle {
+        pub m: sync.Mutex(Int) = sync.Mutex.new(0)
+        pub fn swap { self.m = sync.Mutex.new(1) }
+      }
+      fn make_handle: MyHandle {
+        return MyHandle.new()
+      }
+      fn main {
+        h = make_handle()
+        h.swap()
+        t = spawn {
+          h.m.with((v) { v })
+        }
+        _ = t.join()
+      }
+    """, "assigned")
+
+    // Mutable handle passed through try (?) and sent across spawn:
+    reject_case(t, dir, "mutable_handle_try", """
+      import std.sync
+      class Fail: Error {
+        pub message: String = "fail"
+      }
+      class MyHandle {
+        pub m: sync.Mutex(Int) = sync.Mutex.new(0)
+        pub fn swap { self.m = sync.Mutex.new(1) }
+      }
+      fn get_handle: MyHandle | Fail {
+        MyHandle.new()
+      }
+      fn helper: Int | Fail {
+        h = get_handle()?
+        h.swap()
+        t = spawn {
+          h.m.with((v) { v })
+        }
+        _ = t.join()
+        0
+      }
+      fn main {
+        _ = helper()
+      }
+    """, "assigned")
+
+    // Direct obj.initialize(...) on const class:
+    reject_case(t, dir, "direct_init_const_class", """
+      const class Cfg {
+        pub n: Int
+        fn initialize(self.n) {}
+      }
+      fn main {
+        c = Cfg.new(1)
+        c.initialize(2)
+      }
+    """, "initialize")
+
+    // Direct obj.initialize(...) on handle class:
+    reject_case(t, dir, "direct_init_handle_class", """
+      import std.sync
+      class MyHandle {
+        pub m: sync.Mutex(Int)
+        fn initialize(self.m) {}
+      }
+      fn main {
+        h = MyHandle.new(sync.Mutex.new(1))
+        h.initialize(sync.Mutex.new(2))
+        t = spawn { h.m.with((v) { v }) }
+        _ = t.join()
+      }
+    """, "initialize")
+
+    // Direct obj.initialize(...) on startup const class:
+    reject_case(t, dir, "direct_init_startup_const_class", """
+      class Config {
+        pub n: Int
+        fn initialize(self.n) {}
+      }
+      const cfg = Config.new(1)
+      fn main {
+        c = Config.new(2)
+        c.initialize(3)
+        puts(cfg.n)
+      }
+    """, "initialize")
+
+    // local_fn_escapes via string interpolation:
+    reject_case(t, dir, "local_fn_escape_interp", """
+      fn main {
+        x = 0
+        f = () { x += 1 }
+        s = "\${f}"
+        _ = s
+        h = spawn { x }
+        _ = h.join()
+      }
+    """, "cannot")
+
+    // local_fn_escapes via assigning local mutating fn into lambda escaping to spawn:
+    reject_case(t, dir, "local_fn_escape_nested_spawn", """
+      fn main {
+        x = 0
+        mutator = () { x += 1 }
+        outer = () { mutator() }
+        h = spawn { outer() }
+        _ = h.join()
+      }
+    """, "cannot")
+
+    // Nested lambda inside spawn mutating an outer local:
+    reject_case(t, dir, "nested_lambda_in_spawn_mutates_outer", """
+      fn main {
+        x = 0
+        h = spawn {
+          inner = () { x += 1 }
+          inner()
+        }
+        _ = h.join()
+      }
+    """, "spawn cannot assign")
+
+    // Nested lambda inside spawn mutating self field:
+    reject_case(t, dir, "nested_lambda_in_spawn_mutates_self", """
+      const class Box {
+        pub n: Int = 0
+        pub fn run {
+          h = spawn {
+            inner = () { self.n += 1 }
+            inner()
+          }
+          _ = h.join()
+        }
+      }
+      fn main {
+        b = Box.new()
+        b.run()
+      }
+    """, "const class")
+
+    // Sending Array(Ptr(Int)) across Channel:
+    reject_case(t, dir, "channel_array_ptr_int", """
+      import std.sync
+      fn main {
+        ch = sync.Channel(Array(Ptr(Int))).new(1)
+        xs: Array(Ptr(Int)) = []
+        _ = ch.send(xs)
+      }
+    """, "cannot")
+
+    // Sending ADT-wrapped Ptr(Int) across Channel:
+    reject_case(t, dir, "channel_adt_ptr_int", """
+      import std.sync
+      enum MaybePtr {
+        some_ptr(Ptr(Int))
+        empty
+      }
+      fn main {
+        ch = sync.Channel(MaybePtr).new(1)
+        _ = ch.send(MaybePtr.empty)
+      }
+    """, "cannot")
+
+    // Sending ADT-wrapped Ptr(Int) across spawn:
+    reject_case(t, dir, "spawn_adt_ptr_int", """
+      enum MaybePtr {
+        some_ptr(Ptr(Int))
+        empty
+      }
+      fn main {
+        v = MaybePtr.empty
+        h = spawn {
+          switch v {
+            case some_ptr(_) { 1 }
+            case empty { 0 }
+          }
+        }
+        _ = h.join()
+      }
+    """, "cannot")
+
+    // Non-const / mutating expression in class Field.default of a const class:
+    reject_case(t, dir, "field_default_bad_expr", """
+      class Counter {
+        pub n: Int = 0
+        pub fn inc { self.n += 1 }
+      }
+      class Box {
+        pub c: Counter = Counter.new()
+      }
+      const b = Box.new()
+      fn main {
+        c = Counter.new()
+        c.inc()
+        puts(b.c.n)
+      }
+    """, "constant b")
+    nil
+  })
+
+  t.test("type-checker-parser-initwalk-and-ffi-refusals", () {
+    dir = t.temp_dir()
+
+    // Escaping T[N] (CArray) field read on class:
+    reject_case(t, dir, "carray_field_read_class", """
+      class Holder {
+        pub buf: Int[4]
+        fn initialize {
+          self.buf[0] = 1
+        }
+      }
+      fn main {
+        h = Holder.new()
+        x = h.buf
+        _ = x
+      }
+    """, "C array")
+
+    // Escaping T[N] (CArray) field read on struct:
+    reject_case(t, dir, "carray_field_read_struct", """
+      struct Holder {
+        pub buf: Int[4]
+      }
+      fn read_buf(h: Holder) {
+        x = h.buf
+        _ = x
+      }
+      fn main {}
+    """, "C array")
+
+    // FFI C callback with C union by value:
+    reject_case(t, dir, "ffi_cb_c_union", """
+      lib C {
+        union U {
+          a: Int32
+          b: Float32
+        }
+        fun takes_cb(cb: fn(U): Int32): Int32
+      }
+      fn main {
+        _ = C.takes_cb
+      }
+    """, "C layout")
+
+    // FFI C callback with opaque type by value:
+    reject_case(t, dir, "ffi_cb_opaque", """
+      lib C {
+        fun make_opaque: Ptr(OpaqueHandle)
+        fun takes_cb(cb: fn(OpaqueHandle): Int32): Int32
+      }
+      fn main {
+        _ = C.takes_cb
+      }
+    """, "opaque")
+
+    // parse_if deeply chained else-if branches rejected cleanly with depth error (no SIGSEGV):
+    b = Buf.new()
+    b.push_str("fn main {\n  x = 0\n  if x == 0 {\n    puts(0)\n")
+    for i in 1..1050 {
+      b.push_str("  } else if x == ${i} {\n    puts(${i})\n")
+    }
+    b.push_str("  } else {\n    puts(-1)\n  }\n}\n")
+    reject_case(t, dir, "parse_if_depth_limit", b.to_s(), "nests deeper than")
+
+    // Direct-via-union recursive alias (type J = Int | Array(J) | J):
+    reject_case(t, dir, "recursive_alias_direct_union", """
+      type J = Int | Array(J) | J
+      fn main {
+        x: J = 1
+        _ = x
+      }
+    """, "itself")
+
+    // Mutual value-type cycle (struct A { b: B }; struct B { a: A }):
+    reject_case(t, dir, "mutual_struct_cycle", """
+      struct A { pub b: B }
+      struct B { pub a: A }
+      fn main {}
+    """, "cycle")
+
+    // Recursive ADT-via-struct cycle:
+    reject_case(t, dir, "recursive_adt_via_struct", """
+      struct Wrap { pub e: Node }
+      enum Node {
+        branch(Wrap)
+        leaf
+      }
+      fn main {}
+    """, "cycle")
+
+    // Generic self-referential struct cycle:
+    reject_case(t, dir, "generic_self_struct_cycle", """
+      struct Loop(T) {
+        pub next: Loop(T)
+      }
+      fn take(x: Loop(Int)) {
+        _ = x
+      }
+      fn main {}
+    """, "cycle")
+
+    // Recursive named union compiles cleanly in const, Mutex, and spawn without stack overflow:
+    rec_union_p = "${dir}/recursive_named_union_ok.av"
+    _ = fs.write(rec_union_p, """
+      import std.sync
+      type RecU = Int | Array(RecU)
+      fn make_u: RecU {
+        inner: Array(RecU) = [2, 3]
+        outer: Array(RecU) = [1, inner]
+        outer
+      }
+      const c = make_u()
+      fn main {
+        init_val: RecU = 1
+        m = sync.Mutex.new(init_val)
+        h = spawn {
+          v = c
+          _ = v
+          m.with((u) {
+            switch u {
+              case n: Int { n }
+              case xs: Array(RecU) { xs.size }
+            }
+          })
+        }
+        _ = h.join()
+      }
+    """)
+    if res = process.output(compiler, ["check", rec_union_p]) {
+      t.check_eq(res.status, 0, "recursive named union compiles cleanly in const, Mutex, and spawn")
+    } else _ {
+      t.fail("recursive named union check process failed")
+    }
+
+    // Shadowing receiver in switch arm binding:
+    reject_case(t, dir, "shadow_self_switch_arm", """
+      class Box {
+        pub v: Int | String = 1
+      }
+      fn (me: Box) bad: Int {
+        switch me.v {
+          case me: Int { me }
+          case String { 0 }
+        }
+      }
+      fn main {
+        _ = Box.new().bad()
+      }
+    """, "shadow")
+
+    // Shadowing receiver in lambda parameter:
+    reject_case(t, dir, "shadow_self_lambda_param", """
+      class Box {
+        pub n: Int = 1
+      }
+      fn (me: Box) bad: Int {
+        f = (me: Int) { me + 1 }
+        f(2)
+      }
+      fn main {
+        _ = Box.new().bad()
+      }
+    """, "shadow")
+
+    // InitWalk: deferred closure containing switch arm in initialize:
+    reject_case(t, dir, "initwalk_switch_arm_closure", """
+      class Boom {
+        pub a: Int
+        pub b: Array(Int)
+        fn initialize(flag: Int) {
+          self.a = 1
+          f = () {
+            switch flag {
+              case 1 { self.a }
+              else { 0 }
+            }
+          }
+          _ = f()
+          self.b = [2]
+        }
+      }
+      fn main {
+        _ = Boom.new(1)
+      }
+    """, "before")
+
+    // InitWalk: trailing block inside closure in initialize:
+    reject_case(t, dir, "initwalk_trailing_block_closure", """
+      fn call_it(f: fn(): Int): Int { f() }
+      class Boom {
+        pub a: Int
+        pub b: Array(Int)
+        fn initialize {
+          self.a = 1
+          g = () {
+            call_it () { self.a }
+          }
+          _ = g()
+          self.b = [2]
+        }
+      }
+      fn main {
+        _ = Boom.new()
+      }
+    """, "before")
+
+    // Two modules defining same-named Box where one is unshareable (canon_ty_key disambiguation):
+    mod_dir = t.temp_dir()
+    _ = fs.write("${mod_dir}/mod_safe.av", """
+      pub const class Box {
+        pub x: Int
+        pub fn initialize(self.x) {}
+      }
+    """)
+    _ = fs.write("${mod_dir}/mod_mut.av", """
+      pub class Box {
+        pub x: Int
+        pub fn initialize(self.x) {}
+      }
+    """)
+    canon_p = "${mod_dir}/main.av"
+    _ = fs.write(canon_p, """
+      import mod_safe
+      import mod_mut
+      fn run(ok: mod_safe.Box, bad: mod_mut.Box) {
+        h1 = spawn { ok.x }
+        h2 = spawn { bad.x }
+        _ = h1.join()
+        _ = h2.join()
+      }
+      fn main {
+        run(mod_safe.Box.new(1), mod_mut.Box.new(2))
+      }
+    """)
+    t.rejects(canon_p, "cannot be shared")
+    nil
+  })
+
+  t.finish()
+}

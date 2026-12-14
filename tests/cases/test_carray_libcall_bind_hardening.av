@@ -1,0 +1,156 @@
+// Regression tests covering inline C array (T[N]) handling in shared-closure
+// handle tracking, Mutex-guarded closure return checks, generic type
+// substitution, and struct zero-initialization; C library call handling in
+// Mutex guard escape walks, prover bounds-check preservation, and array
+// walk-mark preservation; blocking FFI pin ordering before operand snapshots
+// for nested inline C arrays in shared modules; and bindgen handling of
+// const/volatile-qualified struct and enum typedefs.
+
+import std.testing
+import std.fs
+import std.process
+
+// Extract the MIR text belonging to a single function `fn .../<name>(` from a
+// full `avant dump` output.
+fn extract_mir_fn(dump: String, marker: String): String {
+  lines = dump.split("\n")
+  out = ""
+  in_fn = false
+  for line in lines {
+    if !in_fn {
+      if line.starts_with("fn ") && line.contains(marker) {
+        in_fn = true
+        out = "${line}\n"
+      }
+    } else {
+      out = "${out}${line}\n"
+      if line == "}" {
+        break
+      }
+    }
+  }
+  out
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Inline C array of closures inside a Mutex-guarded class checks captures.
+  t.test("carray-mutex-closure-capture-refusal", () {
+    p = "${dir}/carray_mutex_closure_capture.av"
+    _ = fs.write(p, "import std.sync\n\ntype Cb = fn(): Int\n\nclass Counter {\n  pub n: Int = 0\n}\n\nclass Holder {\n  pub cbs: Cb?[2]\n}\n\nfn main {\n  c = Counter.new()\n  h = Holder.new()\n  h.cbs[0] = () {\n    c.n += 1\n    c.n\n  }\n  m = sync.Mutex(Holder).new(h)\n  _ = m\n}\n")
+    t.rejects(p, "closure captures c of type Counter, which cannot cross to another thread")
+    nil
+  })
+
+  // 2. Inline C array of closures returned from a Mutex-guarded method is refused.
+  t.test("carray-mutex-guarded-method-closure-return-refusal", () {
+    p = "${dir}/carray_mutex_return_closure.av"
+    _ = fs.write(p, "import std.sync\n\ntype Cb = fn(): Int\n\nstruct CbBox {\n  pub cbs: Cb?[2]\n}\n\nclass Guarded {\n  pub x: Int = 0\n\n  pub fn leak: CbBox {\n    b = CbBox {}\n    b.cbs[0] = () {\n      self.x += 1\n      self.x\n    }\n    b\n  }\n}\n\nfn main {\n  m = sync.Mutex(Guarded).new(Guarded.new())\n  _ = m\n}\n")
+    t.rejects(p, "returns a closure capturing self (or a value reached from it), which could run outside the lock")
+    nil
+  })
+
+  // 3. C library call inside a Mutex-guarded method cannot leak self-rooted values.
+  t.test("mutex-guarded-method-c-lib-call-refusal", () {
+    p = "${dir}/mutex_guard_c_lib_call.av"
+    _ = fs.write(p, "import std.sync\n\nlib C {\n  fun stash(xs: Array(Int))\n}\n\nclass Guarded {\n  pub xs: Array(Int) = [1, 2, 3]\n\n  pub fn escape {\n    C.stash(self.xs)\n  }\n}\n\nfn main {\n  m = sync.Mutex(Guarded).new(Guarded.new())\n  _ = m\n}\n")
+    t.rejects(p, "passes self (or a value reached from it) to stash, which may keep it")
+    nil
+  })
+
+  // 4. C library calls prevent unsound bounds-check and array walk-mark elision.
+  t.test("c-lib-call-prevents-bounds-and-walk-mark-elision", () {
+    p = "${dir}/lib_call_bounds_and_walk.av"
+    _ = fs.write(p, "lib C {\n  fun noop\n}\n\nfn test_bounds_lib_call(arr: Array(Int)): Int {\n  i = 0\n  if i < arr.size {\n    C.noop()\n    return arr[i]\n  }\n  0\n}\n\nfn test_walk_lib_call(arr: Array(Int)): Int {\n  sum = 0\n  arr.each (x) {\n    C.noop()\n    sum += x\n  }\n  sum\n}\n\nfn main {\n  a = [1, 2, 3]\n  _ = test_bounds_lib_call(a)\n  _ = test_walk_lib_call(a)\n}\n")
+    if res = process.output(compiler, ["dump", p]) {
+      t.check_eq(res.status, 0, "C library call bounds and walk-mark MIR dump succeeds")
+      bounds_fn = extract_mir_fn(res.stdout, "/test_bounds_lib_call(")
+      walk_fn = extract_mir_fn(res.stdout, "/test_walk_lib_call(")
+      t.check(bounds_fn.size > 0, "MIR dump contains test_bounds_lib_call")
+      t.check(bounds_fn.contains("check.bounds"), "C library call preserves check.bounds for subsequent array index")
+      t.check(walk_fn.size > 0, "MIR dump contains test_walk_lib_call")
+      t.check(walk_fn.contains("avant_array_walk_begin"), "C library call inside Array.each preserves avant_array_walk_begin")
+      t.check(walk_fn.contains("avant_array_walk_end"), "C library call inside Array.each preserves avant_array_walk_end")
+    } else _ {
+      t.fail("failed to dump MIR for C library call bounds and walk-mark test")
+    }
+    nil
+  })
+
+  // 5. Generic struct inline C array (T?[N]) substitutes type parameter cleanly.
+  t.test("generic-struct-inline-carray-substitution", () {
+    p = "${dir}/generic_carray_subst.av"
+    _ = fs.write(p, "struct Slot(T) {\n  pub items: T?[2]\n}\n\nfn main {\n  s = Slot(String) {}\n  s.items[0] = \"ok\"\n  s.items[1] = \"yes\"\n  n = Slot(Int) {}\n  n.items[0] = 42\n  s0 = s.items[0] ?? \"\"\n  s1 = s.items[1] ?? \"\"\n  n0 = n.items[0] ?? 0\n  puts(\"\${s0}:\${s1}:\${n0}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "generic struct with inline C array compiles and runs cleanly")
+      t.check_eq(res.stdout.strip(), "ok:yes:42", "generic inline C array preserves String? and Int? elements")
+    } else _ {
+      t.fail("failed to run generic struct inline C array test")
+    }
+    nil
+  })
+
+  // 6. Nested inline C arrays in shared modules zero-init and pass blocking FFI
+  //    without MIR verifier native-window slot violations.
+  t.test("nested-inline-carray-zero-init-and-blocking-ffi-pin-order", () {
+    grid_c = "${dir}/grid_helper.c"
+    _ = fs.write(grid_c, "#include <stdint.h>\n#include <stddef.h>\n#include <string.h>\nstruct Row {\n  const char *names[2];\n};\nstruct Grid {\n  struct Row r0;\n  struct Row r1;\n};\nint64_t inspect_grid(struct Grid g) {\n  if (g.r0.names[0] == NULL || g.r0.names[1] != NULL) {\n    return 0;\n  }\n  if (g.r1.names[0] != NULL || g.r1.names[1] == NULL) {\n    return 0;\n  }\n  if (strcmp(g.r0.names[0], \"alpha\") != 0 || strcmp(g.r1.names[1], \"beta\") != 0) {\n    return 0;\n  }\n  return 1;\n}\n")
+
+    grid_av = "${dir}/nested_grid_blocking.av"
+    grid_bin = "${dir}/nested_grid_blocking.bin"
+    _ = fs.write(grid_av, "struct Row {\n  pub names: String?[2]\n}\n\nstruct Grid {\n  pub r0: Row\n  pub r1: Row\n}\n\nlib C {\n  fun blocking inspect_grid(g: Grid): Int\n}\n\nfn main {\n  h = spawn { 0 }\n  _ = h.join()\n  g = Grid { r0: Row {}, r1: Row {} }\n  g.r0.names[0] = \"alpha\"\n  g.r1.names[1] = \"beta\"\n  ok = C.inspect_grid(g)\n  puts(\"\${ok}\")\n}\n")
+
+    if cres = process.output(compiler, ["compile", grid_av, grid_bin, "--debug", "--cc", grid_c]) {
+      t.check_eq(cres.status, 0, "nested inline C array blocking FFI test compiles cleanly in shared module")
+      if cres.status == 0 {
+        if rres = process.output(grid_bin, []) {
+          t.check_eq(rres.status, 0, "nested inline C array blocking FFI binary runs cleanly")
+          t.check_eq(rres.stdout.strip(), "1", "nested inline C array strings cross blocking C call intact")
+        } else _ {
+          t.fail("failed to run nested inline C array blocking FFI binary")
+        }
+      }
+    } else _ {
+      t.fail("failed to compile nested inline C array blocking FFI test")
+    }
+    nil
+  })
+
+  // 7. Bindgen resolves const/volatile-qualified struct and enum typedefs.
+  t.test("bindgen-cv-qualified-typedef-struct-and-enum", () {
+    bind_bin = "./runtime/build/avant-bind"
+    t.check(fs.exists(bind_bin), "avant-bind binary exists")
+
+    cv_h = "${dir}/cv_typedefs.h"
+    _ = fs.write(cv_h, "struct inner_c {\n  int x;\n};\ntypedef const struct inner_c const_inner_t;\nstruct inner_v {\n  int y;\n};\ntypedef volatile struct inner_v vol_inner_t;\nstruct outer {\n  const_inner_t v;\n  const_inner_t *p;\n  vol_inner_t w;\n};\nvoid take_c(const_inner_t *p);\nvoid take_v(vol_inner_t *p);\nenum color {\n  RED = 1\n};\ntypedef const enum color const_color_t;\nstruct painted {\n  const_color_t c;\n};\nvoid paint(const_color_t c);\n")
+
+    if bres = process.output(bind_bin, ["cvtest", cv_h]) {
+      t.check_eq(bres.status, 0, "avant-bind succeeds on const/volatile struct and enum typedefs")
+      out = bres.stdout
+      t.check(out.contains("struct ConstInner"), "avant-bind emits struct ConstInner")
+      t.check(out.contains("struct VolInner"), "avant-bind emits struct VolInner")
+      t.check(out.contains("struct Outer"), "avant-bind emits struct Outer")
+      t.check(out.contains("enum ConstColor"), "avant-bind emits enum ConstColor")
+      t.check(out.contains("struct Painted"), "avant-bind emits struct Painted")
+      t.check(out.contains("fun take_c(p: Ptr(ConstInner))"), "avant-bind emits take_c with Ptr(ConstInner)")
+      t.check(out.contains("fun take_v(p: Ptr(VolInner))"), "avant-bind emits take_v with Ptr(VolInner)")
+      t.check(out.contains("fun paint(c: ConstColor)"), "avant-bind emits paint with ConstColor")
+
+      cv_av = "${dir}/cv_typedefs.av"
+      _ = fs.write(cv_av, "${out}\nfn main {\n}\n")
+      if chk = process.output(compiler, ["check", cv_av]) {
+        t.check_eq(chk.status, 0, "avant-bind output for cv-qualified typedefs passes avant check")
+      } else _ {
+        t.fail("failed to run avant check on bindgen cv-qualified typedef output")
+      }
+    } else _ {
+      t.fail("failed to invoke avant-bind on cv_typedefs.h")
+    }
+    nil
+  })
+
+  t.finish()
+}

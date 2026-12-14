@@ -1,0 +1,529 @@
+// Regression tests covering HTTP handler compound capture freeze tracking,
+// C layout callback field validation (by-value C layouts and nested nullable
+// function pointers), WebSocket client outbound queue backpressure cap,
+// single monotonic deadlines for multi-read TCP and TLS operations,
+// clamping of large timeout_ms values without signed overflow, and bindgen
+// handling of enum pointers, enum inline arrays, and enum-colliding record
+// names.
+
+import std.fs
+import std.http
+import std.net
+import std.process
+import std.sync
+import std.testing
+import std.time
+import std.tls
+import std.ws
+
+lib ws_accept_ffi {
+  fun avant_ssl_ws_accept_key(key: String): String
+}
+
+fn make_self_signed_cert(dir: String): Bool {
+  cert = "${dir}/cert.pem"
+  key = "${dir}/key.pem"
+  out = process.output("openssl", [
+    "req",
+    "-x509",
+    "-newkey",
+    "rsa:2048",
+    "-keyout",
+    key,
+    "-out",
+    cert,
+    "-days",
+    "1",
+    "-nodes",
+    "-subj",
+    "/CN=localhost",
+    "-addext",
+    "subjectAltName=DNS:localhost,IP:127.0.0.1",
+  ])
+  if r = out {
+    return r.status == 0
+  }
+  false
+}
+
+fn extract_ws_key(req_text: String): String {
+  lines = req_text.split("\r\n")
+  for line in lines {
+    if line.starts_with("Sec-WebSocket-Key:") || line.starts_with("sec-websocket-key:") {
+      if colon = line.index_of(":") {
+        return line[(colon + 1)..].strip()
+      }
+    }
+  }
+  ""
+}
+
+fn make_chunk(n: Int): String {
+  b = Buf.new(n)
+  block = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  while b.size + block.size <= n {
+    b.push_str(block)
+  }
+  while b.size < n {
+    b.push_str("A")
+  }
+  b.to_s()
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+  cert = "${dir}/cert.pem"
+  key = "${dir}/key.pem"
+  t.check(make_self_signed_cert(dir), "generated self-signed test cert")
+
+  // 1. HTTP handler capture freeze tracking for compound types holding Array/Hash.
+  t.test("http-handler-compound-capture-freeze-refusal", () {
+    p_arr = "${dir}/handler_capture_struct_array.av"
+    _ = fs.write(p_arr, "import std.http\n\nstruct Cfg {\n  pub items: Array(Int)\n}\n\nfn main {\n  if s = http.listen(0) {\n    cfg = Cfg { items: [1, 2] }\n    s.get(\"/\", (req) {\n      http.Response.text(\"\${cfg.items.size}\")\n    })\n    cfg.items.push(3)\n  }\n}\n")
+    t.rejects(p_arr, "cannot mutate cfg: an HTTP handler registered above reads it on each of the server's loop threads, and it is read-only from the registration on")
+
+    p_hash = "${dir}/handler_capture_struct_hash.av"
+    _ = fs.write(p_hash, "import std.http\n\nstruct MapCfg {\n  pub tbl: Hash(String, Int)\n}\n\nfn main {\n  if s = http.listen(0) {\n    cfg = MapCfg { tbl: [\"a\": 1] }\n    s.get(\"/\", (req) {\n      http.Response.text(\"\${cfg.tbl.size}\")\n    })\n    cfg.tbl[\"b\"] = 2\n  }\n}\n")
+    t.rejects(p_hash, "cannot mutate cfg: an HTTP handler registered above reads it on each of the server's loop threads, and it is read-only from the registration on")
+    nil
+  })
+
+  // 2. C layout callback fields reject by-value C layouts and nested nullable function pointers.
+  t.test("c-layout-callback-field-validation", () {
+    p_val_param = "${dir}/clayout_cb_byval_param.av"
+    _ = fs.write(p_val_param, "lib C {\n  struct Inner {\n    x: Int32\n  }\n  struct Table {\n    cb: fn(Inner): Int32\n  }\n}\n\nfn main {\n}\n")
+    t.rejects(p_val_param, "C layout")
+
+    p_val_ret = "${dir}/clayout_cb_byval_ret.av"
+    _ = fs.write(p_val_ret, "lib C {\n  struct Inner {\n    x: Int32\n  }\n  struct Table {\n    cb: fn(Int32): Inner\n  }\n}\n\nfn main {\n}\n")
+    t.rejects(p_val_ret, "C layout")
+
+    p_nested_fn = "${dir}/clayout_cb_nested_nullable_fn.av"
+    _ = fs.write(p_nested_fn, "lib C {\n  struct Table {\n    cb: fn((fn(Int32): Int32)?): Int32\n  }\n}\n\nfn main {\n}\n")
+    t.rejects(p_nested_fn, "C layout fields must be C types, not")
+    nil
+  })
+
+  // 3. WebSocket client outbound queue cap returns WsSendError.full instead of growing unboundedly.
+  t.test("ws-client-outbound-queue-cap", () {
+    port_ch = sync.Channel(Int).new(1)
+    done_ch = sync.Channel(Int).new(1)
+    srv_h = spawn {
+      if lst = net.TcpListener.listen("127.0.0.1", 0) {
+        _ = port_ch.send(lst.port())
+        if conn = lst.accept(3000) {
+          _ = conn.set_read_timeout(2000)
+          req_buf = Buf.new()
+          while req_buf.size < 8192 {
+            if n = conn.read_into(req_buf, 1024) {
+              if n == 0 {
+                break
+              }
+              if req_buf.to_s().contains("\r\n\r\n") {
+                break
+              }
+            } else _ {
+              break
+            }
+          }
+          client_key = extract_ws_key(req_buf.to_s())
+          if client_key.size > 0 {
+            accept = ws_accept_ffi.avant_ssl_ws_accept_key(client_key)
+            resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
+            _ = conn.write(resp)
+            // Stop reading so kernel buffers and client outbound queue fill up.
+            _ = done_ch.recv(5000)
+          }
+          conn.close()
+        }
+        lst.close()
+      } else _ {
+        _ = port_ch.send(0)
+      }
+      0
+    }
+
+    port = port_ch.recv(3000) ?? 0
+    t.check(port > 0, "TcpListener bound for WS outbound queue cap test")
+    if port > 0 {
+      if client = ws.connect("ws://127.0.0.1:${port}/ws", timeout_ms: 2000) {
+        payload = make_chunk(131072)
+        hit_full = false
+        hit_closed = false
+        i = 0
+        while i < 128 {
+          res = client.send_text(payload)
+          switch res {
+            case e: http.WsSendError {
+              if e == http.WsSendError.full {
+                hit_full = true
+              } else {
+                hit_closed = true
+              }
+              break
+            }
+            case Void {
+              i += 1
+            }
+          }
+        }
+        t.check(hit_full, "WsClient outbound queue cap returned WsSendError.full under backpressure")
+        t.check(!hit_closed, "WsClient did not drop the connection before returning WsSendError.full")
+        client.close()
+      } else e {
+        t.fail("ws.connect failed: ${e.message}")
+      }
+    }
+
+    _ = done_ch.send(1)
+    _ = srv_h.join()
+    nil
+  })
+
+  // 4. Multi-read single monotonic deadline in net.TcpConn.read_exact and tls.Conn.read_exact/read_all.
+  t.test("tcp-and-tls-multi-read-single-monotonic-deadline", () {
+    // 4a. net.TcpConn.read_exact enforces one monotonic deadline and restores read_timeout_ms.
+    tcp_port_ch = sync.Channel(Int).new(1)
+    tcp_srv_h = spawn {
+      if lst = net.TcpListener.listen("127.0.0.1", 0) {
+        _ = tcp_port_ch.send(lst.port())
+        if conn = lst.accept(3000) {
+          // Send 3 bytes spaced 80 ms apart (t=0, 80, 160 ms), then stay quiet for 450 ms
+          // so read_exact(10) times out at ~200 ms and a follow-up read(1) verifies
+          // that read_timeout_ms was restored to 200 ms.
+          sent = 0
+          while sent < 3 {
+            if _ = conn.write("x") {
+              sent += 1
+              time.sleep_ms(80)
+            } else _ {
+              break
+            }
+          }
+          time.sleep_ms(450)
+          conn.close()
+        }
+        lst.close()
+      } else _ {
+        _ = tcp_port_ch.send(0)
+      }
+      0
+    }
+
+    tcp_port = tcp_port_ch.recv(3000) ?? 0
+    t.check(tcp_port > 0, "TcpListener bound for TCP deadline test")
+    if tcp_port > 0 {
+      if conn = net.TcpConn.connect("127.0.0.1", tcp_port, 2000) {
+        set_ok = true
+        switch conn.set_read_timeout(200) {
+          case e: net.NetError {
+            set_ok = false
+            t.fail("TcpConn.set_read_timeout failed: ${e.message()}")
+          }
+          case Void {
+          }
+        }
+        if set_ok {
+          t0 = now_ms()
+          timed_out = false
+          if _ = conn.read_exact(10) {
+            t.fail("TcpConn.read_exact(10) should have timed out on slow peer")
+          } else _ {
+            timed_out = true
+          }
+          elapsed = now_ms() - t0
+          t.check(timed_out, "TcpConn.read_exact timed out under single monotonic deadline")
+          t.check(elapsed >= 150 && elapsed < 600, "TcpConn.read_exact timed out within single 200 ms budget (elapsed=${elapsed} ms)")
+
+          // Verify read_timeout_ms was restored to ~200 ms after read_exact returned.
+          t1 = now_ms()
+          restored_timeout = false
+          if _ = conn.read(1) {
+            t.fail("follow-up TcpConn.read(1) should time out with restored 200 ms timeout")
+          } else _ {
+            restored_timeout = true
+          }
+          elapsed2 = now_ms() - t1
+          t.check(restored_timeout, "follow-up TcpConn.read(1) timed out after read_exact restored timeout")
+          t.check(elapsed2 >= 140 && elapsed2 < 450, "TcpConn restored read_timeout_ms cleanly (elapsed=${elapsed2} ms)")
+        }
+        conn.close()
+      } else e {
+        t.fail("TcpConn.connect failed: ${e.message()}")
+      }
+    }
+    _ = tcp_srv_h.join()
+
+    // 4b. tls.Conn.read_exact and tls.Conn.read_all enforce one monotonic deadline.
+    tls_port_ch = sync.Channel(Int).new(1)
+    tls_srv_h = spawn {
+      if lst = tls.listen(0, cert, key) {
+        _ = tls_port_ch.send(lst.port())
+        // Connection 1: slow drip for tls.Conn.read_exact(10).
+        if sc1 = lst.accept() {
+          i = 0
+          while i < 10 {
+            if _ = sc1.write_str("a") {
+              i += 1
+              time.sleep_ms(80)
+            } else _ {
+              break
+            }
+          }
+          sc1.close()
+        }
+        // Connection 2: slow drip for tls.Conn.read_all(10).
+        if sc2 = lst.accept() {
+          i = 0
+          while i < 10 {
+            if _ = sc2.write_str("b") {
+              i += 1
+              time.sleep_ms(80)
+            } else _ {
+              break
+            }
+          }
+          sc2.close()
+        }
+        lst.close()
+      } else _ {
+        _ = tls_port_ch.send(0)
+      }
+      0
+    }
+
+    tls_port = tls_port_ch.recv(3000) ?? 0
+    t.check(tls_port > 0, "tls.listen bound for TLS deadline test")
+    if tls_port > 0 {
+      if c1 = tls.connect("127.0.0.1", tls_port, false, cert) {
+        set_ok = true
+        switch c1.set_read_timeout(200) {
+          case e: tls.TlsError {
+            set_ok = false
+            t.fail("tls.Conn.set_read_timeout failed: ${e.message()}")
+          }
+          case Void {
+          }
+        }
+        if set_ok {
+          t0 = now_ms()
+          timed_out = false
+          if _ = c1.read_exact(10) {
+            t.fail("tls.Conn.read_exact(10) should have timed out on slow peer")
+          } else _ {
+            timed_out = true
+          }
+          elapsed = now_ms() - t0
+          t.check(timed_out, "tls.Conn.read_exact timed out under single monotonic deadline")
+          t.check(elapsed < 600, "tls.Conn.read_exact timed out in < 600 ms (elapsed=${elapsed} ms)")
+        }
+        c1.close()
+      } else e {
+        t.fail("tls.connect failed for read_exact deadline test: ${e.message()}")
+      }
+
+      if c2 = tls.connect("127.0.0.1", tls_port, false, cert) {
+        set_ok = true
+        switch c2.set_read_timeout(200) {
+          case e: tls.TlsError {
+            set_ok = false
+            t.fail("tls.Conn.set_read_timeout failed for read_all: ${e.message()}")
+          }
+          case Void {
+          }
+        }
+        if set_ok {
+          t0 = now_ms()
+          timed_out = false
+          if _ = c2.read_all(10) {
+            t.fail("tls.Conn.read_all(10) should have timed out on slow peer")
+          } else _ {
+            timed_out = true
+          }
+          elapsed = now_ms() - t0
+          t.check(timed_out, "tls.Conn.read_all timed out under single monotonic deadline")
+          t.check(elapsed < 600, "tls.Conn.read_all timed out in < 600 ms (elapsed=${elapsed} ms)")
+        }
+        c2.close()
+      } else e {
+        t.fail("tls.connect failed for read_all deadline test: ${e.message()}")
+      }
+    }
+    _ = tls_srv_h.join()
+    nil
+  })
+
+  // 5. Huge timeout_ms (Int.max) is clamped cleanly without overflow or spurious timeout.
+  t.test("huge-timeout-ms-clamping-without-overflow", () {
+    huge = 9223372036854775807
+
+    // 5a. net.TcpConn.connect and net.TcpListener.accept with huge timeout_ms.
+    tcp_port_ch = sync.Channel(Int).new(1)
+    tcp_ok_ch = sync.Channel(Int).new(1)
+    tcp_srv_h = spawn {
+      if lst = net.TcpListener.listen("127.0.0.1", 0) {
+        _ = tcp_port_ch.send(lst.port())
+        if sc = lst.accept(huge) {
+          if got = sc.read_exact(4) {
+            if (String.from_utf8(got) ?? "") == "ping" {
+              _ = sc.write("pong")
+            }
+          }
+          sc.close()
+          _ = tcp_ok_ch.send(1)
+        } else _ {
+          _ = tcp_ok_ch.send(0)
+        }
+        lst.close()
+      } else _ {
+        _ = tcp_port_ch.send(0)
+        _ = tcp_ok_ch.send(0)
+      }
+      0
+    }
+
+    tcp_port = tcp_port_ch.recv(3000) ?? 0
+    t.check(tcp_port > 0, "TcpListener bound for huge timeout test")
+    if tcp_port > 0 {
+      if cc = net.TcpConn.connect("127.0.0.1", tcp_port, huge) {
+        _ = cc.write("ping")
+        if reply = cc.read_exact(4) {
+          t.check_eq(String.from_utf8(reply) ?? "", "pong", "TcpConn.connect and TcpListener.accept succeeded with Int.max timeout_ms")
+        } else e {
+          t.fail("TcpConn read_exact failed after Int.max connect: ${e.message()}")
+        }
+        cc.close()
+      } else e {
+        t.fail("TcpConn.connect failed with Int.max timeout_ms: ${e.message()}")
+      }
+    }
+    accepted = tcp_ok_ch.recv(3000) ?? 0
+    t.check_eq(accepted, 1, "TcpListener.accept succeeded with Int.max timeout_ms")
+    _ = tcp_srv_h.join()
+
+    // 5b. http.get with timeout_ms: Int.max.
+    port_ch = sync.Channel(Int).new(1)
+    closer_ch = sync.Channel(http.ServerCloser).new(1)
+    http_h = spawn {
+      if srv = http.listen(0, host: "127.0.0.1") {
+        srv.get("/", (req) {
+          http.Response.text("ok-huge-timeout", 200)
+        })
+        _ = port_ch.send(srv.port())
+        _ = closer_ch.send(srv.closer())
+        srv.serve()
+      } else _ {
+        _ = port_ch.send(0)
+      }
+      0
+    }
+
+    hport = port_ch.recv(3000) ?? 0
+    t.check(hport > 0, "loopback HTTP server bound for huge timeout test")
+    if hport > 0 {
+      if resp = http.get("http://127.0.0.1:${hport}/", timeout_ms: huge) {
+        t.check_eq(resp.status, 200, "http.get with Int.max timeout_ms returned 200")
+        t.check_eq(resp.body_text() ?? "", "ok-huge-timeout", "http.get with Int.max timeout_ms returned expected body")
+      } else e {
+        t.fail("http.get with Int.max timeout_ms failed: ${e.message}")
+      }
+      if closer = closer_ch.recv(2000) {
+        closer.close()
+      }
+    }
+    _ = http_h.join()
+
+    // 5c. tls.connect with insecure: true, timeout_ms: Int.max.
+    tls_port_ch = sync.Channel(Int).new(1)
+    tls_srv_h = spawn {
+      if tlst = tls.listen(0, cert, key) {
+        _ = tls_port_ch.send(tlst.port())
+        if sc = tlst.accept() {
+          if got = sc.read_exact(4) {
+            if (String.from_utf8(got) ?? "") == "ping" {
+              _ = sc.write_str("pong")
+            }
+          }
+          sc.close()
+        }
+        tlst.close()
+      } else _ {
+        _ = tls_port_ch.send(0)
+      }
+      0
+    }
+
+    tport = tls_port_ch.recv(3000) ?? 0
+    t.check(tport > 0, "tls.listen bound for huge timeout TLS test")
+    if tport > 0 {
+      if tc = tls.connect("127.0.0.1", tport, insecure: true, timeout_ms: huge) {
+        _ = tc.write_str("ping")
+        if reply = tc.read_exact(4) {
+          t.check_eq(String.from_utf8(reply) ?? "", "pong", "tls.connect succeeded with insecure: true and Int.max timeout_ms")
+        } else e {
+          t.fail("tls.Conn.read_exact failed after Int.max tls.connect: ${e.message()}")
+        }
+        tc.close()
+      } else e {
+        t.fail("tls.connect failed with Int.max timeout_ms: ${e.message()}")
+      }
+    }
+    _ = tls_srv_h.join()
+    nil
+  })
+
+  // 6. Bindgen enum pointers, enum inline arrays, and enum-colliding fallback record names.
+  t.test("bindgen-enum-pointers-arrays-and-collision-guard", () {
+    bind_bin = "./runtime/build/avant-bind"
+    t.check(fs.exists(bind_bin), "avant-bind binary exists")
+
+    // 6a. Enum pointers and enum inline arrays emit underlying integer scalar types.
+    enum_h = "${dir}/enum_ptrs_and_arrays.h"
+    _ = fs.write(enum_h, "enum color {\n  RED = 1,\n  GREEN = 2\n};\nvoid get_color(enum color *out);\nvoid get_color_pp(enum color **out);\nstruct palette {\n  enum color colors[4];\n};\n")
+
+    if bres = process.output(bind_bin, ["enumptr", enum_h]) {
+      t.check_eq(bres.status, 0, "avant-bind succeeds on enum pointers and enum inline arrays")
+      out = bres.stdout
+      t.check(!out.contains("Ptr(Color)"), "avant-bind does not emit invalid Ptr(Color)")
+      t.check(!out.contains("Color[4]"), "avant-bind does not emit invalid Color[4]")
+      t.check(out.contains("fun get_color(out: Ptr(Int32))") || out.contains("fun get_color(out: Ptr(UInt32))"), "avant-bind emits scalar Ptr(Int32)/Ptr(UInt32) for enum color *")
+      t.check(out.contains("fun get_color_pp(out: Ptr(Ptr(Int32)?))") || out.contains("fun get_color_pp(out: Ptr(Ptr(UInt32)?))"), "avant-bind emits scalar Ptr(Ptr(Int32)?)/Ptr(Ptr(UInt32)?) for enum color **")
+      t.check(out.contains("colors: Int32[4]") || out.contains("colors: UInt32[4]"), "avant-bind emits scalar Int32[4]/UInt32[4] for enum color colors[4]")
+
+      enum_av = "${dir}/enum_ptrs_and_arrays.av"
+      _ = fs.write(enum_av, "${out}\nfn main {\n}\n")
+      if chk = process.output(compiler, ["check", enum_av]) {
+        t.check_eq(chk.status, 0, "avant-bind output for enum pointers and arrays passes avant check")
+      } else _ {
+        t.fail("failed to run avant check on bindgen enum pointer/array output")
+      }
+    } else _ {
+      t.fail("failed to invoke avant-bind on enum_ptrs_and_arrays.h")
+    }
+
+    // 6b. Record pointer whose fallback name collides with an accepted enum does not emit Ptr(Foo).
+    col_h = "${dir}/enum_record_collision.h"
+    _ = fs.write(col_h, "enum foo {\n  FOO_A = 1\n};\nvoid take_foo(struct Foo *p);\n")
+
+    if cres = process.output(bind_bin, ["enumcol", col_h]) {
+      out = cres.stdout
+      t.check(!out.contains("Ptr(Foo)"), "avant-bind does not emit colliding Ptr(Foo) when enum Foo exists")
+      if cres.status == 0 {
+        col_av = "${dir}/enum_record_collision.av"
+        _ = fs.write(col_av, "${out}\nfn main {\n}\n")
+        if chk = process.output(compiler, ["check", col_av]) {
+          t.check_eq(chk.status, 0, "avant-bind output for enum-colliding record passes avant check")
+        } else _ {
+          t.fail("failed to run avant check on bindgen enum-collision output")
+        }
+      }
+    } else _ {
+      t.fail("failed to invoke avant-bind on enum_record_collision.h")
+    }
+    nil
+  })
+
+  t.finish()
+}

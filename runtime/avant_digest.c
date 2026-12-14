@@ -20,8 +20,10 @@
  * links only into a program that imports std.digest (pipeline.av
  * fill_std_link). */
 #include "avant_rt.h"
+#include "avant_gc.h"
 
 #include <stdint.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -33,7 +35,6 @@
 /* ---- CRC-32, slicing by 8 */
 
 static uint32_t crc_tables[8][256];
-static int crc_tables_ready;
 
 static void crc_tables_init(void) {
   uint32_t i;
@@ -52,7 +53,6 @@ static void crc_tables_init(void) {
       crc_tables[j][i] = c;
     }
   }
-  __atomic_store_n(&crc_tables_ready, 1, __ATOMIC_RELEASE);
 }
 
 /* The inner CRC (not inverted) over n bytes. */
@@ -95,18 +95,21 @@ typedef size_t z_size_t;
 
 /* 1 once chosen; bit 1 the PCLMULQDQ fold, bit 2 the SHA extensions. */
 static int digest_paths;
+static pthread_once_t digest_once = PTHREAD_ONCE_INIT;
 
-static int digest_cpu(void) {
-  int p = __atomic_load_n(&digest_paths, __ATOMIC_ACQUIRE);
-  if (p != 0) {
-    return p;
-  }
-  p = 1;
+static void digest_init_once(void) {
+  int p = 1;
 #if defined(DIGEST_X86)
   /* The suite's internal variable: the portable code alone, so the
    * suite checks it on a machine that has the fast paths. */
-  const char *portable = getenv("AVANT_DIGEST_PORTABLE");
-  if (!(portable && portable[0] == '1')) {
+  int force_portable;
+  pthread_mutex_lock(&avant_env_mu);
+  {
+    const char *portable = getenv("AVANT_DIGEST_PORTABLE");
+    force_portable = portable && portable[0] == '1';
+  }
+  pthread_mutex_unlock(&avant_env_mu);
+  if (!force_portable) {
     unsigned a = 0, b = 0, c = 0, d = 0;
     unsigned max = __get_cpuid_max(0, 0);
     int sse41 = 0;
@@ -125,11 +128,17 @@ static int digest_cpu(void) {
     }
   }
 #endif
-  if (!__atomic_load_n(&crc_tables_ready, __ATOMIC_ACQUIRE)) {
-    crc_tables_init();
-  }
+  crc_tables_init();
   __atomic_store_n(&digest_paths, p, __ATOMIC_RELEASE);
-  return p;
+}
+
+static int digest_cpu(void) {
+  int p = __atomic_load_n(&digest_paths, __ATOMIC_ACQUIRE);
+  if (p != 0) {
+    return p;
+  }
+  pthread_once(&digest_once, digest_init_once);
+  return __atomic_load_n(&digest_paths, __ATOMIC_ACQUIRE);
 }
 
 /* The paths std.digest takes on this CPU, as digest_cpu chose them: bit 1

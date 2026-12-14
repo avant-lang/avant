@@ -207,10 +207,19 @@ static __attribute__((noinline, cold)) void hash_seed_draw_once(void) {
   uint32_t v = 0;
   uint64_t k[4];
   int i;
-  const char *fixed = getenv("AVANT_HASH_SEED");
+  int has_fixed = 0;
   int drawn = 0;
-  if (fixed && *fixed) {
-    v = (uint32_t)strtoul(fixed, NULL, 10);
+  pthread_mutex_lock(&avant_env_mu);
+  {
+    const char *fixed = getenv("AVANT_HASH_SEED");
+    if (fixed && *fixed) {
+      v = (uint32_t)strtoul(fixed, NULL, 10);
+      has_fixed = 1;
+    }
+  }
+  pthread_mutex_unlock(&avant_env_mu);
+  if (has_fixed) {
+    /* Fixed seed parsed under avant_env_mu. */
   } else if (getrandom(&v, sizeof v, GRND_NONBLOCK) == (ssize_t)sizeof v &&
              getrandom(k, sizeof k, GRND_NONBLOCK) == (ssize_t)sizeof k) {
     drawn = 1;
@@ -2278,12 +2287,59 @@ void avant_hash_user(void *hp, void *hashfn, void *eqfn) {
  * deeper ones are not guarded. */
 #define PROBE_MAX 64
 static __thread AvantHash *const *g_probes[PROBE_MAX];
+static __thread AvantHash *const **g_probes_far;
+static __thread int g_probes_far_cap;
 static __thread int g_probe_n;
+
+static pthread_once_t probes_far_once = PTHREAD_ONCE_INIT;
+static pthread_key_t probes_far_key;
+static int probes_far_keyed;
+
+static void probes_far_exit(void *p) {
+  (void)p;
+  free(g_probes_far);
+  g_probes_far = NULL;
+  g_probes_far_cap = 0;
+}
+
+static void probes_far_key_make(void) {
+  probes_far_keyed = pthread_key_create(&probes_far_key, probes_far_exit) == 0;
+}
+
+static __attribute__((noinline, cold)) void probe_push_far(AvantHash *const *hh, int n) {
+  int idx = n - PROBE_MAX;
+  if (idx >= g_probes_far_cap) {
+    int first = (g_probes_far == NULL);
+    int next = g_probes_far_cap ? g_probes_far_cap * 2 : 64;
+    while (next <= idx) {
+      if (next > INT32_MAX / 2) {
+        avant_trap_text("Hash user-key probe nesting overflow");
+      }
+      next *= 2;
+    }
+    AvantHash *const **grown = (AvantHash *const **)realloc(
+        g_probes_far, (size_t)next * sizeof(AvantHash *const *));
+    if (!grown) {
+      avant_trap_text("out of memory tracking nested Hash user-key probes");
+    }
+    g_probes_far = grown;
+    g_probes_far_cap = next;
+    if (first) {
+      (void)pthread_once(&probes_far_once, probes_far_key_make);
+      if (probes_far_keyed) {
+        (void)pthread_setspecific(probes_far_key, grown);
+      }
+    }
+  }
+  g_probes_far[idx] = hh;
+}
 
 static inline void probe_push(AvantHash *const *hh) {
   int n = g_probe_n;
-  if (n < PROBE_MAX) {
+  if (__builtin_expect(n < PROBE_MAX, 1)) {
     g_probes[n] = hh;
+  } else {
+    probe_push_far(hh, n);
   }
   g_probe_n = n + 1;
 }
@@ -2305,9 +2361,19 @@ __attribute__((visibility("hidden"))) void avant_hash_probe_drop(int n) {
 static __attribute__((noinline, cold)) void probe_guard_slow(const AvantHash *h, int32_t op) {
   static const char *names[] = {"a store", "delete", "clear"};
   int i;
-  int n = g_probe_n < PROBE_MAX ? g_probe_n : PROBE_MAX;
-  for (i = 0; i < n; i++) {
+  int n = g_probe_n;
+  int near_n = n < PROBE_MAX ? n : PROBE_MAX;
+  for (i = 0; i < near_n; i++) {
     if (*g_probes[i] == h) {
+      char text[256];
+      snprintf(text, sizeof(text),
+               "%s on a Hash while its key's own hash or equals runs for it: the probe that called them would read moved entries; a key type's hash and equals must not change the table they are called for",
+               op >= 0 && op <= 2 ? names[op] : "a change");
+      avant_trap_text(text);
+    }
+  }
+  for (i = PROBE_MAX; i < n; i++) {
+    if (*g_probes_far[i - PROBE_MAX] == h) {
       char text[256];
       snprintf(text, sizeof(text),
                "%s on a Hash while its key's own hash or equals runs for it: the probe that called them would read moved entries; a key type's hash and equals must not change the table they are called for",
@@ -2392,19 +2458,23 @@ static void *put_uk(AvantHash *h, const char *k, int32_t *found, int grow_first)
   uint32_t hv = ukey_hash(&h, k);
   /* Looked up before any growth, as put_ik. */
   if (find_user(&h, k, hv, &e, &pos)) {
+    HASH_FROZEN_TRAP(h, AVANT_FROZEN_HASH_STORE);
     if (found) {
       *found = 1;
     }
     return val_at(h, h->vals, e);
   }
+  HASH_FROZEN_TRAP(h, AVANT_FROZEN_HASH_STORE);
   if (needs_grow(h)) {
     grow(h);
     if (find_user(&h, k, hv, &e, &pos)) {
+      HASH_FROZEN_TRAP(h, AVANT_FROZEN_HASH_STORE);
       if (found) {
         *found = 1;
       }
       return val_at(h, h->vals, e);
     }
+    HASH_FROZEN_TRAP(h, AVANT_FROZEN_HASH_STORE);
   }
   if (found) {
     *found = 0;
@@ -2477,6 +2547,7 @@ void *avant_hash_take_uk(void *hp, const void *key, int32_t *found) {
     *found = 0;
     return (void *)g_hash_none;
   }
+  HASH_FROZEN_TRAP(h, AVANT_FROZEN_HASH_DELETE);
   return take_at(h, e, found);
 }
 

@@ -1,0 +1,270 @@
+// Regression tests covering bare type alias clash checks across modules and
+// signatures; pending-spawn isolation across coalescing, .or, defer, return,
+// try, while conditions, and diverging switch arms; empty collection literal
+// type inference in generic constructors; Void | Error union parity in switch,
+// Array.parallel, and if/else-if/else lowering; and clean rejection of
+// non-struct brace literals.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Bare type alias clash checks across local declarations, multiple
+  // imports, and public function signatures.
+  t.test("bare-type-alias-clash-checks", () {
+    sub1 = "${dir}/alias_clash_generic_ctor"
+    _ = fs.make_dir(sub1)
+    _ = fs.write("${sub1}/dep.av", "pub class Other(T) {\n  pub y: T\n\n  pub fn initialize(self.y) {}\n}\n\npub type Box = Other\n")
+    p1 = "${sub1}/main.av"
+    _ = fs.write(p1, "import dep\n\nclass Box(T) {\n  pub x: T\n\n  pub fn initialize(self.x) {}\n}\n\nfn main {\n  b = Box(Int).new(1)\n  puts(b.y)\n}\n")
+    if res = process.output(compiler, ["check", p1]) {
+      t.check(res.status > 0 && res.status < 128, "generic class Box clashing with imported pub type Box in constructor must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "generic alias constructor clash rejection is clean: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check alias_clash_generic_ctor")
+    }
+
+    sub2 = "${dir}/alias_clash_generic_type_ann"
+    _ = fs.make_dir(sub2)
+    _ = fs.write("${sub2}/dep.av", "pub class Other(T) {\n  pub y: T\n\n  pub fn initialize(self.y) {}\n}\n\npub type Box = Other\n")
+    p2 = "${sub2}/main.av"
+    _ = fs.write(p2, "import dep\n\nclass Box(T) {\n  pub x: T\n\n  pub fn initialize(self.x) {}\n}\n\nfn take(x: Box(Int)): Int {\n  x.y\n}\n\nfn main {\n  b = dep.Other(Int).new(1)\n  puts(take(b))\n}\n")
+    if res = process.output(compiler, ["check", p2]) {
+      t.check(res.status > 0 && res.status < 128, "generic class Box clashing with imported pub type Box in type annotation must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "generic alias annotation clash rejection is clean: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check alias_clash_generic_type_ann")
+    }
+
+    sub3 = "${dir}/alias_clash_nongeneric_struct"
+    _ = fs.make_dir(sub3)
+    _ = fs.write("${sub3}/dep.av", "pub struct Other {\n  pub y: Int\n}\n\npub type Point = Other\n")
+    p3 = "${sub3}/main.av"
+    _ = fs.write(p3, "import dep\n\nstruct Point {\n  pub x: Int\n}\n\nfn main {\n  p = Point { y: 1 }\n  puts(p.y)\n}\n")
+    if res = process.output(compiler, ["check", p3]) {
+      t.check(res.status > 0 && res.status < 128, "local struct Point clashing with imported pub type Point must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "non-generic struct alias clash rejection is clean: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check alias_clash_nongeneric_struct")
+    }
+
+    sub4 = "${dir}/alias_clash_two_imports_direct"
+    _ = fs.make_dir(sub4)
+    _ = fs.write("${sub4}/a.av", "pub type Foo = Int\n")
+    _ = fs.write("${sub4}/b.av", "pub struct Foo {\n  pub x: Int\n}\n")
+    p4 = "${sub4}/main.av"
+    _ = fs.write(p4, "import a\nimport b\n\nfn main {\n  x: Foo = 1\n  puts(x)\n}\n")
+    if res = process.output(compiler, ["check", p4]) {
+      t.check(res.status > 0 && res.status < 128, "two imports clashing on Foo in direct type use must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "two-import direct clash rejection is clean: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check alias_clash_two_imports_direct")
+    }
+
+    sub5 = "${dir}/alias_clash_two_imports_generic_fn"
+    _ = fs.make_dir(sub5)
+    _ = fs.write("${sub5}/a.av", "pub type Foo = Int\n")
+    _ = fs.write("${sub5}/b.av", "pub struct Foo {\n  pub x: Int\n}\n")
+    p5 = "${sub5}/main.av"
+    _ = fs.write(p5, "import a\nimport b\n\nfn id(x: T): Foo {\n  _ = x\n  1\n}\n\nfn main {\n  puts(id(1))\n}\n")
+    if res = process.output(compiler, ["check", p5]) {
+      t.check(res.status > 0 && res.status < 128, "two imports clashing on Foo in generic function signature must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "two-import generic function clash rejection is clean: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check alias_clash_two_imports_generic_fn")
+    }
+
+    sub6 = "${dir}/alias_clash_pub_fn_private_local"
+    _ = fs.make_dir(sub6)
+    _ = fs.write("${sub6}/a.av", "pub type S = Int\n")
+    _ = fs.write("${sub6}/m.av", "import a\n\nstruct S {\n  pub x: Int\n}\n\npub fn f: S {\n  S { x: 1 }\n}\n")
+    p6 = "${sub6}/main.av"
+    _ = fs.write(p6, "import m\n\nfn main {\n  _ = m.f()\n}\n")
+    if res = process.output(compiler, ["check", p6]) {
+      t.check(res.status > 0 && res.status < 128, "pub fn returning private local struct S must not be allowed via imported pub type S (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "private local struct visibility rejection is clean: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check alias_clash_pub_fn_private_local")
+    }
+    nil
+  })
+
+  // 2. Pending-spawn isolation across ??, .or, defer, return, try, while
+  // conditions, and diverging switch arms.
+  t.test("pending-spawn-isolation-rejected", () {
+    p1 = "${dir}/pending_spawn_coalesce_return_join.av"
+    _ = fs.write(p1, "fn maybe(ok: Bool): Int? {\n  if ok {\n    1\n  } else {\n    nil\n  }\n}\n\nfn run(flag: Bool): Int {\n  arr = [1, 2, 3]\n  h = spawn { arr.size }\n  v = maybe(flag) ?? return (h.join() ?? 0)\n  arr.push(4)\n  v + arr.size\n}\n\nfn main {\n  puts(run(true))\n}\n")
+    if res = process.output(compiler, ["check", p1]) {
+      t.check(res.status > 0 && res.status < 128, "joining inside ?? return fallback must not unfreeze continuation (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("cannot mutate arr") && !res.stderr.contains("internal error"), "reports E4000 cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_spawn_coalesce_return_join")
+    }
+
+    p2 = "${dir}/pending_spawn_or_join.av"
+    _ = fs.write(p2, "fn maybe(ok: Bool): Int? {\n  if ok {\n    1\n  } else {\n    nil\n  }\n}\n\nfn run(flag: Bool): Int {\n  arr = [1, 2, 3]\n  h = spawn { arr.size }\n  v = maybe(flag).or(h.join() ?? 0)\n  arr.push(4)\n  v + arr.size\n}\n\nfn main {\n  puts(run(true))\n}\n")
+    if res = process.output(compiler, ["check", p2]) {
+      t.check(res.status > 0 && res.status < 128, "joining inside .or fallback must not unfreeze continuation (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("cannot mutate arr") && !res.stderr.contains("internal error"), "reports E4000 cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_spawn_or_join")
+    }
+
+    p3 = "${dir}/pending_spawn_coalesce_if_both_join.av"
+    _ = fs.write(p3, "fn maybe(ok: Bool): Int? {\n  if ok {\n    1\n  } else {\n    nil\n  }\n}\n\nfn run(flag: Bool): Int {\n  arr = [1, 2, 3]\n  h = spawn { arr.size }\n  v = maybe(flag) ?? (if flag { h.join() ?? 0 } else { h.join() ?? 0 })\n  arr.push(4)\n  v + arr.size\n}\n\nfn main {\n  puts(run(true))\n}\n")
+    if res = process.output(compiler, ["check", p3]) {
+      t.check(res.status > 0 && res.status < 128, "joining inside ?? if-else fallback must not unfreeze continuation (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("cannot mutate arr") && !res.stderr.contains("internal error"), "reports E4000 cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_spawn_coalesce_if_both_join")
+    }
+
+    p4 = "${dir}/pending_spawn_defer_in_if.av"
+    _ = fs.write(p4, "fn main {\n  xs = [1, 2, 3]\n  if true {\n    defer spawn { _ = xs.size }\n    _ = 0\n  }\n  xs.push(4)\n}\n")
+    if res = process.output(compiler, ["check", p4]) {
+      t.check(res.status > 0 && res.status < 128, "defer spawn inside block must freeze subsequent mutation (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("cannot mutate xs") && !res.stderr.contains("internal error"), "reports E4000 cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_spawn_defer_in_if")
+    }
+
+    p5 = "${dir}/pending_spawn_defer_mutate_return_spawn.av"
+    _ = fs.write(p5, "fn work(c: Bool): JoinHandle(Int)? {\n  xs = [1, 2, 3]\n  defer xs.push(4)\n  if c {\n    return spawn { xs.size }\n  }\n  nil\n}\n\nfn main {\n  _ = work(true)\n}\n")
+    if res = process.output(compiler, ["check", p5]) {
+      t.check(res.status > 0 && res.status < 128, "returning spawn while defer mutates xs must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("cannot mutate xs") && !res.stderr.contains("internal error"), "reports E4000 cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_spawn_defer_mutate_return_spawn")
+    }
+
+    p6 = "${dir}/pending_spawn_defer_mutate_try_spawn.av"
+    _ = fs.write(p6, "struct Err: Error {\n  pub fn message: String {\n    \"err\"\n  }\n}\n\nfn maybe(h: JoinHandle(Int)): JoinHandle(Int) | Err {\n  h\n}\n\nfn work(c: Bool): JoinHandle(Int)? | Err {\n  xs = [1, 2, 3]\n  defer xs.push(4)\n  if c {\n    x = maybe(spawn { xs.size })?\n    return x\n  }\n  nil\n}\n\nfn main {\n  _ = work(true)\n}\n")
+    if res = process.output(compiler, ["check", p6]) {
+      t.check(res.status > 0 && res.status < 128, "try-propagating spawn while defer mutates xs must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("cannot mutate xs") && !res.stderr.contains("internal error"), "reports E4000 cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_spawn_defer_mutate_try_spawn")
+    }
+
+    p7 = "${dir}/pending_spawn_while_cond_mutate_and_spawn.av"
+    _ = fs.write(p7, "fn keep(h: JoinHandle(Int)): Bool {\n  _ = h\n  true\n}\n\nfn main {\n  xs = [1, 2, 3]\n  while (xs.pop() ?? 0) > 0 && keep(spawn { xs.size }) {}\n}\n")
+    if res = process.output(compiler, ["check", p7]) {
+      t.check(res.status > 0 && res.status < 128, "while condition mutating xs and spawning on xs across iterations must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000") && res.stderr.contains("cannot mutate xs") && !res.stderr.contains("internal error"), "reports E4000 cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check pending_spawn_while_cond_mutate_and_spawn")
+    }
+    nil
+  })
+
+  t.test("pending-spawn-isolation-accepted", () {
+    p1 = "${dir}/pending_spawn_switch_leaving_arm.av"
+    _ = fs.write(p1, "fn run(k: Int): Int {\n  xs = [1, 2, 3]\n  switch k {\n    case 1 {\n      h = spawn { xs.size }\n      _ = h\n      return 11\n    }\n    else {}\n  }\n  xs.push(4)\n  xs.size\n}\n\nfn main {\n  puts(\"\${run(1)},\${run(2)}\")\n}\n")
+    if res = process.output(compiler, ["run", p1]) {
+      t.check_eq(res.status, 0, "spawn inside diverging switch arm must not freeze post-switch mutation: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "11,4", "diverging switch arm returns 11 and else path mutates xs")
+    } else _ {
+      t.fail("failed to run pending_spawn_switch_leaving_arm")
+    }
+    nil
+  })
+
+  // 3. Empty array and hash literal inference in generic class constructors.
+  t.test("empty-collection-literal-generic-new-inference", () {
+    p1 = "${dir}/generic_new_empty_array.av"
+    _ = fs.write(p1, "class Box(T) {\n  pub xs: Array(T)\n  pub v: T\n\n  pub fn initialize(self.xs, self.v) {}\n}\n\nfn main {\n  b = Box.new([], 1)\n  b.xs.push(b.v)\n  puts(\"\${b.xs.size},\${b.xs[0]}\")\n}\n")
+    if res = process.output(compiler, ["run", p1]) {
+      t.check_eq(res.status, 0, "Box.new([], 1) infers Box(Int) cleanly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1,1", "Box.new([], 1) stores pushed Int element")
+    } else _ {
+      t.fail("failed to run generic_new_empty_array")
+    }
+
+    p2 = "${dir}/generic_new_empty_hash.av"
+    _ = fs.write(p2, "class Wrap(V) {\n  pub m: Hash(String, V)\n  pub v: V\n\n  pub fn initialize(self.m, self.v) {}\n}\n\nfn main {\n  w = Wrap.new([:], 1)\n  w.m[\"k\"] = w.v\n  puts(\"\${w.m.size},\${w.m[\"k\"] ?? 0}\")\n}\n")
+    if res = process.output(compiler, ["run", p2]) {
+      t.check_eq(res.status, 0, "Wrap.new([:], 1) infers Wrap(Int) cleanly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1,1", "Wrap.new([:], 1) stores inserted Hash value")
+    } else _ {
+      t.fail("failed to run generic_new_empty_hash")
+    }
+    nil
+  })
+
+  // 4. Void | Error union parity in switch, Array.parallel, and if/else-if/else
+  // lowering under AVANT_VERIFY=1 and --release.
+  t.test("void-error-union-switch-parallel-and-if-lowering", () {
+    p1 = "${dir}/void_error_switch.av"
+    _ = fs.write(p1, "struct MyErr: Error {\n  pub msg: String\n\n  pub fn message: String {\n    self.msg\n  }\n}\n\nfn f(x: Int): Void | MyErr {\n  switch x {\n    case 0 {\n      MyErr { msg: \"zero\" }\n    }\n    else {}\n  }\n}\n\nfn describe(x: Int): String {\n  f(x) else e {\n    return e.message()\n  }\n  \"ok\"\n}\n\nfn main {\n  puts(\"\${describe(0)},\${describe(1)}\")\n}\n")
+    if res = process.output(compiler, ["run", p1]) {
+      t.check_eq(res.status, 0, "mixed Void and Error switch compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "zero,ok", "switch returns MyErr for 0 and Void for 1")
+    } else _ {
+      t.fail("failed to run void_error_switch")
+    }
+
+    p2 = "${dir}/void_error_parallel.av"
+    _ = fs.write(p2, "struct Err: Error {\n  pub code: Int\n\n  pub fn message: String {\n    \"err-\${self.code}\"\n  }\n}\n\nfn step(x: Int): Void | Err {\n  if x < 0 {\n    return Err { code: x }\n  }\n}\n\nfn show(r: Void | Err): String {\n  r else e {\n    return e.message()\n  }\n  \"ok\"\n}\n\nfn main {\n  a = [1, 2, 3].parallel((x): Void | Err {\n    _ = x\n  })\n  b = [1, -2, 3].parallel((x): Void | Err {\n    if x < 0 {\n      step(x)?\n    }\n  })\n  puts(\"\${show(a[0])},\${show(b[0])},\${show(b[1])}\")\n}\n")
+    if res = process.output(compiler, ["run", p2]) {
+      t.check_eq(res.status, 0, "Array.parallel with Void | Err empty body and tail if-try compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "ok,ok,err--2", "Array.parallel propagates Void and Err accurately")
+    } else _ {
+      t.fail("failed to run void_error_parallel")
+    }
+
+    p3 = "${dir}/void_error_if_else_if.av"
+    _ = fs.write(p3, "struct Err1: Error {\n  pub fn message: String {\n    \"e1\"\n  }\n}\n\nstruct Err2: Error {\n  pub fn message: String {\n    \"e2\"\n  }\n}\n\nfn simple(b: Bool): String {\n  r: Void | Err1 = if b {\n    Err1 {}\n  } else {}\n  r else e {\n    return e.message()\n  }\n  \"void\"\n}\n\nfn chained(a: Bool, b: Bool): String {\n  r: Void | Err1 | Err2 = if a {\n    Err1 {}\n  } else if b {\n    Err2 {}\n  } else {}\n  r else e {\n    switch e {\n      case x: Err1 {\n        return x.message()\n      }\n      case x: Err2 {\n        return x.message()\n      }\n    }\n  }\n  \"void\"\n}\n\nfn main {\n  puts(\"\${simple(true)},\${simple(false)},\${chained(true, false)},\${chained(false, true)},\${chained(false, false)}\")\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p3]) {
+      t.check_eq(res.status, 0, "Void | Error if and else-if chain compiles and runs under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "e1,void,e1,e2,void", "else-if branch returns Err2 rather than Void under AVANT_VERIFY=1")
+    } else _ {
+      t.fail("failed to run void_error_if_else_if under AVANT_VERIFY=1")
+    }
+
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", "--release", p3]) {
+      t.check_eq(res.status, 0, "Void | Error if and else-if chain compiles and runs under AVANT_VERIFY=1 --release: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "e1,void,e1,e2,void", "else-if branch returns Err2 rather than Void under AVANT_VERIFY=1 --release")
+    } else _ {
+      t.fail("failed to run void_error_if_else_if under AVANT_VERIFY=1 --release")
+    }
+    nil
+  })
+
+  // 5. Non-struct brace literals must be rejected cleanly by the type checker.
+  t.test("non-struct-literal-rejected-cleanly", () {
+    p1 = "${dir}/enum_brace_literal.av"
+    _ = fs.write(p1, "enum Color {\n  red\n}\n\nfn main {\n  c = Color {}\n  _ = c\n}\n")
+    if res = process.output(compiler, ["check", p1]) {
+      t.check(res.status > 0 && res.status < 128, "enum brace literal Color {} must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("is not a struct") && !res.stderr.contains("L0001") && !res.stderr.contains("internal error"), "reports is not a struct cleanly without L0001: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check enum_brace_literal")
+    }
+
+    p2 = "${dir}/alias_enum_brace_literal.av"
+    _ = fs.write(p2, "enum Color {\n  red\n}\n\ntype MyColor = Color\n\nfn main {\n  c = MyColor {}\n  _ = c\n}\n")
+    if res = process.output(compiler, ["check", p2]) {
+      t.check(res.status > 0 && res.status < 128, "aliased enum brace literal MyColor {} must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("is not a struct") && !res.stderr.contains("L0001") && !res.stderr.contains("internal error"), "reports is not a struct cleanly without L0001: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check alias_enum_brace_literal")
+    }
+
+    p3 = "${dir}/alias_int_brace_literal.av"
+    _ = fs.write(p3, "type MyInt = Int\n\nfn main {\n  n = MyInt {}\n  _ = n\n}\n")
+    if res = process.output(compiler, ["check", p3]) {
+      t.check(res.status > 0 && res.status < 128, "primitive alias brace literal MyInt {} must be rejected (status=${res.status}): ${res.stderr}")
+      t.check((res.stderr.contains("is not a struct") || res.stderr.contains("unknown type")) && !res.stderr.contains("L0001") && !res.stderr.contains("internal error"), "rejects MyInt {} cleanly in frontend without L0001: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check alias_int_brace_literal")
+    }
+    nil
+  })
+
+  t.finish()
+}

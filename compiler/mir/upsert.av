@@ -116,6 +116,7 @@ class UpWalk {
   f: MFunc
   ts: MTypes
   start: Int
+  dest: Int
   set_name: String
   key: MOperand
   key_local: Int
@@ -131,7 +132,7 @@ class UpWalk {
   steps: Int = 0
   ok: Bool = true
 
-  fn initialize(self.f, self.ts, self.start, self.set_name, self.key, self.addr_taken, self.allow_trap) {
+  fn initialize(self.f, self.ts, self.start, self.dest, self.set_name, self.key, self.addr_taken, self.allow_trap) {
     self.key_local = up_local(key)
     self.seen = mir_bools(f.blocks.size, false)
     self.through = mir_bools(f.blocks.size, false)
@@ -168,6 +169,9 @@ class UpWalk {
       }
       st = blk.stmts[i]
       if st.kind == msk_call {
+        if st.dest == self.dest {
+          return false
+        }
         if up_direct(st) && st.callee == self.set_name && st.args.size == 2 && st.dest >= 0 {
           hl = up_local(st.args[0])
           if hl >= 0 && s.h[hl] && same_key(st.args[1], s) {
@@ -182,6 +186,13 @@ class UpWalk {
         return self.allow_trap && up_direct(st) && st.callee.starts_with("avant_trap_")
       }
       if st.kind == msk_assign {
+        if !self.allow_trap {
+          if r = st.rv {
+            if r.kind == mrk_checked || (r.kind == mrk_unary && r.op == mop_neg_chk) || (r.kind == mrk_binary && (r.op == mop_div || r.op == mop_rem || r.op == mop_shl || r.op == mop_shr)) {
+              return false
+            }
+          }
+        }
         if p = st.place {
           if p.last_deref() >= 0 {
             // A store into memory: never a local's value; not through a
@@ -191,6 +202,9 @@ class UpWalk {
               return false
             }
           } else {
+            if p.local == self.dest {
+              return false
+            }
             nh = false
             nk = false
             if p.proj.size == 0 && !self.addr_taken[p.local] {
@@ -214,7 +228,11 @@ class UpWalk {
             s.k[p.local] = nk
           }
         }
-      } else if st.kind != msk_check_bounds && st.kind != msk_barrier && st.kind != msk_barrier_at {
+      } else if st.kind == msk_check_bounds {
+        if !self.allow_trap {
+          return false
+        }
+      } else if st.kind != msk_barrier && st.kind != msk_barrier_at {
         // A bounds check traps or goes on; a barrier neither collects nor
         // touches the hash's values; anything else stops the pass.
         return false
@@ -268,6 +286,9 @@ fn up_widened_from(blk: MBlock, j: Int, k: Int): Int {
   i = j - 1
   while i >= 0 {
     st = blk.stmts[i]
+    if st.dest == k {
+      return -1
+    }
     if st.kind == msk_assign {
       if p = st.place, p.local == k {
         if p.proj.size > 0 {
@@ -347,10 +368,10 @@ fn up_try(m: MModule, f: MFunc, b: Int, j: Int, preds: Array(Array(Int)), taken:
   if kl < 0 && key.kind != mok_int && key.kind != mok_str {
     return false
   }
-  if st.dest < 0 || st.dest == hl || st.dest == kl {
+  if st.dest < 0 || taken[st.dest] || st.dest == hl || st.dest == kl {
     return false
   }
-  w = UpWalk.new(f, m.types, b, up_set_name(st.callee), key, taken, !m.shared)
+  w = UpWalk.new(f, m.types, b, st.dest, up_set_name(st.callee), key, taken, !m.shared && !m.recovers)
   hs = mir_bools(f.locals.size, false)
   ks = mir_bools(f.locals.size, false)
   hs[hl] = true
@@ -430,8 +451,6 @@ pub fn mir_upsert_pass(m: MModule): Int {
           st = block.stmts[j]
           if st.kind == msk_call && up_name(st.callee).size > 0 && up_try(m, f, b, j, preds, taken) {
             n += 1
-            // The new local is not address-taken.
-            taken.push(false)
           }
           j += 1
         }

@@ -1,0 +1,122 @@
+// Regression tests covering MIR lowering of while loops whose condition
+// leaves on every path, including switch and if conditions inside Mutex.with,
+// negated and compared leaving conditions, and basic-block allocation order
+// pinning head, body, and exit before condition-created blocks.
+
+import std.fs
+import std.process
+import std.testing
+
+fn extract_fn_mir(dump: String, marker: String): String {
+  lines = dump.split("\n")
+  out = ""
+  in_fn = false
+  for line in lines {
+    if !in_fn {
+      if line.starts_with("fn ") && line.contains(marker) {
+        in_fn = true
+        out = "${out}${line}\n"
+      }
+    } else {
+      out = "${out}${line}\n"
+      if line == "}" {
+        break
+      }
+    }
+  }
+  out
+}
+
+fn extract_bb(fn_mir: String, label: String): String {
+  lines = fn_mir.split("\n")
+  out = ""
+  in_bb = false
+  for line in lines {
+    if !in_bb {
+      if line == label {
+        in_bb = true
+      }
+    } else {
+      if line.starts_with("bb") || line == "}" {
+        break
+      }
+      out = "${out}${line}\n"
+    }
+  }
+  out
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Leaving while condition with switch inside Mutex.with must verify under
+  // AVANT_VERIFY=1 and execute each branch cleanly without entering the body.
+  t.test("while-leaving-cond-switch-exit", () {
+    p_switch = "${dir}/while_leaving_cond_switch.av"
+    _ = fs.write(p_switch, "import std.process\nimport std.sync\n\nfn run_switch_exit(k: Int): Int {\n  m = sync.Mutex(Int).new(0)\n  while m.with((v): Bool {\n    _ = v\n    switch k {\n      case 1 {\n        puts(\"10\")\n        exit(0)\n      }\n      else {\n        puts(\"20\")\n        exit(0)\n      }\n    }\n  }) {\n    return 99\n  }\n  0\n}\n\nfn main {\n  mode = process.env(\"CASE_MODE\") ?? \"1\"\n  k = if mode == \"1\" { 1 } else { 2 }\n  puts(run_switch_exit(k))\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", "CASE_MODE=1", compiler, "run", p_switch]) {
+      t.check_eq(res.status, 0, "leaving while switch condition (case 1) compiles and runs under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "10", "leaving while switch condition (case 1) prints 10")
+    } else _ {
+      t.fail("failed to run while_leaving_cond_switch case 1")
+    }
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", "CASE_MODE=2", compiler, "run", p_switch]) {
+      t.check_eq(res.status, 0, "leaving while switch condition (else) compiles and runs under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "20", "leaving while switch condition (else) prints 20")
+    } else _ {
+      t.fail("failed to run while_leaving_cond_switch else")
+    }
+    nil
+  })
+
+  // 2. Leaving while conditions using Mutex.with + if inside a nested for loop,
+  // as well as negated and compared leaving conditions, must verify and run
+  // cleanly without executing the loop body or post-while statements.
+  t.test("while-leaving-cond-mutex-if-and-compound", () {
+    p_nested = "${dir}/while_leaving_cond_mutex_nested.av"
+    _ = fs.write(p_nested, "import std.process\nimport std.sync\n\nfn run_mutex_if(m: sync.Mutex(Int), flag: Bool): Int {\n  seen = 0\n  for i in 0..1 {\n    _ = i\n    while m.with((v): Bool {\n      _ = v\n      if flag {\n        puts(\"if-true\")\n        exit(0)\n      } else {\n        puts(\"if-false\")\n        exit(0)\n      }\n    }) {\n      seen += 1\n    }\n    seen += 100\n  }\n  seen\n}\n\nfn run_mutex_neg_and_cmp(m: sync.Mutex(Int), flag: Bool): Int {\n  while !m.with((v): Bool {\n    _ = v\n    switch flag {\n      case true {\n        exit(0)\n      }\n      else {\n        exit(0)\n      }\n    }\n  }) {\n    return 1\n  }\n  while m.with((v): Int {\n    _ = v\n    switch flag {\n      case true {\n        exit(0)\n      }\n      else {\n        exit(0)\n      }\n    }\n  }) == 0 {\n    return 2\n  }\n  3\n}\n\nfn main {\n  m = sync.Mutex(Int).new(0)\n  mode = process.env(\"CASE_MODE\") ?? \"true\"\n  flag = mode == \"true\"\n  if false {\n    _ = run_mutex_neg_and_cmp(m, flag)\n  }\n  puts(run_mutex_if(m, flag))\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", "CASE_MODE=true", compiler, "run", p_nested]) {
+      t.check_eq(res.status, 0, "leaving while mutex if condition (true) verifies and runs under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "if-true", "leaving while mutex if condition (true) prints if-true")
+    } else _ {
+      t.fail("failed to run while_leaving_cond_mutex_nested true")
+    }
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", "CASE_MODE=false", compiler, "run", p_nested]) {
+      t.check_eq(res.status, 0, "leaving while mutex if condition (false) verifies and runs under AVANT_VERIFY=1: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "if-false", "leaving while mutex if condition (false) prints if-false")
+    } else _ {
+      t.fail("failed to run while_leaving_cond_mutex_nested false")
+    }
+    nil
+  })
+
+  // 3. MIR block allocation order for lower_while with a leaving condition must
+  // allocate head (bb1), body (bb2), and exit (bb3) before condition-created
+  // blocks (bb4+), and terminate both dead body and exit with unreachable.
+  t.test("while-leaving-cond-mir-block-order", () {
+    p_dump = "${dir}/while_leaving_cond_dump.av"
+    _ = fs.write(p_dump, "import std.sync\n\nfn run_switch_exit(k: Int): Int {\n  m = sync.Mutex(Int).new(0)\n  while m.with((v): Bool {\n    _ = v\n    switch k {\n      case 1 {\n        exit(0)\n      }\n      else {\n        exit(0)\n      }\n    }\n  }) {\n    return 99\n  }\n  0\n}\n\nfn main {\n  if false {\n    _ = run_switch_exit(1)\n  }\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "dump", p_dump]) {
+      t.check_eq(res.status, 0, "avant dump succeeds under AVANT_VERIFY=1 for leaving while condition: ${res.stderr}")
+      fn_mir = extract_fn_mir(res.stdout, "/run_switch_exit(")
+      t.check(fn_mir.size > 0, "MIR dump contains run_switch_exit")
+      bb0 = extract_bb(fn_mir, "bb0:")
+      bb1 = extract_bb(fn_mir, "bb1:")
+      bb2 = extract_bb(fn_mir, "bb2:")
+      bb3 = extract_bb(fn_mir, "bb3:")
+      t.check(bb0.contains("goto bb1"), "bb0 jumps to head block bb1: ${bb0}")
+      t.check(bb1.contains("switch "), "bb1 lowers the switch condition: ${bb1}")
+      t.check(bb1.contains("bb4") && bb1.contains("bb5"), "bb1 switches to condition-created blocks bb4+ allocated after body/exit: ${bb1}")
+      t.check(!bb1.contains("bb2") && !bb1.contains("bb3"), "bb1 does not target body (bb2) or exit (bb3) as condition arms: ${bb1}")
+      t.check(bb2.contains("unreachable"), "dead body block bb2 is terminated with unreachable: ${bb2}")
+      t.check(bb3.contains("unreachable"), "dead exit block bb3 is terminated with unreachable: ${bb3}")
+    } else _ {
+      t.fail("failed to dump while_leaving_cond_dump")
+    }
+    nil
+  })
+
+  t.finish()
+}

@@ -18,6 +18,9 @@ pub class BoundUse {
   pub args: Array(TypeName) = []
   pub arg_tys: Array(Ty) = []
   pub mod_name: String = ""
+  pub caller_mod: String = ""
+  pub fallback_mod: String = ""
+  pub ckey: String = ""
 
   fn initialize(self.loc) {
   }
@@ -40,6 +43,8 @@ pub class HashKeyUse {
 pub class TypeResolver {
   pub named: Hash(String, Int) = Hash(String, Int).new()
   pub collide: Hash(String, Int) = Hash(String, Int).new()
+  pub inst_cache: Hash(String, Ty) = Hash(String, Ty).new()
+  pub inst_emit_used: Set(String) = Set(String).new()
   // The opaque C types, by type_key(module, name): one per module that
   // writes the name (a module's lib block, else its other declarations
   // when no lib block writes it), so two packages' Ptr(Ctx) are two
@@ -66,6 +71,7 @@ pub class TypeResolver {
   pub tparam_names: Array(String) = []
   program: Program? = nil
   struct_inflight: Array(String) = []
+  inst_filling: Array(String) = []
   inst_depth: Int = 0
   // Set while a `fun` signature or a C layout's fields resolve: the only
   // places a C scalar type (Int8 ... Float32) may be named.
@@ -77,6 +83,7 @@ pub class TypeResolver {
   // it (the checker's resolve_in_module, a type's fields): a suggestion
   // names only a type that module sees; "" offers every type.
   pub scope_mod: String = ""
+  pub fallback_mod: String = ""
   // The type aliases (`type Ty = A | B`): by type_key(module, name), and
   // by the bare name when one module declares it (-1 when two do); the
   // ones being resolved, so an alias that names itself is an error.
@@ -97,6 +104,16 @@ pub class TypeResolver {
   rec_hash_key: Array(Ty) = []
   rec_hash_val: Array(Ty) = []
   pub bound_uses: Array(BoundUse) = []
+  bound_use_seen: Set(String) = Set(String).new()
+  pub bound_use_keys: Array(String) = []
+  // Transitive bounded generic instantiations referenced while filling
+  // an instance's fields, plus child instantiation edges, so later
+  // inst_cache hits replay every transitive bound under the new caller.
+  inst_trans_bounds: Hash(String, Array(BoundUse)) = Hash(String, Array(BoundUse)).new()
+  inst_trans_seen: Set(String) = Set(String).new()
+  inst_trans_hash_keys: Hash(String, Array(HashKeyUse)) = Hash(String, Array(HashKeyUse)).new()
+  inst_children: Hash(String, Array(String)) = Hash(String, Array(String)).new()
+  inst_child_seen: Set(String) = Set(String).new()
   pub hash_key_uses: Array(HashKeyUse) = []
 
   fn initialize {
@@ -265,6 +282,21 @@ pub class TypeResolver {
       return
     }
     if mod_name.size > 0 {
+      if _ = self.alias_ix.get(type_key(mod_name, tn.name)) {
+        return
+      }
+      if !bare_alias_blocked(tn.name, mod_name) {
+        saved_mod = self.scope_mod
+        self.scope_mod = mod_name
+        seen_alias = find_alias(tn)
+        self.scope_mod = saved_mod
+        if _ = seen_alias {
+          return
+        }
+      }
+      if _ = get_opaque_in(mod_name, tn.name) {
+        return
+      }
       if t0 = get_named(tn.name), t0.mod_name != mod_name && t0.mod_name.starts_with("std.") && !selected_from(mod_name, t0.mod_name, tn.name) {
         fail(tn.loc, std_bare_text(tn.name, t0.mod_name))
         return
@@ -447,6 +479,97 @@ pub class TypeResolver {
     get_named(name)
   }
 
+  pub fn has_tparam(name: String): Bool {
+    self.tparams.has(name)
+  }
+
+  // Whether bare type name `name` is visible in `mod_name`: declared in
+  // `mod_name`, `pub`-exported by a prelude module, or `pub`-exported by a
+  // module imported by `mod_name` (respecting selective imports for `std.*`).
+  pub fn has_visible_type(mod_name: String, name: String): Bool {
+    if t = get_named_in(mod_name, name) {
+      return true
+    }
+    if p = self.program {
+      if t = get_named_in("prelude", name), type_is_pub(p, "prelude", name) {
+        return true
+      }
+      for info in p.mods {
+        if info.name == mod_name {
+          for imp in info.imports {
+            if imp != mod_name && (!imp.starts_with("std.") || selected_from(mod_name, imp, name)) && type_is_pub(p, imp, name) {
+              if t2 = get_named_in(imp, name) {
+                return true
+              }
+            }
+          }
+          break
+        }
+      }
+      for info in p.mods {
+        if info.name != mod_name && info.name.starts_with("prelude_") && type_is_pub(p, info.name, name) {
+          if t3 = get_named_in(info.name, name) {
+            return true
+          }
+        }
+      }
+    }
+    false
+  }
+
+  // Map of bare type names visible in `mod_name` (declared in `mod_name`,
+  // `pub`-exported by a prelude module, or `pub`-exported by an imported
+  // module, respecting selective imports for `std.*`), including `type`
+  // aliases.
+  pub fn named_visible_in(mod_name: String): Hash(String, Int) {
+    out = Hash(String, Int).new()
+    imps = Set(String).new()
+    if p = self.program {
+      for info in p.mods {
+        if info.name == mod_name {
+          for imp in info.imports {
+            imps.add(imp)
+          }
+          break
+        }
+      }
+    }
+    for i, name in self.type_names {
+      m = self.type_name_mods[i]
+      if m == mod_name {
+        if id = self.named.get(type_key(m, name)) {
+          out[name] = id
+        }
+      } else if p = self.program {
+        if m == "prelude" || m.starts_with("prelude_") {
+          if type_is_pub(p, m, name) {
+            if id = self.named.get(type_key(m, name)) {
+              out[name] = id
+            }
+          }
+        } else if imps.has(m) {
+          if (!m.starts_with("std.") || selected_from(mod_name, m, name)) && type_is_pub(p, m, name) {
+            if id = self.named.get(type_key(m, name)) {
+              out[name] = id
+            }
+          }
+        }
+      }
+    }
+    for al in self.aliases {
+      if al.mod_name == mod_name {
+        out[al.name] = 1
+      } else if al.vis {
+        if al.mod_name == "prelude" || al.mod_name.starts_with("prelude_") {
+          out[al.name] = 1
+        } else if imps.has(al.mod_name) && (!al.mod_name.starts_with("std.") || selected_from(mod_name, al.mod_name, al.name)) {
+          out[al.name] = 1
+        }
+      }
+    }
+    out
+  }
+
   // The opaque C type name of module mod_name, or nil.
   pub fn get_opaque_in(mod_name: String, name: String): Ty? {
     if id = self.opaques.get(type_key(mod_name, name)) {
@@ -528,7 +651,18 @@ pub class TypeResolver {
   pub fn resolve(tn: TypeName): Ty {
     inner = resolve_core(tn)
     if tn.nilable {
-      return ty_nilable(no_hasher(inner, tn, "an optional"))
+      if !inner.is_void() {
+        inner = value_only(inner, tn)
+      }
+      if inner.is_union() && inner.rec && inner.members.size == 0 {
+        fail(tn.loc, "recursive type alias ${inner.name} cannot appear directly inside another union")
+        return self.t_int
+      }
+      u = ty_nilable(no_hasher(inner, tn, "an optional"))
+      if u.is_union() && u.includes_void() {
+        void_union_check(u, tn)
+      }
+      return u
     }
     inner
   }
@@ -556,7 +690,11 @@ pub class TypeResolver {
         params.push(no_hasher(resolve_value_uninline(arg), arg, "a function type"))
       }
       ret = if r = tn.ret {
-        no_hasher(resolve_uninline(r), r, "a function type")
+        rt = no_hasher(resolve_uninline(r), r, "a function type")
+        if !rt.is_void() {
+          rt = value_only(rt, r)
+        }
+        rt
       } else {
         self.t_void
       }
@@ -565,7 +703,15 @@ pub class TypeResolver {
     if tn.members.size > 0 {
       parts: Array(Ty) = []
       for member in tn.members {
-        parts.push(no_hasher(resolve(member), member, "a union"))
+        m = no_hasher(resolve(member), member, "a union")
+        if !m.is_void() {
+          m = value_only(m, member)
+        }
+        if m.is_union() && m.rec && m.members.size == 0 {
+          fail(member.loc, "recursive type alias ${m.name} cannot appear directly inside another union")
+          return self.t_int
+        }
+        parts.push(m)
       }
       u = ty_union_build(parts)
       if u.is_union() && u.includes_void() {
@@ -580,6 +726,9 @@ pub class TypeResolver {
     cs = c_scalar_of(tn.name)
     if cs > 0 {
       reject_args(tn)
+      // Source of truth: C scalar types (including UInt8/Int8 used in
+      // T[N].to_s) are allowed only in `fun` signatures and C layout fields
+      // (relied on by lower_carray_to_s in compiler/mir/lower_ffi.av).
       if !self.c_scalar_ok {
         view = ty_c_view(ty_c_scalar(cs))
         fail(tn.loc, "${tn.name} is a C type: it is allowed in a `fun` signature and a C layout's field only (in Avant it is ${view.show()})")
@@ -663,10 +812,13 @@ pub class TypeResolver {
       why = hash_type_problem(hk, hv)
       if why.size > 0 {
         fail(tn.loc, why)
-      } else if hk.is_struct() {
+      } else if hk.is_struct() || hk.is_enum() {
         use = HashKeyUse.new(tn.loc, hk)
         use.mod_name = self.scope_mod
         self.hash_key_uses.push(use)
+        if self.inst_filling.size > 0 {
+          record_trans_hash_key(self.inst_filling[self.inst_filling.size - 1], use)
+        }
       }
       return ty_hash(hk, hv)
     }
@@ -679,11 +831,14 @@ pub class TypeResolver {
       why = set_type_problem(se)
       if why.size > 0 {
         fail(tn.loc, why)
-      } else if se.is_struct() {
+      } else if se.is_struct() || se.is_enum() {
         use = HashKeyUse.new(tn.loc, se)
         use.mod_name = self.scope_mod
         use.what = "a Set element"
         self.hash_key_uses.push(use)
+        if self.inst_filling.size > 0 {
+          record_trans_hash_key(self.inst_filling[self.inst_filling.size - 1], use)
+        }
       }
       return ty_set(se, self.t_bool)
     }
@@ -693,12 +848,15 @@ pub class TypeResolver {
         return self.t_int
       }
       // A task whose block gives nothing: JoinHandle(Void).
-      if tn.args[0].name == "Void" && tn.args[0].args.size == 0 {
+      if tn.args[0].name == "Void" && tn.args[0].args.size == 0 && !tn.args[0].nilable {
         return ty_join(self.t_void)
       }
       return ty_join(no_hasher(resolve_value_uninline(tn.args[0]), tn.args[0], "a JoinHandle"))
     }
-    if idef = find_interface(tn.name) {
+    if id = self.tparams.get(tn.name), tn.args.size == 0 && tn.mod_name.size == 0 && !tn.pinned {
+      return ty_var(tn.name)
+    }
+    if idef = find_interface_for(tn) {
       return reject_iface_value(tn, idef)
     }
     if tn.name == "Ptr" {
@@ -707,7 +865,7 @@ pub class TypeResolver {
         return self.t_int
       }
       inner = tn.args[0]
-      if inner.name == "Void" {
+      if inner.name == "Void" && !inner.nilable {
         reject_args(inner)
         return ty_ptr(self.t_void)
       }
@@ -717,12 +875,16 @@ pub class TypeResolver {
       // value's.
       saved = self.c_scalar_ok
       self.c_scalar_ok = true
-      if inner.mod_name.size == 0 && inner.args.size == 0 && self.scope_mod.size > 0 {
+      if !inner.nilable && inner.mod_name.size == 0 && inner.args.size == 0 && self.scope_mod.size > 0 {
         if own = get_named_in(self.scope_mod, inner.name), own.is_clayout() {
           // The module's own C layout of that name, not another
           // module's (a C layout's name is its module's).
           self.c_scalar_ok = saved
           return ty_ptr(own)
+        }
+        if opq = get_opaque_in(self.scope_mod, inner.name), !has_visible_type(self.scope_mod, inner.name) {
+          self.c_scalar_ok = saved
+          return ty_ptr(opq)
         }
       }
       pt = no_hasher(resolve_uninline(inner), inner, "a Ptr")
@@ -733,9 +895,6 @@ pub class TypeResolver {
       }
       return ty_ptr(pt)
     }
-    if id = self.tparams.get(tn.name), tn.args.size == 0 {
-      return ty_var(tn.name)
-    }
     if tn.args.size > 0 && self.aliases.size > 0 {
       if g = generic_alias_target(tn) {
         use = clone_type_name(tn)
@@ -744,47 +903,59 @@ pub class TypeResolver {
         return instantiate_template(use)
       }
     }
-    ntmpl = template_count(tn.name)
-    if ntmpl > 0 && tn.mod_name.size == 0 && self.scope_mod.size > 0 {
-      sm = std_owner_of(tn.name, self.scope_mod)
-      if sm.size > 0 && template_in(sm, tn.name) {
-        // A std module's generic type named bare: a program's own (or an
-        // import's) is meant, else the qualified spelling is asked for.
+    if tn.mod_name.size > 0 {
+      if template_in(tn.mod_name, tn.name) {
+        return instantiate_template(tn)
+      }
+    } else if self.scope_mod.size > 0 {
+      if template_in(self.scope_mod, tn.name) {
+        use = clone_type_name(tn)
+        use.mod_name = self.scope_mod
+        return instantiate_template(use)
+      }
+      own_non_tmpl = false
+      if _ = get_named_in(self.scope_mod, tn.name) {
+        own_non_tmpl = true
+      } else if _ = self.alias_ix.get(type_key(self.scope_mod, tn.name)) {
+        own_non_tmpl = true
+      }
+      if !own_non_tmpl && template_count(tn.name) > 0 {
         owners = template_owners(tn.name)
         if owners.size == 1 {
+          all_owners = seen_owners(tn.name, self.scope_mod)
+          if all_owners.size > 1 {
+            fail(tn.loc, owners_clash_text(tn.name, all_owners))
+            return self.t_int
+          }
           use = clone_type_name(tn)
           use.mod_name = owners[0]
           return instantiate_template(use)
         }
-        if owners.size == 0 {
-          fail(tn.loc, std_bare_text(tn.name, sm))
-        } else {
+        if owners.size > 1 {
           fail(tn.loc, owners_clash_text(tn.name, owners))
+          return self.t_int
         }
-        return self.t_int
+        if !has_visible_type(self.scope_mod, tn.name) {
+          if _ = find_alias(tn) {
+          } else {
+            sm = std_owner_of(tn.name, self.scope_mod)
+            if sm.size > 0 && template_in(sm, tn.name) {
+              fail(tn.loc, std_bare_text(tn.name, sm))
+              return self.t_int
+            }
+            if tn.args.size > 0 {
+              fail(tn.loc, "unknown type ${tn.name}${type_hint(tn.name)}")
+              return self.t_int
+            }
+          }
+        }
       }
-    }
-    if ntmpl > 0 {
-      if tn.mod_name.size == 0 && ntmpl > 1 {
-        owners = template_owners(tn.name)
-        if owners.size == 1 {
-          use = clone_type_name(tn)
-          use.mod_name = owners[0]
-          return instantiate_template(use)
-        }
-        if owners.size == 0 {
-          fail(tn.loc, "unknown type ${tn.name}")
-        } else {
-          fail(tn.loc, owners_clash_text(tn.name, owners))
-        }
-        return self.t_int
-      }
+    } else if template_count(tn.name) > 0 {
       return instantiate_template(tn)
     }
     reject_args(tn)
     if tn.mod_name.size > 0 {
-      if al0 = find_alias(tn), alias_names_itself(al0) {
-        // A recursive alias pinned to its module (pin_type_name).
+      if al0 = find_alias(tn) {
         return resolve_alias(al0, tn)
       }
       if found = get_named_in(tn.mod_name, tn.name) {
@@ -794,23 +965,75 @@ pub class TypeResolver {
         }
         return found
       }
+      if opq = get_opaque_in(tn.mod_name, tn.name) {
+        return opq
+      }
+      if found = get_named(tn.name), found.ty_args.size > 0 && found.mod_name == tn.mod_name {
+        return found
+      }
+      fail(tn.loc, "unknown type ${tn.name}${type_hint(tn.name)}")
+      return self.t_int
     }
-    if found = get_named(tn.name) {
-      if found.template {
-        fail(tn.loc, "${tn.name} needs type arguments")
+    if self.scope_mod.size > 0 {
+      if found = get_named_in(self.scope_mod, tn.name) {
+        if found.template {
+          fail(tn.loc, "${tn.name} needs type arguments")
+          return self.t_int
+        }
+        return found
+      }
+      if i_own = self.alias_ix.get(type_key(self.scope_mod, tn.name)) {
+        return resolve_alias(self.aliases[i_own], tn)
+      }
+      owners = seen_owners(tn.name, self.scope_mod)
+      if owners.size == 1 {
+        if found = get_named_in(owners[0], tn.name) {
+          if found.template {
+            fail(tn.loc, "${tn.name} needs type arguments")
+            return self.t_int
+          }
+          return found
+        }
+      }
+      if owners.size > 1 {
+        fail(tn.loc, owners_clash_text(tn.name, owners))
         return self.t_int
       }
-      if tn.mod_name.size == 0 && self.scope_mod.size > 0 && found.mod_name != self.scope_mod && found.mod_name.starts_with("std.") && !selected_from(self.scope_mod, found.mod_name, tn.name) {
+      if al = find_alias(tn) {
+        return resolve_alias(al, tn)
+      }
+      if opq = get_opaque_for("", tn.name) {
+        return opq
+      }
+      if found = get_named(tn.name), found.ty_args.size > 0 {
+        return found
+      }
+      if found = get_named(tn.name), found.mod_name != self.scope_mod && found.mod_name.starts_with("std.") && !selected_from(self.scope_mod, found.mod_name, tn.name) {
         fail(tn.loc, std_bare_text(tn.name, found.mod_name))
         return self.t_int
       }
-      return found
-    }
-    if al = find_alias(tn) {
-      return resolve_alias(al, tn)
-    }
-    if opq = get_opaque_for(tn.mod_name, tn.name) {
-      return opq
+      sm = std_owner_of(tn.name, self.scope_mod)
+      if sm.size > 0 && !selected_from(self.scope_mod, sm, tn.name) {
+        fail(tn.loc, std_bare_text(tn.name, sm))
+        return self.t_int
+      }
+    } else {
+      if found = get_named(tn.name) {
+        if found.template {
+          fail(tn.loc, "${tn.name} needs type arguments")
+          return self.t_int
+        }
+        return found
+      }
+      if al = find_alias(tn) {
+        return resolve_alias(al, tn)
+      }
+      if opq = get_opaque_for("", tn.name) {
+        return opq
+      }
+      if found = get_named(tn.name), found.ty_args.size > 0 {
+        return found
+      }
     }
     if tn.mod_name.size == 0 {
       both = opaque_ambiguous(tn.name)
@@ -889,6 +1112,22 @@ pub class TypeResolver {
       buf.push_str("__")
       buf.push_str(mangle_ty(arg))
     }
+    buf.to_s()
+  }
+
+  pub fn canon_inst_key(mod_name: String, name: String, args: Array(Ty)): String {
+    buf = Buf.new()
+    buf.push_str(mod_name)
+    buf.push_str("::")
+    buf.push_str(name)
+    buf.push_str("<")
+    for i, arg in args {
+      if i > 0 {
+        buf.push_str(",")
+      }
+      buf.push_str(canon_ty_key(arg))
+    }
+    buf.push_str(">")
     buf.to_s()
   }
 
@@ -998,6 +1237,40 @@ pub class TypeResolver {
     nil
   }
 
+  pub fn find_interface_in(mod_name: String, name: String): InterfaceDef? {
+    if p = self.program {
+      for idef in p.interfaces {
+        if idef.name == name && idef.mod_name == mod_name {
+          return idef
+        }
+      }
+    }
+    nil
+  }
+
+  pub fn find_interface_for(tn: TypeName): InterfaceDef? {
+    if tn.mod_name.size > 0 {
+      return find_interface_in(tn.mod_name, tn.name)
+    }
+    if self.scope_mod.size > 0 {
+      if own = find_interface_in(self.scope_mod, tn.name) {
+        return own
+      }
+      if concrete = get_named_in(self.scope_mod, tn.name), !concrete.is_iface() {
+        return nil
+      }
+      if _ = self.alias_ix.get(type_key(self.scope_mod, tn.name)) {
+        return nil
+      }
+      owners = seen_owners(tn.name, self.scope_mod)
+      if owners.size == 1 {
+        return find_interface_in(owners[0], tn.name)
+      }
+      return nil
+    }
+    find_interface(tn.name)
+  }
+
   pub fn defines_type(name: String): Bool {
     if type_is_builtin(name) {
       return true
@@ -1051,7 +1324,7 @@ pub class TypeResolver {
     arg_tys: Array(Ty) = []
     mark0 = self.err_count()
     for arg in tn.args {
-      arg_tys.push(resolve(arg))
+      arg_tys.push(no_hasher(resolve_value_uninline(arg), arg, "a type argument"))
       if new_err_since(mark0) {
         return self.t_int
       }
@@ -1102,6 +1375,11 @@ pub class TypeResolver {
       subst_type_in_expr(c, from, to)
       f.default = c
     }
+    if cx = field.count {
+      c2 = clone_expr(cx)
+      subst_type_in_expr(c2, from, to)
+      f.count = c2
+    }
     f
   }
 
@@ -1118,9 +1396,15 @@ pub class TypeResolver {
       // A field's type names the types its template's module sees (the
       // type arguments are pinned where the instance is made).
       saved_scope = self.scope_mod
+      saved_fb = self.fallback_mod
       self.scope_mod = ty.mod_name
+      if self.fallback_mod.size == 0 && saved_scope.size > 0 && saved_scope != ty.mod_name {
+        self.fallback_mod = saved_scope
+      }
+      qualify_seen(field.type, ty.mod_name)
       fty = no_hasher(resolve_value(field.type), field.type, "a field")
       self.scope_mod = saved_scope
+      self.fallback_mod = saved_fb
       if cx = field.count {
         if d = field.default {
           fail(field.loc, "inline array fields are zero-initialized and cannot have a default")
@@ -1158,16 +1442,38 @@ pub class TypeResolver {
   // and built-in names are left as they are.
   pub fn pin_type_name(tn: TypeName) {
     if !tn.fn_type && tn.members.size == 0 && !tn.pinned && tn.args.size > 0 {
-      if g = generic_alias_target(tn) {
-        // An alias of a generic: the generic itself, with these arguments.
-        tn.name = g.name
-        tn.mod_name = g.mod_name
+      skip_gen_alias = false
+      if tn.mod_name.size > 0 {
+        if template_in(tn.mod_name, tn.name) {
+          skip_gen_alias = true
+        }
+      } else if self.scope_mod.size > 0 && template_in(self.scope_mod, tn.name) {
+        skip_gen_alias = true
+      }
+      if !skip_gen_alias {
+        if g = generic_alias_target(tn) {
+          // An alias of a generic: the generic itself, with these arguments.
+          tn.name = g.name
+          tn.mod_name = g.mod_name
+        }
       }
     }
     if !tn.fn_type && tn.members.size == 0 && !tn.pinned && tn.args.size == 0 {
-      if al = find_alias(tn) {
-        // An alias is the type it names, wherever the instance is read.
-        expand_alias_name(tn, al)
+      skip_alias = false
+      if tn.mod_name.size == 0 {
+        if _ = self.tparams.get(tn.name) {
+          skip_alias = true
+        } else if self.scope_mod.size > 0 && bare_alias_blocked(tn.name, self.scope_mod) {
+          skip_alias = true
+        }
+      } else if _ = get_named_in(tn.mod_name, tn.name) {
+        skip_alias = true
+      }
+      if !skip_alias {
+        if al = find_alias(tn) {
+          // An alias is the type it names, wherever the instance is read.
+          expand_alias_name(tn, al)
+        }
       }
     }
     for a in tn.args {
@@ -1182,36 +1488,87 @@ pub class TypeResolver {
     if tn.fn_type || tn.members.size > 0 || tn.pinned {
       return
     }
-    if id = self.tparams.get(tn.name), tn.args.size == 0 {
+    if id = self.tparams.get(tn.name), tn.args.size == 0 && tn.mod_name.size == 0 {
       return
     }
-    if template_count(tn.name) > 0 {
-      if tn.mod_name.size == 0 && (template_count(tn.name) > 1 || std_owner_of(tn.name, self.scope_mod).size > 0) {
-        owners = template_owners(tn.name)
-        if owners.size == 1 {
-          tn.mod_name = owners[0]
+    if tn.mod_name.size > 0 {
+      if template_in(tn.mod_name, tn.name) {
+        tn.pinned = true
+        return
+      }
+      if found = get_named_in(tn.mod_name, tn.name) {
+        tn.pinned = true
+        return
+      }
+      if opq = get_opaque_in(tn.mod_name, tn.name) {
+        tn.pinned = true
+        return
+      }
+      return
+    }
+    if self.scope_mod.size > 0 {
+      if template_in(self.scope_mod, tn.name) {
+        tn.mod_name = self.scope_mod
+        tn.pinned = true
+        return
+      }
+      if own = get_named_in(self.scope_mod, tn.name) {
+        if own.is_struct() || own.is_class() || own.is_clayout() || own.is_adt() || (own.is_enum() && own.mod_name.size > 0) {
+          tn.mod_name = own.mod_name
           tn.pinned = true
         }
         return
       }
-      if sdef = find_struct_template(tn.name, tn.mod_name) {
+      if template_count(tn.name) > 0 {
+        owners = template_owners(tn.name)
+        if owners.size == 1 {
+          tn.mod_name = owners[0]
+          tn.pinned = true
+          return
+        }
+        if owners.size > 1 {
+          return
+        }
+      }
+      owners2 = seen_owners(tn.name, self.scope_mod)
+      if owners2.size == 1 {
+        if found = get_named_in(owners2[0], tn.name) {
+          if found.is_struct() || found.is_class() || found.is_clayout() || found.is_adt() || (found.is_enum() && found.mod_name.size > 0) {
+            tn.mod_name = found.mod_name
+            tn.pinned = true
+          }
+          return
+        }
+      }
+      if opq = get_opaque_for("", tn.name) {
+        if opq.mod_name.size > 0 {
+          tn.mod_name = opq.mod_name
+          tn.pinned = true
+        }
+        return
+      }
+      return
+    }
+    if template_count(tn.name) > 0 {
+      if sdef = find_struct_template(tn.name, "") {
         tn.mod_name = sdef.mod_name
         tn.pinned = true
-      } else if cdef = find_class_template(tn.name, tn.mod_name) {
+      } else if cdef = find_class_template(tn.name, "") {
         tn.mod_name = cdef.mod_name
         tn.pinned = true
       }
       return
     }
-    if tn.mod_name.size > 0 {
-      if found = get_named_in(tn.mod_name, tn.name) {
-        tn.pinned = true
-        return
-      }
-    }
     if found = get_named(tn.name) {
       if found.is_struct() || found.is_class() || found.is_clayout() || found.is_adt() || (found.is_enum() && found.mod_name.size > 0) {
         tn.mod_name = found.mod_name
+        tn.pinned = true
+      }
+      return
+    }
+    if opq = get_opaque_for("", tn.name) {
+      if opq.mod_name.size > 0 {
+        tn.mod_name = opq.mod_name
         tn.pinned = true
       }
     }
@@ -1233,15 +1590,69 @@ pub class TypeResolver {
     }
   }
 
+  // Whether module from_mod imports module target (or is target itself).
+  pub fn mod_imports(from_mod: String, target: String): Bool {
+    if from_mod == target {
+      return true
+    }
+    if p = self.program {
+      for info in p.mods {
+        if info.name == from_mod {
+          for imp in info.imports {
+            if imp == target {
+              return true
+            }
+          }
+          return false
+        }
+      }
+    }
+    false
+  }
+
+  // Whether resolving a bare name in mod_name as an alias would hijack a
+  // local non-alias type/template or clash with a visible non-alias
+  // type/template. A module's own alias is not blocked unless the same
+  // module also declares a local non-alias type/template of that name.
+  pub fn bare_alias_blocked(name: String, mod_name: String): Bool {
+    if mod_name.size == 0 {
+      return false
+    }
+    if template_in(mod_name, name) {
+      return true
+    }
+    if _ = get_named_in(mod_name, name) {
+      return true
+    }
+    if _ = self.alias_ix.get(type_key(mod_name, name)) {
+      return false
+    }
+    if seen_owners(name, mod_name).size > 0 {
+      return true
+    }
+    saved = self.scope_mod
+    self.scope_mod = mod_name
+    t_owners = template_owners(name)
+    self.scope_mod = saved
+    t_owners.size > 0
+  }
+
   // The alias a written type name names: in the module it qualifies, else
-  // in the module it is resolved in, else the one module that declares it.
+  // in the module it is resolved in, else a pub alias from prelude or an
+  // imported module (or the sole declaration when unscoped).
   pub fn find_alias(tn: TypeName): AliasDef? {
     if self.aliases.size == 0 || tn.fn_type || tn.members.size > 0 || tn.name.size == 0 {
       return nil
     }
     if tn.mod_name.size > 0 {
       if i = self.alias_ix.get(type_key(tn.mod_name, tn.name)) {
-        return self.aliases[i]
+        al = self.aliases[i]
+        if !tn.pinned && self.scope_mod.size > 0 && tn.mod_name != self.scope_mod {
+          if !al.vis || !mod_imports(self.scope_mod, tn.mod_name) {
+            return nil
+          }
+        }
+        return al
       }
       return nil
     }
@@ -1249,6 +1660,37 @@ pub class TypeResolver {
       if i2 = self.alias_ix.get(type_key(self.scope_mod, tn.name)) {
         return self.aliases[i2]
       }
+      if p = self.program {
+        found: AliasDef? = nil
+        hits = 0
+        for info in p.mods {
+          if info.name == self.scope_mod {
+            for imp in info.imports {
+              if imp != self.scope_mod && (!imp.starts_with("std.") || selected_from(self.scope_mod, imp, tn.name)) {
+                if ia = self.alias_ix.get(type_key(imp, tn.name)) {
+                  al = self.aliases[ia]
+                  if al.vis {
+                    found = al
+                    hits += 1
+                  }
+                }
+              }
+            }
+            break
+          }
+        }
+        if hits == 1 {
+          return found
+        }
+        if hits == 0 {
+          for al in self.aliases {
+            if al.name == tn.name && al.vis && (al.mod_name == "prelude" || al.mod_name.starts_with("prelude_")) {
+              return al
+            }
+          }
+        }
+      }
+      return nil
     }
     if i3 = self.alias_ix.get(tn.name), i3 >= 0 {
       return self.aliases[i3]
@@ -1272,13 +1714,13 @@ pub class TypeResolver {
       fail(tn.loc, "${tn.name} needs type arguments")
       return self.t_int
     }
-    if done = self.rec_aliases.get(key) {
-      return done
-    }
     at = self.alias_inflight.index_of(key) ?? -1
     if at >= 0 {
       last = self.alias_inflight.size - 1
       if at == last && self.in_container > self.alias_depth[last] {
+        if done = self.rec_aliases.get(key) {
+          return done
+        }
         shell = ty_rec_union(al.name, al.mod_name)
         self.rec_aliases[key] = shell
         return shell
@@ -1289,6 +1731,9 @@ pub class TypeResolver {
         fail(tn.loc, "type ${al.name} names itself outside an Array's element or a Hash's value: a recursive alias is a union holding itself there (type ${al.name} = Int | Array(${al.name})), or the recursion goes through a struct or class, whose field may hold a ${al.name}")
       }
       return self.t_int
+    }
+    if done = self.rec_aliases.get(key) {
+      return done
     }
     self.alias_inflight.push(key)
     self.alias_depth.push(self.in_container)
@@ -1339,21 +1784,34 @@ pub class TypeResolver {
     if self.aliases.size == 0 || tn.fn_type || tn.members.size > 0 || tn.pinned {
       return nil
     }
+    cur_mod = self.scope_mod
+    if tn.mod_name.size == 0 && bare_alias_blocked(tn.name, cur_mod) {
+      return nil
+    }
     found = find_alias(tn)
     depth = 0
     while depth < 16 {
       al = found ?? return nil
+      if cur_mod.size > 0 && al.mod_name != cur_mod {
+        if !al.vis {
+          return nil
+        }
+        if al.mod_name != "prelude" && !al.mod_name.starts_with("prelude_") && !mod_imports(cur_mod, al.mod_name) {
+          return nil
+        }
+      }
+      cur_mod = al.mod_name
       t = al.target
       if t.fn_type || t.members.size > 0 || t.nilable || t.args.size > 0 || t.pinned {
         return nil
       }
       mod = t.mod_name
       if mod.size == 0 {
-        if template_in(al.mod_name, t.name) {
-          mod = al.mod_name
-        } else {
+        if template_in(cur_mod, t.name) {
+          mod = cur_mod
+        } else if get_named_in(cur_mod, t.name).is_nil() && self.alias_ix.get(type_key(cur_mod, t.name)).is_nil() {
           saved = self.scope_mod
-          self.scope_mod = al.mod_name
+          self.scope_mod = cur_mod
           owners = template_owners(t.name)
           self.scope_mod = saved
           if owners.size == 1 {
@@ -1362,12 +1820,25 @@ pub class TypeResolver {
         }
       }
       if mod.size > 0 && template_in(mod, t.name) {
+        if cur_mod.size > 0 && mod != cur_mod {
+          if !mod_imports(cur_mod, mod) {
+            return nil
+          }
+          if p = self.program {
+            if !type_is_pub(p, mod, t.name) {
+              return nil
+            }
+          }
+        }
         out = TypeName.new(tn.loc, t.name)
         out.mod_name = mod
         return out
       }
+      if t.mod_name.size == 0 && bare_alias_blocked(t.name, cur_mod) {
+        return nil
+      }
       saved2 = self.scope_mod
-      self.scope_mod = al.mod_name
+      self.scope_mod = cur_mod
       found = find_alias(t)
       self.scope_mod = saved2
       depth += 1
@@ -1425,6 +1896,7 @@ pub class TypeResolver {
     mod_name = ""
     vis = false
     loc = tn.loc
+    pbounds: Array(TypeBound) = []
     if sdef = find_struct_template(tn.name, tn.mod_name) {
       is_struct = true
       kind = tyk_struct
@@ -1434,6 +1906,7 @@ pub class TypeResolver {
       mod_name = sdef.mod_name
       vis = sdef.vis
       loc = sdef.loc
+      pbounds = sdef.param_bounds
     } else {
       if cdef = find_class_template(tn.name, tn.mod_name) {
         kind = tyk_class
@@ -1443,6 +1916,7 @@ pub class TypeResolver {
         mod_name = cdef.mod_name
         vis = cdef.vis
         loc = cdef.loc
+        pbounds = cdef.param_bounds
       } else {
         fail(tn.loc, "unknown type ${tn.name}")
         return self.t_int
@@ -1461,7 +1935,7 @@ pub class TypeResolver {
     arg_tys: Array(Ty) = []
     mark0 = self.err_count()
     for arg in tn.args {
-      arg_tys.push(resolve(arg))
+      arg_tys.push(no_hasher(resolve_value_uninline(arg), arg, "a type argument"))
       if new_err_since(mark0) {
         return self.t_int
       }
@@ -1479,34 +1953,60 @@ pub class TypeResolver {
     } else {
       tn.name
     }
-    key = inst_key(origin_key, arg_tys)
+    ckey = canon_inst_key(mod_name, tn.name, arg_tys)
     label = format_app(tn.name, arg_tys)
-    if is_struct && inflight_has(key) {
+    if is_struct && inflight_has(ckey) {
       fail(tn.loc, "struct layout of ${label} is infinite")
       return self.t_int
     }
-    if existing = get_named(key) {
-      return existing
-    }
-    pbounds: Array(TypeBound) = []
-    if sdef0 = find_struct_template(tn.name, tn.mod_name) {
-      pbounds = sdef0.param_bounds
-    } else if cdef0 = find_class_template(tn.name, tn.mod_name) {
-      pbounds = cdef0.param_bounds
+    if self.inst_filling.size > 0 {
+      parent_ckey = self.inst_filling[self.inst_filling.size - 1]
+      if parent_ckey != ckey {
+        record_inst_child(parent_ckey, ckey)
+      }
     }
     if pbounds.size > 0 {
-      use = BoundUse.new(tn.loc)
-      use.label = label
-      use.params = params
-      use.bounds = pbounds
-      for a0 in tn.args {
-        pa0 = clone_type_name(a0)
-        pin_type_name(pa0)
-        use.args.push(pa0)
+      in_filling = (self.inst_filling.index_of(ckey) ?? -1) >= 0
+      parent_diff = self.inst_filling.size > 0 && self.inst_filling[self.inst_filling.size - 1] != ckey
+      bkey = "${self.scope_mod}@${self.fallback_mod}@${ckey}"
+      need_push = !in_filling && !self.bound_use_seen.has(bkey)
+      need_trans = parent_diff
+      if need_push || need_trans {
+        use = BoundUse.new(tn.loc)
+        use.label = label
+        use.params = params
+        use.bounds = pbounds
+        for a0 in tn.args {
+          pa0 = clone_type_name(a0)
+          pin_type_name(pa0)
+          use.args.push(pa0)
+        }
+        use.arg_tys = arg_tys
+        use.mod_name = mod_name
+        use.caller_mod = self.scope_mod
+        use.fallback_mod = self.fallback_mod
+        use.ckey = ckey
+        if need_push {
+          self.bound_use_seen.add(bkey)
+          self.bound_use_keys.push(bkey)
+          self.bound_uses.push(use)
+        }
+        if need_trans {
+          record_trans_bound(self.inst_filling[self.inst_filling.size - 1], use)
+        }
       }
-      use.arg_tys = arg_tys
-      use.mod_name = self.scope_mod
-      self.bound_uses.push(use)
+    }
+    if existing = self.inst_cache.get(ckey) {
+      replay_trans_bounds(ckey, tn.loc)
+      return existing
+    }
+    key = inst_key(origin_key, arg_tys)
+    if self.named.has(key) || self.inst_emit_used.has(key) {
+      n = 1
+      while self.named.has("${key}__g${n}") || self.inst_emit_used.has("${key}__g${n}") {
+        n += 1
+      }
+      key = "${key}__g${n}"
     }
     self.inst_depth += 1
     if self.inst_depth > 32 {
@@ -1519,8 +2019,13 @@ pub class TypeResolver {
     if flag2 = self.collide.get(tn.name) {
       shell.emit_base = "${mod_emit_prefix(mod_name)}__${tn.name}"
     }
+    self.inst_cache[ckey] = shell
+    self.inst_emit_used.add(key)
     put_named(key, shell)
     if p = self.program {
+      r_err_mark = self.errors.pushes
+      ps_mark = p.structs.size
+      pc_mark = p.classes.size
       // The arguments as the instance carries them: copies, pinned to
       // the types they name here (pin_type_name).
       pargs: Array(TypeName) = []
@@ -1563,6 +2068,8 @@ pub class TypeResolver {
         opted.push(subst_type_name(src_opt[i], params, pargs))
         i += 1
       }
+      pushed_struct: StructDef? = nil
+      pushed_class: ClassDef? = nil
       if is_struct {
         if !has_struct_named(key) {
           sinst = StructDef.new(loc, key)
@@ -1572,6 +2079,7 @@ pub class TypeResolver {
           sinst.mod_name = mod_name
           sinst.vis = vis
           p.structs.push(sinst)
+          pushed_struct = sinst
         }
       } else {
         if !has_class_named(key) {
@@ -1583,21 +2091,170 @@ pub class TypeResolver {
           cinst.vis = vis
           cinst.is_const = src_const
           p.classes.push(cinst)
+          pushed_class = cinst
         }
       }
+      self.inst_filling.push(ckey)
       if is_struct {
-        self.struct_inflight.push(key)
+        self.struct_inflight.push(ckey)
         fill_inst_fields(shell, fields)
         self.struct_inflight.pop()
+        check_value_cycle_ty(self, shell, tn.loc)
       } else {
         saved = self.save_inflight()
         self.struct_inflight = []
         fill_inst_fields(shell, fields)
         self.struct_inflight = saved
       }
+      self.inst_filling.pop()
+      if self.errors.pushes > r_err_mark {
+        self.inst_cache.delete(ckey)
+        self.named.delete(key)
+        self.inst_emit_used.delete(key)
+        self.inst_trans_bounds.delete(ckey)
+        self.inst_trans_hash_keys.delete(ckey)
+        if chs = self.inst_children.get(ckey) {
+          for ch in chs {
+            self.inst_child_seen.delete("${ckey}@${ch}")
+          }
+          self.inst_children.delete(ckey)
+        }
+        if ps_def = pushed_struct {
+          si = p.structs.size - 1
+          while si >= ps_mark {
+            if p.structs[si] == ps_def {
+              _ = p.structs.delete_at(si)
+              break
+            }
+            si -= 1
+          }
+        }
+        if pc_def = pushed_class {
+          ci = p.classes.size - 1
+          while ci >= pc_mark {
+            if p.classes[ci] == pc_def {
+              _ = p.classes.delete_at(ci)
+              break
+            }
+            ci -= 1
+          }
+        }
+      }
     }
     self.inst_depth -= 1
     shell
+  }
+
+  fn record_inst_child(parent_ckey: String, child_ckey: String) {
+    ekey = "${parent_ckey}@${child_ckey}"
+    if self.inst_child_seen.has(ekey) {
+      return
+    }
+    self.inst_child_seen.add(ekey)
+    if list = self.inst_children.get(parent_ckey) {
+      list.push(child_ckey)
+    } else {
+      arr: Array(String) = []
+      arr.push(child_ckey)
+      self.inst_children[parent_ckey] = arr
+    }
+  }
+
+  fn record_trans_bound(enc_ckey: String, tmpl: BoundUse) {
+    tkey = "${enc_ckey}@${tmpl.caller_mod}@${tmpl.ckey}"
+    if self.inst_trans_seen.has(tkey) {
+      return
+    }
+    self.inst_trans_seen.add(tkey)
+    if list = self.inst_trans_bounds.get(enc_ckey) {
+      list.push(tmpl)
+    } else {
+      arr: Array(BoundUse) = []
+      arr.push(tmpl)
+      self.inst_trans_bounds[enc_ckey] = arr
+    }
+  }
+
+  fn record_trans_hash_key(enc_ckey: String, tmpl: HashKeyUse) {
+    if list = self.inst_trans_hash_keys.get(enc_ckey) {
+      list.push(tmpl)
+    } else {
+      arr: Array(HashKeyUse) = []
+      arr.push(tmpl)
+      self.inst_trans_hash_keys[enc_ckey] = arr
+    }
+  }
+
+  // Replays every transitive field BoundUse and HashKeyUse reachable from
+  // root_ckey under the current caller context, using a visited set so
+  // mutually recursive generic types terminate cleanly.
+  fn replay_trans_bounds(root_ckey: String, loc: Location) {
+    queue: Array(String) = []
+    queue.push(root_ckey)
+    visited = Set(String).new()
+    visited.add(root_ckey)
+    qi = 0
+    while qi < queue.size {
+      cur = queue[qi]
+      qi += 1
+      if list = self.inst_trans_bounds.get(cur) {
+        for tu in list {
+          if (self.inst_filling.index_of(tu.ckey) ?? -1) >= 0 {
+            continue
+          }
+          replay_caller = if tu.caller_mod.size > 0 { tu.caller_mod } else { self.scope_mod }
+          replay_fb = if self.fallback_mod.size > 0 {
+            self.fallback_mod
+          } else if self.scope_mod.size > 0 && self.scope_mod != replay_caller {
+            self.scope_mod
+          } else {
+            ""
+          }
+          bkey = "${replay_caller}@${replay_fb}@${tu.ckey}"
+          if !self.bound_use_seen.has(bkey) {
+            self.bound_use_seen.add(bkey)
+            self.bound_use_keys.push(bkey)
+            ru = BoundUse.new(loc)
+            ru.label = tu.label
+            ru.params = tu.params
+            ru.bounds = tu.bounds
+            ru.args = tu.args
+            ru.arg_tys = tu.arg_tys
+            ru.mod_name = tu.mod_name
+            ru.caller_mod = replay_caller
+            ru.fallback_mod = replay_fb
+            ru.ckey = tu.ckey
+            self.bound_uses.push(ru)
+          }
+        }
+      }
+      if hlist = self.inst_trans_hash_keys.get(cur) {
+        for hu in hlist {
+          rhu = HashKeyUse.new(loc, hu.key)
+          rhu.mod_name = if hu.mod_name.size > 0 { hu.mod_name } else { self.scope_mod }
+          rhu.what = hu.what
+          self.hash_key_uses.push(rhu)
+        }
+      }
+      if children = self.inst_children.get(cur) {
+        for ch in children {
+          if !visited.has(ch) {
+            visited.add(ch)
+            queue.push(ch)
+          }
+        }
+      }
+    }
+  }
+
+  pub fn rollback_bound_uses(bu_mark: Int, buk_mark: Int, hku_mark: Int) {
+    self.bound_uses.truncate(bu_mark)
+    while self.bound_use_keys.size > buk_mark {
+      if k = self.bound_use_keys.pop() {
+        self.bound_use_seen.delete(k)
+      }
+    }
+    self.hash_key_uses.truncate(hku_mark)
   }
 }
 
@@ -1622,11 +2279,11 @@ pub fn note_ptr_opaque_skip(tn: TypeName, resolver: TypeResolver, skip: Set(Stri
   if tn.name == "Ptr" {
     if tn.args.size == 1 {
       inner = tn.args[0]
-      if inner.args.size == 0 && inner.mod_name.size == 0 {
+      if !inner.nilable && !inner.fn_type && inner.members.size == 0 && inner.name.size > 0 && inner.args.size == 0 && inner.mod_name.size == 0 {
         if type_is_builtin(inner.name) {
           return
         }
-        if existing = resolver.get_named(inner.name) {
+        if resolver.has_visible_type(mod_name, inner.name) {
           return
         }
         if skip.has(inner.name) {
@@ -1668,6 +2325,13 @@ pub fn collect_opaques(program: Program, resolver: TypeResolver) {
     for field in sdef.fields {
       note_type_name(field.type, resolver, sdef.mod_name, false)
     }
+    if decl = sdef.enum_of, decl.has_payloads {
+      for row in decl.payloads {
+        for ptn in row {
+          note_type_name(ptn, resolver, sdef.mod_name, false)
+        }
+      }
+    }
   }
   for cdef in program.classes {
     for field in cdef.fields {
@@ -1676,7 +2340,7 @@ pub fn collect_opaques(program: Program, resolver: TypeResolver) {
   }
   fns = program_all_functions(program)
   for fnn in fns {
-    names = collect_fn_type_params(fnn, resolver.named)
+    names = collect_fn_type_params(fnn, resolver.named_visible_in(fnn.mod_name))
     skip = Set(String).new()
     for name in names {
       skip.add(name)
@@ -1691,6 +2355,28 @@ pub fn collect_opaques(program: Program, resolver: TypeResolver) {
       note_ptr_opaque_skip(ret, resolver, skip, fnn.mod_name, false)
     }
   }
+  for idef in program.interfaces {
+    for m in idef.methods {
+      mod_name = if m.mod_name.size > 0 { m.mod_name } else { idef.mod_name }
+      names = collect_fn_type_params(m, resolver.named_visible_in(mod_name))
+      skip = Set(String).new()
+      for tp in idef.type_params {
+        skip.add(tp)
+      }
+      for tp in m.type_params {
+        skip.add(tp)
+      }
+      for name in names {
+        skip.add(name)
+      }
+      for param in m.params {
+        note_ptr_opaque_skip(param.type, resolver, skip, mod_name, false)
+      }
+      if ret = m.return_type {
+        note_ptr_opaque_skip(ret, resolver, skip, mod_name, false)
+      }
+    }
+  }
 }
 
 pub fn c_fn_field_ok(ty: Ty): Bool {
@@ -1698,12 +2384,12 @@ pub fn c_fn_field_ok(ty: Ty): Bool {
     return false
   }
   for p in ty.members {
-    if p.is_fn() || !c_field_ok(p) {
+    if p.is_fn() || (p.is_nilable() && ty_without_nil(p).is_fn()) || p.is_clayout() || p.is_carray() || !c_field_ok(p) {
       return false
     }
   }
   if r = ty.inner {
-    if !r.is_void() && (r.is_fn() || !c_field_ok(r)) {
+    if !r.is_void() && (r.is_fn() || (r.is_nilable() && ty_without_nil(r).is_fn()) || r.is_clayout() || r.is_carray() || !c_field_ok(r)) {
       return false
     }
   }
@@ -1754,6 +2440,42 @@ pub fn c_field_ok(ty: Ty): Bool {
   false
 }
 
+pub fn c_ty_has_gc_ref(ty: Ty, seen: Set(String)): Bool {
+  if ty.is_string() {
+    return true
+  }
+  if r = ty_opt_ref(ty), r.is_string() {
+    return true
+  }
+  if ty.is_union() {
+    for m in ty.members {
+      if c_ty_has_gc_ref(m, seen) {
+        return true
+      }
+    }
+    return false
+  }
+  if ty.is_carray() {
+    if e = ty.inner {
+      return c_ty_has_gc_ref(e, seen)
+    }
+    return false
+  }
+  if ty.is_clayout() {
+    key = "${ty.mod_name}::${ty.name}"
+    if !seen.add(key) {
+      return false
+    }
+    for f in ty.fields {
+      if c_ty_has_gc_ref(f.ty, seen) {
+        return true
+      }
+    }
+    return false
+  }
+  false
+}
+
 // The N of a C array field `T[N]`: an integer literal, or a constant of
 // the layout's module written as one (`const msg_len = 504`); 0 after an
 // error.
@@ -1795,9 +2517,13 @@ pub fn fill_clayout_fields(resolver: TypeResolver, layout: CLayout, ready: Hash(
     }
     seen[field.name] = 1
     markf = resolver.err_count()
+    saved_scope = resolver.scope_mod
+    resolver.scope_mod = layout.mod_name
+    resolver.qualify_seen(field.type, layout.mod_name)
     resolver.c_scalar_ok = true
     ty = resolver.resolve(field.type)
     resolver.c_scalar_ok = false
+    resolver.scope_mod = saved_scope
     if resolver.new_err_since(markf) {
       return
     }
@@ -1822,6 +2548,10 @@ pub fn fill_clayout_fields(resolver: TypeResolver, layout: CLayout, ready: Hash(
     }
     if !c_field_ok(ty) {
       resolver.fail(field.loc, "C layout fields must be C types, not ${ty.show()}")
+      return
+    }
+    if layout.is_union && c_ty_has_gc_ref(ty, Set(String).new()) {
+      resolver.fail(field.loc, "a C union field cannot hold a GC-managed String (use Ptr(UInt8) or Ptr(Int8) instead)")
       return
     }
     resolved.push(TyField.new(field.name, ty))
@@ -2011,12 +2741,8 @@ pub fn load_types(program: Program): TypeResolver {
     }
   }
   for lib_def in program.libs {
-    if existing = resolver.get_named(lib_def.name) {
+    if resolver.has_visible_type(lib_def.mod_name, lib_def.name) {
       resolver.fail(lib_def.loc, "lib ${lib_def.name} collides with a type")
-    } else {
-      if flag = resolver.collide.get(lib_def.name) {
-        resolver.fail(lib_def.loc, "lib ${lib_def.name} collides with a type")
-      }
     }
   }
   for al in program.aliases {
@@ -2051,8 +2777,108 @@ pub fn load_types(program: Program): TypeResolver {
       fill_clayout_fields(resolver, layout, ready)
     }
   }
+  check_value_cycles(program, resolver)
   seal_type_emits(program, resolver)
   resolver
+}
+
+fn value_cycle_dfs(resolver: TypeResolver, ty: Ty, color: Hash(String, Int), reported: Hash(String, Int), loc: Location): Bool {
+  if ty.is_struct() || ty.is_adt() {
+    key = resolver.type_key(ty.mod_name, ty.name)
+    state = color.get(key) ?? 0
+    if state == 2 {
+      return false
+    }
+    if state == 1 {
+      if reported.get(key).is_nil() {
+        reported[key] = 1
+        if ty.is_adt() {
+          resolver.fail(loc, "enum ${ty.name} has infinite size through a value cycle; wrap one recursive payload in an Array or class")
+        } else {
+          resolver.fail(loc, "struct ${ty.name} is infinite through a value cycle; break the cycle with a class or Array")
+        }
+      }
+      return true
+    }
+    color[key] = 1
+    found = false
+    if ty.is_struct() {
+      for f in ty.fields {
+        if value_cycle_dfs(resolver, f.ty, color, reported, loc) {
+          found = true
+        }
+      }
+    } else if info = ty.members_of {
+      for row in info.payloads {
+        for pt in row {
+          if value_cycle_dfs(resolver, pt, color, reported, loc) {
+            found = true
+          }
+        }
+      }
+    }
+    color[key] = 2
+    return found
+  }
+  if ty.is_union() {
+    if ty.rec {
+      key = "rec:${resolver.type_key(ty.mod_name, ty.name)}"
+      state = color.get(key) ?? 0
+      if state == 2 {
+        return false
+      }
+      if state == 1 {
+        if reported.get(key).is_nil() {
+          reported[key] = 1
+          resolver.fail(loc, "type ${ty.name} is infinite through a value cycle; break the cycle with a class or Array")
+        }
+        return true
+      }
+      color[key] = 1
+      found = false
+      for m in ty.members {
+        if value_cycle_dfs(resolver, m, color, reported, loc) {
+          found = true
+        }
+      }
+      color[key] = 2
+      return found
+    }
+    found = false
+    for m in ty.members {
+      if value_cycle_dfs(resolver, m, color, reported, loc) {
+        found = true
+      }
+    }
+    return found
+  }
+  if ty.is_carray() {
+    if inner = ty.inner {
+      return value_cycle_dfs(resolver, inner, color, reported, loc)
+    }
+  }
+  false
+}
+
+pub fn check_value_cycle_ty(resolver: TypeResolver, ty: Ty, loc: Location) {
+  color = Hash(String, Int).new()
+  reported = Hash(String, Int).new()
+  _ = value_cycle_dfs(resolver, ty, color, reported, loc)
+}
+
+// Program.structs holds both structs and enums (sdef.enum_of != nil; see
+// Program in compiler/ast.av), so this loop checks ADT enum value cycles too.
+pub fn check_value_cycles(program: Program, resolver: TypeResolver) {
+  color = Hash(String, Int).new()
+  reported = Hash(String, Int).new()
+  for sdef in program.structs {
+    if sdef.type_params.size > 0 {
+      continue
+    }
+    if ty = resolver.get_named_in(sdef.mod_name, sdef.name) {
+      _ = value_cycle_dfs(resolver, ty, color, reported, sdef.loc)
+    }
+  }
 }
 
 pub fn seal_type_emits(program: Program, resolver: TypeResolver) {

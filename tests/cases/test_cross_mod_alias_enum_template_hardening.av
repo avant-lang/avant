@@ -1,0 +1,407 @@
+// Regression tests covering cross-module external compound-receiver methods,
+// generic field-default instantiation and typechecking, synthesized generic
+// template hygiene with user types T/K/V, single-letter type aliases versus
+// implicit generic type parameters, non-root FFI module const class checking,
+// method visibility in receiver resolution and field-vs-method lookup,
+// cross-module colliding type names in container methods, scoped generic
+// templates, ADT and unit enum equality/comparison/operators/iteration,
+// scoped comptime field iteration, and interface and type-alias visibility.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Cross-module external compound-receiver method on a module-scoped alias
+  // of Array(Item) when main defines its own unrelated local alias of the same
+  // name.
+  t.test("cross-module-compound-receiver-method", () {
+    sub = "${dir}/cross_mod_compound_receiver"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/mod_a.av", "pub struct Item {\n  pub x: Int\n}\n\ntype Items = Array(Item)\n\npub fn (xs: Items) total: Int {\n  sum = 0\n  for it in xs {\n    sum += it.x\n  }\n  sum\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import mod_a\n\ntype Items = String\n\nfn main {\n  s: Items = \"local\"\n  _ = s\n  puts([mod_a.Item { x: 1 }, mod_a.Item { x: 2 }].total())\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "cross-module Array(mod_a.Item).total() compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "3", "Array(mod_a.Item).total() returns 3")
+    } else _ {
+      t.fail("failed to run cross_mod_compound_receiver")
+    }
+    nil
+  })
+
+  // 2a. Generic class field default calling a generic function instantiates
+  // and runs cleanly.
+  t.test("generic-class-field-default-generic-call", () {
+    p = "${dir}/generic_field_default_ok.av"
+    _ = fs.write(p, "fn id(x: T): T {\n  x\n}\n\nclass Box(T) {\n  pub v: T = id(0)\n}\n\nfn main {\n  b = Box(Int).new()\n  puts(b.v)\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "generic class field default calling id(0) compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "0", "Box(Int).new().v is 0")
+    } else _ {
+      t.fail("failed to run generic_field_default_ok")
+    }
+    nil
+  })
+
+  // 2b. Type error inside a generic helper triggered only from a generic class
+  // field default must be rejected at compile time.
+  t.test("generic-class-field-default-type-error-rejected", () {
+    p = "${dir}/generic_field_default_err.av"
+    _ = fs.write(p, "fn id(x: T): T {\n  s: String = x\n  _ = s\n  x\n}\n\nclass Box(T) {\n  pub v: T = id(0)\n}\n\nfn main {\n  b = Box(Int).new()\n  puts(b.v)\n}\n")
+    out_p = "${dir}/generic_field_default_err.bin"
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "type error in id(0) from Box(Int) field default must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("cannot assign Int to String") && !res.stderr.contains("not yet supported by the llvm back end"), "compiler emits frontend type error for field-default generic call: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile generic_field_default_err")
+    }
+    nil
+  })
+
+  // 2c. Generic struct field default instantiating a generic class with its own
+  // field default compiles and runs cleanly.
+  t.test("generic-struct-field-default-nested-generic-class", () {
+    p = "${dir}/generic_struct_field_default_nested.av"
+    _ = fs.write(p, "fn id(x: T): T {\n  x\n}\n\nclass Inner(T) {\n  pub v: T = id(7)\n}\n\nstruct Outer(T) {\n  pub inner: Inner(T) = Inner(T).new()\n}\n\nfn main {\n  o = Outer(Int) {}\n  puts(o.inner.v)\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "generic struct field default with nested generic class compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "7", "Outer(Int) {}.inner.v is 7")
+    } else _ {
+      t.fail("failed to run generic_struct_field_default_nested")
+    }
+    nil
+  })
+
+  // 3. Synthesized generic templates remain immune to user-defined types named
+  // T, K, and V in the same module.
+  t.test("synthesized-generic-templates-immune-to-user-t-k-v", () {
+    p = "${dir}/user_t_k_v_templates.av"
+    _ = fs.write(p, "struct T {\n  pub x: Int\n}\n\nstruct K {\n  pub x: Int\n}\n\nstruct V {\n  pub x: Int\n}\n\nfn main {\n  _ = T { x: 1 }\n  _ = K { x: 2 }\n  _ = V { x: 3 }\n  a = [1, 2]\n  b = a.clone()\n  eq_arr = a == b\n  m = [3, 1, 2].min() ?? 0\n  f = a.first() ?? 0\n  h1 = Hash(Int, Int).new()\n  h2 = Hash(Int, Int).new()\n  h1[1] = 10\n  h2[1] = 10\n  eq_hash = h1 == h2\n  puts(\"\${eq_arr},\${m},\${f},\${eq_hash}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "Array and Hash operations with user structs T, K, V compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "true,1,1,true", "Array eq/clone/min/first and Hash eq succeed alongside user T/K/V")
+    } else _ {
+      t.fail("failed to run user_t_k_v_templates")
+    }
+    nil
+  })
+
+  // 4a. Single-letter type alias R is not treated as an implicit generic type
+  // parameter, so passing String to accept_r(x: R) is rejected.
+  t.test("single-letter-type-alias-not-generic-param-rejected", () {
+    p = "${dir}/single_letter_alias_reject.av"
+    _ = fs.write(p, "type R = Nil | Array(R)\n\nfn accept_r(x: R): Int {\n  _ = x\n  1\n}\n\nfn main {\n  puts(accept_r(\"not an R!\"))\n}\n")
+    out_p = "${dir}/single_letter_alias_reject.bin"
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "passing String to accept_r(x: R) must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.size > 0, "compiler emits type mismatch diagnostic for single-letter alias R")
+    } else _ {
+      t.fail("failed to compile single_letter_alias_reject")
+    }
+    nil
+  })
+
+  // 4b. Single-letter recursive type alias R works properly in a function taking
+  // R when called with Array(R).
+  t.test("single-letter-type-alias-recursive-depth", () {
+    p = "${dir}/single_letter_alias_depth.av"
+    _ = fs.write(p, "type R = Nil | Array(R)\n\nfn depth(x: R): Int {\n  switch x {\n    case nil { 0 }\n    case xs: Array(R) {\n      best = 0\n      for item in xs {\n        d = depth(item)\n        if d > best {\n          best = d\n        }\n      }\n      best + 1\n    }\n  }\n}\n\nfn main {\n  a: Array(R) = []\n  nested: Array(R) = [nil, a]\n  puts(\"\${depth(a)},\${depth(nested)}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "depth(x: R) called with Array(R) compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1,2", "depth(a) is 1 and depth(nested) is 2")
+    } else _ {
+      t.fail("failed to run single_letter_alias_depth")
+    }
+    nil
+  })
+
+  // 5. Non-root module declaring an FFI lib with opaque Ptr(Conn) and a pub
+  // const class holding Ptr(Conn) typechecks cleanly alongside another module.
+  t.test("non-root-ffi-module-const-class-check", () {
+    sub = "${dir}/non_root_ffi_const_class"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/driver.av", "lib mylib {\n  fun open: Ptr(Conn)\n}\n\npub const class Pool {\n  pub conn: Ptr(Conn)\n\n  fn initialize(self.conn) {}\n}\n")
+    _ = fs.write("${sub}/other.av", "pub class Dummy {\n  pub x: Int = 1\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import driver\nimport other\n\nfn main {\n  d = other.Dummy.new()\n  puts(d.x)\n}\n")
+    if res = process.output(compiler, ["check", main_p]) {
+      t.check_eq(res.status, 0, "non-root FFI module const class with Ptr(Conn) checks cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check non_root_ffi_const_class")
+    }
+    nil
+  })
+
+  // 6a. Private method on an imported class does not shadow a top-level function
+  // called unqualified inside an external method in main.
+  t.test("private-imported-method-does-not-shadow-unqualified-call", () {
+    sub = "${dir}/priv_method_no_shadow"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub class Foo {\n  fn helper(x: Int): Int {\n    x\n  }\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\n\nfn helper(x: Int): Int {\n  x + 1\n}\n\nfn (f: a.Foo) run: Int {\n  _ = f\n  helper(1)\n}\n\nfn main {\n  puts(a.Foo.new().run())\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "unqualified helper(1) resolves to main.helper rather than private a.Foo.helper: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2", "main.helper(1) returns 2")
+    } else _ {
+      t.fail("failed to run priv_method_no_shadow")
+    }
+    nil
+  })
+
+  // 6b. Private generic extension method in module b does not shadow a public
+  // field on a.S(Int) in main, while still reporting a field-vs-method
+  // collision inside module b where it is visible.
+  t.test("private-extension-method-field-collision-visibility", () {
+    sub = "${dir}/priv_ext_no_shadow_field"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub struct S(T) {\n  pub x: T\n}\n")
+    _ = fs.write("${sub}/b.av", "import a\n\nfn (s: a.S(T)) x: Int {\n  _ = s\n  99\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\nimport b\n\nfn main {\n  puts(a.S(Int) { x: 1 }.x)\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "a.S(Int).x resolves to public field in main: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1", "a.S(Int) { x: 1 }.x returns 1 in main")
+    } else _ {
+      t.fail("failed to run priv_ext_no_shadow_field")
+    }
+    sub2 = "${dir}/priv_ext_collision_in_b"
+    _ = fs.make_dir(sub2)
+    _ = fs.write("${sub2}/a.av", "pub struct S(T) {\n  pub x: T\n}\n")
+    _ = fs.write("${sub2}/b.av", "import a\n\nfn (s: a.S(T)) x: Int {\n  _ = s\n  99\n}\n\npub fn read_in_b: Int {\n  a.S(Int) { x: 1 }.x\n}\n")
+    main2_p = "${sub2}/main.av"
+    _ = fs.write(main2_p, "import a\nimport b\n\nfn main {\n  puts(b.read_in_b())\n}\n")
+    out2_p = "${sub2}/out.bin"
+    if res = process.output(compiler, ["compile", main2_p, out2_p]) {
+      t.check(res.status > 0 && res.status < 128, "a.S(Int).x inside b must reject field-vs-method collision (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("is both a field and a method"), "diagnostic reports field-vs-method collision in b: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile priv_ext_collision_in_b")
+    }
+    nil
+  })
+
+  // 6c. Private extension method on Int in module b is invisible from main and
+  // reports "no method" rather than leaking a "private" diagnostic.
+  t.test("private-extension-method-reports-no-method", () {
+    sub = "${dir}/priv_ext_reports_no_method"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/b.av", "fn (n: Int) hidden_inc: Int {\n  n + 1\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import b\n\nfn main {\n  puts(1.hidden_inc())\n}\n")
+    out_p = "${sub}/out.bin"
+    if res = process.output(compiler, ["compile", main_p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "calling private extension method from main must fail (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("no method") && !res.stderr.contains("private"), "diagnostic must report no method rather than private: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile priv_ext_reports_no_method")
+    }
+    nil
+  })
+
+  // 7. Cross-module colliding struct names a.Item and b.Item work cleanly in
+  // generic container methods and compound-receiver methods.
+  t.test("cross-module-colliding-type-names-in-container-method", () {
+    sub = "${dir}/cross_mod_colliding_item"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub struct Item {\n  pub x: Int\n}\n\npub fn (xs: Array(Item)) count_items: Int {\n  xs.size\n}\n\npub fn (xs: Array(T)) take_item(it: Item): Int {\n  xs.size + it.x\n}\n")
+    _ = fs.write("${sub}/b.av", "pub struct Item {\n  pub y: String\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\nimport b\n\nfn main {\n  _ = b.Item { y: \"ok\" }\n  xs: Array(a.Item) = []\n  ys = [1, 2]\n  puts(\"\${xs.count_items()},\${ys.take_item(a.Item { x: 5 })}\")\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "Array(a.Item).count_items() and Array(T).take_item(Item) compile and run alongside b.Item: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "0,7", "container methods return expected values")
+    } else _ {
+      t.fail("failed to run cross_mod_colliding_item")
+    }
+    nil
+  })
+
+  // 8. Scoped generic templates: generic struct Box(T) in module a does not
+  // collide with non-generic struct Box in module b or local struct Box in main.
+  t.test("scoped-generic-template-no-collision-with-concrete-structs", () {
+    sub = "${dir}/scoped_generic_template_box"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "struct Box(T) {\n  pub v: T\n}\n\npub fn make_a: Int {\n  b = Box(Int) { v: 3 }\n  b.v\n}\n")
+    _ = fs.write("${sub}/b.av", "pub struct Box {\n  pub x: Int\n\n  pub fn get: Int {\n    self.x\n  }\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\nimport b\n\nstruct Box {\n  pub x: Int\n}\n\nfn main {\n  local_b = main.Box { x: 1 }\n  remote_b = b.Box { x: 7 }\n  puts(\"\${a.make_a()},\${local_b.x},\${remote_b.get()}\")\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "generic a.Box(T) coexists with b.Box and main.Box: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "3,1,7", "a.make_a(), main.Box.x, and b.Box.get() all return expected values")
+    } else _ {
+      t.fail("failed to run scoped_generic_template_box")
+    }
+    nil
+  })
+
+  // 9a. ADT enum supports direct .equals(...) method calls.
+  t.test("adt-enum-direct-equals-call", () {
+    p = "${dir}/adt_enum_equals.av"
+    _ = fs.write(p, "enum Msg {\n  ping(Int)\n  pong\n}\n\nfn main {\n  a = Msg.ping(1)\n  b = Msg.ping(1)\n  c = Msg.pong\n  puts(\"\${a.equals(b)},\${a.equals(c)}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "ADT Msg.ping(1).equals(...) compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "true,false", "ADT equals returns true for matching payloads and false otherwise")
+    } else _ {
+      t.fail("failed to run adt_enum_equals")
+    }
+    nil
+  })
+
+  // 9b. ADT holding Ptr(Void) with custom pub fn equals and pub fn hash works
+  // in Array(MyAdt) == Array(MyAdt).
+  t.test("adt-ptr-void-custom-equals-hash-in-array-eq", () {
+    p = "${dir}/adt_ptr_custom_eq.av"
+    _ = fs.write(p, "enum Handle {\n  raw(Ptr(Void))\n  empty\n\n  pub fn equals(other: Handle): Bool {\n    switch self {\n      case empty {\n        switch other {\n          case empty { true }\n          case raw(_) { false }\n        }\n      }\n      case raw(_) {\n        switch other {\n          case raw(_) { true }\n          case empty { false }\n        }\n      }\n    }\n  }\n\n  pub fn hash(h: Hasher) {\n    switch self {\n      case empty { h.add(0) }\n      case raw(_) { h.add(1) }\n    }\n  }\n}\n\nfn main {\n  a = [Handle.empty]\n  b = [Handle.empty]\n  c: Array(Handle) = []\n  puts(\"\${a == b},\${a == c}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "ADT with Ptr(Void) and custom equals/hash works in Array ==: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "true,false", "Array(Handle) == uses custom Handle.equals")
+    } else _ {
+      t.fail("failed to run adt_ptr_custom_eq")
+    }
+    nil
+  })
+
+  // 9d. Unit enum with pub fn compare supports relational operators, sort(),
+  // sorted(), min(), and max().
+  t.test("unit-enum-compare-operators-and-sorting", () {
+    p = "${dir}/unit_enum_compare_ops.av"
+    _ = fs.write(p, "enum Priority {\n  low\n  mid\n  high\n\n  pub fn rank: Int {\n    switch self {\n      case low { 1 }\n      case mid { 2 }\n      case high { 3 }\n    }\n  }\n\n  pub fn compare(other: Priority): Int {\n    self.rank() - other.rank()\n  }\n}\n\nfn main {\n  ops = \"\${Priority.low < Priority.high},\${Priority.low <= Priority.low},\${Priority.high > Priority.mid},\${Priority.mid >= Priority.high}\"\n  xs = [Priority.high, Priority.low, Priority.mid]\n  s = xs.sorted()\n  xs.sort()\n  mn = xs.min() ?? Priority.high\n  mx = xs.max() ?? Priority.low\n  puts(\"\${ops}|\${s[0].rank()},\${s[1].rank()},\${s[2].rank()}|\${xs[0].rank()},\${xs[1].rank()},\${xs[2].rank()}|\${mn.rank()},\${mx.rank()}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "unit enum compare supports <, <=, >, >=, sort, sorted, min, max: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "true,true,true,false|1,2,3|1,2,3|1,3", "unit enum relational ops and Array sorting/extrema match expected order")
+    } else _ {
+      t.fail("failed to run unit_enum_compare_ops")
+    }
+    nil
+  })
+
+  // 9e. ADT and unit enums with user-defined [], unary -, and next() iteration
+  // compile and run cleanly.
+  t.test("adt-and-unit-enum-index-neg-and-next-iteration", () {
+    p = "${dir}/enum_ops_and_iter.av"
+    _ = fs.write(p, "enum Vec {\n  pair(Int, Int)\n\n  pub fn [](i: Int): Int {\n    switch self {\n      case pair(a, b) {\n        return if i == 0 { a } else { b }\n      }\n    }\n  }\n\n  pub fn -: Vec {\n    switch self {\n      case pair(a, b) { Vec.pair(-a, -b) }\n    }\n  }\n}\n\nenum Step {\n  one\n  two\n\n  pub fn next: Int? {\n    switch self {\n      case one { nil }\n      case two { nil }\n    }\n  }\n}\n\nfn main {\n  v = Vec.pair(3, 4)\n  nv = -v\n  count = 0\n  for _ in Step.one {\n    count += 1\n  }\n  puts(\"\${v[0]},\${v[1]},\${nv[0]},\${nv[1]},\${count}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "ADT [] and unary - and unit enum next() iteration compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "3,4,-3,-4,0", "ADT indexing, negation, and enum iteration produce expected values")
+    } else _ {
+      t.fail("failed to run enum_ops_and_iter")
+    }
+    nil
+  })
+
+  // 10a. Scoped comptime for f in Foo.fields resolves Foo in its declaring
+  // module without false ambiguity from another module's Foo.
+  t.test("scoped-comptime-fields-no-cross-module-ambiguity", () {
+    sub = "${dir}/scoped_comptime_fields_ok"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub struct Foo {\n  pub x: Int\n  pub z: Int\n}\n\ncomptime {\n  for f in Foo.fields {\n    quote {\n      pub fn #(f.name)(v: Foo): #(f.type) {\n        v.#(f.name)\n      }\n    }\n  }\n}\n")
+    _ = fs.write("${sub}/b.av", "pub struct Foo {\n  pub y: Int\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\nimport b\n\nfn main {\n  f = a.Foo { x: 1, z: 2 }\n  _ = b.Foo { y: 3 }\n  puts(\"\${a.x(f)},\${a.z(f)}\")\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "comptime for f in Foo.fields inside a.av resolves without ambiguity: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1,2", "comptime-generated accessors for a.Foo return 1,2")
+    } else _ {
+      t.fail("failed to run scoped_comptime_fields_ok")
+    }
+    nil
+  })
+
+  // 10b. comptime for f in Secret.fields in main referencing a private struct
+  // from module a must be rejected at compile time.
+  t.test("comptime-fields-private-unimported-struct-rejected", () {
+    sub = "${dir}/scoped_comptime_fields_priv"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "struct Secret {\n  x: Int\n}\n\npub fn ok: Int {\n  1\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\n\ncomptime {\n  for f in Secret.fields {\n    quote {\n      fn #(f.name): Int {\n        1\n      }\n    }\n  }\n}\n\nfn main {\n  puts(a.ok())\n}\n")
+    out_p = "${sub}/out.bin"
+    if res = process.output(compiler, ["compile", main_p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "comptime for f in Secret.fields on private a.Secret must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.size > 0, "compiler emits diagnostic rejecting private Secret.fields")
+    } else _ {
+      t.fail("failed to compile scoped_comptime_fields_priv")
+    }
+    nil
+  })
+
+  // 11a. Uninstantiated generic class Box(T: Secret) referencing a private
+  // interface in module a must be rejected at compile time.
+  t.test("uninstantiated-generic-private-interface-bound-rejected", () {
+    sub = "${dir}/private_iface_bound_uninstantiated"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "interface Secret {\n  fn tag: Int\n}\n\npub fn ok: Int {\n  1\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\n\nclass Box(T: Secret) {\n  pub v: T\n\n  fn initialize(self.v) {}\n}\n\nfn main {\n  puts(a.ok())\n}\n")
+    out_p = "${sub}/out.bin"
+    if res = process.output(compiler, ["compile", main_p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "uninstantiated Box(T: Secret) referencing private a.Secret must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.size > 0, "compiler emits diagnostic for private interface bound Secret")
+    } else _ {
+      t.fail("failed to compile private_iface_bound_uninstantiated")
+    }
+    nil
+  })
+
+  // 11b. Chained pub type Pub = Priv (where type Priv = S is private in a) can
+  // be constructed via Pub { x: 1 } in main.
+  t.test("chained-public-alias-through-private-alias-constructible", () {
+    sub = "${dir}/chained_pub_priv_alias"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub struct S {\n  pub x: Int\n}\n\ntype Priv = S\n\npub type Pub = Priv\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\n\nfn main {\n  v = Pub { x: 1 }\n  puts(v.x)\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "Pub { x: 1 } through private intermediate alias compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1", "Pub { x: 1 }.x returns 1")
+    } else _ {
+      t.fail("failed to run chained_pub_priv_alias")
+    }
+    nil
+  })
+
+  // 11c. Colliding type aliases pub type G = Box in a versus private type G = Int
+  // in b do not conflict when G is used in a pub fn in an importer module.
+  t.test("colliding-type-aliases-across-modules", () {
+    sub = "${dir}/colliding_type_aliases"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub struct Box(T) {\n  pub x: T\n}\n\npub type G = Box\n")
+    _ = fs.write("${sub}/b.av", "type G = Int\n\npub fn make_b: G {\n  5\n}\n")
+    _ = fs.write("${sub}/c.av", "import a\n\npub fn unwrap_g(g: G(Int)): Int {\n  g.x\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\nimport b\nimport c\n\nfn main {\n  puts(\"\${c.unwrap_g(a.Box(Int) { x: 9 })},\${b.make_b()}\")\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "colliding type aliases a.G and b.G compile and run cleanly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "9,5", "c.unwrap_g and b.make_b return expected values")
+    } else _ {
+      t.fail("failed to run colliding_type_aliases")
+    }
+    nil
+  })
+
+  // 11d. Referencing a private union alias PrivU from main reports an unknown
+  // name rather than leaking "is an alias of a union".
+  t.test("private-union-alias-reports-unknown-not-union-alias", () {
+    sub = "${dir}/private_union_alias_diag"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "type PrivU = Int | String\n\npub fn ok: Int {\n  1\n}\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import a\n\nfn main {\n  _ = a.ok()\n  x = PrivU.new()\n  _ = x\n}\n")
+    out_p = "${sub}/out.bin"
+    if res = process.output(compiler, ["compile", main_p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "referencing private union alias PrivU must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("is an alias of a union"), "diagnostic must not leak that private PrivU is a union alias: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile private_union_alias_diag")
+    }
+    nil
+  })
+
+  t.finish()
+}

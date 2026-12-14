@@ -97,6 +97,9 @@ pub fn (lw: MirLower) value_agg_ty(t: Ty, loc: Location): Int {
   if t.is_ptr() {
     return lw.ptr_ty(t, loc)
   }
+  if t.is_carray() {
+    return lw.carray_mty(t, loc)
+  }
   if t.is_clayout() {
     l1 = lw.clayout_layout(t, loc)
     if l1 < 0 {
@@ -174,20 +177,26 @@ pub fn (lw: MirLower) struct_layout(t: Ty, loc: Location): Int {
     return l
   }
   lw.lw_busy[name] = 1
+  lw.lw_busy_depth += 1
   fields: Array(Int) = []
   names: Array(String) = []
   for field in t.fields {
     ft = lw.field_mty(field.ty, loc)
     if lw.failed() {
+      lw.lw_busy[name] = 0
+      lw.lw_busy_depth -= 1
       return -1
     }
     fields.push(ft)
     names.push(field.name)
   }
   lw.lw_busy[name] = 0
+  lw.lw_busy_depth -= 1
   ahead = lw.lw_m.types.layout_named(name)
   if ahead < 0 {
-    return lw.lw_b.note_layout(name, mlk_struct, fields, names)
+    id = lw.lw_b.note_layout(name, mlk_struct, fields, names)
+    lw.drain_pending_layouts()
+    return id
   }
   // Noted ahead by an array of itself: fill it, then every element
   // buffer of it noted while it was empty.
@@ -201,6 +210,7 @@ pub fn (lw: MirLower) struct_layout(t: Ty, loc: Location): Int {
       lw.lw_m.types.set_fields(lw.lw_pend_elems[k], ef, en)
     }
   }
+  lw.drain_pending_layouts()
   ahead
 }
 
@@ -227,15 +237,16 @@ pub fn (lw: MirLower) struct_ahead(name: String): Int {
 // in the checker's member order; the tag of member k is k.
 pub fn (lw: MirLower) union_layout(t: Ty, loc: Location): Int {
   name = mir_mty(t)
+  if lw.struct_busy(name) {
+    lw.refuse(loc, "recursive union ${t.show()} holding itself by value")
+    return -1
+  }
   l = lw.lw_m.types.layout_named(name)
   if l >= 0 {
     return l
   }
-  if t.rec {
-    // A recursive alias's union holds an array of itself: container_ty
-    // notes it ahead (union_ahead) and it is filled here.
-    lw.lw_busy[name] = 1
-  }
+  lw.lw_busy[name] = 1
+  lw.lw_busy_depth += 1
   payloads: Array(Int) = []
   nil_tag = -1
   for i, m in t.members {
@@ -244,30 +255,34 @@ pub fn (lw: MirLower) union_layout(t: Ty, loc: Location): Int {
     } else {
       pt = lw.field_mty(m, loc)
       if lw.failed() {
+        lw.lw_busy[name] = 0
+        lw.lw_busy_depth -= 1
         return -1
       }
       payloads.push(pt)
     }
   }
-  if t.rec {
-    lw.lw_busy[name] = 0
-    ahead = lw.lw_m.types.layout_named(name)
-    if ahead >= 0 {
-      uf: Array(Int) = []
-      un: Array(String) = []
-      uf.push(mt_i32)
-      un.push("tag")
-      for j, payload in payloads {
-        uf.push(payload)
-        un.push("m${j}")
-      }
-      lw.lw_m.types.set_fields(ahead, uf, un)
-      lw.lw_m.types.layouts[ahead].nil_tag = nil_tag
-      lw.fill_pending(name, ahead)
-      return ahead
+  lw.lw_busy[name] = 0
+  lw.lw_busy_depth -= 1
+  ahead = lw.lw_m.types.layout_named(name)
+  if ahead >= 0 {
+    uf: Array(Int) = []
+    un: Array(String) = []
+    uf.push(mt_i32)
+    un.push("tag")
+    for j, payload in payloads {
+      uf.push(payload)
+      un.push("m${j}")
     }
+    lw.lw_m.types.set_fields(ahead, uf, un)
+    lw.lw_m.types.layouts[ahead].nil_tag = nil_tag
+    lw.fill_pending(name, ahead)
+    lw.drain_pending_layouts()
+    return ahead
   }
-  lw.lw_b.note_union(name, payloads, nil_tag)
+  id = lw.lw_b.note_union(name, payloads, nil_tag)
+  lw.drain_pending_layouts()
+  id
 }
 
 // A payload-carrying enum's (ADT) layout: `i32 tag`, then one payload slot
@@ -275,7 +290,7 @@ pub fn (lw: MirLower) union_layout(t: Ty, loc: Location): Int {
 // 1-field variants, or a value struct layout for multi-field variants).
 // nil_tag is -1 so tag k always maps to payload field 1 + k.
 pub fn (lw: MirLower) adt_tuple_layout(adt_name: String, vname: String, pts: Array(Ty), loc: Location): Int {
-  tname = "${adt_name}__${vname}"
+  tname = "${adt_name}#${vname}"
   existing = lw.lw_m.types.layout_named(tname)
   if existing >= 0 {
     return existing
@@ -295,11 +310,16 @@ pub fn (lw: MirLower) adt_tuple_layout(adt_name: String, vname: String, pts: Arr
 
 pub fn (lw: MirLower) adt_layout(t: Ty, loc: Location): Int {
   name = mir_mty(t)
+  if lw.struct_busy(name) {
+    lw.refuse(loc, "recursive enum ${t.show()} has infinite value size; wrap the recursive payload in a class or Array")
+    return -1
+  }
   l = lw.lw_m.types.layout_named(name)
   if l >= 0 {
     return l
   }
   lw.lw_busy[name] = 1
+  lw.lw_busy_depth += 1
   payloads: Array(Int) = []
   vnames = t.enum_names()
   for i, vname in vnames {
@@ -309,18 +329,23 @@ pub fn (lw: MirLower) adt_layout(t: Ty, loc: Location): Int {
     } else if ps.size == 1 {
       pt = lw.field_mty(ps[0], loc)
       if lw.failed() {
+        lw.lw_busy[name] = 0
+        lw.lw_busy_depth -= 1
         return -1
       }
       payloads.push(pt)
     } else {
       tl = lw.adt_tuple_layout(name, vname, ps, loc)
       if tl < 0 {
+        lw.lw_busy[name] = 0
+        lw.lw_busy_depth -= 1
         return -1
       }
       payloads.push(lw.lw_m.types.agg(tl))
     }
   }
   lw.lw_busy[name] = 0
+  lw.lw_busy_depth -= 1
   ahead = lw.lw_m.types.layout_named(name)
   if ahead >= 0 {
     uf: Array(Int) = []
@@ -334,9 +359,12 @@ pub fn (lw: MirLower) adt_layout(t: Ty, loc: Location): Int {
     lw.lw_m.types.set_fields(ahead, uf, un)
     lw.lw_m.types.layouts[ahead].nil_tag = -1
     lw.fill_pending(name, ahead)
+    lw.drain_pending_layouts()
     return ahead
   }
-  lw.lw_b.note_union(name, payloads, -1)
+  id = lw.lw_b.note_union(name, payloads, -1)
+  lw.drain_pending_layouts()
+  id
 }
 
 // The layout of a recursive alias's union being laid out, for an array
@@ -361,6 +389,129 @@ pub fn (lw: MirLower) fill_pending(name: String, layout: Int) {
       en: Array(String) = []
       en.push("")
       lw.lw_m.types.set_fields(lw.lw_pend_elems[k], ef, en)
+    }
+  }
+}
+
+// Whether laying out `t` would reach any struct, union, or ADT currently
+// being laid out (`lw_busy`).
+pub fn (lw: MirLower) ty_reaches_busy(t: Ty): Bool {
+  if lw.lw_busy_depth == 0 {
+    return false
+  }
+  seen = Set(String).new()
+  lw.ty_reaches_busy_rec(t, seen)
+}
+
+fn (lw: MirLower) ty_reaches_busy_rec(t: Ty, seen: Set(String)): Bool {
+  if t.is_struct() || t.is_union() || t.is_adt() {
+    name = mir_mty(t)
+    if lw.struct_busy(name) {
+      return true
+    }
+    if seen.has(name) {
+      return false
+    }
+    seen.add(name)
+    if t.is_struct() {
+      for field in t.fields {
+        if lw.ty_reaches_busy_rec(field.ty, seen) {
+          return true
+        }
+      }
+      return false
+    }
+    if t.is_union() {
+      for m in t.members {
+        if lw.ty_reaches_busy_rec(m, seen) {
+          return true
+        }
+      }
+      return false
+    }
+    vnames = t.enum_names()
+    for i in 0..vnames.size {
+      for pt in t.adt_payloads(i) {
+        if lw.ty_reaches_busy_rec(pt, seen) {
+          return true
+        }
+      }
+    }
+    return false
+  }
+  if t.is_fn() {
+    for member in t.members {
+      if lw.ty_reaches_busy_rec(member, seen) {
+        return true
+      }
+    }
+    if r = t.inner {
+      return lw.ty_reaches_busy_rec(r, seen)
+    }
+    return false
+  }
+  if t.is_array() || t.is_carray() || t.is_ptr() {
+    if inner = t.inner {
+      return lw.ty_reaches_busy_rec(inner, seen)
+    }
+    return false
+  }
+  false
+}
+
+// Completes deferred array element buffers, fnval signatures, and task
+// handle layouts once the outermost busy aggregate layout finishes.
+pub fn (lw: MirLower) drain_pending_layouts {
+  if lw.lw_busy_depth != 0 {
+    return
+  }
+  while lw.lw_pend_el_id.size > 0 || lw.lw_pend_fn_id.size > 0 || lw.lw_pend_hd_id.size > 0 {
+    if lw.lw_pend_el_id.size > 0 {
+      ids = lw.lw_pend_el_id
+      tys = lw.lw_pend_el_ty
+      locs = lw.lw_pend_el_loc
+      lw.lw_pend_el_id = []
+      lw.lw_pend_el_ty = []
+      lw.lw_pend_el_loc = []
+      for i in 0..ids.size {
+        et = lw.field_mty(tys[i], locs[i])
+        if lw.failed() || et < 0 {
+          return
+        }
+        ef: Array(Int) = []
+        en: Array(String) = []
+        ef.push(et)
+        en.push("")
+        lw.lw_m.types.set_fields(ids[i], ef, en)
+      }
+    }
+    if lw.lw_pend_fn_id.size > 0 {
+      fids = lw.lw_pend_fn_id
+      ftys = lw.lw_pend_fn_ty
+      flocs = lw.lw_pend_fn_loc
+      lw.lw_pend_fn_id = []
+      lw.lw_pend_fn_ty = []
+      lw.lw_pend_fn_loc = []
+      for i in 0..fids.size {
+        lw.fill_fn_layout(fids[i], ftys[i], flocs[i])
+        if lw.failed() {
+          return
+        }
+      }
+    }
+    if lw.lw_pend_hd_id.size > 0 {
+      hids = lw.lw_pend_hd_id
+      htys = lw.lw_pend_hd_ty
+      hlocs = lw.lw_pend_hd_loc
+      lw.lw_pend_hd_id = []
+      lw.lw_pend_hd_ty = []
+      lw.lw_pend_hd_loc = []
+      for i in 0..hids.size {
+        lw.fill_handle_layout(hids[i], htys[i], hlocs[i])
+        if lw.failed() {
+          return
+        }
+      }
     }
   }
 }
@@ -456,7 +607,7 @@ pub fn mir_field_in_element(t: Expr): Bool {
   x = t
   while true {
     if x.kind == ex_field {
-      if obj = x.object, ot = obj.ty, ot.is_struct() {
+      if obj = x.object, ot = obj.ty, ot.is_struct() || ot.is_clayout() {
         x = obj
         continue
       }
@@ -529,6 +680,9 @@ pub fn (lw: MirLower) place_of(e: Expr): MPlace {
     if obj = e.object, ot = obj.ty {
       if ot.is_struct() || ot.is_clayout() {
         p = lw.place_of(obj)
+        if lw.failed() || !lw.open_now() {
+          return b.pl(0)
+        }
         k = lw.field_of(ot, e.ident, e.loc)
         return b.field(p, k)
       }
@@ -537,7 +691,7 @@ pub fn (lw: MirLower) place_of(e: Expr): MPlace {
       }
       if ot.is_class() {
         o = lw.lower_expr(obj)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return b.pl(0)
         }
         h = mir_bare_copy(o)
@@ -553,7 +707,7 @@ pub fn (lw: MirLower) place_of(e: Expr): MPlace {
   }
   ty = lw.ety(e)
   v = lw.lower_expr(e)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
     return b.pl(0)
   }
   lw.at(e.loc)
@@ -571,7 +725,10 @@ pub fn (lw: MirLower) lower_place_read(e: Expr): MOperand {
     return lw.lw_b.c_i32(0)
   }
   p = lw.place_of(e)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() && ty != mt_void {
+      return lw.lw_b.copy_local(lw.lw_b.temp(ty))
+    }
     return lw.lw_b.c_i32(0)
   }
   lw.at(e.loc)
@@ -613,17 +770,20 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
     // A C layout's function-pointer field stores a C callback thunk pointer
     // or NULL (for nil).
     if v = st.value {
+      lw.lw_task.store_check = mir_field_in_element(t)
       p0 = lw.place_of(t)
-      if lw.failed() {
+      lw.lw_task.store_check = false
+      if lw.failed() || !lw.open_now() {
         return
       }
+      lw.recv_store_check(p0, st.loc)
       lw.at(st.loc)
       b = lw.lw_b
       if v.kind == ex_nil {
         lw.store_place(p0, mt_ptr, b.c_null(mt_ptr))
       } else {
         cb = lw.cb_pointer(v, fty)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return
         }
         lw.at(st.loc)
@@ -635,14 +795,18 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
   if et = lw.c_field_enum(t) {
     // A C layout's enum field is C's int.
     if v = st.value {
-      val = lw.lower_expr(v)
-      if lw.failed() {
+      val0 = lw.lower_expr(v)
+      if lw.failed() || !lw.open_now() {
         return
       }
+      val = lw.snap(val0, t)
+      lw.lw_task.store_check = mir_field_in_element(t)
       p0 = lw.place_of(t)
-      if lw.failed() {
+      lw.lw_task.store_check = false
+      if lw.failed() || !lw.open_now() {
         return
       }
+      lw.recv_store_check(p0, st.loc)
       lw.at(st.loc)
       lw.store_place(p0, mt_i32, lw.enum_to_c(val, et))
     }
@@ -656,13 +820,14 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
     if v = st.value {
       if st.op == tk_eq {
         val = lw.lower_coerced(v, ty, tt)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return
         }
+        val = lw.snap(val, t)
         lw.lw_task.store_check = mir_field_in_element(t)
         p = lw.place_of(t)
         lw.lw_task.store_check = false
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return
         }
         lw.at(st.loc)
@@ -674,41 +839,96 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
         lw.refuse(st.loc, "compound assignment to a field of type ${tt.show()}")
         return
       }
-      // For `arr[i].field op= rhs`, hold the array reference and index once,
-      // read the current field value, evaluate `rhs`, then re-check bounds
-      // and freeze and reload the element buffer before storing (so a
-      // resize/shrink/freeze inside `rhs` cannot write into a stale buffer).
-      if obj = t.object, obj.kind == ex_index, arr_e = obj.left, idx_e = obj.right, arr_ty = arr_e.ty, arr_ty.is_array(), elem_ty = obj.ty, elem_ty.is_struct() {
+      // For `arr[i].field/c_arr[j]... op= rhs`, snapshot the array reference,
+      // outer index, and any inline CArray indices before `rhs`, then re-check
+      // bounds and freeze and reload the element buffer before storing.
+      chain: Array(Expr) = []
+      cur_base: Expr? = t
+      while true {
+        if cb = cur_base {
+          if cb.kind == ex_field {
+            if cobj = cb.object, cot = cobj.ty, cot.is_struct() || cot.is_clayout() {
+              chain.push(cb)
+              cur_base = cobj
+              continue
+            }
+          } else if cb.kind == ex_index {
+            if cl = cb.left, clt = cl.ty, clt.is_carray() {
+              chain.push(cb)
+              cur_base = cl
+              continue
+            }
+          }
+        }
+        break
+      }
+      if chain.size > 0, obj = cur_base, obj.kind == ex_index, arr_e = obj.left, idx_e = obj.right, arr_ty = arr_e.ty, arr_ty.is_array(), elem_ty = obj.ty, elem_ty.is_struct() || elem_ty.is_clayout() || elem_ty.is_carray() {
         aty = lw.ty_at(arr_ty, arr_e.loc, "an array")
         if lw.failed() {
           return
         }
         b = lw.lw_b
         h_op = lw.lower_expr(arr_e)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return
         }
-        h = lw.hold(h_op, aty)
-        i_val = lw.lower_expr(idx_e)
-        if lw.failed() {
+        h = b.temp(aty)
+        b.assign(b.pl(h), b.rv_use(h_op))
+        i_val = lw.lower_index(idx_e)
+        if lw.failed() || !lw.open_now() {
           return
         }
-        i_loc = lw.hold(i_val, mt_int)
+        i_loc = b.temp(mt_int)
+        b.assign(b.pl(i_loc), b.rv_use(i_val))
+        step_kind: Array(Int) = []
+        step_val: Array(Int) = []
+        has_carray_idx = false
+        ft_cur = elem_ty
+        ci = chain.size - 1
+        while ci >= 0 {
+          fe = chain[ci]
+          if fe.kind == ex_field {
+            fidx = lw.field_of(ft_cur, fe.ident, fe.loc)
+            if lw.failed() {
+              return
+            }
+            step_kind.push(0)
+            step_val.push(fidx)
+          } else if ix_e = fe.right {
+            has_carray_idx = true
+            k_op = lw.lower_index(ix_e)
+            if lw.failed() || !lw.open_now() {
+              return
+            }
+            lw.at(fe.loc)
+            k0 = b.temp(mt_int)
+            b.assign(b.pl(k0), b.rv_use(k_op))
+            b.check_bounds(b.copy_local(k0), b.c_i64(ft_cur.count))
+            step_kind.push(1)
+            step_val.push(k0)
+          }
+          if ft_next = fe.ty {
+            ft_cur = ft_next
+          }
+          ci -= 1
+        }
         lw.at(obj.loc)
-        lw.seq_bounds(h, b.copy_local(i_loc), obj.proven)
+        lw.seq_bounds(h, b.copy_local(i_loc), obj.proven && !has_carray_idx)
         if lw.lw_m.shared || lw.lw_m.verdicts || lw.lw_m.const_arrays {
           lw.frozen_check(h, 7, obj.loc)
         }
         p_read = lw.seq_elem(h, aty, b.copy_local(i_loc))
-        fidx = lw.field_of(elem_ty, t.ident, t.loc)
-        if lw.failed() {
-          return
+        for si in 0..step_kind.size {
+          if step_kind[si] == 0 {
+            p_read = b.field(p_read, step_val[si])
+          } else {
+            p_read = b.index(p_read, b.copy_local(step_val[si]))
+          }
         }
-        p_read = b.field(p_read, fidx)
         lw.at(st.loc)
         cur = lw.tmp(ty, b.rv_use(b.copy(p_read)))
         rhs = lw.lower_expr(v)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return
         }
         r = lw.compound_arith(st, ty, cur, rhs, v)
@@ -717,7 +937,14 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
         if lw.lw_m.shared || lw.lw_m.verdicts || lw.lw_m.const_arrays {
           lw.frozen_check(h, 7, obj.loc)
         }
-        p_write = b.field(lw.seq_elem(h, aty, b.copy_local(i_loc)), fidx)
+        p_write = lw.seq_elem(h, aty, b.copy_local(i_loc))
+        for si in 0..step_kind.size {
+          if step_kind[si] == 0 {
+            p_write = b.field(p_write, step_val[si])
+          } else {
+            p_write = b.index(p_write, b.copy_local(step_val[si]))
+          }
+        }
         lw.at(st.loc)
         lw.store_place(p_write, ty, r)
         return
@@ -725,18 +952,26 @@ pub fn (lw: MirLower) lower_field_assign(st: Stmt, t: Expr) {
       lw.lw_task.store_check = mir_field_in_element(t)
       p2 = lw.place_of(t)
       lw.lw_task.store_check = false
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
         return
       }
       lw.at(st.loc)
+      p2_for_chk = p2
+      if p2.last_deref() >= 0 && mir_has_switch(v) {
+        b2 = lw.lw_b
+        tb = b2.temp(b2.func.locals[p2.local].ty)
+        b2.assign(b2.pl(tb), b2.rv_use(b2.copy_local(p2.local)))
+        p2 = lw.clone_place(p2)
+        p2.local = tb
+      }
       cur = lw.tmp(ty, lw.lw_b.rv_use(lw.lw_b.copy(lw.clone_place(p2))))
       rhs = lw.lower_expr(v)
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
         return
       }
       r = lw.compound_arith(st, ty, cur, rhs, v)
       lw.at(st.loc)
-      lw.recv_store_check(p2, st.loc)
+      lw.recv_store_check(p2_for_chk, st.loc)
       lw.store_place(p2, ty, r)
     }
     return
@@ -777,30 +1012,156 @@ pub fn (lw: MirLower) lower_c_field_assign(st: Stmt, t: Expr, ck: Int) {
     if v = st.value {
       if st.op == tk_eq {
         val = lw.lower_coerced(v, vt, tt)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return
         }
+        val = lw.snap(val, t)
+        lw.lw_task.store_check = mir_field_in_element(t)
         p = lw.place_of(t)
-        if lw.failed() {
+        lw.lw_task.store_check = false
+        if lw.failed() || !lw.open_now() {
           return
         }
+        lw.recv_store_check(p, st.loc)
         lw.at(st.loc)
         lw.store_place(p, nt, lw.to_c_scalar(val, ck, st.loc))
         return
       }
+      // For `arr[i].field/c_arr[j]... op= rhs`, snapshot the array handle,
+      // outer index, and any inline CArray indices before `rhs`, then re-check
+      // bounds and freeze and reload the buffer before storing.
+      chain: Array(Expr) = []
+      cur_base: Expr? = t
+      while true {
+        if cb = cur_base {
+          if cb.kind == ex_field {
+            if cobj = cb.object, cot = cobj.ty, cot.is_struct() || cot.is_clayout() {
+              chain.push(cb)
+              cur_base = cobj
+              continue
+            }
+          } else if cb.kind == ex_index {
+            if cl = cb.left, clt = cl.ty, clt.is_carray() {
+              chain.push(cb)
+              cur_base = cl
+              continue
+            }
+          }
+        }
+        break
+      }
+      if chain.size > 0, obj = cur_base, obj.kind == ex_index, arr_e = obj.left, idx_e = obj.right, arr_ty = arr_e.ty, arr_ty.is_array(), elem_ty = obj.ty, elem_ty.is_struct() || elem_ty.is_clayout() || elem_ty.is_carray() {
+        aty = lw.ty_at(arr_ty, arr_e.loc, "an array")
+        if lw.failed() {
+          return
+        }
+        b = lw.lw_b
+        h_op = lw.lower_expr(arr_e)
+        if lw.failed() || !lw.open_now() {
+          return
+        }
+        h = b.temp(aty)
+        b.assign(b.pl(h), b.rv_use(h_op))
+        i_val = lw.lower_index(idx_e)
+        if lw.failed() || !lw.open_now() {
+          return
+        }
+        i_loc = b.temp(mt_int)
+        b.assign(b.pl(i_loc), b.rv_use(i_val))
+        step_kind: Array(Int) = []
+        step_val: Array(Int) = []
+        has_carray_idx = false
+        ft_cur = elem_ty
+        ci = chain.size - 1
+        while ci >= 0 {
+          fe = chain[ci]
+          if fe.kind == ex_field {
+            fidx = lw.field_of(ft_cur, fe.ident, fe.loc)
+            if lw.failed() {
+              return
+            }
+            step_kind.push(0)
+            step_val.push(fidx)
+          } else if ix_e = fe.right {
+            has_carray_idx = true
+            k_op = lw.lower_index(ix_e)
+            if lw.failed() || !lw.open_now() {
+              return
+            }
+            lw.at(fe.loc)
+            k0 = b.temp(mt_int)
+            b.assign(b.pl(k0), b.rv_use(k_op))
+            b.check_bounds(b.copy_local(k0), b.c_i64(ft_cur.count))
+            step_kind.push(1)
+            step_val.push(k0)
+          }
+          if ft_next = fe.ty {
+            ft_cur = ft_next
+          }
+          ci -= 1
+        }
+        lw.at(obj.loc)
+        lw.seq_bounds(h, b.copy_local(i_loc), obj.proven && !has_carray_idx)
+        if lw.lw_m.shared || lw.lw_m.verdicts || lw.lw_m.const_arrays {
+          lw.frozen_check(h, 7, obj.loc)
+        }
+        p_read = lw.seq_elem(h, aty, b.copy_local(i_loc))
+        for si in 0..step_kind.size {
+          if step_kind[si] == 0 {
+            p_read = b.field(p_read, step_val[si])
+          } else {
+            p_read = b.index(p_read, b.copy_local(step_val[si]))
+          }
+        }
+        lw.at(st.loc)
+        raw0 = lw.tmp(nt, b.rv_use(b.copy(p_read)))
+        cur0 = lw.from_c_scalar(raw0, ck)
+        rhs0 = lw.lower_expr(v)
+        if lw.failed() || !lw.open_now() {
+          return
+        }
+        r0 = lw.compound_arith(st, vt, cur0, rhs0, v)
+        lw.at(obj.loc)
+        lw.seq_bounds(h, b.copy_local(i_loc), false)
+        if lw.lw_m.shared || lw.lw_m.verdicts || lw.lw_m.const_arrays {
+          lw.frozen_check(h, 7, obj.loc)
+        }
+        p_write = lw.seq_elem(h, aty, b.copy_local(i_loc))
+        for si in 0..step_kind.size {
+          if step_kind[si] == 0 {
+            p_write = b.field(p_write, step_val[si])
+          } else {
+            p_write = b.index(p_write, b.copy_local(step_val[si]))
+          }
+        }
+        lw.at(st.loc)
+        lw.store_place(p_write, nt, lw.to_c_scalar(r0, ck, st.loc))
+        return
+      }
+      lw.lw_task.store_check = mir_field_in_element(t)
       p2 = lw.place_of(t)
-      if lw.failed() {
+      lw.lw_task.store_check = false
+      if lw.failed() || !lw.open_now() {
         return
       }
       lw.at(st.loc)
+      p2_for_chk = p2
+      if p2.last_deref() >= 0 && mir_has_switch(v) {
+        b2 = lw.lw_b
+        tb = b2.temp(b2.func.locals[p2.local].ty)
+        b2.assign(b2.pl(tb), b2.rv_use(b2.copy_local(p2.local)))
+        p2 = lw.clone_place(p2)
+        p2.local = tb
+      }
       raw = lw.tmp(nt, lw.lw_b.rv_use(lw.lw_b.copy(lw.clone_place(p2))))
       cur = lw.from_c_scalar(raw, ck)
       rhs = lw.lower_expr(v)
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
         return
       }
       r = lw.compound_arith(st, vt, cur, rhs, v)
       lw.at(st.loc)
+      lw.recv_store_check(p2_for_chk, st.loc)
       lw.store_place(p2, nt, lw.to_c_scalar(r, ck, st.loc))
     }
     return
@@ -838,11 +1199,14 @@ pub fn (lw: MirLower) lower_struct_lit(e: Expr): MOperand {
         return b.c_i32(0)
       }
       o = lw.lower_coerced(e.field_exprs[i], b.types.layouts[l].fields[k], t.fields[k].ty)
+      if lw.failed() || !lw.open_now() {
+        if !lw.failed() {
+          return b.copy_local(b.temp(sty))
+        }
+        return b.c_i32(0)
+      }
       for j in i + 1..e.field_exprs.size {
         o = lw.snap(o, e.field_exprs[j])
-      }
-      if lw.failed() {
-        return b.c_i32(0)
       }
       slots[k] = o
       have[k] = true
@@ -850,6 +1214,10 @@ pub fn (lw: MirLower) lower_struct_lit(e: Expr): MOperand {
     for i in 0..n {
       if !have[i] {
         if t.fields[i].ty.is_carray() {
+          // Inline arrays only hold scalars, nilable types, or flat C structs
+          // (resolve.av inline_array_elem_ok), and ty_member_before orders Nil
+          // at tag 0, so all-zero bytes are already a valid zero/nil value for
+          // both single-word and tagged nilable unions.
           ft = b.types.layouts[l].fields[i]
           z = b.temp(ft)
           b.assign(b.pl(z), b.rv_zero())
@@ -894,11 +1262,14 @@ pub fn (lw: MirLower) lower_class_lit(e: Expr, t: Ty): MOperand {
       return b.c_i32(0)
     }
     o = lw.lower_coerced(e.field_exprs[i], b.types.layouts[layout].fields[k], t.fields[k].ty)
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.copy_local(b.temp(cty))
+      }
+      return b.c_i32(0)
+    }
     for j in i + 1..n {
       o = lw.snap(o, e.field_exprs[j])
-    }
-    if lw.failed() {
-      return b.c_i32(0)
     }
     vals.push(lw.tmp(b.types.layouts[layout].fields[k], b.rv_use(o)))
     ks.push(k)
@@ -925,23 +1296,40 @@ pub fn (lw: MirLower) lower_class_lit(e: Expr, t: Ty): MOperand {
 pub fn (lw: MirLower) lower_method_call(e: Expr, recv: Expr, rt: Ty, sym: String, args: Array(Expr)): MOperand {
   b = lw.lw_b
   ret = lw.ety(e)
-  ops = lw.lower_args_in(args, lw.callee_params(e.resolved, e), e.int_bits, e.arg_order)
-  if lw.failed() {
+  params = lw.callee_params(e.resolved, e)
+  ops = lw.lower_args_in(args, params, e.int_bits, e.arg_order)
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() && ret != mt_void {
+      return b.copy_local(b.temp(ret))
+    }
     return b.c_i32(0)
+  }
+  // Arguments were evaluated before recv; snapshot local operands when recv
+  // can mutate locals (e.g. a switch, struct method call, or &x).
+  si = 0
+  while si < ops.size {
+    ops[si] = lw.snap(ops[si], recv)
+    si += 1
   }
   if (e.callee == "send" || e.callee == "try_send") && rt.is_class() && rt.mod_name == "std.sync" && (rt.origin == "Channel" || rt.name == "Channel") && (args.size == 1 || args.size == 2) {
     // What a send carries is the receiver's own: an Array is copied
     // here, at every level of an array of arrays; a const class or struct
-    // holding collections freezes them before crossing.
-    if at = args[0].ty {
-      if at.is_array() {
-        lw.at(args[0].loc)
-        ops[0] = lw.send_copy(ops[0], lw.ety(args[0]), at)
-      } else if mir_shareable_holds_collection(at) {
-        lw.at(args[0].loc)
-        sh = lw.hold(ops[0], lw.ety(args[0]))
-        lw.freeze_shareable(b.copy_local(sh), at, args[0].loc)
-        ops[0] = b.copy_local(sh)
+    // holding collections freezes them before crossing. Use the coerced
+    // channel parameter type (params[0]) so sending a member value into a
+    // tagged-union Channel matches ops[0]'s MIR type.
+    pt = if params.size > 0 { params[0] } else if at = args[0].ty { at } else { ty_void() }
+    if !pt.is_void() {
+      pm = lw.ty_at(pt, args[0].loc, "a channel value")
+      if !lw.failed() {
+        if pt.is_array() {
+          lw.at(args[0].loc)
+          ops[0] = lw.send_copy(ops[0], pm, pt, args[0].loc)
+        } else if mir_shareable_holds_collection(pt) {
+          lw.at(args[0].loc)
+          sh = lw.hold(ops[0], pm)
+          lw.freeze_shareable(b.copy_local(sh), pt, args[0].loc)
+          ops[0] = b.copy_local(sh)
+        }
       }
     }
   }
@@ -973,18 +1361,32 @@ pub fn (lw: MirLower) lower_method_call(e: Expr, recv: Expr, rt: Ty, sym: String
     // A method that changes its receiver, called on an Array's element
     // (`xs[i].bump`), writes the array's buffer: the index checks the
     // freeze, as an element store does.
-    lw.lw_task.store_check = lw.lw_m.shared && rw_element_place(recv) && lw.method_writes(e.resolved)
+    lw.lw_task.store_check = (lw.lw_m.shared || lw.lw_m.const_arrays) && rw_element_place(recv) && lw.method_writes(e.resolved)
     lw.lw_task.hold_req = e.elem_hold
     lw.lw_task.hold_arr = -1
     p = lw.place_of(recv)
     lw.lw_task.store_check = false
     lw.lw_task.hold_req = false
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() && ret != mt_void {
+        return b.copy_local(b.temp(ret))
+      }
       return b.c_i32(0)
     }
     lw.at(e.loc)
-    a = b.temp(b.types.addr_of(lw.ety(recv)))
-    b.assign(b.pl(a), b.rv_addr(p))
+    ety = lw.ety(recv)
+    a = b.temp(b.types.addr_of(ety))
+    if !lw.method_writes(e.resolved) && rw_element_place(recv) {
+      // A read-only struct method on an Array element does not hold the
+      // Array, so copying the element into a stack temporary prevents
+      // clear/pop/push reallocation inside the method from invalidating
+      // or zeroing an interior pointer.
+      snap_el = b.temp(ety)
+      b.assign(b.pl(snap_el), b.rv_use(b.copy(p)))
+      b.assign(b.pl(a), b.rv_addr(b.pl(snap_el)))
+    } else {
+      b.assign(b.pl(a), b.rv_addr(p))
+    }
     r = b.copy_local(a)
     held = lw.lw_task.hold_arr
     lw.lw_task.hold_arr = -1
@@ -992,7 +1394,10 @@ pub fn (lw: MirLower) lower_method_call(e: Expr, recv: Expr, rt: Ty, sym: String
       return lw.held_method_call(e, recv, ret, sym, r, ops, held)
     }
   }
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() && ret != mt_void {
+      return b.copy_local(b.temp(ret))
+    }
     return b.c_i32(0)
   }
   all: Array(MOperand) = []
@@ -1015,9 +1420,11 @@ pub fn (lw: MirLower) held_method_call(e: Expr, recv: Expr, ret: Int, sym: Strin
   b = lw.lw_b
   aty = b.func.locals[h].ty
   slot = lw.tmp(b.types.ptr_to(aty), b.rv_addr_raw(b.pl(h)))
-  name = if e.kind == ex_field { e.ident } else { e.callee }
-  if rt = recv.ty {
-    name = "${rt.show_bare()}.${name}"
+  name = if e.kind == ex_field { e.ident } else if e.kind == ex_binary { e.resolved } else { e.callee }
+  if e.kind != ex_binary {
+    if rt = recv.ty {
+      name = "${rt.show_bare()}.${name}"
+    }
   }
   if lw.lw_hold_verdicts.has("${lw.site_text(e.loc)} ${e.callee} ${e.ident}") {
     name = "${name} (a proven check failed: the types said this call cannot reach the array that holds its receiver, compiler/mir/lower_fn.av prewalk_hold; a defect of the compiler, not of the program)"
@@ -1063,7 +1470,7 @@ pub fn (lw: MirLower) method_writes(sym: String): Bool {
 // `avant_array_copy`, the routine `sorted` copies with; when the
 // elements are arrays, each element is replaced by its own copy, so no
 // buffer is shared at any level.
-pub fn (lw: MirLower) send_copy(o: MOperand, aty: Int, t: Ty): MOperand {
+pub fn (lw: MirLower) send_copy(o: MOperand, aty: Int, t: Ty, loc: Location): MOperand {
   b = lw.lw_b
   h = lw.hold(o, aty)
   c = b.temp(aty)
@@ -1083,8 +1490,25 @@ pub fn (lw: MirLower) send_copy(o: MOperand, aty: Int, t: Ty): MOperand {
     b.branch(more, body, exit)
     b.at(body)
     el = lw.block_elem(c, aty, i)
-    cp = lw.send_copy(el, ity, inner)
+    cp = lw.send_copy(el, ity, inner, loc)
     lw.block_store(c, aty, i, cp)
+    lw.block_step(i, head)
+    b.at(exit)
+  } else if inner2 = t.inner, mir_shareable_holds_collection(inner2) {
+    n = lw.tmp(mt_i32, b.rv_use(b.copy(b.field(b.deref(b.pl(c)), 1))))
+    nl = mir_bare_copy(n)
+    i = b.temp(mt_i32)
+    b.assign(b.pl(i), b.rv_use(b.c_i32(0)))
+    head = b.block()
+    body = b.block()
+    exit = b.block()
+    b.goto(head)
+    b.at(head)
+    more = lw.tmp(mt_bool, b.rv_cmp(mop_lt, b.copy_local(i), b.copy_local(nl)))
+    b.branch(more, body, exit)
+    b.at(body)
+    el = lw.block_elem(c, aty, i)
+    lw.freeze_shareable(el, inner2, loc)
     lw.block_step(i, head)
     b.at(exit)
   }
@@ -1102,7 +1526,10 @@ pub fn (lw: MirLower) lower_named_call(e: Expr): MOperand? {
   if sym = lw.lw_fn_syms.get(e.resolved) {
     ret = lw.ety(e)
     args = lw.lower_args_in(e.args, lw.callee_params(e.resolved, e), e.int_bits, e.arg_order)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() && ret != mt_void {
+        return lw.lw_b.copy_local(lw.lw_b.temp(ret))
+      }
       return lw.lw_b.c_i32(0)
     }
     lw.at(e.loc)
@@ -1115,12 +1542,7 @@ pub fn (lw: MirLower) lower_named_call(e: Expr): MOperand? {
 
 // The class's `initialize`, if it has one (decl.av find_initialize).
 pub fn (lw: MirLower) initialize_of(cdef: ClassDef): Function? {
-  for m in cdef.methods {
-    if m.name == "initialize" && !m.type_method {
-      return m
-    }
-  }
-  nil
+  class_initialize_of(lw.lw_prog, cdef)
 }
 
 pub fn (lw: MirLower) lower_ctors {
@@ -1146,6 +1568,7 @@ pub fn (lw: MirLower) lower_ctor(cdef: ClassDef, t: Ty) {
   sym = if got = lw.lw_fn_syms.get(ty_owned_symbol(t, "new")) { got } else { "" }
   lw.lw_vars = Hash(String, Int).new()
   lw.reset_closures()
+  lw.lw_cl.base = sym
   lw.lw_self = 0
   lw.lw_self_struct = false
   lw.lw_self_name = ""
@@ -1194,8 +1617,10 @@ pub fn (lw: MirLower) lower_ctor(cdef: ClassDef, t: Ty) {
   if lw.failed() {
     return
   }
-  b.assign(b.pl(0), b.rv_use(b.copy_local(o)))
-  b.ret()
+  if lw.open_now() {
+    b.assign(b.pl(0), b.rv_use(b.copy_local(o)))
+    b.ret()
+  }
   b.end_fn()
 }
 
@@ -1243,7 +1668,10 @@ pub fn (lw: MirLower) lower_ctor_inline(e: Expr, ci: Int): MOperand? {
     }
     layout = b.types.layout_of(cty)
     args = lw.lower_args_in(e.args, lw.callee_params(e.resolved, e), e.int_bits, e.arg_order)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() && cty != mt_void {
+        return b.copy_local(b.temp(cty))
+      }
       return b.c_i32(0)
     }
     lw.at(e.loc)
@@ -1305,14 +1733,34 @@ pub fn (lw: MirLower) ctor_fill(cdef: ClassDef, t: Ty, o: Int, layout: Int, init
   // here either.
   params = lw.lw_vars
   lw.lw_vars = Hash(String, Int).new()
+  saved_base = lw.lw_cl.base
+  saved_loc = lw.lw_fn_loc
   j = 0
   while j < cdef.fields.size && !lw.failed() {
     fd = cdef.fields[j]
     k = t.field_index(fd.name)
     fty = b.types.layouts[layout].fields[k]
     if dv = fd.default {
+      if fd.default_box_names.size > 0 {
+        lw.reset_closures()
+        lw.lw_cl.base = saved_base
+        lw.lw_fn_loc = fd.loc
+        no_tys: Array(Ty) = []
+        lw.begin_boxes(fd.default_box_names, mir_no_names(), no_tys, 0)
+        if lw.failed() {
+          lw.lw_vars = params
+          lw.lw_fn_loc = saved_loc
+          return
+        }
+      }
       v = lw.lower_coerced(dv, fty, t.fields[k].ty)
-      if lw.failed() {
+      if fd.default_box_names.size > 0 {
+        lw.reset_closures()
+        lw.lw_cl.base = saved_base
+        lw.lw_fn_loc = saved_loc
+      }
+      if lw.failed() || !lw.open_now() {
+        lw.lw_vars = params
         return
       }
       lw.at(fd.loc)
@@ -1343,7 +1791,10 @@ pub fn (lw: MirLower) ctor_fill(cdef: ClassDef, t: Ty, o: Int, layout: Int, init
 }
 
 // The empty string into every String of the zeroed place p of type t
-// (a String field, or a struct field's String fields, nested).
+// (a String field, or a struct field's String fields, nested). Nilable
+// unions (both single-word and tagged) and inline C arrays do not need
+// stores here because ty_member_before orders Nil at tag 0, so all-zero
+// bytes already represent nil.
 pub fn (lw: MirLower) zero_strings(p: MPlace, t: Ty, mt: Int) {
   b = lw.lw_b
   if t.is_string() {
@@ -1369,6 +1820,14 @@ pub fn mir_bare_copy(o: MOperand): Int {
   -1
 }
 
+pub fn mir_is_channel(t: Ty): Bool {
+  t.is_class() && t.mod_name == "std.sync" && (t.origin == "Channel" || t.name == "Channel")
+}
+
+pub fn mir_is_callback(t: Ty): Bool {
+  t.is_class() && t.mod_name == "std.sync" && (t.origin == "Callback" || t.name == "Callback")
+}
+
 // std.http's Server, and its methods that register a handler (the
 // checker's rule for what a handler captures: checker/spawn.av).
 pub fn mir_is_http_server(t: Ty): Bool {
@@ -1376,7 +1835,7 @@ pub fn mir_is_http_server(t: Ty): Bool {
 }
 
 pub fn mir_handler_method(name: String): Bool {
-  name == "get" || name == "post" || name == "put" || name == "delete" || name == "patch" || name == "route" || name == "websocket" || name == "websocket_open" || name == "websocket_close" || name == "fallback" || name == "every" || name == "on_close"
+  name == "get" || name == "post" || name == "put" || name == "delete" || name == "patch" || name == "route" || name == "websocket" || name == "websocket_open" || name == "websocket_close" || name == "websocket_fallback" || name == "websocket_open_fallback" || name == "websocket_close_fallback" || name == "fallback" || name == "every" || name == "on_close"
 }
 
 // Whether a route call registers a handler that captures an Array or a

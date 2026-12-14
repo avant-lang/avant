@@ -1,0 +1,285 @@
+// Regression tests covering guarded constructor callback leak refusals,
+// guarded method try-operator reference smuggling refusals, shared-mode
+// freeze checks without spawn, shadowed for-loop compound if-let lowering,
+// CLayout Ptr(Void) refusals across spawn and .parallel, FFI release() on
+// inline C-array structs holding references, pending-spawn verb-template and
+// nested-spawn mutation refusals, Mutex.with Array verb-template ergonomics,
+// and bindgen type, enum, typedef, nesting, prototype, and lib-name hardening.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Guarded constructor callback leak refusals (Mutex, Channel.send, spawn).
+  t.test("guarded-constructor-callback-leak-refusals", () {
+    p_mutex_direct = "${dir}/mutex_ctor_cb_direct.av"
+    _ = fs.write(p_mutex_direct, "import std.sync\n\nclass Holder {\n  pub n: Int = 0\n\n  fn initialize(cb: fn(Holder)) {\n    cb(self)\n  }\n}\n\nfn main {\n  leaked: Array(Holder) = []\n  _ = sync.Mutex(Holder).new(Holder.new((h: Holder) {\n    leaked.push(h)\n  }))\n}\n")
+    t.rejects(p_mutex_direct, "Holder.initialize")
+
+    p_mutex_local = "${dir}/mutex_ctor_cb_local.av"
+    _ = fs.write(p_mutex_local, "import std.sync\n\nclass Holder {\n  pub n: Int = 0\n\n  fn initialize(cb: fn(Holder)) {\n    cb(self)\n  }\n}\n\nfn main {\n  leaked: Array(Holder) = []\n  h = Holder.new((x: Holder) {\n    leaked.push(x)\n  })\n  _ = sync.Mutex(Holder).new(h)\n}\n")
+    t.rejects(p_mutex_local, "Holder.initialize")
+
+    p_chan_direct = "${dir}/channel_ctor_cb_direct.av"
+    _ = fs.write(p_chan_direct, "import std.sync\n\nclass Holder {\n  pub n: Int = 0\n\n  fn initialize(cb: fn(Holder)) {\n    cb(self)\n  }\n}\n\nfn main {\n  leaked: Array(Holder) = []\n  ch = sync.Channel(Holder).new(2)\n  _ = ch.send(Holder.new((x: Holder) {\n    leaked.push(x)\n  }))\n}\n")
+    t.rejects(p_chan_direct, "Holder.initialize")
+
+    p_chan_local = "${dir}/channel_ctor_cb_local.av"
+    _ = fs.write(p_chan_local, "import std.sync\n\nclass Holder {\n  pub n: Int = 0\n\n  fn initialize(cb: fn(Holder)) {\n    cb(self)\n  }\n}\n\nfn main {\n  leaked: Array(Holder) = []\n  ch = sync.Channel(Holder).new(2)\n  h = Holder.new((x: Holder) {\n    leaked.push(x)\n  })\n  _ = ch.send(h)\n}\n")
+    t.rejects(p_chan_local, "Holder.initialize")
+
+    p_spawn_local = "${dir}/spawn_ctor_cb_local.av"
+    _ = fs.write(p_spawn_local, "class Holder {\n  pub n: Int = 0\n\n  fn initialize(cb: fn(Holder)) {\n    cb(self)\n  }\n}\n\nfn main {\n  leaked: Array(Holder) = []\n  h = Holder.new((x: Holder) {\n    leaked.push(x)\n  })\n  t_h = spawn {\n    h.n\n  }\n  _ = t_h.join()\n}\n")
+    t.rejects(p_spawn_local, "Holder.initialize")
+    nil
+  })
+
+  // 2. Guarded class method returning a parameter reference via `?` is refused.
+  t.test("guarded-class-try-smuggling-refusal", () {
+    p_try = "${dir}/guarded_try_smuggle.av"
+    _ = fs.write(p_try, "import std.sync\n\nclass BadErr: Error {\n  pub message: String = \"err\"\n}\n\nclass State {\n  pub n: Int = 0\n\n  pub fn sneak(e: BadErr): Int | BadErr {\n    r: Int | BadErr = e\n    _ = r?\n    0\n  }\n}\n\nfn main {\n  _ = sync.Mutex(State).new(State.new())\n}\n")
+    t.rejects(p_try, "returns a parameter's reference")
+    nil
+  })
+
+  // 3. Channel.send enables shared-mode freeze checks even without spawn/.parallel.
+  t.test("channel-send-enables-shared-freeze-checks", () {
+    p_freeze = "${dir}/channel_send_freeze_trap.av"
+    _ = fs.write(p_freeze, "import std.sync\n\nconst class Cfg {\n  pub items: Array(Int)\n\n  pub fn initialize(self.items) {\n  }\n}\n\nfn main {\n  ch = sync.Channel(Cfg).new(4)\n  arr = [1, 2, 3]\n  _ = ch.send(Cfg.new(arr))\n  arr[0] = 99\n}\n")
+    if res = process.output(compiler, ["run", p_freeze]) {
+      t.check(res.status != 0, "mutating Array after Channel.send(Cfg.new(arr)) traps even without spawn")
+      combined = "${res.stdout}\n${res.stderr}"
+      t.check(combined.contains("running task reads") || combined.contains("constant holds"), "Channel.send freeze trap reports frozen array error")
+    } else _ {
+      t.fail("failed to run Channel.send shared-freeze trap test")
+    }
+    nil
+  })
+
+  // 4. Shadowed for-loop variable with compound if-let condition.
+  t.test("shadowed-for-loop-compound-if-let", () {
+    p_shadow = "${dir}/shadow_for_if_let.av"
+    _ = fs.write(p_shadow, "fn main {\n  i = 100\n  opt1: Int? = 42\n  for i in 0..1 {\n    if v = opt1, v > 0 && i == 0 {\n      puts(\"\${v}:\${i}\")\n    }\n  }\n  puts(\"\${i}\")\n}\n")
+    if res = process.output(compiler, ["run", p_shadow]) {
+      t.check_eq(res.status, 0, "shadowed for-loop compound if-let compiles and runs")
+      t.check_eq(res.stdout.strip(), "42:0\n100", "shadowed for-loop compound if-let prints 42:0 and 100")
+    } else _ {
+      t.fail("failed to run shadowed for-loop compound if-let test")
+    }
+    nil
+  })
+
+  // 5. CLayout holding Ptr(Void) refused as spawn and .parallel return value.
+  t.test("clayout-ptr-void-spawn-and-parallel-refusal", () {
+    p_spawn = "${dir}/clayout_ptr_spawn.av"
+    _ = fs.write(p_spawn, "lib C {\n  struct PtrBox {\n    p: Ptr(Void)\n  }\n  fun make_box: Ptr(PtrBox)\n}\n\nfn main {\n  h = spawn {\n    C.make_box()[0]\n  }\n  _ = h.join()\n}\n")
+    t.rejects(p_spawn, "is a C layout")
+
+    p_par = "${dir}/clayout_ptr_parallel.av"
+    _ = fs.write(p_par, "lib C {\n  struct PtrBox {\n    p: Ptr(Void)\n  }\n  fun make_box: Ptr(PtrBox)\n}\n\nfn main {\n  _ = [1, 2].parallel((i) {\n    _ = i\n    C.make_box()[0]\n  })\n}\n")
+    t.rejects(p_par, "is a C layout")
+    nil
+  })
+
+  // 6. Valid FFI release(p) on lib struct holding inline C-array of structs with refs.
+  t.test("ffi-release-clayout-inline-carray-ref", () {
+    p_rel = "${dir}/ffi_release_nested_carray.av"
+    _ = fs.write(p_rel, "lib C {\n  struct Inner {\n    name: String?\n  }\n  struct Outer {\n    items: Inner[2]\n  }\n}\n\nfn f(p: Ptr(Outer)) {\n  p.items[0].name = \"hi\"\n  release(p)\n}\n\nfn main {\n}\n")
+    if chk = process.output(compiler, ["check", p_rel]) {
+      t.check_eq(chk.status, 0, "release(p) on lib struct Outer with items: Inner[2] passes avant check")
+    } else _ {
+      t.fail("failed to run avant check on FFI release inline C-array test")
+    }
+    nil
+  })
+
+  // 7. Pending-spawn verb-template & nested-spawn mutation refusals, plus Mutex.with Array verb templates.
+  t.test("spawn-pending-verb-nested-and-mutex-array-verbs", () {
+    p_verb = "${dir}/spawn_pending_fill_loop.av"
+    _ = fs.write(p_verb, "fn main {\n  xs = [1, 2, 3]\n  i = 0\n  while i < 2 {\n    xs.fill(0)\n    _ = spawn {\n      xs[0]\n    }\n    i += 1\n  }\n}\n")
+    t.rejects(p_verb, "cannot mutate xs")
+
+    p_verb_del = "${dir}/spawn_pending_try_delete_loop.av"
+    _ = fs.write(p_verb_del, "fn main {\n  xs = [1, 2, 3]\n  i = 0\n  while i < 2 {\n    _ = xs.try_delete_at(0)\n    _ = spawn {\n      xs[0]\n    }\n    i += 1\n  }\n}\n")
+    t.rejects(p_verb_del, "cannot mutate xs")
+
+    p_verb_sort = "${dir}/spawn_pending_sort_by_loop.av"
+    _ = fs.write(p_verb_sort, "fn main {\n  xs = [1, 2, 3]\n  i = 0\n  while i < 2 {\n    xs.sort_by((v) {\n      v\n    })\n    _ = spawn {\n      xs[0]\n    }\n    i += 1\n  }\n}\n")
+    t.rejects(p_verb_sort, "cannot mutate xs")
+
+    p_nested = "${dir}/spawn_pending_nested_push.av"
+    _ = fs.write(p_nested, "fn main {\n  xs = [1, 2, 3]\n  hs: Array(JoinHandle(Int)) = []\n  hs.push(spawn {\n    xs[0]\n  })\n  xs.push(4)\n}\n")
+    t.rejects(p_nested, "cannot mutate xs")
+
+    p_mutex_verbs = "${dir}/mutex_array_verbs_ok.av"
+    _ = fs.write(p_mutex_verbs, "import std.sync\n\nfn main {\n  m = sync.Mutex(Array(Int)).new([1, 2, 3])\n  v = m.with (xs) {\n    xs.fill(7)\n    res = -1\n    if !xs.is_empty() {\n      res = xs.first() ?? 0\n    }\n    res\n  }\n  puts(\"\${v}\")\n}\n")
+    if res = process.output(compiler, ["run", p_mutex_verbs]) {
+      t.check_eq(res.status, 0, "Mutex.with Array verb templates (fill, is_empty, first) compile and run")
+      t.check_eq(res.stdout.strip(), "7", "Mutex.with Array verb templates return 7")
+    } else _ {
+      t.fail("failed to run Mutex.with Array verb templates test")
+    }
+    nil
+  })
+
+  // 8. Bindgen hardening across all eight C header edge cases.
+  t.test("bindgen-type-enum-typedef-nested-noproto-libname", () {
+    bind_bin = "./runtime/build/avant-bind"
+    t.check(fs.exists(bind_bin), "avant-bind binary exists")
+
+    // 8a. int8_t * / signed char * maps to Ptr(Int8), while const char * maps to String.
+    h_i8 = "${dir}/i8_ptr.h"
+    _ = fs.write(h_i8, "#include <stdint.h>\nvoid take_i8(int8_t *p, signed char *q, const char *s);\n")
+    if bres = process.output(bind_bin, ["i8lib", h_i8]) {
+      t.check_eq(bres.status, 0, "avant-bind succeeds on int8_t*/signed char*/const char*")
+      out = bres.stdout
+      t.check(out.contains("p: Ptr(Int8)"), "int8_t * maps to Ptr(Int8)")
+      t.check(out.contains("q: Ptr(Int8)"), "signed char * maps to Ptr(Int8)")
+      t.check(out.contains("s: String"), "const char * still maps to String")
+      av_i8 = "${dir}/i8_ptr.av"
+      _ = fs.write(av_i8, "${out}\nfn main {\n}\n")
+      if chk = process.output(compiler, ["check", av_i8]) {
+        t.check_eq(chk.status, 0, "int8_t*/signed char* bindgen output passes avant check")
+      } else _ {
+        t.fail("failed to run avant check on i8_ptr.av")
+      }
+    } else _ {
+      t.fail("failed to invoke avant-bind on i8_ptr.h")
+    }
+
+    // 8b. typedef enum { E_OK = 0 } error_t; does not emit colliding enum Error.
+    h_err = "${dir}/err_enum.h"
+    _ = fs.write(h_err, "typedef enum {\n  E_OK = 0\n} error_t;\nint ok_err_fn(int x);\n")
+    if bres = process.output(bind_bin, ["errlib", h_err]) {
+      t.check_eq(bres.status, 0, "avant-bind succeeds on typedef enum error_t")
+      out = bres.stdout
+      t.check(!out.contains("enum Error"), "avant-bind does not emit colliding enum Error")
+      av_err = "${dir}/err_enum.av"
+      _ = fs.write(av_err, "${out}\nfn main {\n}\n")
+      if chk = process.output(compiler, ["check", av_err]) {
+        t.check_eq(chk.status, 0, "typedef enum error_t bindgen output passes avant check")
+      } else _ {
+        t.fail("failed to run avant check on err_enum.av")
+      }
+    } else _ {
+      t.fail("failed to invoke avant-bind on err_enum.h")
+    }
+
+    // 8c. Anonymous enum with unsigned 64-bit high bit emits u64 suffix and checks cleanly.
+    h_u64 = "${dir}/anon_u64.h"
+    _ = fs.write(h_u64, "enum {\n  HIGH_BIT = 0x8000000000000000ULL\n};\n")
+    if bres = process.output(bind_bin, ["u64lib", h_u64]) {
+      t.check_eq(bres.status, 0, "avant-bind succeeds on anonymous 64-bit unsigned enum")
+      out = bres.stdout
+      t.check(out.contains("u64"), "anonymous enum HIGH_BIT emits u64 suffix")
+      av_u64 = "${dir}/anon_u64.av"
+      _ = fs.write(av_u64, "${out}\nfn main {\n}\n")
+      if chk = process.output(compiler, ["check", av_u64]) {
+        t.check_eq(chk.status, 0, "anonymous u64 enum bindgen output passes avant check")
+      } else _ {
+        t.fail("failed to run avant check on anon_u64.av")
+      }
+    } else _ {
+      t.fail("failed to invoke avant-bind on anon_u64.h")
+    }
+
+    // 8d. C11 repeated identical typedef struct Foo Foo; emits struct Foo (not skipped).
+    h_rep = "${dir}/repeat_typedef.h"
+    _ = fs.write(h_rep, "typedef struct Foo Foo;\ntypedef struct Foo {\n  int x;\n} Foo;\n")
+    if bres = process.output(bind_bin, ["replib", h_rep]) {
+      t.check_eq(bres.status, 0, "avant-bind succeeds on repeated identical typedef struct Foo")
+      out = bres.stdout
+      t.check(out.contains("struct Foo"), "repeated identical typedef emits struct Foo")
+      av_rep = "${dir}/repeat_typedef.av"
+      _ = fs.write(av_rep, "${out}\nfn main {\n}\n")
+      if chk = process.output(compiler, ["check", av_rep]) {
+        t.check_eq(chk.status, 0, "repeated typedef struct Foo output passes avant check")
+      } else _ {
+        t.fail("failed to run avant check on repeat_typedef.av")
+      }
+    } else _ {
+      t.fail("failed to invoke avant-bind on repeat_typedef.h")
+    }
+
+    // 8e. struct Group { int members; }; int members(void); emits cleanly and passes avant check.
+    h_mem = "${dir}/members_word.h"
+    _ = fs.write(h_mem, "struct Group {\n  int members;\n};\nint members(void);\n")
+    if bres = process.output(bind_bin, ["memlib", h_mem]) {
+      t.check_eq(bres.status, 0, "avant-bind succeeds on struct field and function named members")
+      out = bres.stdout
+      t.check(out.contains("struct Group"), "avant-bind emits struct Group with members field")
+      t.check(out.contains("fun members"), "avant-bind emits fun members")
+      av_mem = "${dir}/members_word.av"
+      _ = fs.write(av_mem, "${out}\nfn main {\n}\n")
+      if chk = process.output(compiler, ["check", av_mem]) {
+        t.check_eq(chk.status, 0, "members field and function bindgen output passes avant check")
+      } else _ {
+        t.fail("failed to run avant check on members_word.av")
+      }
+    } else _ {
+      t.fail("failed to invoke avant-bind on members_word.h")
+    }
+
+    // 8f. Nested C11 struct Outer { struct Inner { int x; } in_val; }; emits both Inner and Outer.
+    h_nest = "${dir}/nested_struct.h"
+    _ = fs.write(h_nest, "struct Outer {\n  struct Inner {\n    int x;\n  } in_val;\n};\n")
+    if bres = process.output(bind_bin, ["nestlib", h_nest]) {
+      t.check_eq(bres.status, 0, "avant-bind succeeds on nested C11 struct definition")
+      out = bres.stdout
+      t.check(out.contains("struct Inner"), "nested struct emits struct Inner")
+      t.check(out.contains("struct Outer"), "nested struct emits struct Outer")
+      av_nest = "${dir}/nested_struct.av"
+      _ = fs.write(av_nest, "${out}\nfn main {\n}\n")
+      if chk = process.output(compiler, ["check", av_nest]) {
+        t.check_eq(chk.status, 0, "nested C11 struct bindgen output passes avant check")
+      } else _ {
+        t.fail("failed to run avant check on nested_struct.av")
+      }
+    } else _ {
+      t.fail("failed to invoke avant-bind on nested_struct.h")
+    }
+
+    // 8g. Unprototyped C function int kr_decl(); is rejected cleanly.
+    h_kr = "${dir}/noproto.h"
+    _ = fs.write(h_kr, "int kr_decl();\n")
+    if bres = process.output(bind_bin, ["krlib", h_kr]) {
+      combined = "${bres.stdout}\n${bres.stderr}"
+      t.check(bres.status != 0 && combined.contains("unprototyped C functions are not supported"), "avant-bind rejects unprototyped C function declaration")
+    } else _ {
+      t.fail("failed to invoke avant-bind on noproto.h")
+    }
+
+    // 8h. CLI LIBNAME colliding with built-in type or struct name is rejected/skipped cleanly.
+    h_lib = "${dir}/lib_collide.h"
+    _ = fs.write(h_lib, "struct foo {\n  int x;\n};\nint helper(void);\n")
+    if bres = process.output(bind_bin, ["Int", h_lib]) {
+      combined = "${bres.stdout}\n${bres.stderr}"
+      t.check(bres.status != 0 && combined.contains("not an Avant identifier"), "avant-bind rejects built-in type name Int as LIBNAME")
+    } else _ {
+      t.fail("failed to invoke avant-bind with LIBNAME Int")
+    }
+
+    if bres = process.output(bind_bin, ["Foo", h_lib]) {
+      t.check_eq(bres.status, 0, "avant-bind succeeds when LIBNAME Foo collides with struct foo")
+      out = bres.stdout
+      t.check(!out.contains("struct Foo"), "avant-bind skips struct Foo when LIBNAME is Foo")
+      av_lib = "${dir}/lib_collide.av"
+      _ = fs.write(av_lib, "${out}\nfn main {\n}\n")
+      if chk = process.output(compiler, ["check", av_lib]) {
+        t.check_eq(chk.status, 0, "LIBNAME Foo collision output passes avant check")
+      } else _ {
+        t.fail("failed to run avant check on lib_collide.av")
+      }
+    } else _ {
+      t.fail("failed to invoke avant-bind with LIBNAME Foo")
+    }
+    nil
+  })
+
+  t.finish()
+}

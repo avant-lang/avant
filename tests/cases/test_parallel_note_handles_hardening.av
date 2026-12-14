@@ -1,0 +1,53 @@
+// Regression tests ensuring Array.parallel registers its element type via
+// note_handles so shared-function and handle-class checks run on fn elements,
+// handle-class elements, and composites wrapping them.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  t.test("parallel-fn-element-rejects-mutating-and-mutable-captures", () {
+    p_mut_local = "${dir}/parallel_fn_mut_local.av"
+    _ = fs.write(p_mut_local, "fn main {\n  x = 0\n  f: fn(): Int = () {\n    x += 1\n    x\n  }\n  fns: Array(fn(): Int) = [f, f]\n  _ = fns.parallel (g) {\n    g()\n  }\n}\n")
+    t.rejects(p_mut_local, "closure assigns captured variable x")
+
+    p_mut_class = "${dir}/parallel_fn_mut_class.av"
+    _ = fs.write(p_mut_class, "class Box {\n  pub n: Int = 0\n\n  fn initialize(self.n) {\n  }\n}\n\nfn main {\n  b = Box.new(1)\n  f: fn(): Int = () {\n    b.n\n  }\n  fns: Array(fn(): Int) = [f, f]\n  _ = fns.parallel (g) {\n    g()\n  }\n}\n")
+    t.rejects(p_mut_class, "captures")
+
+    p_wrapped_fn = "${dir}/parallel_struct_wrapped_fn.av"
+    _ = fs.write(p_wrapped_fn, "struct Job {\n  pub run: fn(): Int\n}\n\nfn main {\n  x = 0\n  f: fn(): Int = () {\n    x += 1\n    x\n  }\n  jobs = [Job { run: f }, Job { run: f }]\n  _ = jobs.parallel (j) {\n    j.run()\n  }\n}\n")
+    t.rejects(p_wrapped_fn, "closure assigns captured variable x")
+    nil
+  })
+
+  t.test("parallel-handle-class-element-rejects-field-mutation", () {
+    p_handle = "${dir}/parallel_handle_field_mut.av"
+    _ = fs.write(p_handle, "import std.sync\n\nclass H {\n  pub m: sync.Mutex(Int)\n\n  fn initialize(self.m) {\n  }\n}\n\nfn main {\n  h = H.new(sync.Mutex(Int).new(0))\n  hs = [h, h]\n  _ = hs.parallel (item) {\n    item.m = sync.Mutex(Int).new(1)\n    0\n  }\n}\n")
+    t.rejects(p_handle, "assigned after initialize")
+
+    p_const_wrap = "${dir}/parallel_const_class_wrapped_handle.av"
+    _ = fs.write(p_const_wrap, "import std.sync\n\nclass H {\n  pub m: sync.Mutex(Int)\n\n  fn initialize(self.m) {\n  }\n}\n\nconst class Wrap {\n  pub h: H\n\n  fn initialize(self.h) {\n  }\n}\n\nfn main {\n  h = H.new(sync.Mutex(Int).new(0))\n  ws = [Wrap.new(h), Wrap.new(h)]\n  _ = ws.parallel (w) {\n    w.h.m = sync.Mutex(Int).new(1)\n    0\n  }\n}\n")
+    t.rejects(p_const_wrap, "cannot assign")
+    nil
+  })
+
+  t.test("positive-parallel-pure-fn-and-readonly-handle-class", () {
+    p_ok = "${dir}/parallel_note_handles_ok.av"
+    _ = fs.write(p_ok, "import std.sync\n\nclass H {\n  pub m: sync.Mutex(Int)\n\n  fn initialize(self.m) {\n  }\n}\n\nfn main {\n  base = 10\n  f: fn(): Int = () {\n    base + 5\n  }\n  fns: Array(fn(): Int) = [f, f]\n  a = fns.parallel (g) {\n    g()\n  }\n  h = H.new(sync.Mutex(Int).new(3))\n  hs = [h, h]\n  b = hs.parallel (item) {\n    item.m.with (v) {\n      v\n    }\n  }\n  puts(\"\${a[0] + a[1]}:\${b[0] + b[1]}\")\n}\n")
+    if res = process.output(compiler, ["run", p_ok]) {
+      t.check_eq(res.status, 0, "valid .parallel over pure fn and handle class compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "30:6", "valid .parallel over pure fn and handle class produces expected values")
+    } else _ {
+      t.fail("failed to run valid .parallel test")
+    }
+    nil
+  })
+
+  t.finish()
+}

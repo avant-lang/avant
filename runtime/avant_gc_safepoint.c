@@ -3,6 +3,7 @@
 
 #include "avant_gc_internal.h"
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -529,6 +530,90 @@ void gc_lock(pthread_mutex_t *m) {
   native_end_holding(m);
 }
 
+static void hs_realtime_deadline(struct timespec *ts, int ms) {
+  clock_gettime(CLOCK_REALTIME, ts);
+  ts->tv_sec += ms / 1000;
+  ts->tv_nsec += (long)(ms % 1000) * 1000000L;
+  if (ts->tv_nsec >= 1000000000L) {
+    ts->tv_sec++;
+    ts->tv_nsec -= 1000000000L;
+  }
+}
+
+/* Bounded hs_wait_locked: 1 when no collection is requested before TS,
+ * 0 on timeout (caller still holds hs_mu). hs_resume_cv uses CLOCK_REALTIME. */
+static int hs_wait_locked_bounded(int state, const struct timespec *ts) {
+  atomic_store(&gc_thread.reg.state, state);
+  pthread_cond_broadcast(&gc_heap.hs_stopped_cv);
+  while (atomic_load(&avant_gc_requested)) {
+    if (pthread_cond_timedwait(&gc_heap.hs_resume_cv, &gc_heap.hs_mu, ts) == ETIMEDOUT) {
+      return !atomic_load(&avant_gc_requested);
+    }
+  }
+  return 1;
+}
+
+static void native_begin_bounded(const struct timespec *ts) {
+  if (gc_thread.native++ > 0) {
+    return;
+  }
+  if (!gc_thread.reg.head || gc_thread.nogc || gc_thread.collector) {
+    gc_thread.native_on = 0;
+    return;
+  }
+  gc_thread.native_on = 1;
+  GC_CHAOS(21);
+  atomic_store(&gc_thread.reg.state, GC_NATIVE);
+  GC_CHAOS(22);
+  if (atomic_load(&avant_gc_requested)) {
+    if (pthread_mutex_timedlock(&gc_heap.hs_mu, ts) == 0) {
+      pthread_cond_broadcast(&gc_heap.hs_stopped_cv);
+      pthread_mutex_unlock(&gc_heap.hs_mu);
+    }
+  }
+}
+
+/* Bounded native_end_holding: returns 1 when M (if non-NULL) is held and
+ * no collection is requested, 0 when the deadline TS expires (M is not
+ * held). */
+static int native_end_holding_bounded(pthread_mutex_t *m, const struct timespec *ts) {
+  if (gc_thread.native <= 0) {
+    gc_die("native end without begin");
+  }
+  if (--gc_thread.native > 0) {
+    return 1;
+  }
+  if (!gc_thread.native_on) {
+    return 1;
+  }
+  gc_thread.native_on = 0;
+  for (;;) {
+    GC_CHAOS(23);
+    atomic_store(&gc_thread.reg.state, GC_RUNNING);
+    GC_CHAOS(24);
+    if (!atomic_load(&avant_gc_requested)) {
+      return 1;
+    }
+    if (m) {
+      pthread_mutex_unlock(m);
+    }
+    if (pthread_mutex_timedlock(&gc_heap.hs_mu, ts) != 0) {
+      return 0;
+    }
+    if (!hs_wait_locked_bounded(GC_NATIVE, ts)) {
+      pthread_mutex_unlock(&gc_heap.hs_mu);
+      return 0;
+    }
+    pthread_mutex_unlock(&gc_heap.hs_mu);
+    GC_CHAOS(25);
+    if (m) {
+      if (pthread_mutex_timedlock(m, ts) != 0) {
+        return 0;
+      }
+    }
+  }
+}
+
 /* gc_lock waiting at most MS milliseconds: 1 with M held, 0 without it
  * (the exit-time check's locks, which a thread that faulted holding one
  * never gives back). */
@@ -538,31 +623,29 @@ int gc_lock_bounded(pthread_mutex_t *m, int ms) {
   if (pthread_mutex_trylock(m) == 0) {
     return 1;
   }
-  clock_gettime(CLOCK_REALTIME, &ts);
-  ts.tv_sec += ms / 1000;
-  ts.tv_nsec += (long)(ms % 1000) * 1000000L;
-  if (ts.tv_nsec >= 1000000000L) {
-    ts.tv_sec++;
-    ts.tv_nsec -= 1000000000L;
-  }
-  avant_gc_native_begin();
+  hs_realtime_deadline(&ts, ms);
+  native_begin_bounded(&ts);
   rc = pthread_mutex_timedlock(m, &ts);
-  native_end_holding(rc == 0 ? m : NULL);
+  if (!native_end_holding_bounded(rc == 0 ? m : NULL, &ts)) {
+    return 0;
+  }
   return rc == 0;
 }
 
-/* gc_stop_world for the exit-time check: 0 when the handshake's mutex
- * is not had within MS milliseconds (nothing raised), else as
- * gc_stop_world. */
+/* gc_stop_world for the exit-time check: -1 when the handshake's mutex
+ * or an in-progress collection does not finish within MS milliseconds
+ * (nothing raised), else as gc_stop_world. */
 int gc_stop_world_bounded(int ms) {
+  struct timespec ts;
+  hs_realtime_deadline(&ts, ms);
   if (!gc_lock_bounded(&gc_heap.hs_mu, ms)) {
     return -1;
   }
   if (atomic_load(&avant_gc_requested)) {
-    hs_wait_locked(GC_SAFEPOINT);
+    int ok = hs_wait_locked_bounded(GC_SAFEPOINT, &ts);
     atomic_store(&gc_thread.reg.state, GC_RUNNING);
     pthread_mutex_unlock(&gc_heap.hs_mu);
-    return 0;
+    return ok ? 0 : -1;
   }
   hs_raise_locked();
   pthread_mutex_unlock(&gc_heap.hs_mu);

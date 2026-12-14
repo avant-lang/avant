@@ -434,12 +434,16 @@ typedef struct AvantRecover {
   int pins;
   int32_t bpins;
   int holds;
+  /* The thread's gc.hold depth (GcThread.hold) at the recovery point:
+   * unwinds any direct avant_gc_hold_begin() calls opened below it. */
+  int gc_hold;
   /* The thread's no-GC region depth (GcThread.nogc) at the recovery
    * point: a trap inside a region C opened (avant_gc_defer_enter) skips
    * its leave, and the depth is set back to this. */
   int nogc;
   int arr_holds;
   int hash_probes;
+  size_t freeze_vis;
   char *what;
   char *site;
   /* The light jump buffer of a handler's recovery point
@@ -461,6 +465,8 @@ void avant_array_hold_drop(int n);
  * noted below it. */
 int avant_hash_probe_depth(void);
 void avant_hash_probe_drop(int n);
+size_t avant_freeze_visit_depth(void);
+void avant_freeze_visit_drop(size_t n);
 
 static __thread AvantRecover *g_recover;
 static __thread int g_cb_depth;
@@ -478,6 +484,36 @@ static __thread int g_held_n;
 static __thread uint64_t *g_held_far;
 static __thread int g_held_far_cap;
 
+static __thread void **g_bpins;
+static __thread int32_t g_bpin_n;
+static __thread int32_t g_bpin_cap;
+
+static pthread_once_t task_tls_once = PTHREAD_ONCE_INIT;
+static pthread_key_t task_tls_key;
+static int task_tls_keyed;
+
+static void task_tls_exit(void *p) {
+  (void)p;
+  free(g_held_far);
+  g_held_far = NULL;
+  g_held_far_cap = 0;
+  free(g_bpins);
+  g_bpins = NULL;
+  g_bpin_n = 0;
+  g_bpin_cap = 0;
+}
+
+static void task_tls_key_make(void) {
+  task_tls_keyed = pthread_key_create(&task_tls_key, task_tls_exit) == 0;
+}
+
+static void task_tls_register(void *p) {
+  (void)pthread_once(&task_tls_once, task_tls_key_make);
+  if (task_tls_keyed) {
+    (void)pthread_setspecific(task_tls_key, p);
+  }
+}
+
 /* The number of the gate held at depth N (0: the outermost). */
 static inline uint64_t held_at(int n) {
   return n < HELD_MAX ? g_held[n] : g_held_far[n - HELD_MAX];
@@ -486,6 +522,7 @@ static inline uint64_t held_at(int n) {
 static __attribute__((noinline, cold)) void held_far(int n, uint64_t id) {
   int k = n - HELD_MAX;
   if (k >= g_held_far_cap) {
+    int first = (g_held_far == NULL);
     int cap = g_held_far_cap ? g_held_far_cap * 2 : 32;
     uint64_t *np = (uint64_t *)realloc(g_held_far, (size_t)cap * sizeof(uint64_t));
     if (!np) {
@@ -493,6 +530,9 @@ static __attribute__((noinline, cold)) void held_far(int n, uint64_t id) {
     }
     g_held_far = np;
     g_held_far_cap = cap;
+    if (first) {
+      task_tls_register(np);
+    }
   }
   g_held_far[k] = id;
 }
@@ -587,6 +627,7 @@ void avant_task_trapped(const char *what, const char *site) {
    * holders' frames are still intact. */
   avant_array_hold_drop(r->arr_holds);
   avant_hash_probe_drop(r->hash_probes);
+  avant_freeze_visit_drop(r->freeze_vis);
   /* The block's frames are left: the chain is the entry's again. */
   avant_gc_top = r->top;
   if (r->is_light) {
@@ -816,15 +857,19 @@ static void pool_resume(void) {
 static long pool_retire_limit(void) {
   long ms = __atomic_load_n(&pool_retire_ms, __ATOMIC_RELAXED);
   if (ms < 0) {
-    const char *v = getenv("AVANT_POOL_RETIRE_MS");
     ms = POOL_RETIRE_MS;
-    if (v && *v) {
-      char *end = NULL;
-      long x = strtol(v, &end, 10);
-      if (end && *end == 0 && x >= 10 && x <= 86400000) {
-        ms = x;
+    pthread_mutex_lock(&avant_env_mu);
+    {
+      const char *v = getenv("AVANT_POOL_RETIRE_MS");
+      if (v && *v) {
+        char *end = NULL;
+        long x = strtol(v, &end, 10);
+        if (end && *end == 0 && x >= 10 && x <= 86400000) {
+          ms = x;
+        }
       }
     }
+    pthread_mutex_unlock(&avant_env_mu);
     __atomic_store_n(&pool_retire_ms, ms, __ATOMIC_RELAXED);
   }
   return ms;
@@ -835,15 +880,19 @@ static long pool_retire_limit(void) {
 static long pool_watch_limit(void) {
   long ms = __atomic_load_n(&pool_watch_ms, __ATOMIC_RELAXED);
   if (ms < 0) {
-    const char *v = getenv("AVANT_POOL_WATCHDOG_MS");
     ms = POOL_WATCHDOG_MS;
-    if (v && *v) {
-      char *end = NULL;
-      long x = strtol(v, &end, 10);
-      if (end && *end == 0 && (x == 0 || (x >= 100 && x <= 86400000))) {
-        ms = x;
+    pthread_mutex_lock(&avant_env_mu);
+    {
+      const char *v = getenv("AVANT_POOL_WATCHDOG_MS");
+      if (v && *v) {
+        char *end = NULL;
+        long x = strtol(v, &end, 10);
+        if (end && *end == 0 && (x == 0 || (x >= 100 && x <= 86400000))) {
+          ms = x;
+        }
       }
     }
+    pthread_mutex_unlock(&avant_env_mu);
     __atomic_store_n(&pool_watch_ms, ms, __ATOMIC_RELAXED);
   }
   return ms;
@@ -918,6 +967,22 @@ static __attribute__((noreturn, cold, noinline)) void pool_watch_trap(int err, l
  * letting M go, so no signal is missed between two ticks and a tick is
  * no move of the pool; the wait ends at a signal, or when the refusal
  * has gone. */
+static pthread_once_t cond_mono_once = PTHREAD_ONCE_INIT;
+static pthread_condattr_t cond_mono_attr;
+static int cond_mono_ok = 0;
+
+static void cond_mono_init(void) {
+  if (pthread_condattr_init(&cond_mono_attr) == 0 &&
+      pthread_condattr_setclock(&cond_mono_attr, CLOCK_MONOTONIC) == 0) {
+    cond_mono_ok = 1;
+  }
+}
+
+static int cond_init_monotonic(pthread_cond_t *cv) {
+  pthread_once(&cond_mono_once, cond_mono_init);
+  return pthread_cond_init(cv, cond_mono_ok ? &cond_mono_attr : NULL);
+}
+
 static __attribute__((noinline, cold)) void pool_cond_wait_watched(pthread_cond_t *cv, pthread_mutex_t *m) {
   long limit = pool_watch_limit();
   long tick = limit / 8 < 10 ? 10 : limit / 8 > 1000 ? 1000 : limit / 8;
@@ -928,7 +993,7 @@ static __attribute__((noinline, cold)) void pool_cond_wait_watched(pthread_cond_
   for (;;) {
     struct timespec dl;
     int still;
-    clock_gettime(CLOCK_REALTIME, &dl);
+    clock_gettime(CLOCK_MONOTONIC, &dl);
     dl.tv_sec += tick / 1000;
     dl.tv_nsec += (tick % 1000) * 1000000L;
     if (dl.tv_nsec >= 1000000000L) {
@@ -1086,16 +1151,13 @@ void avant_blocking_end(void) {
  * read from the frame record while the thread is native (another thread's
  * collection rewrites those slots). A value that is not a heap object (a
  * literal string, NULL) takes no pin. */
-static __thread void **g_bpins;
-static __thread int32_t g_bpin_n;
-static __thread int32_t g_bpin_cap;
-
 int32_t avant_blocking_mark(void) {
   return g_bpin_n;
 }
 
 static void bpin_push(void *p) {
   if (g_bpin_n == g_bpin_cap) {
+    int first = (g_bpins == NULL);
     int32_t cap = g_bpin_cap ? g_bpin_cap * 2 : 16;
     void **np = (void **)realloc(g_bpins, (size_t)cap * sizeof(void *));
     if (!np) {
@@ -1103,6 +1165,9 @@ static void bpin_push(void *p) {
     }
     g_bpins = np;
     g_bpin_cap = cap;
+    if (first) {
+      task_tls_register(np);
+    }
   }
   g_bpins[g_bpin_n++] = p;
 }
@@ -1335,15 +1400,20 @@ static long tile_cpus_in_list(const char *path) {
 }
 
 static long tile_env_size(const char *name, long dflt) {
-  const char *v = getenv(name);
-  if (v && *v) {
-    char *end = NULL;
-    long x = strtol(v, &end, 10);
-    if (end && *end == 0 && x > 0) {
-      return x;
+  long res = dflt;
+  pthread_mutex_lock(&avant_env_mu);
+  {
+    const char *v = getenv(name);
+    if (v && *v) {
+      char *end = NULL;
+      long x = strtol(v, &end, 10);
+      if (end && *end == 0 && x > 0) {
+        res = x;
+      }
     }
   }
-  return dflt;
+  pthread_mutex_unlock(&avant_env_mu);
+  return res;
 }
 
 /* The sizes used when the C library cannot read the caches (some
@@ -1358,8 +1428,13 @@ static void tile_cache_init(void) {
   /* AVANT_TILE_CACHE_UNKNOWN=1 takes every reading as failed:
    * tests/cases/test_loop_tiles.av reaches the fixed sizes with it; not
    * a user knob. */
-  const char *unk = getenv("AVANT_TILE_CACHE_UNKNOWN");
-  int unknown = unk && strcmp(unk, "1") == 0;
+  int unknown;
+  pthread_mutex_lock(&avant_env_mu);
+  {
+    const char *unk = getenv("AVANT_TILE_CACHE_UNKNOWN");
+    unknown = unk && strcmp(unk, "1") == 0;
+  }
+  pthread_mutex_unlock(&avant_env_mu);
   if (unknown || l2 <= 0) {
     l2 = TILE_FALLBACK_L2;
   }
@@ -1432,14 +1507,18 @@ avant_int avant_tile_fit(avant_int bytes, avant_int level, avant_int unit) {
  * the limit's message with a few waiting tasks; not a user knob. */
 static long pool_thread_limit(long n) {
   long lim = POOL_THREAD_LIMIT;
-  const char *v = getenv("AVANT_POOL_THREAD_LIMIT");
-  if (v && *v) {
-    char *end = NULL;
-    long x = strtol(v, &end, 10);
-    if (end && *end == 0 && x >= 2 && x < lim) {
-      lim = x;
+  pthread_mutex_lock(&avant_env_mu);
+  {
+    const char *v = getenv("AVANT_POOL_THREAD_LIMIT");
+    if (v && *v) {
+      char *end = NULL;
+      long x = strtol(v, &end, 10);
+      if (end && *end == 0 && x >= 2 && x < lim) {
+        lim = x;
+      }
     }
   }
+  pthread_mutex_unlock(&avant_env_mu);
   return n > lim ? n : lim;
 }
 
@@ -1456,41 +1535,49 @@ static void ensure_pool(void) {
     AVANT_CHAOS_POINT(2);
     return;
   }
-  pool_started = 1;
   n = (long)avant_pool_size_fix();
-  pool_bound = n;
+  __atomic_store_n(&pool_bound, n, __ATOMIC_RELAXED);
   pool_limit = pool_thread_limit(n);
   pool_threads = n;
   pool_starting = n;
-  AVANT_CHAOS_POINT(2);
-  pthread_mutex_unlock(&pool_mu);
-  AVANT_CHAOS_POINT(2);
-  for (i = 0; i < n; i++) {
+  {
+    pthread_t th0;
+    int err0;
+    AVANT_CHAOS_POINT(14);
+    err0 = pthread_create(&th0, NULL, worker_main, NULL);
+    if (err0 != 0) {
+      pool_threads = 0;
+      pool_starting = 0;
+      AVANT_CHAOS_POINT(2);
+      pthread_mutex_unlock(&pool_mu);
+      {
+        char what[160];
+        snprintf(what, sizeof what, "cannot start a thread for the task pool: %s", strerror(err0));
+        avant_trap_text(what);
+      }
+    }
+    __atomic_store_n(&pool_started, 1, __ATOMIC_RELEASE);
+    AVANT_CHAOS_POINT(2);
+    pthread_mutex_unlock(&pool_mu);
+    AVANT_CHAOS_POINT(15);
+    pthread_detach(th0);
+  }
+  for (i = 1; i < n; i++) {
     pthread_t th;
     int err;
     AVANT_CHAOS_POINT(14);
     err = pthread_create(&th, NULL, worker_main, NULL);
     if (err != 0) {
-      /* The system starts no more threads now. With some started, the
-       * pool goes on with them (pool_kick tries again when it needs one);
-       * with none, no task could ever run: a trap. */
+      /* The system starts no more threads now. At least one worker is
+       * already started, so the pool goes on with what started. */
       AVANT_CHAOS_POINT(0);
       avant_gc_lock(&pool_mu);
       AVANT_CHAOS_POINT(1);
       pool_threads -= n - i;
       pool_starting -= n - i;
-      if (i == 0) {
-        /* Started again by the next spawn, if a trap recovered (an HTTP
-         * handler's request fails, the program goes on). */
-        pool_started = 0;
-      }
+      pool_kick();
       AVANT_CHAOS_POINT(2);
       pthread_mutex_unlock(&pool_mu);
-      if (i == 0) {
-        char what[160];
-        snprintf(what, sizeof what, "cannot start a thread for the task pool: %s", strerror(err));
-        avant_trap_text(what);
-      }
       break;
     }
     AVANT_CHAOS_POINT(15);
@@ -1522,6 +1609,7 @@ static void recover_end(AvantRecover *rec) {
   while (g_hold_n > rec->holds) {
     avant_task_hold_end();
   }
+  avant_gc_hold_restore(rec->gc_hold);
 }
 
 /* A recovery point around one call C makes of an Avant function through
@@ -1546,9 +1634,11 @@ int avant_task_recover_call(int32_t (*fn)(void *, void *), void *a, void *b) {
   rec.pins = g_pin_n;
   rec.bpins = g_bpin_n;
   rec.holds = g_hold_n;
+  rec.gc_hold = avant_gc_hold_depth();
   rec.nogc = avant_gc_nogc_depth();
   rec.arr_holds = avant_array_hold_depth();
   rec.hash_probes = avant_hash_probe_depth();
+  rec.freeze_vis = avant_freeze_visit_depth();
   rec.what = NULL;
   rec.site = NULL;
   rec.is_light = 1;
@@ -1665,9 +1755,11 @@ static void run_task(AvantTask *t) {
   rec.pins = g_pin_n;
   rec.bpins = g_bpin_n;
   rec.holds = g_hold_n;
+  rec.gc_hold = avant_gc_hold_depth();
   rec.nogc = avant_gc_nogc_depth();
   rec.arr_holds = avant_array_hold_depth();
   rec.hash_probes = avant_hash_probe_depth();
+  rec.freeze_vis = avant_freeze_visit_depth();
   rec.what = NULL;
   rec.site = NULL;
   rec.is_light = 0;
@@ -1725,9 +1817,11 @@ static void run_par(Job *job) {
   rec.pins = g_pin_n;
   rec.bpins = g_bpin_n;
   rec.holds = g_hold_n;
+  rec.gc_hold = avant_gc_hold_depth();
   rec.nogc = avant_gc_nogc_depth();
   rec.arr_holds = avant_array_hold_depth();
   rec.hash_probes = avant_hash_probe_depth();
+  rec.freeze_vis = avant_freeze_visit_depth();
   rec.what = NULL;
   rec.site = NULL;
   rec.is_light = 1;
@@ -1837,7 +1931,7 @@ static void *worker_main(void *p) {
   pthread_mutex_lock(&pool_mu);
   AVANT_CHAOS_POINT(1);
   pool_starting--;
-  pthread_cond_init(&me.cv, NULL);
+  cond_init_monotonic(&me.cv);
   me.next = me.prev = NULL;
   me.listed = 0;
   me.woken = 0;
@@ -1867,7 +1961,7 @@ static void *worker_main(void *p) {
          * again whenever a queued task needs one. */
         if (!retire_set) {
           long ms = pool_retire_limit();
-          clock_gettime(CLOCK_REALTIME, &retire_at);
+          clock_gettime(CLOCK_MONOTONIC, &retire_at);
           retire_at.tv_sec += ms / 1000;
           retire_at.tv_nsec += (ms % 1000) * 1000000L;
           if (retire_at.tv_nsec >= 1000000000L) {
@@ -1980,7 +2074,7 @@ static AvantTask *task_new(void *fn, void *arg, void *fail) {
   t->done = 0;
   t->pending = 1;
   t->fail = (void (*)(void *))fail;
-  if (pthread_cond_init(&t->done_cv, NULL) != 0) {
+  if (cond_init_monotonic(&t->done_cv) != 0) {
     die_task("task cond");
   }
   if (arg) {
@@ -2134,7 +2228,7 @@ char *avant_join_what(void *handle) {
 
 char *avant_join_site(void *handle) {
   char *s = handle ? ((AvantJoinHandle *)handle)->site : NULL;
-  return s ? s : (char *)"";
+  return s ? s : AVANT_STR_EMPTY;
 }
 
 static int par_done(void *p) {
@@ -2171,7 +2265,7 @@ int32_t avant_parallel_for(avant_int n, void *fn, void *ctx) {
    * pool_mu's lock may wait natively), and read from the root after
    * it (the generated code does not pin it). */
   avant_gc_task_root_add(&done.root, ctx);
-  if (pthread_cond_init(&done.cv, NULL) != 0) {
+  if (cond_init_monotonic(&done.cv) != 0) {
     die_task("parallel cond");
   }
   /* n is an Array's size, within the ceiling. */
@@ -2390,7 +2484,7 @@ static GateEnt *gate_entry(GateBucket *b, uint64_t id) {
     if (!e) {
       die_task("out of memory");
     }
-    if (pthread_cond_init(&e->lock_cv, NULL) != 0 || pthread_cond_init(&e->cond_cv, NULL) != 0) {
+    if (cond_init_monotonic(&e->lock_cv) != 0 || cond_init_monotonic(&e->cond_cv) != 0) {
       die_task("gate cond");
     }
   }
@@ -2674,7 +2768,7 @@ int32_t avant_gate_poisoned(void *obj, uint64_t off) {
   pthread_mutex_lock(&b->mu);
   AVANT_CHAOS_POINT(4);
   e = gate_find(b, id);
-  if (e && e->dead) {
+  if ((e && e->dead) || (__atomic_load_n(w, __ATOMIC_ACQUIRE) & GATE_POISON)) {
     r = 1;
   }
   pthread_mutex_unlock(&b->mu);
@@ -2906,7 +3000,7 @@ int32_t avant_gate_wait_timeout(void *obj, uint64_t off, int64_t ms) {
   if (ms > 3153600000000LL) {
     ms = 3153600000000LL;
   }
-  clock_gettime(CLOCK_REALTIME, &ts);
+  clock_gettime(CLOCK_MONOTONIC, &ts);
   ts.tv_sec += (time_t)(ms / 1000);
   ts.tv_nsec += (long)((ms % 1000) * 1000000L);
   if (ts.tv_nsec >= 1000000000L) {

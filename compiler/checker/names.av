@@ -326,6 +326,9 @@ pub fn ty_to_type_name(ty: Ty, loc: Location): TypeName {
     }
     return out
   }
+  if ty.c_scalar > 0 {
+    return TypeName.new(loc, c_scalar_name(ty.c_scalar))
+  }
   k = ty.kind
   if k == tyk_int {
     return TypeName.new(loc, "Int")
@@ -369,6 +372,12 @@ pub fn ty_to_type_name(ty: Ty, loc: Location): TypeName {
       tn.args.push(ty_to_type_name(e, loc))
     }
     return tn
+  }
+  if k == tyk_carray {
+    if e = ty.inner {
+      return ty_to_type_name(e, loc)
+    }
+    return TypeName.new(loc, "Void")
   }
   if k == tyk_hash && ty.is_set() {
     tn = TypeName.new(loc, "Set")
@@ -431,22 +440,55 @@ pub class ImplFact {
   }
 }
 
-pub fn iface_key_of(name: String, args: Array(Ty)): String {
+pub fn iface_key_of(mod_name: String, name: String, args: Array(Ty)): String {
+  base = if mod_name.size > 0 { "${mod_name}::${name}" } else { name }
   if args.size == 0 {
-    return name
+    return base
   }
   buf = Buf.new()
-  buf.push_str(name)
+  buf.push_str(base)
   for arg in args {
     buf.push_str("__")
-    buf.push_str(mangle_ty(arg))
+    buf.push_str(canon_ty_key(arg))
   }
   buf.to_s()
 }
 
+pub fn sanitize_emit_owner(owner: String): String {
+  clean = true
+  for c in owner.bytes {
+    if !(c == 95 || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)) {
+      clean = false
+      break
+    }
+  }
+  if clean {
+    return owner
+  }
+  b = Buf.new()
+  for c in owner.bytes {
+    if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) {
+      b.push_byte(c)
+    } else {
+      b.push_str("_${c}_")
+    }
+  }
+  b.to_s()
+}
+
 pub fn impl_type_key(ty: Ty): String {
   if ty.is_ptr() {
-    return mangle_ty(ty)
+    return canon_ty_key(ty)
+  }
+  ty.name
+}
+
+pub fn impl_fact_type_key(ty: Ty): String {
+  if ty.is_ptr() {
+    return canon_ty_key(ty)
+  }
+  if ty.mod_name.size > 0 {
+    return "${ty.mod_name}::${ty.name}"
   }
   ty.name
 }
@@ -470,7 +512,7 @@ pub fn ty_eq_sig(a: Ty, b: Ty, ap: Array(String), bp: Array(String)): Bool {
     return false
   }
   if a.rec || b.rec {
-    return a.same_as(b)
+    return a.rec == b.rec && a.same_as(b)
   }
   if a.is_fn() {
     if a.members.size != b.members.size {
@@ -490,8 +532,17 @@ pub fn ty_eq_sig(a: Ty, b: Ty, ap: Array(String), bp: Array(String)): Bool {
     if a.members.size != b.members.size {
       return false
     }
-    for i, member in a.members {
-      if !ty_eq_sig(member, b.members[i], ap, bp) {
+    used = Array(Bool).new(b.members.size, false)
+    for member in a.members {
+      matched = false
+      for j, bm in b.members {
+        if !used[j] && ty_eq_sig(member, bm, ap, bp) {
+          used[j] = true
+          matched = true
+          break
+        }
+      }
+      if !matched {
         return false
       }
     }
@@ -499,7 +550,16 @@ pub fn ty_eq_sig(a: Ty, b: Ty, ap: Array(String), bp: Array(String)): Bool {
   }
   if a.is_ptr() {
     if ae = a.inner, be = b.inner {
-      return ty_eq_sig(ae, be, ap, bp)
+      return ae.c_scalar == be.c_scalar && ty_eq_sig(ae, be, ap, bp)
+    }
+    return false
+  }
+  if a.is_carray() {
+    if !b.is_carray() || a.count != b.count {
+      return false
+    }
+    if ae = a.inner, be = b.inner {
+      return ae.c_scalar == be.c_scalar && ty_eq_sig(ae, be, ap, bp)
     }
     return false
   }
@@ -523,6 +583,22 @@ pub fn ty_eq_sig(a: Ty, b: Ty, ap: Array(String), bp: Array(String)): Bool {
       return ty_eq_sig(av, bv, ap, bp)
     }
     return false
+  }
+  if a.ty_args.size > 0 || b.ty_args.size > 0 {
+    if a.mod_name.size > 0 && b.mod_name.size > 0 && a.mod_name != b.mod_name {
+      return false
+    }
+    an = if a.origin.size > 0 { a.origin } else { a.name }
+    bn = if b.origin.size > 0 { b.origin } else { b.name }
+    if an != bn || a.ty_args.size != b.ty_args.size {
+      return false
+    }
+    for i, ty_arg in a.ty_args {
+      if !ty_eq_sig(ty_arg, b.ty_args[i], ap, bp) {
+        return false
+      }
+    }
+    return true
   }
   a.same_as(b)
 }

@@ -1,0 +1,193 @@
+// Regression tests covering MIR lowering of leaving control-flow expressions
+// (such as exhaustive switch expressions whose arms all return or exit) across
+// block-based array sorting, scoped array building, optional array get, call
+// and scalar/math/hasher intrinsics, string interpolation/binary/index/parse
+// and Bytes readers, hash/set/buffer lowering, FFI pointer/C-array/release
+// lowering, aggregate place reads and class field defaults, task/parallel/
+// callback lowering, and startup constant initializers under AVANT_VERIFY=1.
+
+import std.fs
+import std.process
+import std.testing
+
+fn extract_fn_mir(dump: String, marker: String): String {
+  lines = dump.split("\n")
+  out = ""
+  in_fn = false
+  for line in lines {
+    if !in_fn {
+      if line.starts_with("fn ") && line.contains(marker) {
+        in_fn = true
+        out = "${out}${line}\n"
+      }
+    } else {
+      out = "${out}${line}\n"
+      if line == "}" {
+        break
+      }
+    }
+  }
+  out
+}
+
+fn run_and_dump_verified(t: testing.Test, compiler: String, path: String, src: String, expected: String, label: String): String {
+  _ = fs.write(path, src)
+  if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", path]) {
+    t.check_eq(res.status, 0, "${label} compiles and runs under AVANT_VERIFY=1: ${res.stderr}")
+    t.check_eq(res.stdout.strip(), expected, "${label} prints expected output")
+  } else _ {
+    t.fail("failed to run ${label}")
+  }
+  if dump_res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "dump", path]) {
+    t.check_eq(dump_res.status, 0, "${label} dumps MIR cleanly under AVANT_VERIFY=1: ${dump_res.stderr}")
+    return dump_res.stdout
+  }
+  t.fail("failed to dump MIR for ${label}")
+  ""
+}
+
+fn check_no_dead_op(t: testing.Test, dump: String, fn_marker: String, forbidden: String, label: String) {
+  fn_mir = extract_fn_mir(dump, fn_marker)
+  t.check(fn_mir.size > 0, "${label}: MIR dump contains ${fn_marker}")
+  t.check(!fn_mir.contains(forbidden), "${label}: MIR must not emit dead '${forbidden}' after leaving switch")
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Block-based array sorting (.sorted and .sort) on a leaving switch receiver.
+  t.test("leaving-switch-in-array-sort-block", () {
+    src = "fn side(v: Int): Int {\n  v + 1\n}\n\nfn sorted_recv(flag: Bool, xs: Array(Int)): Array(Int) {\n  (switch flag {\n    case true {\n      return [11]\n      xs\n    }\n    else {\n      return [12]\n      xs\n    }\n  }).sorted (a, b) {\n    side(a) < b\n  }\n}\n\nfn sort_recv(flag: Bool, xs: Array(Int)): Int {\n  (switch flag {\n    case true {\n      return 21\n      xs\n    }\n    else {\n      return 22\n      xs\n    }\n  }).sort (a, b) {\n    side(a) < b\n  }\n  0\n}\n\nfn main {\n  xs = [3, 1, 2]\n  puts(\"\${sorted_recv(true, xs)[0]},\${sorted_recv(false, xs)[0]},\${sort_recv(true, xs)},\${sort_recv(false, xs)}\")\n}\n"
+    dump = run_and_dump_verified(t, compiler, "${dir}/mir_sort_block.av", src, "11,12,21,22", "leaving-switch-in-array-sort-block")
+    check_no_dead_op(t, dump, "/sorted_recv(", "/side(", "sorted_recv")
+    check_no_dead_op(t, dump, "/sort_recv(", "/side(", "sort_recv")
+    nil
+  })
+
+  // 2. Scoped Array.new builder whose lambda exits before returning: no dead barrier/store after unreachable end.
+  t.test("leaving-lambda-in-array-build-scoped", () {
+    src = "fn build_int_leave: Array(Int) {\n  Array(Int).new(1, (i): Int {\n    exit(0)\n    return i\n  })\n}\n\nfn build_str_leave: Array(String) {\n  Array(String).new(1, (i): String {\n    _ = i\n    exit(0)\n    return \"x\"\n  })\n}\n\nfn main {\n  if false {\n    _ = build_int_leave()\n    _ = build_str_leave()\n  }\n  puts(\"ok\")\n}\n"
+    dump = run_and_dump_verified(t, compiler, "${dir}/mir_arr_build_scoped.av", src, "ok", "leaving-lambda-in-array-build-scoped")
+    check_no_dead_op(t, dump, "/build_int_leave(", "] =", "build_int_leave")
+    check_no_dead_op(t, dump, "/build_str_leave(", "barrier", "build_str_leave")
+    check_no_dead_op(t, dump, "/build_str_leave(", "] =", "build_str_leave_store")
+    nil
+  })
+
+  // 3. Optional array .get with leaving switch in index or receiver.
+  t.test("leaving-switch-in-array-get", () {
+    src = "fn arr_get_idx(flag: Bool, xs: Array(Int)): Int? {\n  xs.get(switch flag {\n    case true {\n      return 31\n      0\n    }\n    else {\n      return 32\n      1\n    }\n  })\n}\n\nfn arr_get_recv(flag: Bool, xs: Array(Int)): Int? {\n  (switch flag {\n    case true {\n      return 33\n      xs\n    }\n    else {\n      return 34\n      xs\n    }\n  }).get(0)\n}\n\nfn main {\n  xs = [10, 20]\n  a = arr_get_idx(true, xs) ?? 0\n  b = arr_get_recv(false, xs) ?? 0\n  puts(\"\${a},\${b}\")\n}\n"
+    dump = run_and_dump_verified(t, compiler, "${dir}/mir_arr_get.av", src, "31,34", "leaving-switch-in-array-get")
+    check_no_dead_op(t, dump, "/arr_get_idx(", "lt ", "arr_get_idx")
+    check_no_dead_op(t, dump, "/arr_get_recv(", "lt ", "arr_get_recv")
+    nil
+  })
+
+  // 4. Call, scalar, math, output, exit/panic, and Hasher.add lowering with leaving switch.
+  t.test("leaving-switch-in-call-and-scalar-intrinsics", () {
+    src = "lib C {\n  fun calloc(n: Int, sz: Int): Ptr(Void)\n  fun free(p: Ptr(Void))\n}\n\nenum Color {\n  red\n  blue\n}\n\nstruct Key {\n  pub flag: Bool\n\n  pub fn equals(other: Key): Bool {\n    self.flag == other.flag\n  }\n\n  pub fn hash(h: Hasher) {\n    h.add(switch self.flag {\n      case true {\n        return\n        1\n      }\n      else {\n        return\n        2\n      }\n    })\n  }\n}\n\nstruct KeyRecv {\n  pub flag: Bool\n\n  pub fn equals(other: KeyRecv): Bool {\n    self.flag == other.flag\n  }\n\n  pub fn hash(h: Hasher) {\n    (switch self.flag {\n      case true {\n        return\n        h\n      }\n      else {\n        return\n        h\n      }\n    }).add(1)\n  }\n}\n\nfn from_bits_leave(flag: Bool): Float64 {\n  Float64.from_bits(switch flag {\n    case true {\n      return 1.5\n      0\n    }\n    else {\n      return 2.5\n      0\n    }\n  })\n}\n\nfn ptr_as_leave(flag: Bool, p: Ptr(Void), q: Ptr(Int)): Ptr(Int) {\n  (switch flag {\n    case true {\n      return q\n      p\n    }\n    else {\n      return q\n      p\n    }\n  }).as(Int)\n}\n\nfn is_nil_leave(flag: Bool, x: Int?): Bool {\n  (switch flag {\n    case true {\n      return true\n      x\n    }\n    else {\n      return false\n      x\n    }\n  }).is_nil()\n}\n\nfn is_some_leave(flag: Bool, x: Int?): Bool {\n  (switch flag {\n    case true {\n      return false\n      x\n    }\n    else {\n      return true\n      x\n    }\n  }).is_some()\n}\n\nfn enum_to_i_leave(flag: Bool): Int {\n  (switch flag {\n    case true {\n      return 41\n      Color.red\n    }\n    else {\n      return 42\n      Color.blue\n    }\n  }).to_i()\n}\n\nfn pow_recv_leave(flag: Bool): Float64 {\n  (switch flag {\n    case true {\n      return 3.0\n      2.0\n    }\n    else {\n      return 4.0\n      2.0\n    }\n  }).pow(2.0)\n}\n\nfn pow_arg_leave(flag: Bool): Float64 {\n  2.0.pow(switch flag {\n    case true {\n      return 5.0\n      3.0\n    }\n    else {\n      return 6.0\n      3.0\n    }\n  })\n}\n\nfn atan2_recv_leave(flag: Bool): Float64 {\n  (switch flag {\n    case true {\n      return 7.0\n      1.0\n    }\n    else {\n      return 8.0\n      1.0\n    }\n  }).atan2(1.0)\n}\n\nfn atan2_arg_leave(flag: Bool): Float64 {\n  1.0.atan2(switch flag {\n    case true {\n      return 9.0\n      1.0\n    }\n    else {\n      return 10.0\n      1.0\n    }\n  })\n}\n\nfn puts_leave(flag: Bool): Int {\n  puts(switch flag {\n    case true {\n      return 51\n      \"a\"\n    }\n    else {\n      return 52\n      \"b\"\n    }\n  })\n  0\n}\n\nfn print_leave(flag: Bool): Int {\n  print(switch flag {\n    case true {\n      return 53\n      \"a\"\n    }\n    else {\n      return 54\n      \"b\"\n    }\n  })\n  0\n}\n\nfn exit_leave(flag: Bool): Int {\n  exit(switch flag {\n    case true {\n      return 55\n      0\n    }\n    else {\n      return 56\n      1\n    }\n  })\n  0\n}\n\nfn panic_leave(flag: Bool): Int {\n  panic(switch flag {\n    case true {\n      return 57\n      \"boom\"\n    }\n    else {\n      return 58\n      \"bang\"\n    }\n  })\n  0\n}\n\nfn abs_leave(flag: Bool): Int {\n  (switch flag {\n    case true {\n      return 61\n      -5\n    }\n    else {\n      return 62\n      -6\n    }\n  }).abs()\n}\n\nfn to_f_leave(flag: Bool): Float64 {\n  (switch flag {\n    case true {\n      return 63.0\n      1\n    }\n    else {\n      return 64.0\n      2\n    }\n  }).to_f()\n}\n\nfn main {\n  h1 = Hash(Key, Int).new()\n  h1[Key { flag: true }] = 1\n  h2 = Hash(KeyRecv, Int).new()\n  h2[KeyRecv { flag: false }] = 2\n  n: Int? = nil\n  raw = C.calloc(1, 8)\n  _ = ptr_as_leave(true, raw, raw.as(Int))\n  C.free(raw)\n  puts(\"\${from_bits_leave(true)},\${is_nil_leave(true, n)},\${is_some_leave(false, n)},\${enum_to_i_leave(true)},\${pow_recv_leave(false)},\${pow_arg_leave(true)},\${atan2_recv_leave(false)},\${atan2_arg_leave(true)},\${puts_leave(true)},\${print_leave(false)},\${exit_leave(true)},\${panic_leave(false)},\${abs_leave(true)},\${to_f_leave(false)}\")\n}\n"
+    dump = run_and_dump_verified(t, compiler, "${dir}/mir_call_intrinsics.av", src, "1.5,true,true,41,4.0,5.0,8.0,9.0,51,54,55,58,61,64.0", "leaving-switch-in-call-and-scalar-intrinsics")
+    check_no_dead_op(t, dump, "/from_bits_leave(", "avant_bits_u64_to_f64", "from_bits_leave")
+    check_no_dead_op(t, dump, "/ptr_as_leave(", "cast ", "ptr_as_leave")
+    check_no_dead_op(t, dump, "/is_nil_leave(", "eq ", "is_nil_leave")
+    check_no_dead_op(t, dump, "/is_some_leave(", "ne ", "is_some_leave")
+    check_no_dead_op(t, dump, "/enum_to_i_leave(", "cast ", "enum_to_i_leave")
+    check_no_dead_op(t, dump, "/pow_recv_leave(", "call pow(", "pow_recv_leave")
+    check_no_dead_op(t, dump, "/pow_arg_leave(", "call pow(", "pow_arg_leave")
+    check_no_dead_op(t, dump, "/atan2_recv_leave(", "call atan2(", "atan2_recv_leave")
+    check_no_dead_op(t, dump, "/atan2_arg_leave(", "call atan2(", "atan2_arg_leave")
+    check_no_dead_op(t, dump, "/puts_leave(", "call ", "puts_leave")
+    check_no_dead_op(t, dump, "/print_leave(", "call ", "print_leave")
+    check_no_dead_op(t, dump, "/exit_leave(", "call ", "exit_leave")
+    check_no_dead_op(t, dump, "/panic_leave(", "call ", "panic_leave")
+    check_no_dead_op(t, dump, "/abs_leave(", "call ", "abs_leave")
+    check_no_dead_op(t, dump, "/to_f_leave(", "cast ", "to_f_leave")
+    check_no_dead_op(t, dump, "Key.hash(", "avant_hasher_add", "Key.hash")
+    check_no_dead_op(t, dump, "KeyRecv.hash(", "avant_hasher_add", "KeyRecv.hash")
+    nil
+  })
+
+  // 5. String interpolation, binary ops, indexing, Bytes.read_u16_be, 0-arg size/strip, and to_i.
+  t.test("leaving-switch-in-string-and-bytes-ops", () {
+    src = "fn interp_fast(flag: Bool): String {\n  \"a\${switch flag {\n    case true {\n      return \"if-t\"\n      1\n    }\n    else {\n      return \"if-f\"\n      2\n    }\n  }}\"\n}\n\nfn interp_general(flag: Bool): String {\n  \"a\${switch flag {\n    case true {\n      return \"ig-t\"\n      \"x\"\n    }\n    else {\n      return \"ig-f\"\n      \"y\"\n    }\n  }}b\"\n}\n\nfn str_add_lhs(flag: Bool): String {\n  (switch flag {\n    case true {\n      return \"al-t\"\n      \"a\"\n    }\n    else {\n      return \"al-f\"\n      \"b\"\n    }\n  }) + \"z\"\n}\n\nfn str_add_rhs(flag: Bool): String {\n  \"z\" + (switch flag {\n    case true {\n      return \"ar-t\"\n      \"a\"\n    }\n    else {\n      return \"ar-f\"\n      \"b\"\n    }\n  })\n}\n\nfn str_eq_lhs(flag: Bool): Bool {\n  (switch flag {\n    case true {\n      return true\n      \"a\"\n    }\n    else {\n      return false\n      \"b\"\n    }\n  }) == \"a\"\n}\n\nfn str_eq_rhs(flag: Bool): Bool {\n  \"a\" == (switch flag {\n    case true {\n      return false\n      \"a\"\n    }\n    else {\n      return true\n      \"b\"\n    }\n  })\n}\n\nfn str_idx_i(flag: Bool): Int {\n  \"abc\"[switch flag {\n    case true {\n      return 71\n      0\n    }\n    else {\n      return 72\n      1\n    }\n  }]\n}\n\nfn str_idx_s(flag: Bool): Int {\n  (switch flag {\n    case true {\n      return 73\n      \"abc\"\n    }\n    else {\n      return 74\n      \"def\"\n    }\n  })[0]\n}\n\nfn bytes_read_arg(flag: Bool, bs: Bytes): Int {\n  bs.read_u16_be(switch flag {\n    case true {\n      return 75\n      0\n    }\n    else {\n      return 76\n      0\n    }\n  })\n}\n\nfn bytes_read_recv(flag: Bool, bs: Bytes): Int {\n  (switch flag {\n    case true {\n      return 77\n      bs\n    }\n    else {\n      return 78\n      bs\n    }\n  }).read_u16_be(0)\n}\n\nfn str_size_recv(flag: Bool): Int {\n  (switch flag {\n    case true {\n      return 79\n      \"hi\"\n    }\n    else {\n      return 80\n      \"yo\"\n    }\n  }).size\n}\n\nfn str_strip_recv(flag: Bool): String {\n  (switch flag {\n    case true {\n      return \"st-t\"\n      \" hi \"\n    }\n    else {\n      return \"st-f\"\n      \" yo \"\n    }\n  }).strip()\n}\n\nfn str_to_i_recv(flag: Bool): Int? {\n  (switch flag {\n    case true {\n      return 81\n      \"10\"\n    }\n    else {\n      return 82\n      \"20\"\n    }\n  }).to_i()\n}\n\nfn str_to_i_base(flag: Bool): Int? {\n  \"10\".to_i(switch flag {\n    case true {\n      return 83\n      10\n    }\n    else {\n      return 84\n      16\n    }\n  })\n}\n\nfn main {\n  bs = Buf.new(4, 65).to_bytes()\n  ti1 = str_to_i_recv(true) ?? 0\n  ti2 = str_to_i_base(false) ?? 0\n  puts(\"\${interp_fast(true)},\${interp_general(false)},\${str_add_lhs(true)},\${str_add_rhs(false)},\${str_eq_lhs(true)},\${str_eq_rhs(false)},\${str_idx_i(true)},\${str_idx_s(false)},\${bytes_read_arg(true, bs)},\${bytes_read_recv(false, bs)},\${str_size_recv(true)},\${str_strip_recv(false)},\${ti1},\${ti2}\")\n}\n"
+    dump = run_and_dump_verified(t, compiler, "${dir}/mir_str_remaining.av", src, "if-t,ig-f,al-t,ar-f,true,true,71,74,75,78,79,st-f,81,84", "leaving-switch-in-string-and-bytes-ops")
+    check_no_dead_op(t, dump, "/interp_fast(", "call ", "interp_fast")
+    check_no_dead_op(t, dump, "/interp_general(", "call ", "interp_general")
+    check_no_dead_op(t, dump, "/str_add_lhs(", "avant_str_concat", "str_add_lhs")
+    check_no_dead_op(t, dump, "/str_add_rhs(", "avant_str_concat", "str_add_rhs")
+    check_no_dead_op(t, dump, "/str_eq_lhs(", "avant_str_eq", "str_eq_lhs")
+    check_no_dead_op(t, dump, "/str_eq_rhs(", "avant_str_eq", "str_eq_rhs")
+    check_no_dead_op(t, dump, "/str_idx_i(", "avant_str_size", "str_idx_i")
+    check_no_dead_op(t, dump, "/str_idx_s(", "avant_str_size", "str_idx_s")
+    check_no_dead_op(t, dump, "/bytes_read_arg(", "avant_bytes_read", "bytes_read_arg")
+    check_no_dead_op(t, dump, "/bytes_read_recv(", "avant_bytes_read", "bytes_read_recv")
+    check_no_dead_op(t, dump, "/str_size_recv(", "avant_str_size", "str_size_recv")
+    check_no_dead_op(t, dump, "/str_strip_recv(", "avant_str_strip", "str_strip_recv")
+    check_no_dead_op(t, dump, "/str_to_i_recv(", "avant_str_parse_i64", "str_to_i_recv")
+    check_no_dead_op(t, dump, "/str_to_i_base(", "avant_str_parse_i64", "str_to_i_base")
+    nil
+  })
+
+  // 6. Hash.new(cap), h[k] = v (value, key, receiver), hash literal, set literal, and buf.push("${...}").
+  t.test("leaving-switch-in-hash-set-and-buf-interp", () {
+    src = "fn side(v: Int): Int {\n  v + 1\n}\n\nfn hash_new_cap(flag: Bool): Hash(String, Int) {\n  Hash(String, Int).new(switch flag {\n    case true {\n      return Hash(String, Int).new()\n      8\n    }\n    else {\n      return Hash(String, Int).new()\n      16\n    }\n  })\n}\n\nfn hash_store_val(flag: Bool, h: Hash(String, Int)): Int {\n  h[\"a\"] = switch flag {\n    case true {\n      return 91\n      1\n    }\n    else {\n      return 92\n      2\n    }\n  }\n  side(0)\n}\n\nfn hash_store_key(flag: Bool, h: Hash(String, Int)): Int {\n  h[switch flag {\n    case true {\n      return 93\n      \"a\"\n    }\n    else {\n      return 94\n      \"b\"\n    }\n  }] = 1\n  side(0)\n}\n\nfn hash_store_recv(flag: Bool, h: Hash(String, Int)): Int {\n  (switch flag {\n    case true {\n      return 95\n      h\n    }\n    else {\n      return 96\n      h\n    }\n  })[\"a\"] = 1\n  side(0)\n}\n\nfn hash_lit_key(flag: Bool, fallback: Hash(String, Int)): Hash(String, Int) {\n  [switch flag {\n    case true {\n      return fallback\n      \"a\"\n    }\n    else {\n      return fallback\n      \"b\"\n    }\n  }: 1]\n}\n\nfn hash_lit_val(flag: Bool): Hash(String, Int) {\n  [\"a\": switch flag {\n    case true {\n      return [\"ok\": 3]\n      1\n    }\n    else {\n      return [\"ok\": 4]\n      2\n    }\n  }, \"b\": side(2)]\n}\n\nfn set_lit_el(flag: Bool): Set(Int) {\n  s: Set(Int) = [1, switch flag {\n    case true {\n      return [10]\n      2\n    }\n    else {\n      return [20]\n      3\n    }\n  }, side(3)]\n  s\n}\n\nfn buf_push_interp_part(flag: Bool, b: Buf): Int {\n  b.push_str(\"x\${switch flag {\n    case true {\n      return 97\n      1\n    }\n    else {\n      return 98\n      2\n    }\n  }}\")\n  side(0)\n}\n\nfn buf_push_interp_recv(flag: Bool, b: Buf): Int {\n  (switch flag {\n    case true {\n      return 99\n      b\n    }\n    else {\n      return 100\n      b\n    }\n  }).push_str(\"x\${1}\")\n  side(0)\n}\n\nfn main {\n  h = Hash(String, Int).new()\n  fb = [\"ok\": 1]\n  b = Buf.new(8)\n  _ = hash_new_cap(true)\n  hlk = hash_lit_key(true, fb)[\"ok\"] ?? 0\n  hlv = hash_lit_val(false)[\"ok\"] ?? 0\n  sl = set_lit_el(true).has(10)\n  puts(\"\${hash_store_val(true, h)},\${hash_store_key(false, h)},\${hash_store_recv(true, h)},\${hlk},\${hlv},\${sl},\${buf_push_interp_part(true, b)},\${buf_push_interp_recv(false, b)}\")\n}\n"
+    dump = run_and_dump_verified(t, compiler, "${dir}/mir_hash_remaining.av", src, "91,94,95,1,4,true,97,100", "leaving-switch-in-hash-set-and-buf-interp")
+    check_no_dead_op(t, dump, "/hash_new_cap(", "avant_trap_negative", "hash_new_cap")
+    check_no_dead_op(t, dump, "/hash_store_val(", "/side(", "hash_store_val")
+    check_no_dead_op(t, dump, "/hash_store_key(", "/side(", "hash_store_key")
+    check_no_dead_op(t, dump, "/hash_store_recv(", "/side(", "hash_store_recv")
+    check_no_dead_op(t, dump, "/hash_lit_key(", "call av.", "hash_lit_key")
+    check_no_dead_op(t, dump, "/hash_lit_val(", "/side(", "hash_lit_val")
+    check_no_dead_op(t, dump, "/set_lit_el(", "/side(", "set_lit_el")
+    check_no_dead_op(t, dump, "/buf_push_interp_part(", "avant_buf_push", "buf_push_interp_part")
+    check_no_dead_op(t, dump, "/buf_push_interp_recv(", "avant_buf_push", "buf_push_interp_recv")
+    nil
+  })
+
+  // 7. FFI String.from_c, ptr_field_place, ptr_index_place, lower_ptr_index_read, carray.to_s, and release.
+  t.test("leaving-switch-in-ffi-ptr-carray-and-release", () {
+    src = "lib C {\n  struct Rec {\n    x: Int32\n    name: String?\n    buf: UInt8[4]\n  }\n  fun calloc(n: Int, sz: Int): Ptr(Void)\n  fun free(p: Ptr(Void))\n}\n\nfn side(v: Int): Int {\n  v + 1\n}\n\nfn from_c_ptr(flag: Bool, p: Ptr(UInt8)): String {\n  String.from_c(switch flag {\n    case true {\n      return \"fc1\"\n      p\n    }\n    else {\n      return \"fc2\"\n      p\n    }\n  })\n}\n\nfn from_c_len(flag: Bool, p: Ptr(UInt8)): String {\n  String.from_c(p, switch flag {\n    case true {\n      return \"fc3\"\n      1\n    }\n    else {\n      return \"fc4\"\n      2\n    }\n  })\n}\n\nfn ptr_field_read(flag: Bool, p: Ptr(Rec)): Int32 {\n  (switch flag {\n    case true {\n      return 11\n      p\n    }\n    else {\n      return 12\n      p\n    }\n  }).x\n}\n\nfn ptr_index_read_ptr(flag: Bool, p: Ptr(Int32)): Int32 {\n  (switch flag {\n    case true {\n      return 13\n      p\n    }\n    else {\n      return 14\n      p\n    }\n  })[0]\n}\n\nfn ptr_index_read_idx(flag: Bool, p: Ptr(Int32)): Int32 {\n  p[switch flag {\n    case true {\n      return 15\n      0\n    }\n    else {\n      return 16\n      1\n    }\n  }]\n}\n\nfn carray_to_s_leave(flag: Bool, p: Ptr(Rec)): String {\n  (switch flag {\n    case true {\n      return \"ca1\"\n      p\n    }\n    else {\n      return \"ca2\"\n      p\n    }\n  }).buf.to_s()\n}\n\nfn release_ptr_leave(flag: Bool, p: Ptr(Rec)): Int {\n  release(switch flag {\n    case true {\n      return 17\n      p\n    }\n    else {\n      return 18\n      p\n    }\n  })\n  side(0)\n}\n\nfn main {\n  raw = C.calloc(1, 32)\n  pu = raw.as(UInt8)\n  pr = raw.as(Rec)\n  pi = raw.as(Int32)\n  puts(\"\${from_c_ptr(true, pu)},\${from_c_len(false, pu)},\${ptr_field_read(true, pr)},\${ptr_index_read_ptr(false, pi)},\${ptr_index_read_idx(true, pi)},\${carray_to_s_leave(false, pr)},\${release_ptr_leave(true, pr)}\")\n  C.free(raw)\n}\n"
+    dump = run_and_dump_verified(t, compiler, "${dir}/mir_ffi_remaining.av", src, "fc1,fc4,11,14,15,ca2,17", "leaving-switch-in-ffi-ptr-carray-and-release")
+    check_no_dead_op(t, dump, "/from_c_ptr(", "avant_str_from_c", "from_c_ptr")
+    check_no_dead_op(t, dump, "/from_c_len(", "avant_str_from_c", "from_c_len")
+    check_no_dead_op(t, dump, "/ptr_field_read(", "eq ", "ptr_field_read")
+    check_no_dead_op(t, dump, "/ptr_index_read_ptr(", "eq ", "ptr_index_read_ptr")
+    check_no_dead_op(t, dump, "/ptr_index_read_idx(", "eq ", "ptr_index_read_idx")
+    check_no_dead_op(t, dump, "/carray_to_s_leave(", "avant_str_copy_bytes", "carray_to_s_leave")
+    check_no_dead_op(t, dump, "/release_ptr_leave(", "/side(", "release_ptr_leave")
+    nil
+  })
+
+  // 8. Aggregate place reads ((leaving_class_switch).x, (leaving_struct_switch).x) and class field default leaving switch.
+  t.test("leaving-switch-in-agg-place-read-and-class-default", () {
+    src = "class Box {\n  pub x: Int = 7\n}\n\nstruct Pair {\n  pub x: Int\n}\n\nclass LeavingDefault {\n  pub x: Int = switch true {\n    case true {\n      exit(0)\n      1\n    }\n    else {\n      exit(0)\n      2\n    }\n  }\n  pub y: Int = 99\n}\n\nfn read_class_field(flag: Bool, b: Box): Int {\n  (switch flag {\n    case true {\n      return 21\n      b\n    }\n    else {\n      return 22\n      b\n    }\n  }).x\n}\n\nfn read_struct_field(flag: Bool, p: Pair): Int {\n  (switch flag {\n    case true {\n      return 23\n      p\n    }\n    else {\n      return 24\n      p\n    }\n  }).x\n}\n\nfn main {\n  b = Box.new()\n  p = Pair { x: 5 }\n  puts(\"\${read_class_field(true, b)},\${read_struct_field(false, p)}\")\n  if false {\n    _ = LeavingDefault.new()\n  }\n}\n"
+    dump = run_and_dump_verified(t, compiler, "${dir}/mir_agg_remaining.av", src, "21,24", "leaving-switch-in-agg-place-read-and-class-default")
+    check_no_dead_op(t, dump, "/read_class_field(", ".0", "read_class_field")
+    check_no_dead_op(t, dump, "/read_struct_field(", ".0", "read_struct_field")
+    check_no_dead_op(t, dump, "LeavingDefault.new(", "99", "LeavingDefault.new")
+    nil
+  })
+
+  // 9. Task join, array .parallel, and sync.Callback.from_ptr with leaving switch.
+  t.test("leaving-switch-in-task-join-parallel-and-callback", () {
+    src = "import std.sync\n\nlib C {\n  fun calloc(n: Int, sz: Int): Ptr(Void)\n  fun free(p: Ptr(Void))\n}\n\nfn side(v: Int): Int {\n  v + 1\n}\n\nfn join_leave(flag: Bool, h: JoinHandle(Int)): Int | TaskError {\n  (switch flag {\n    case true {\n      return 31\n      h\n    }\n    else {\n      return 32\n      h\n    }\n  }).join()\n}\n\nfn parallel_leave(flag: Bool, xs: Array(Int)): Array(Int) {\n  (switch flag {\n    case true {\n      return [33]\n      xs\n    }\n    else {\n      return [34]\n      xs\n    }\n  }).parallel (x) {\n    side(x)\n  }\n}\n\nfn cb_from_ptr_leave(flag: Bool, p: Ptr(Void)): fn(Int32): Int32 {\n  sync.Callback(fn(Int32): Int32).from_ptr(switch flag {\n    case true {\n      return (x: Int32): Int32 { x + 1 }\n      p\n    }\n    else {\n      return (x: Int32): Int32 { x + 2 }\n      p\n    }\n  })\n}\n\nfn main {\n  h = spawn {\n    1\n  }\n  j = join_leave(true, h) ?? 0\n  _ = h.join()\n  xs = [1, 2]\n  pr = parallel_leave(false, xs)\n  raw = C.calloc(1, 8)\n  cb = cb_from_ptr_leave(true, raw)\n  C.free(raw)\n  puts(\"\${j},\${pr[0]},\${cb(5)}\")\n}\n"
+    dump = run_and_dump_verified(t, compiler, "${dir}/mir_task_remaining.av", src, "31,34,6", "leaving-switch-in-task-join-parallel-and-callback")
+    check_no_dead_op(t, dump, "/join_leave(", "avant_join", "join_leave")
+    check_no_dead_op(t, dump, "/parallel_leave(", "avant_parallel_for", "parallel_leave")
+    check_no_dead_op(t, dump, "/cb_from_ptr_leave(", "avant_callback_", "cb_from_ptr_leave")
+    nil
+  })
+
+  // 10. Startup const initializer with leaving switch: no dead avant_const_ready / avant_const_end.
+  t.test("leaving-switch-in-startup-const-init", () {
+    src = "const x = switch true {\n  case true {\n    exit(0)\n    [1]\n  }\n  else {\n    exit(0)\n    [2]\n  }\n}\n\nfn main {\n  puts(x.size)\n}\n"
+    dump = run_and_dump_verified(t, compiler, "${dir}/mir_const_init.av", src, "", "leaving-switch-in-startup-const-init")
+    check_no_dead_op(t, dump, "/__consts(", "avant_const_ready", "const_init_ready")
+    check_no_dead_op(t, dump, "/__consts(", "avant_const_end", "const_init_end")
+    nil
+  })
+
+  t.finish()
+}

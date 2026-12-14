@@ -197,19 +197,24 @@ pub fn fmt_prelude_path: String {
   "<prelude_fmt>"
 }
 
-// Whether the tokens write `.clamp(`, `.to_hex(`, `.from_hex(`,
-// `.is_utf8(`, or `.min(`, `.max(` or `.to_s(` with an argument (an array's `xs.min()` and a value's
-// `to_s()` take none).
+// Whether the tokens write `.to_hex`, `.from_hex`, `.is_utf8` (with or
+// without parens), `.clamp(`, or `.min(`, `.max(` or `.to_s(` with an
+// argument (an array's `xs.min()` and a value's `to_s()` take none).
 pub fn fmt_prelude_wanted(tokens: Array(Token)): Bool {
   i = 0
-  while i + 3 < tokens.size {
-    if tokens[i].kind == tk_dot && tokens[i + 1].kind == tk_ident && tokens[i + 2].kind == tk_l_paren {
+  while i + 1 < tokens.size {
+    if tokens[i].kind == tk_dot && tokens[i + 1].kind == tk_ident {
       n = tokens[i + 1].value
-      if n == "clamp" || n == "to_hex" || n == "from_hex" || n == "is_utf8" {
+      if n == "to_hex" || n == "from_hex" || n == "is_utf8" {
         return true
       }
-      if (n == "min" || n == "max" || n == "to_s") && tokens[i + 3].kind != tk_r_paren {
-        return true
+      if i + 2 < tokens.size && tokens[i + 2].kind == tk_l_paren {
+        if n == "clamp" {
+          return true
+        }
+        if i + 3 < tokens.size && (n == "min" || n == "max" || n == "to_s") && tokens[i + 3].kind != tk_r_paren {
+          return true
+        }
       }
     }
     i += 1

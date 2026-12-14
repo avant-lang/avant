@@ -1,4 +1,5 @@
 /* ---- client fetch primitive ---- */
+#include <sys/un.h>
 
 /* request is the whole request (the head and the body), pinned for the
  * loop; sent is how much of it the socket has taken. sock is the
@@ -115,8 +116,7 @@ static int fetch_complete(FetchState *st) {
           }
           return 0;
         }
-        st->framing = FETCH_UNTIL_CLOSE;
-        return 0;
+        return 1;
       }
       if (st->start + (size_t)pret > HTTP_MAX_HEADER_BLOCK) {
         st->failed = 7;
@@ -378,6 +378,17 @@ char *avant_http_fetch(const char *host, avant_int port, const char *request,
     /* Copy the GC-managed Unix socket path into C memory before entering
      * the native window so a concurrent moving GC cannot relocate `host`. */
     size_t hlen = avant_str_n(host);
+    if (hlen == 0 || hlen >= sizeof(((struct sockaddr_un *)0)->sun_path) ||
+        memchr(host, 0, hlen) != NULL) {
+      avant_unpin((void *)request);
+      us_timer_close(deadline);
+      us_socket_context_free(0, ctx);
+      us_loop_free(loop);
+      free(st->buf);
+      free(st);
+      set_status(1);
+      return avant_str_empty();
+    }
     char *hcopy = (char *)malloc(hlen + 1);
     if (!hcopy) {
       avant_unpin((void *)request);
@@ -591,6 +602,7 @@ static int resp_body_frame(const char *raw, size_t n, const char **body,
       }
       memcpy(copy, raw + pret, src_len);
       memset(&decoder, 0, sizeof(decoder));
+      decoder.consume_trailer = 1;
       done = phr_decode_chunked(&decoder, copy, &src_len);
       if (done < 0) {
         free(copy);

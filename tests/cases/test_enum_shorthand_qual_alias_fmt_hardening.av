@@ -1,0 +1,211 @@
+// Regression tests covering unit enum custom equals with shorthand :member
+// syntax; unit enum custom equals without hash in unannotated Hash/Set
+// literals and constructors; qualified module-chain shadowing by locals,
+// implicit fields, and zero-arg receiver methods; json.decode rejecting Error
+// enums cleanly; transitive pub type aliases of generic structs and classes;
+// generic struct hash-without-equals rejection; parenless prelude_fmt zero-arg
+// methods; and cross-module C layout comptime .fields reflection (direct and
+// aliased).
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Unit enum custom equals works with shorthand :member comparisons on
+  // either side of == and !=.
+  t.test("unit-enum-custom-equals-shorthand-member", () {
+    p = "${dir}/unit_enum_shorthand_eq.av"
+    _ = fs.write(p, "enum Code {\n  a\n  b\n\n  pub fn equals(other: Code): Bool {\n    _ = other\n    true\n  }\n\n  pub fn hash(h: Hasher) {\n    h.add(0)\n  }\n}\n\nfn main {\n  x = Code.a\n  puts(\"\${x == Code.b},\${x == :b},\${:b == x},\${x != :b},\${:b != x}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "unit enum custom equals with :member compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "true,true,true,false,false", "custom equals applies to Code.b and :b on both sides of == and !=")
+    } else _ {
+      t.fail("failed to run unit_enum_shorthand_eq")
+    }
+    nil
+  })
+
+  // 2. Unit enum with custom equals and no hash is rejected with E4000 in
+  // unannotated Hash literals, Hash.new(), and Set.new().
+  t.test("unit-enum-custom-equals-without-hash-unannotated-containers", () {
+    enum_def = "enum E {\n  a\n  b\n\n  pub fn equals(other: E): Bool {\n    _ = other\n    true\n  }\n}\n\n"
+    p1 = "${dir}/unit_enum_hash_lit_no_hash.av"
+    _ = fs.write(p1, "${enum_def}fn main {\n  m = [E.a: 1]\n  _ = m\n}\n")
+    if res = process.output(compiler, ["check", p1]) {
+      t.check(res.status > 0 && res.status < 128, "[E.a: 1] with custom equals and no hash must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000"), "[E.a: 1] rejection reports E4000: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check unit_enum_hash_lit_no_hash")
+    }
+    p2 = "${dir}/unit_enum_hash_new_no_hash.av"
+    _ = fs.write(p2, "${enum_def}fn main {\n  m = Hash(E, Int).new()\n  _ = m\n}\n")
+    if res = process.output(compiler, ["check", p2]) {
+      t.check(res.status > 0 && res.status < 128, "Hash(E, Int).new() with custom equals and no hash must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000"), "Hash(E, Int).new() rejection reports E4000: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check unit_enum_hash_new_no_hash")
+    }
+    p3 = "${dir}/unit_enum_set_new_no_hash.av"
+    _ = fs.write(p3, "${enum_def}fn main {\n  s = Set(E).new()\n  _ = s\n}\n")
+    if res = process.output(compiler, ["check", p3]) {
+      t.check(res.status > 0 && res.status < 128, "Set(E).new() with custom equals and no hash must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("E4000"), "Set(E).new() rejection reports E4000: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check unit_enum_set_new_no_hash")
+    }
+    nil
+  })
+
+  // 3. Qualified module chains shadowed by locals, implicit fields, and
+  // zero-arg receiver methods resolve to the shadowing value rather than the
+  // imported module.
+  t.test("qualified-chain-shadowing-by-local-field-and-method", () {
+    sub1 = "${dir}/qual_shadow_multi_seg"
+    _ = fs.make_dir(sub1)
+    _ = fs.make_dir("${sub1}/a")
+    _ = fs.write("${sub1}/a/b.av", "pub const x = 99\n\npub fn foo: Int {\n  1\n}\n")
+    main1 = "${sub1}/main.av"
+    _ = fs.write(main1, "import a.b\n\nclass Leaf {\n  pub x: Int\n\n  pub fn initialize(self.x) {}\n\n  pub fn foo: Int {\n    2\n  }\n}\n\nclass Mid {\n  pub b: Leaf\n\n  pub fn initialize(self.b) {}\n}\n\nclass Holder {\n  pub a: Mid\n\n  pub fn initialize(self.a) {}\n\n  pub fn run: String {\n    before = a.b.x\n    a.b.x = 7\n    after = a.b.x\n    \"\${before},\${after}\"\n  }\n}\n\nfn main {\n  h = Holder.new(Mid.new(Leaf.new(1)))\n  field_res = h.run()\n  a = Mid.new(Leaf.new(3))\n  local_res = a.b.foo()\n  puts(\"\${field_res},\${local_res}\")\n}\n")
+    if res = process.output(compiler, ["run", main1]) {
+      t.check_eq(res.status, 0, "multi-segment import a.b shadowed by field and local compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1,7,2", "a.b.x reads 1, assigns 7, and local a.b.foo() returns 2")
+    } else _ {
+      t.fail("failed to run qual_shadow_multi_seg")
+    }
+
+    method_p = "${sub1}/method_shadow.av"
+    _ = fs.write(method_p, "import a.b\n\nclass Leaf {\n  pub fn foo: Int {\n    2\n  }\n}\n\nclass Mid {\n  pub b: Leaf\n\n  pub fn initialize(self.b) {}\n}\n\nclass MethodHolder {\n  pub inner: Mid\n\n  pub fn initialize(self.inner) {}\n\n  pub fn a: Mid {\n    self.inner\n  }\n\n  pub fn call_foo: Int {\n    a.b.foo()\n  }\n}\n\nfn main {\n  mh = MethodHolder.new(Mid.new(Leaf.new()))\n  puts(mh.call_foo())\n}\n")
+    if res = process.output(compiler, ["check", method_p]) {
+      t.check(res.status > 0 && res.status < 128, "0-arg receiver method shadowing module prefix a.b requires parentheses instead of calling module a.b.foo (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("write a()"), "0-arg receiver method a shadows module prefix a.b and suggests write a(): ${res.stderr}")
+    } else _ {
+      t.fail("failed to check qual_shadow_multi_seg method_shadow")
+    }
+
+    sub2 = "${dir}/qual_shadow_enum_member"
+    _ = fs.make_dir(sub2)
+    _ = fs.write("${sub2}/m.av", "pub enum E {\n  a\n  b\n}\n")
+    main2 = "${sub2}/main.av"
+    _ = fs.write(main2, "import m\n\nstruct Inner {\n  pub a: Int\n}\n\nstruct Outer {\n  pub E: Inner\n}\n\nfn main {\n  m = Outer { E: Inner { a: 42 } }\n  puts(m.E.a)\n}\n")
+    if res = process.output(compiler, ["run", main2]) {
+      t.check_eq(res.status, 0, "imported module m.E.a shadowed by local m compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42", "shadowed m.E.a resolves to field value 42 rather than enum m.E.a")
+    } else _ {
+      t.fail("failed to run qual_shadow_enum_member")
+    }
+
+    main3 = "${sub2}/field_shadow.av"
+    _ = fs.write(main3, "import m\n\nstruct Inner {\n  pub a: Int\n}\n\nstruct Outer {\n  pub E: Inner\n}\n\nclass Box {\n  pub m: Outer\n\n  pub fn initialize(self.m) {}\n\n  pub fn read_field: Int {\n    m.E.a\n  }\n}\n\nfn main {\n  b = Box.new(Outer { E: Inner { a: 43 } })\n  puts(b.read_field())\n}\n")
+    if res = process.output(compiler, ["check", main3]) {
+      t.check(res.status > 0 && res.status < 128, "ambiguous field/module m.E.a is rejected cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("m is both a module and a field of Box"), "field shadowing m reports module/field ambiguity instead of enum type mismatch: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check qual_shadow_enum_member field_shadow")
+    }
+    nil
+  })
+
+  // 4. json.decode rejects an Error enum cleanly through json_problem rather
+  // than failing inside the generated codec.
+  t.test("json-decode-rejects-error-enum-cleanly", () {
+    p = "${dir}/json_decode_error_enum.av"
+    _ = fs.write(p, "import std.json\n\nenum Bad: Error {\n  oops\n}\n\nfn main {\n  _ = json.decode(\"\\\"oops\\\"\", Bad)\n}\n")
+    if res = process.output(compiler, ["check", p]) {
+      t.check(res.status > 0 && res.status < 128, "json.decode on Error enum must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("is an Error type and cannot be decoded directly from JSON"), "rejection comes from json_problem: ${res.stderr}")
+      t.check(!res.stderr.contains("<std.json codec>"), "rejection does not leak internal <std.json codec> failure: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check json_decode_error_enum")
+    }
+    nil
+  })
+
+  // 5. Transitive pub type aliases of generic structs and classes work without
+  // the caller directly importing the defining module.
+  t.test("transitive-pub-type-alias-generic-struct-and-class", () {
+    sub = "${dir}/transitive_generic_alias"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub struct Box(T) {\n  pub x: T\n}\n\npub class Cell(T) {\n  pub v: T\n\n  pub fn initialize(self.v) {}\n}\n\npub struct Maker {\n  pub x: Int\n\n  pub fn self.make: Maker {\n    Maker { x: 9 }\n  }\n}\n")
+    _ = fs.write("${sub}/b.av", "import a\n\npub type IntBox = a.Box(Int)\npub type IntCell = a.Cell(Int)\npub type MyCell = a.Cell\npub type MyMaker = a.Maker\n")
+    main_p = "${sub}/main.av"
+    _ = fs.write(main_p, "import b\n\nfn main {\n  v1 = IntBox { x: 1 }.x\n  v2 = IntCell.new(2).v\n  v3 = MyCell(Int).new(3).v\n  v4 = MyMaker.make().x\n  puts(\"\${v1},\${v2},\${v3},\${v4}\")\n}\n")
+    if res = process.output(compiler, ["run", main_p]) {
+      t.check_eq(res.status, 0, "transitive pub type aliases of generic structs/classes compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1,2,3,9", "IntBox, IntCell, MyCell(Int), and MyMaker.make() produce 1,2,3,9")
+    } else _ {
+      t.fail("failed to run transitive_generic_alias")
+    }
+    nil
+  })
+
+  // 6. Generic struct defining hash without equals is rejected at compile time
+  // when instantiated for Hash.
+  t.test("generic-struct-hash-without-equals-rejected", () {
+    p = "${dir}/generic_struct_hash_no_eq.av"
+    _ = fs.write(p, "struct Key(T) {\n  pub x: T\n\n  pub fn hash(h: Hasher) {\n    h.add(0)\n  }\n}\n\nfn main {\n  m = Hash(Key(Int), Int).new()\n  _ = m\n}\n")
+    if res = process.output(compiler, ["check", p]) {
+      t.check(res.status > 0 && res.status < 128, "generic struct Key(T) with hash and no equals must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("defines hash but no equals"), "rejection reports missing equals for hash: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check generic_struct_hash_no_eq")
+    }
+    nil
+  })
+
+  // 7. Parenless zero-arg prelude_fmt methods load prelude_fmt so the checker
+  // reports missing parentheses instead of unknown method, and parenthesized
+  // calls compile and run cleanly.
+  t.test("parenless-prelude-fmt-zero-arg-methods", () {
+    p1 = "${dir}/parenless_prelude_fmt.av"
+    _ = fs.write(p1, "fn main {\n  a = \"abc\".is_utf8\n  b = \"abc\".bytes.to_hex\n  c = if _ = \"6162\".bytes.from_hex { true } else _ { false }\n  puts(\"\${a},\${b},\${c}\")\n}\n")
+    if res = process.output(compiler, ["check", p1]) {
+      t.check(res.status > 0 && res.status < 128, "parenless is_utf8/to_hex/from_hex are rejected for missing parens (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("write is_utf8()"), "parenless is_utf8 loads prelude_fmt and suggests is_utf8(): ${res.stderr}")
+      t.check(res.stderr.contains("write to_hex()"), "parenless to_hex loads prelude_fmt and suggests to_hex(): ${res.stderr}")
+      t.check(res.stderr.contains("write from_hex()"), "parenless from_hex loads prelude_fmt and suggests from_hex(): ${res.stderr}")
+    } else _ {
+      t.fail("failed to check parenless_prelude_fmt")
+    }
+    p2 = "${dir}/parenthesized_prelude_fmt.av"
+    _ = fs.write(p2, "fn main {\n  a = \"abc\".is_utf8()\n  b = \"abc\".bytes.to_hex()\n  c = if _ = \"6162\".bytes.from_hex() { true } else { false }\n  puts(\"\${a},\${b},\${c}\")\n}\n")
+    if res = process.output(compiler, ["run", p2]) {
+      t.check_eq(res.status, 0, "parenthesized is_utf8(), to_hex(), and from_hex() compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "true,616263,true", "prelude_fmt methods return true,616263,true")
+    } else _ {
+      t.fail("failed to run parenthesized_prelude_fmt")
+    }
+    nil
+  })
+
+  // 8. Cross-module C layout comptime .fields reflection expands both direct
+  // and aliased C structs.
+  t.test("cross-module-c-layout-comptime-fields-direct-and-aliased", () {
+    sub = "${dir}/cross_mod_c_layout_fields"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "pub lib la {\n  struct RawPair {\n    x: Int32\n    y: Int32\n  }\n}\n\npub type P = RawPair\n")
+    direct_p = "${sub}/direct.av"
+    _ = fs.write(direct_p, "import a\n\ncomptime {\n  for f in a.RawPair.fields {\n    quote {\n      fn #(f.name): Int {\n        1\n      }\n    }\n  }\n}\n\nfn main {\n  puts(x() + y())\n}\n")
+    aliased_p = "${sub}/aliased.av"
+    _ = fs.write(aliased_p, "import a\n\ncomptime {\n  for f in a.P.fields {\n    quote {\n      fn #(f.name): Int {\n        1\n      }\n    }\n  }\n}\n\nfn main {\n  puts(x() + y())\n}\n")
+    if res1 = process.output(compiler, ["run", direct_p]) {
+      t.check_eq(res1.status, 0, "cross-module a.RawPair.fields comptime reflection compiles and runs: ${res1.stderr}")
+      t.check_eq(res1.stdout.strip(), "2", "a.RawPair.fields expands to 2 fields")
+    } else _ {
+      t.fail("failed to run cross_mod_c_layout_fields direct")
+    }
+    if res2 = process.output(compiler, ["run", aliased_p]) {
+      t.check_eq(res2.status, 0, "cross-module a.P.fields comptime reflection compiles and runs: ${res2.stderr}")
+      t.check_eq(res2.stdout.strip(), "2", "a.P.fields expands to 2 fields")
+    } else _ {
+      t.fail("failed to run cross_mod_c_layout_fields aliased")
+    }
+    nil
+  })
+
+  t.finish()
+}

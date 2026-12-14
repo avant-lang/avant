@@ -1,0 +1,176 @@
+// Regression tests covering Hash and Set key deep-cloning and non-cloneable key
+// refusals, spawn argument and receiver-chain freeze tracking on call-head
+// expressions, inferred lambda rejections for CLayout returns, comptime splices
+// inside uppercase constructor call-heads, and waking multiple concurrent
+// WebSocket client recv() waiters on peer close.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1a. Outward Mutex.with clone of Set(Key) deep-clones mutable key fields.
+  t.test("mutex-set-clone-outward-key-isolation", () {
+    p = "${dir}/mutex_set_outward_clone.av"
+    _ = fs.write(p, "import std.sync\n\nstruct Key {\n  pub id: Int\n  pub arr: Array(Int)\n\n  pub fn equals(other: Key): Bool {\n    self.id == other.id\n  }\n\n  pub fn hash(h: Hasher) {\n    h.add(self.id)\n    return\n  }\n}\n\nfn main {\n  s = Set(Key).new()\n  _ = s.add(Key { id: 1, arr: [10] })\n  m = sync.Mutex(Set(Key)).new(s)\n  leaked = m.with (g) {\n    g.clone()\n  }\n  leaked.each (k) {\n    k.arr.push(99)\n  }\n  inside_size = m.with (g) {\n    sz = 0\n    g.each (k) {\n      sz = k.arr.size\n    }\n    sz\n  }\n  puts(inside_size)\n}\n")
+    if r = process.output(compiler, ["run", p]) {
+      t.check_eq(r.status, 0, "mutex outward Set.clone compiles and runs: ${r.stderr}")
+      t.check_eq(r.stdout.strip(), "1", "mutating cloned Set key must not mutate Mutex-guarded Set key")
+    } else _ {
+      t.fail("failed to run mutex_set_outward_clone")
+    }
+    nil
+  })
+
+  // 1b. Outward Mutex.with clone of Hash(Key, Int) deep-clones mutable key fields.
+  t.test("mutex-hash-clone-outward-key-isolation", () {
+    p = "${dir}/mutex_hash_outward_clone.av"
+    _ = fs.write(p, "import std.sync\n\nstruct Key {\n  pub id: Int\n  pub arr: Array(Int)\n\n  pub fn equals(other: Key): Bool {\n    self.id == other.id\n  }\n\n  pub fn hash(h: Hasher) {\n    h.add(self.id)\n    return\n  }\n}\n\nfn main {\n  h = Hash(Key, Int).new()\n  h[Key { id: 1, arr: [10] }] = 7\n  m = sync.Mutex(Hash(Key, Int)).new(h)\n  leaked = m.with (g) {\n    g.clone()\n  }\n  leaked.each (k, v) {\n    _ = v\n    k.arr.push(99)\n  }\n  inside_size = m.with (g) {\n    sz = 0\n    g.each (k, v) {\n      _ = v\n      sz = k.arr.size\n    }\n    sz\n  }\n  puts(inside_size)\n}\n")
+    if r = process.output(compiler, ["run", p]) {
+      t.check_eq(r.status, 0, "mutex outward Hash.clone compiles and runs: ${r.stderr}")
+      t.check_eq(r.stdout.strip(), "1", "mutating cloned Hash key must not mutate Mutex-guarded Hash key")
+    } else _ {
+      t.fail("failed to run mutex_hash_outward_clone")
+    }
+    nil
+  })
+
+  // 1c. Inward Mutex.with assignment of Set(Key).clone() deep-clones mutable key fields.
+  t.test("mutex-set-clone-inward-key-isolation", () {
+    p = "${dir}/mutex_set_inward_clone.av"
+    _ = fs.write(p, "import std.sync\n\nstruct Key {\n  pub id: Int\n  pub arr: Array(Int)\n\n  pub fn equals(other: Key): Bool {\n    self.id == other.id\n  }\n\n  pub fn hash(h: Hasher) {\n    h.add(self.id)\n    return\n  }\n}\n\nclass Holder {\n  pub s: Set(Key) = Set(Key).new()\n}\n\nfn main {\n  outside_set = Set(Key).new()\n  _ = outside_set.add(Key { id: 1, arr: [10] })\n  m = sync.Mutex(Holder).new(Holder.new())\n  m.with (g) {\n    g.s = outside_set.clone()\n  }\n  outside_set.each (k) {\n    k.arr.push(99)\n  }\n  inside_size = m.with (g) {\n    sz = 0\n    g.s.each (k) {\n      sz = k.arr.size\n    }\n    sz\n  }\n  puts(inside_size)\n}\n")
+    if r = process.output(compiler, ["run", p]) {
+      t.check_eq(r.status, 0, "mutex inward Set.clone compiles and runs: ${r.stderr}")
+      t.check_eq(r.stdout.strip(), "1", "mutating outside Set key must not mutate Mutex-guarded Set key")
+    } else _ {
+      t.fail("failed to run mutex_set_inward_clone")
+    }
+    nil
+  })
+
+  // 1d. Non-cloneable Set and Hash keys (Buf, fn(), Ptr(Void)) are rejected at compile time.
+  t.test("set-and-hash-non-cloneable-key-rejected", () {
+    p_set_buf = "${dir}/set_clone_buf_key.av"
+    _ = fs.write(p_set_buf, "struct BadKey {\n  pub id: Int\n  pub b: Buf\n\n  pub fn equals(other: BadKey): Bool {\n    self.id == other.id\n  }\n\n  pub fn hash(h: Hasher) {\n    h.add(self.id)\n    return\n  }\n}\n\nfn main {\n  s = Set(BadKey).new()\n  _ = s.add(BadKey { id: 1, b: Buf.new() })\n  _ = s.clone()\n}\n")
+    t.rejects(p_set_buf, "is not copied yet")
+
+    p_hash_buf = "${dir}/hash_clone_buf_key.av"
+    _ = fs.write(p_hash_buf, "struct BadKey {\n  pub id: Int\n  pub b: Buf\n\n  pub fn equals(other: BadKey): Bool {\n    self.id == other.id\n  }\n\n  pub fn hash(h: Hasher) {\n    h.add(self.id)\n    return\n  }\n}\n\nfn main {\n  h = Hash(BadKey, Int).new()\n  h[BadKey { id: 1, b: Buf.new() }] = 1\n  _ = h.clone()\n}\n")
+    t.rejects(p_hash_buf, "is not copied yet")
+
+    p_set_fn = "${dir}/set_clone_fn_key.av"
+    _ = fs.write(p_set_fn, "struct BadKey {\n  pub id: Int\n  pub cb: fn()\n\n  pub fn equals(other: BadKey): Bool {\n    self.id == other.id\n  }\n\n  pub fn hash(h: Hasher) {\n    h.add(self.id)\n    return\n  }\n}\n\nfn main {\n  s = Set(BadKey).new()\n  _ = s.add(BadKey { id: 1, cb: () {} })\n  _ = s.clone()\n}\n")
+    t.rejects(p_set_fn, "may capture mutable state")
+
+    p_hash_ptr = "${dir}/hash_clone_ptr_key.av"
+    _ = fs.write(p_hash_ptr, "lib c {\n  fun make_ptr: Ptr(Void)\n}\n\nstruct BadKey {\n  pub id: Int\n  pub p: Ptr(Void)\n\n  pub fn equals(other: BadKey): Bool {\n    self.id == other.id\n  }\n\n  pub fn hash(h: Hasher) {\n    h.add(self.id)\n    return\n  }\n}\n\nfn main {\n  h = Hash(BadKey, Int).new()\n  h[BadKey { id: 1, p: c.make_ptr() }] = 1\n  _ = h.clone()\n}\n")
+    t.rejects(p_hash_ptr, "points at C memory")
+    nil
+  })
+
+  // 2a. Spawn freeze tracking traverses arguments inside call-head expressions.
+  t.test("spawn-call-head-arg-freeze-rejected", () {
+    p = "${dir}/spawn_call_head_arg.av"
+    _ = fs.write(p, "enum Tag { a }\n\nstruct Box {\n  pub n: Int\n}\n\nfn read_first(xs: Array(Int)): Box {\n  Box { n: xs[0] }\n}\n\nfn take(v: Array(Tag | JoinHandle(Int)), x: Int) {\n  _ = v\n  _ = x\n}\n\nfn main {\n  xs = [1, 2, 3]\n  take([:a, spawn { read_first(xs).n }], xs.pop() ?? 0)\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 2b. Spawn freeze tracking traverses receiver chains inside call-head expressions.
+  t.test("spawn-call-head-receiver-chain-freeze-rejected", () {
+    p = "${dir}/spawn_call_head_recv.av"
+    _ = fs.write(p, "enum Tag { a }\n\nfn take(v: Array(Tag | JoinHandle(Int)), x: Int) {\n  _ = v\n  _ = x\n}\n\nfn main {\n  xs = [1, 2, 3]\n  i = 0\n  j = 1\n  take([:a, spawn { xs.slice(i, j).size }], xs.pop() ?? 0)\n}\n")
+    t.rejects(p, "cannot mutate xs")
+    nil
+  })
+
+  // 3a. Inferred lambda returning CLayout via tail expression is rejected.
+  t.test("lambda-inferred-tail-clayout-rejected", () {
+    p = "${dir}/lambda_tail_clayout.av"
+    _ = fs.write(p, "lib c {\n  struct Inner {\n    a: Int32\n  }\n  struct Outer {\n    inner: Inner\n  }\n  fun make_outer: Ptr(Outer)\n}\n\nfn main {\n  p = c.make_outer()\n  f = () {\n    p.inner\n  }\n  _ = f\n}\n")
+    t.rejects(p, "is a C layout")
+    nil
+  })
+
+  // 3b. Inferred lambda returning CLayout via explicit return statement is rejected.
+  t.test("lambda-inferred-return-clayout-rejected", () {
+    p = "${dir}/lambda_return_clayout.av"
+    _ = fs.write(p, "lib c {\n  struct Inner {\n    a: Int32\n  }\n  struct Outer {\n    inner: Inner\n  }\n  fun make_outer: Ptr(Outer)\n}\n\nfn main {\n  p = c.make_outer()\n  f = () {\n    return p.inner\n  }\n  _ = f\n}\n")
+    t.rejects(p, "is a C layout")
+    nil
+  })
+
+  // 3c. Immediately-invoked inferred lambda returning CLayout is rejected.
+  t.test("lambda-iife-clayout-rejected", () {
+    p = "${dir}/lambda_iife_clayout.av"
+    _ = fs.write(p, "lib c {\n  struct Inner {\n    a: Int32\n  }\n  struct Outer {\n    inner: Inner\n  }\n  fun make_outer: Ptr(Outer)\n}\n\nfn main {\n  p = c.make_outer()\n  _ = (() {\n    p.inner\n  })().a\n}\n")
+    t.rejects(p, "is a C layout")
+    nil
+  })
+
+  // 4a. Comptime splice fills uppercase constructor call-head arguments with field names.
+  t.test("comptime-splice-uppercase-ctor-field-name", () {
+    p = "${dir}/comptime_ctor_field_name.av"
+    _ = fs.write(p, "struct Result {\n  pub v: String\n\n  pub fn self.Ok(s: String): Result {\n    Result { v: s }\n  }\n\n  pub fn to_s: String {\n    \"ok:\${self.v}\"\n  }\n}\n\nstruct Rec {\n  pub alpha: Int\n  pub beta: String\n}\n\ncomptime {\n  for f in Rec.fields {\n    quote {\n      fn #(f.name): String {\n        Result.Ok(#(f.name)).to_s()\n      }\n    }\n  }\n}\n\nfn main {\n  puts(\"\${alpha()},\${beta()}\")\n}\n")
+    if r = process.output(compiler, ["run", p]) {
+      t.check_eq(r.status, 0, "comptime uppercase ctor with field name splice compiles and runs: ${r.stderr}")
+      t.check_eq(r.stdout.strip(), "ok:alpha,ok:beta", "comptime uppercase ctor with field name splice produces expected strings")
+    } else _ {
+      t.fail("failed to run comptime_ctor_field_name")
+    }
+    nil
+  })
+
+  // 4b. Comptime splice fills uppercase constructor call-head arguments with string literals.
+  t.test("comptime-splice-uppercase-ctor-string-literal", () {
+    p = "${dir}/comptime_ctor_string_lit.av"
+    _ = fs.write(p, "struct Result {\n  pub v: String\n\n  pub fn self.Ok(s: String): Result {\n    Result { v: s }\n  }\n\n  pub fn to_s: String {\n    \"ok:\${self.v}\"\n  }\n}\n\nstruct One {\n  pub greet: Int\n}\n\ncomptime {\n  for f in One.fields {\n    quote {\n      fn #(f.name): String {\n        Result.Ok(#(\"hello\")).to_s()\n      }\n    }\n  }\n}\n\nfn main {\n  puts(greet())\n}\n")
+    if r = process.output(compiler, ["run", p]) {
+      t.check_eq(r.status, 0, "comptime uppercase ctor with string literal splice compiles and runs: ${r.stderr}")
+      t.check_eq(r.stdout.strip(), "ok:hello", "comptime uppercase ctor with string literal splice produces expected string")
+    } else _ {
+      t.fail("failed to run comptime_ctor_string_lit")
+    }
+    nil
+  })
+
+  // 4c. Positive control: comptime splice still fills generic type arguments on uppercase constructors.
+  t.test("positive-comptime-splice-generic-type-ctor", () {
+    p = "${dir}/comptime_generic_box.av"
+    _ = fs.write(p, "class Box(T) {\n  pub val: T\n\n  pub fn initialize(v: T) {\n    self.val = v\n  }\n\n  pub fn get: T {\n    self.val\n  }\n}\n\nstruct Pair {\n  pub first: Int\n  pub second: String\n}\n\ncomptime {\n  for f in Pair.fields {\n    quote {\n      fn #(f.name)(v: #(f.type)): #(f.type) {\n        Box(#(f.type)).new(v).get()\n      }\n    }\n  }\n}\n\nfn main {\n  puts(\"\${first(42)}:\${second(\"ok\")}\")\n}\n")
+    if r = process.output(compiler, ["run", p]) {
+      t.check_eq(r.status, 0, "comptime generic Box ctor splice compiles and runs: ${r.stderr}")
+      t.check_eq(r.stdout.strip(), "42:ok", "comptime generic Box ctor splice produces expected values")
+    } else _ {
+      t.fail("failed to run comptime_generic_box")
+    }
+    nil
+  })
+
+  // 5. Multiple concurrent WsConnection.recv() waiters all wake when the peer closes the socket.
+  t.test("ws-client-concurrent-recv-waiters-wake-on-close", () {
+    p = "${dir}/ws_multi_waiter_close.av"
+    exe = "${dir}/ws_multi_waiter_close.bin"
+    _ = fs.write(p, "import std.net\nimport std.sync\nimport std.time\nimport std.tls\nimport std.ws\n\nlib ws_accept_ffi {\n  fun avant_ssl_ws_accept_key(key: String): String\n}\n\nfn extract_ws_key(req_text: String): String {\n  lines = req_text.split(\"\\r\\n\")\n  for line in lines {\n    if line.starts_with(\"Sec-WebSocket-Key:\") || line.starts_with(\"sec-websocket-key:\") {\n      if colon = line.index_of(\":\") {\n        return line[(colon + 1)..].strip()\n      }\n    }\n  }\n  \"\"\n}\n\nfn main {\n  port_ch = sync.Channel(Int).new(1)\n  ready_ch = sync.Channel(Int).new(4)\n  srv_h = spawn {\n    if lst = net.TcpListener.listen(\"127.0.0.1\", 0) {\n      _ = port_ch.send(lst.port())\n      if conn = lst.accept(3000) {\n        _ = conn.set_read_timeout(2000)\n        req_buf = Buf.new()\n        while req_buf.size < 8192 {\n          if n = conn.read_into(req_buf, 1024) {\n            if n == 0 {\n              break\n            }\n            if req_buf.to_s().contains(\"\\r\\n\\r\\n\") {\n              break\n            }\n          } else _ {\n            break\n          }\n        }\n        client_key = extract_ws_key(req_buf.to_s())\n        if client_key.size > 0 {\n          accept = ws_accept_ffi.avant_ssl_ws_accept_key(client_key)\n          resp = \"HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: \${accept}\\r\\n\\r\\n\"\n          _ = conn.write(resp)\n          _ = ready_ch.recv(2000)\n          _ = ready_ch.recv(2000)\n          time.sleep_ms(50)\n        }\n        conn.close()\n      }\n      lst.close()\n    } else _ {\n      _ = port_ch.send(0)\n    }\n    0\n  }\n  port = port_ch.recv(3000) ?? 0\n  if port > 0 {\n    if client = ws.connect(\"ws://127.0.0.1:\${port}/ws\", timeout_ms: 2000) {\n      w1 = spawn {\n        _ = ready_ch.send(1)\n        switch client.recv() {\n          case ws.WsClosed {\n            1\n          }\n          else {\n            0\n          }\n        }\n      }\n      w2 = spawn {\n        _ = ready_ch.send(1)\n        switch client.recv() {\n          case ws.WsClosed {\n            1\n          }\n          else {\n            0\n          }\n        }\n      }\n      r1 = w1.join() ?? 0\n      r2 = w2.join() ?? 0\n      client.close()\n      _ = srv_h.join()\n      if r1 == 1 && r2 == 1 {\n        puts(\"both_woke\")\n      } else {\n        puts(\"bad:\${r1}:\${r2}\")\n      }\n    } else _ {\n      _ = srv_h.join()\n      puts(\"connect_failed\")\n    }\n  } else {\n    _ = srv_h.join()\n    puts(\"listen_failed\")\n  }\n}\n")
+    if cres = process.output(compiler, ["compile", p, exe]) {
+      t.check_eq(cres.status, 0, "ws multi-waiter close program compiles: ${cres.stderr}")
+      if cres.status == 0 {
+        if r = process.output("timeout", ["3", exe]) {
+          t.check_eq(r.status, 0, "both concurrent recv() waiters must wake before timeout (exit ${r.status}): ${r.stderr}")
+          t.check_eq(r.stdout.strip(), "both_woke", "both concurrent recv() waiters must observe WsClosed")
+        } else _ {
+          t.fail("failed to run ws_multi_waiter_close under timeout")
+        }
+      }
+    } else _ {
+      t.fail("failed to compile ws_multi_waiter_close")
+    }
+    nil
+  })
+
+  t.finish()
+}

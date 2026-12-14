@@ -8,6 +8,11 @@ import std.sqlite
 import std.sync
 import std.tls
 import std.regex
+import std.base64
+import std.time
+import std.zlib
+import std.digest
+import std.http
 
 const const_nums = [1, 2, 3]
 
@@ -28,6 +33,10 @@ class PairHolder {
 
 struct CounterBox {
   pub x: Int
+}
+
+enum AdtPair {
+  mk(Int, Int)
 }
 
 fn grow_boxes(a: Array(CounterBox)): Int {
@@ -478,6 +487,718 @@ fn test_round2_hardening(fails: Array(String)) {
   }
 }
 
+fn test_round3_hardening(fails: Array(String)) {
+  // 1. Tail `if ... else ...` in spawn, .parallel, and Mutex.with.
+  t_if = spawn {
+    cond = true
+    if cond {
+      77
+    } else {
+      88
+    }
+  }
+  if v = t_if.join() {
+    check(v == 77, "spawn tail if-else value", fails)
+  } else {
+    fails.push("spawn tail if-else trapped")
+  }
+  mu = sync.Mutex(Int).new(5)
+  mv = mu.with (x): Int {
+    r = if x > 0 { x * 2 } else { 0 }
+    r
+  }
+  check(mv == 10, "Mutex.with tail if-else value", fails)
+  p_in = [-3, 4, -5]
+  p_out = p_in.parallel (x) {
+    if x > 0 {
+      x
+    } else {
+      -x
+    }
+  }
+  check(p_out.size == 3 && p_out[0] == 3 && p_out[1] == 4 && p_out[2] == 5, "parallel tail if-else value", fails)
+
+  // 2. Multi-field ADT constructor must snapshot earlier arguments.
+  xv = 1
+  pair = AdtPair.mk(xv, if true {
+    xv = 2
+    3
+  } else {
+    4
+  })
+  switch pair {
+    case mk (a, b) {
+      check(a == 1 && b == 3, "ADT constructor snapshotted earlier arg", fails)
+    }
+  }
+
+  // 4. Concurrent process.argv() access under TSan/GC.
+  argv_tasks: Array(JoinHandle(Int)) = []
+  for w in 0..4 {
+    argv_tasks.push(spawn {
+      total = 0
+      for i in 0..50 {
+        total += process.args().size
+      }
+      total
+    })
+  }
+  for t in argv_tasks {
+    if rc = t.join() {
+      check(rc >= 0, "concurrent process.argv() succeeded", fails)
+    } else {
+      fails.push("concurrent process.argv() trapped")
+    }
+  }
+}
+
+fn test_nul_and_net_hardening(fails: Array(String)) {
+  nb = Buf.new()
+  nb.push_byte(0)
+  nul = nb.to_s()
+
+  // 1. Filesystem operations reject embedded NULs instead of truncating to prefix.
+  check(!fs.exists("/etc/passwd${nul}ignored"), "fs.exists rejects embedded NUL", fails)
+  if _ = fs.read("/etc/passwd${nul}ignored") {
+    fails.push("fs.read should reject embedded NUL")
+  } else e {
+    check(e.message.size > 0, "fs.read embedded NUL returns error", fails)
+  }
+  if _ = fs.write("/tmp/avant_nul_test${nul}ignored", "x") {
+    fails.push("fs.write should reject embedded NUL")
+  } else e {
+    check(e.message.size > 0, "fs.write embedded NUL returns error", fails)
+  }
+  if _ = fs.list("/tmp${nul}ignored") {
+    fails.push("fs.list should reject embedded NUL")
+  } else e {
+    check(e.message.size > 0, "fs.list embedded NUL returns error", fails)
+  }
+  del_failed = false
+  switch fs.delete("/tmp/avant_nonexistent${nul}ignored") {
+    case e: IoError {
+      del_failed = e.message.size > 0
+    }
+    case Void {
+    }
+  }
+  check(del_failed, "fs.delete embedded NUL returns error", fails)
+
+  // 2. Environment lookup and process execution reject embedded NULs.
+  check(process.env("PATH${nul}ignored").is_nil(), "process.env rejects embedded NUL", fails)
+  if _ = process.output("/bin/true${nul}ignored", []) {
+    fails.push("process.output should reject embedded NUL in program")
+  } else e {
+    check(e.message.size > 0, "process.output NUL program returns error", fails)
+  }
+  if _ = process.output("/bin/true", ["ok${nul}bad"]) {
+    fails.push("process.output should reject embedded NUL in args")
+  } else e {
+    check(e.message.size > 0, "process.output NUL arg returns error", fails)
+  }
+
+  // 3. Network connect/listen reject embedded NULs.
+  if c = net.TcpConn.connect("127.0.0.1${nul}evil", 1, 50) {
+    c.close()
+    fails.push("TcpConn.connect should reject embedded NUL")
+  } else e {
+    check(e.message.size > 0, "TcpConn.connect embedded NUL returns error", fails)
+  }
+  if c = net.UnixConn.connect("/tmp/avant_nul${nul}sock", 50) {
+    c.close()
+    fails.push("UnixConn.connect should reject embedded NUL")
+  } else e {
+    check(e.message.size > 0, "UnixConn.connect embedded NUL returns error", fails)
+  }
+  if l = net.TcpListener.listen("127.0.0.1${nul}evil", 0) {
+    l.close()
+    fails.push("TcpListener.listen should reject embedded NUL")
+  } else e {
+    check(e.message.size > 0, "TcpListener.listen embedded NUL returns error", fails)
+  }
+}
+
+fn test_stdlib_and_sync_hardening(fails: Array(String)) {
+  // 1. Base64 & Base64URL reject non-canonical trailing padding bits (RFC 4648 §3.5).
+  if _ = "AB==".bytes.from_base64() {
+    fails.push("base64 accepted non-canonical AB==")
+  }
+  if _ = "AAB=".bytes.from_base64() {
+    fails.push("base64 accepted non-canonical AAB=")
+  }
+  if _ = "AB".bytes.from_base64_url() {
+    fails.push("base64url accepted non-canonical AB")
+  }
+  if _ = "AAB".bytes.from_base64_url() {
+    fails.push("base64url accepted non-canonical AAB")
+  }
+  if ok = "AA==".bytes.from_base64() {
+    check(ok.size == 1 && ok[0] == 0, "base64 canonical AA== decodes", fails)
+  } else _ {
+    fails.push("base64 canonical AA== failed")
+  }
+
+  // 2. time.from_unix_ms / Time.iso handle Int.min and out-of-range nsec without trapping.
+  imin = -9223372036854775807 - 1
+  t1 = time.from_unix_ms(imin)
+  check(t1.nsec == 192000000, "from_unix_ms(Int.min) remainder ok", fails)
+  s_min = time.from_unix(imin).iso()
+  check(s_min.ends_with("Z"), "from_unix(Int.min).iso() ok", fails)
+  s_neg = time.Time { sec: 0, nsec: -1 }.iso()
+  check(s_neg == "1969-12-31T23:59:59.999999999Z", "Time.iso normalizes negative nsec", fails)
+  s_over = time.Time { sec: 0, nsec: 1500000000 }.iso()
+  check(s_over == "1970-01-01T00:00:01.5Z", "Time.iso normalizes nsec >= 1e9", fails)
+
+  // 3. zlib zero-length validation and gzip trailing garbage / multi-member support.
+  zb = Buf.new()
+  zb.push_byte(0)
+  zb.push_byte(0)
+  zb.push_byte(0)
+  zb.push_byte(0)
+  zb.push_str("corrupt")
+  if _ = zb.to_s().bytes.uncompress() {
+    fails.push("zlib.uncompress accepted corrupt zero-length header")
+  }
+  if gz1 = "hello ".bytes.gzip_compress() {
+    if gz2 = "world".bytes.gzip_compress() {
+      multi = Buf.new()
+      multi.push_bytes(gz1)
+      multi.push_bytes(gz2)
+      if got = multi.to_s().bytes.gzip_uncompress() {
+        check(got.to_s() == "hello world", "gzip_uncompress decodes multi-member stream", fails)
+      } else _ {
+        fails.push("gzip_uncompress failed on multi-member stream")
+      }
+      bad_gz = Buf.new()
+      bad_gz.push_bytes(gz1)
+      bad_gz.push_str("GARBAGE")
+      if _ = bad_gz.to_s().bytes.gzip_uncompress() {
+        fails.push("gzip_uncompress accepted trailing garbage")
+      }
+    } else _ {
+      fails.push("gzip_compress 2 failed")
+    }
+  } else _ {
+    fails.push("gzip_compress failed")
+  }
+
+  // 4. Channel send/recv with huge timeout does not overflow or poison gate.
+  ch = sync.Channel(Int).new(1)
+  check(ch.send(42, 9223372036854775807), "Channel.send with Int.max timeout succeeds", fails)
+  if v = ch.recv(9223372036854775807) {
+    check(v == 42, "Channel.recv with Int.max timeout succeeds", fails)
+  } else {
+    fails.push("Channel.recv with Int.max timeout returned nil")
+  }
+
+  // 5. SQLite bind_param_index rejects embedded NUL.
+  nb = Buf.new()
+  nb.push_byte(0)
+  nul = nb.to_s()
+  if db = sqlite.open(":memory:") {
+    defer db.close()
+    if st = db.prepare("SELECT :id") {
+      defer st.close()
+      check((st.bind_param_index(":id") ?? 0) == 1, "sqlite bind_param_index valid", fails)
+      check(st.bind_param_index(":id${nul}extra").is_nil(), "sqlite bind_param_index rejects NUL", fails)
+    } else _ {
+      fails.push("sqlite prepare failed")
+    }
+  } else _ {
+    fails.push("sqlite open failed")
+  }
+}
+
+fn box_ready_switch(n: Int): Int {
+  f = switch n {
+    case 1 {
+      x = 10
+      (): Int { x }
+    }
+    else {
+      x = 20
+      (): Int { x }
+    }
+  }
+  f()
+}
+
+fn box_ready_if_bind(opt: Int?): Int {
+  if x = opt {
+    f = (): Int { x }
+    return f()
+  } else {
+    x = 42
+    g = (): Int { x }
+    return g()
+  }
+}
+
+fn test_codegen_and_runtime_hardening(fails: Array(String)) {
+  // 1. box_ready scoped across sibling value-switch and if-bind branches.
+  check(box_ready_switch(1) == 10, "box_ready value switch case 1", fails)
+  check(box_ready_switch(2) == 20, "box_ready value switch else arm", fails)
+  check(box_ready_if_bind(7) == 7, "box_ready if-bind some branch", fails)
+  check(box_ready_if_bind(nil) == 42, "box_ready if-bind nil branch", fails)
+
+  // 2. Operand snapshotting in slice and pow.
+  a = 1
+  b = 4
+  res = (if true {
+    a = 0
+    b = 2
+    "abcdef"
+  } else {
+    "abcdef"
+  }).slice(a, b)
+  check(res == "bcd", "String.slice snapshots args before recv", fails)
+  fx = 2.0
+  pr = fx.pow(if true {
+    fx = 10.0
+    3.0
+  } else {
+    3.0
+  })
+  check(pr == 8.0, "Float64.pow snapshots recv before arg", fails)
+
+  // 3. Concurrent digest.crc32 initialization (TSan clean via pthread_once).
+  dtasks: Array(JoinHandle(UInt32)) = []
+  for i in 0..4 {
+    dtasks.push(spawn { digest.crc32("hello world".bytes) })
+  }
+  for t in dtasks {
+    if crc = t.join() {
+      check(crc == 222957957, "concurrent digest.crc32 matches", fails)
+    } else {
+      fails.push("concurrent digest.crc32 trapped")
+    }
+  }
+
+  // 4. Regex named group rejects embedded NUL.
+  nb = Buf.new()
+  nb.push_byte(0)
+  nul = nb.to_s()
+  if re = regex.Regex.compile("(?P<id>[0-9]+)") {
+    defer re.close()
+    if m = re.find("42") {
+      check((m.group("id") ?? "") == "42", "regex group valid", fails)
+      check(m.group("id${nul}extra").is_nil(), "regex group rejects embedded NUL", fails)
+    } else {
+      fails.push("regex find failed")
+    }
+  } else _ {
+    fails.push("regex compile failed")
+  }
+
+  // 5. tls.decode_chunked returns incomplete message on short inputs.
+  if _ = tls.decode_chunked("5".bytes) {
+    fails.push("decode_chunked accepted incomplete size line")
+  } else e {
+    check(e.message().contains("incomplete"), "decode_chunked short size line says incomplete", fails)
+  }
+  if _ = tls.decode_chunked("5\r\nhello\r\n".bytes) {
+    fails.push("decode_chunked accepted missing 0 chunk")
+  } else e {
+    check(e.message().contains("incomplete"), "decode_chunked missing 0 chunk says incomplete", fails)
+  }
+}
+
+class SnapRec {
+  pub base: Int = 10
+
+  pub fn add(x: Int): Int {
+    self.base + x
+  }
+}
+
+struct NestInner {
+  pub x: Int = 10
+}
+
+struct NestOuter {
+  pub inner: NestInner = NestInner { }
+
+  pub fn bump {
+    self.inner.x += 1
+  }
+}
+
+const const_outers = [NestOuter { }]
+
+fn bump_first_outer(xs: Array(NestOuter)) {
+  xs[0].bump()
+}
+
+struct SnapCounter {
+  pub val: Int = 1
+
+  pub fn bump: Int {
+    self.val += 1
+    self.val
+  }
+}
+
+fn snap_pair(a: SnapCounter, b: Int): Int {
+  a.val * 10 + b
+}
+
+class SnapCell {
+  pub x: Int = 10
+}
+
+fn disambig_fn__Int(s: String): String {
+  s
+}
+
+fn disambig_fn(x: T): T {
+  x
+}
+
+fn test_runtime_and_lowering_hardening(fails: Array(String)) {
+  // 1. Short invalid URLs return HttpError instead of panicking on slice.
+  if _ = http.get("") {
+    fails.push("http.get(\"\") succeeded")
+  } else e {
+    check(e.message.size > 0, "http.get(\"\") returns HttpError", fails)
+  }
+  if _ = http.get("abc") {
+    fails.push("http.get(\"abc\") succeeded")
+  } else e {
+    check(e.message.size > 0, "http.get(\"abc\") returns HttpError", fails)
+  }
+
+  // 2. Closure box_ready does not leak out of short-circuit &&, ??, or empty loop.
+  flag = false
+  bx = 10
+  _ = flag && (if true {
+    f1 = (): Int { bx }
+    f1() == 10
+  } else {
+    false
+  })
+  opt_ok: Int? = 1
+  by = 20
+  _ = opt_ok ?? (if true {
+    f2 = (): Int { by }
+    f2()
+  } else {
+    0
+  })
+  bz = 30
+  empty_arr: Array(Int) = []
+  empty_arr.each((_) {
+    f3 = (): Int { bz }
+    _ = f3()
+  })
+  f_after = (): Int { bx + by + bz }
+  check(f_after() == 60, "closure boxes initialized after untaken && / ?? / empty loop", fails)
+
+  // 3. Method call snapshots earlier arguments when receiver mutates local.
+  sv = 5
+  rec = SnapRec.new()
+  got = (if true {
+    sv = 99
+    rec
+  } else {
+    rec
+  }).add(sv)
+  check(got == 15, "lower_method_call snapshots args before mutating recv", fails)
+
+  // 4. Concurrent base64.encode / decode initialization (TSan-clean via pthread_once).
+  btasks: Array(JoinHandle(String)) = []
+  for i in 0..4 {
+    btasks.push(spawn { "hello world".bytes.to_base64() })
+  }
+  for t in btasks {
+    if enc = t.join() {
+      check(enc == "aGVsbG8gd29ybGQ=", "concurrent base64.encode matches", fails)
+    } else {
+      fails.push("concurrent base64.encode trapped")
+    }
+  }
+
+  // 5. Regex \K must not infinite-loop or trap on zero-width/reverse span.
+  if rk = regex.Regex.compile("a\\K") {
+    defer rk.close()
+    if m = rk.find("aa") {
+      check((m.group(0) ?? "bad") == "", "regex \\K group(0) safe", fails)
+    }
+    cnt = 0
+    for _ in rk.matches("aa") {
+      cnt += 1
+      if cnt > 10 {
+        break
+      }
+    }
+    check(cnt == 1, "regex \\K matches terminates", fails)
+    rep = rk.replace("aa", "X")
+    check(rep == "aXa", "regex \\K replace terminates", fails)
+    sp = rk.split("aa")
+    check(sp.size == 1 && sp[0] == "aa", "regex \\K split terminates", fails)
+  } else _ {
+    fails.push("regex a\\K compile failed")
+  }
+
+  // 6. tls.decode_chunked rejects +5, -0, and leading whitespace.
+  if _ = tls.decode_chunked("+5\r\nhello\r\n0\r\n\r\n".bytes) {
+    fails.push("decode_chunked accepted +5")
+  } else _ {
+  }
+  if _ = tls.decode_chunked("-0\r\n\r\n".bytes) {
+    fails.push("decode_chunked accepted -0")
+  } else _ {
+  }
+  if _ = tls.decode_chunked(" 5\r\nhello\r\n0\r\n\r\n".bytes) {
+    fails.push("decode_chunked accepted leading space")
+  } else _ {
+  }
+
+  // 7. Compound index assignment snapshots index local before RHS mutation.
+  ca = [10, 20]
+  ci = 0
+  ca[ci] += if true {
+    ci = 1
+    5
+  } else {
+    0
+  }
+  check(ca[0] == 15 && ca[1] == 20, "compound index snapshots i before rhs", fails)
+
+  // 8. Nested struct field compound assignment reloads reallocated array buffer.
+  na = [NestOuter { }]
+  na[0].inner.x += if true {
+    for k in 0..64 {
+      na.push(NestOuter { })
+    }
+    7
+  } else {
+    0
+  }
+  check(na[0].inner.x == 17, "nested arr[i].inner.x += reloads grown buffer", fails)
+
+  // 9. Mutating struct method on const array element traps instead of mutating.
+  t_const_mut = spawn {
+    bump_first_outer(const_outers)
+    0
+  }
+  if _ = t_const_mut.join() {
+    fails.push("const array element mutating struct method did not trap")
+  }
+
+  // 10. Struct method call snapshots earlier struct argument.
+  sc = SnapCounter { }
+  check(snap_pair(sc, sc.bump()) == 12, "struct method call snapshots earlier struct arg", fails)
+
+  // 11. Compound field assignment snapshots base place before RHS mutates local.
+  c1 = SnapCell.new()
+  c2 = SnapCell.new()
+  c1.x += if true {
+    c1 = c2
+    5
+  } else {
+    0
+  }
+  check(c2.x == 10, "compound field assignment snapshots base place", fails)
+
+  // 12. Array.truncate snapshots receiver before argument mutates local.
+  ta1 = [1, 2, 3]
+  ta2 = [10, 20, 30]
+  ta1.truncate(if true {
+    ta1 = ta2
+    1
+  } else {
+    0
+  })
+  check(ta2.size == 3, "Array.truncate snapshots receiver before arg", fails)
+
+  // 13. Non-generic fn__Int and generic fn(Int) do not collide in emit_name.
+  check(disambig_fn__Int("ok") == "ok" && disambig_fn(42) == 42, "generic vs non-generic emit_name disambiguated", fails)
+}
+
+const const_freeze_nums = [1, 2, 3]
+
+struct ShareBox {
+  pub items: Array(Int)
+}
+
+fn push_share_box(b: ShareBox) {
+  b.items.push(40)
+}
+
+struct SharePair {
+  pub a: ShareBox
+  pub b: ShareBox
+}
+
+fn test_freeze_and_url_hardening(fails: Array(String)) {
+  // 1. Const array element write traps even without threads.
+  t_const_idx = spawn {
+    a = const_freeze_nums
+    a[0] = 99
+    0
+  }
+  if _ = t_const_idx.join() {
+    fails.push("const array element write did not trap")
+  }
+
+  // 2. Sibling fields of same struct type are both frozen when sent on a channel.
+  ch_pair = sync.Channel(SharePair).new(2)
+  p = SharePair { a: ShareBox { items: [1] }, b: ShareBox { items: [2] } }
+  ch_pair.send(p)
+  t_sib = spawn {
+    if got = ch_pair.recv() {
+      got.b.items.push(99)
+    }
+    0
+  }
+  if _ = t_sib.join() {
+    fails.push("sibling field ShareBox.b was not frozen")
+  }
+
+  // 3. Nested composite inside Array(Array(ShareBox)) is frozen on channel send.
+  ch_nested = sync.Channel(Array(Array(ShareBox))).new(2)
+  nested = [[ShareBox { items: [10] }]]
+  ch_nested.send(nested)
+  t_nested = spawn {
+    if g = ch_nested.recv() {
+      g[0][0].items.push(20)
+    }
+    0
+  }
+  if _ = t_nested.join() {
+    fails.push("Array(Array(ShareBox)) inner items were not frozen")
+  }
+
+  // 4. Nested composite inside Array(ShareBox) is frozen on spawn capture.
+  arr_box = [ShareBox { items: [30] }]
+  t_cap = spawn {
+    push_share_box(arr_box[0])
+    0
+  }
+  if _ = t_cap.join() {
+    fails.push("spawn capture Array(ShareBox) inner items were not frozen")
+  }
+
+  // 5. Array.delete_if traps if predicate freezes the array.
+  t_del = spawn {
+    ch = sync.Channel(ShareBox).new(2)
+    xs = [1, 2, 3]
+    xs.delete_if((x) {
+      if x == 1 {
+        ch.send(ShareBox { items: xs })
+      }
+      x == 2
+    })
+    0
+  }
+  if _ = t_del.join() {
+    fails.push("Array.delete_if mutated array frozen by predicate")
+  }
+
+  // 6. tls.https_get rejects URLs with userinfo (@) or wrong scheme.
+  if _ = tls.https_get("https://user:pass@127.0.0.1:1/") {
+    fails.push("tls.https_get accepted URL with userinfo")
+  } else e {
+    check(e.message().contains("userinfo"), "tls.https_get rejects userinfo", fails)
+  }
+  if _ = tls.https_get("http://127.0.0.1:1/") {
+    fails.push("tls.https_get accepted http:// URL")
+  } else e {
+    check(e.message().contains("scheme"), "tls.https_get rejects http:// scheme", fails)
+  }
+}
+
+const class RecShareNode {
+  pub next: RecShareNode?
+  pub items: Array(Int)
+
+  pub fn initialize(next: RecShareNode?, items: Array(Int)) {
+    self.next = next
+    self.items = items
+  }
+}
+
+fn test_recursive_freeze_and_walk_shrink(fails: Array(String)) {
+  // 1. Recursive const class freezes collections at depth >= 2 when shared.
+  ch_rec = sync.Channel(RecShareNode).new(2)
+  leaf = RecShareNode.new(nil, [1])
+  root = RecShareNode.new(leaf, [2])
+  ch_rec.send(root)
+  t_rec = spawn {
+    if got = ch_rec.recv() {
+      if nxt = got.next {
+        nxt.items.push(99)
+      }
+    }
+    0
+  }
+  if _ = t_rec.join() {
+    fails.push("recursive RecShareNode.next.items was not frozen")
+  }
+
+  // 2. .parallel freezes nested composites inside Array(ShareBox).
+  pbox = [ShareBox { items: [10] }]
+  t_par = spawn {
+    _ = pbox.parallel((b) {
+      push_share_box(b)
+      0
+    })
+    0
+  }
+  if _ = t_par.join() {
+    fails.push(".parallel did not freeze nested ShareBox.items")
+  }
+
+  // 3. Array.find / select / delete_if / min_by trap if callback clears array.
+  t_find = spawn {
+    xs = ["a", "b"]
+    _ = xs.find((s) {
+      xs.clear()
+      s == "a"
+    })
+    0
+  }
+  if _ = t_find.join() {
+    fails.push("Array.find did not trap on callback clear")
+  }
+
+  t_sel = spawn {
+    xs = ["a", "b"]
+    _ = xs.select((s) {
+      xs.clear()
+      s == "a"
+    })
+    0
+  }
+  if _ = t_sel.join() {
+    fails.push("Array.select did not trap on callback clear")
+  }
+
+  t_del2 = spawn {
+    xs = ["a", "b"]
+    xs.delete_if((s) {
+      xs.clear()
+      s == "z"
+    })
+    0
+  }
+  if _ = t_del2.join() {
+    fails.push("Array.delete_if did not trap on callback clear")
+  }
+
+  t_min = spawn {
+    xs = ["a", "b"]
+    _ = xs.min_by((s) {
+      xs.clear()
+      s.size
+    })
+    0
+  }
+  if _ = t_min.join() {
+    fails.push("Array.min_by did not trap on callback clear")
+  }
+}
+
 fn main {
   fails: Array(String) = []
   test_remove_dir_all_no_symlink_follow(fails)
@@ -488,6 +1209,13 @@ fn main {
   test_compiler_soundness_fixes(fails)
   test_finalizer_and_env_concurrency(fails)
   test_round2_hardening(fails)
+  test_round3_hardening(fails)
+  test_nul_and_net_hardening(fails)
+  test_stdlib_and_sync_hardening(fails)
+  test_codegen_and_runtime_hardening(fails)
+  test_runtime_and_lowering_hardening(fails)
+  test_freeze_and_url_hardening(fails)
+  test_recursive_freeze_and_walk_shrink(fails)
   if fails.size > 0 {
     for f in fails {
       puts("FAIL: ${f}")

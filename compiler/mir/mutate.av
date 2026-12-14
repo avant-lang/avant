@@ -23,7 +23,27 @@ class MutantSite {
   }
 }
 
-fn mutant_op_for(kind: Int, op: Int): Int {
+fn is_float_ty(m: MModule, ty: Int): Bool {
+  ty >= 0 && m.types.kind(ty) == mk_f64
+}
+
+fn binary_is_float(m: MModule, f: MFunc, st: MStmt, rv: MRvalue): Bool {
+  if p = st.place, p.proj.size == 0 && p.local >= 0 && p.local < f.locals.size {
+    return is_float_ty(m, f.locals[p.local].ty)
+  }
+  if a = rv.a {
+    if ap = a.place {
+      if ap.proj.size == 0 && ap.local >= 0 && ap.local < f.locals.size {
+        return is_float_ty(m, f.locals[ap.local].ty)
+      }
+    } else {
+      return is_float_ty(m, a.ty)
+    }
+  }
+  false
+}
+
+fn mutant_op_for(kind: Int, op: Int, is_float: Bool): Int {
   if kind == mrk_cmp {
     switch op {
       case mop_eq { return mop_ne }
@@ -39,7 +59,14 @@ fn mutant_op_for(kind: Int, op: Int): Int {
     switch op {
       case mop_add { return mop_sub }
       case mop_sub { return mop_add }
-      case mop_mul { return mop_div }
+      case mop_mul {
+        // Integer mrk_binary division is unchecked (LLVM sdiv/udiv has UB on
+        // divisor 0 or MIN/-1); only mutate `* -> /` on mrk_checked or floats.
+        if kind == mrk_checked || is_float {
+          return mop_div
+        }
+        return 0
+      }
       case mop_div { return mop_mul }
       else { return 0 }
     }
@@ -134,7 +161,7 @@ fn mutate_func(m: MModule, f: MFunc, filter: String, sites: Array(MutantSite)) {
     for si, st in bb.stmts {
       if st.kind == msk_assign {
         if rv = st.rv {
-          cand = mutant_op_for(rv.kind, rv.op)
+          cand = mutant_op_for(rv.kind, rv.op, binary_is_float(m, f, st, rv))
           if cand > 0 && st.loc.line() > 0 {
             mut_at = si
             mut_op = cand

@@ -29,6 +29,10 @@ pub class Expander {
   ctx_field: Field? = nil
   // The module of the type find_all_fields found last.
   fields_mod: String = ""
+  // Whether the type find_all_fields found last is a C layout (all fields are public).
+  fields_is_clayout: Bool = false
+  // The type parameters of the generic type find_all_fields found last (empty once substituted).
+  fields_type_params: Array(String) = []
   failed: Bool = false
   pub err: CompileError? = nil
   pub errors: DiagBag = DiagBag.new()
@@ -69,6 +73,40 @@ pub class Expander {
     fns = program_all_functions(self.program)
     for f in fns {
       f.body = expand_stmt_list(f.body)
+      for p in f.params {
+        if d = p.default {
+          expand_expr(d)
+        }
+      }
+    }
+    for idef in self.program.interfaces {
+      for m in idef.methods {
+        if m.has_body {
+          m.body = expand_stmt_list(m.body)
+        }
+        for p in m.params {
+          if d = p.default {
+            expand_expr(d)
+          }
+        }
+      }
+    }
+    for sdef in self.program.structs {
+      for fl in sdef.fields {
+        if d = fl.default {
+          expand_expr(d)
+        }
+      }
+    }
+    for cdef in self.program.classes {
+      for fl in cdef.fields {
+        if d = fl.default {
+          expand_expr(d)
+        }
+      }
+    }
+    for c in self.program.consts {
+      expand_expr(c.value)
     }
     self.program
   }
@@ -124,13 +162,13 @@ pub class Expander {
     }
     fnn.owner = owner
     for sdef in self.program.structs {
-      if sdef.name == owner {
+      if sdef.name == owner && (mod_name.size == 0 || sdef.mod_name == mod_name) {
         sdef.methods.push(fnn)
         return
       }
     }
     for cls in self.program.classes {
-      if cls.name == owner {
+      if cls.name == owner && (mod_name.size == 0 || cls.mod_name == mod_name) {
         cls.methods.push(fnn)
         return
       }
@@ -139,14 +177,15 @@ pub class Expander {
   }
 
   // A walk over `T.fields` written in another module than T's sees only
-  // T's `pub` fields: the code it writes could name no other. A generic
-  // type's fields are walked as declared, `f.type` naming the type's
-  // parameters: the code the walk writes in the type's body (or in a
-  // generic function over the same parameters) is generic in turn, so
-  // each instance sees its own field types.
+  // T's `pub` fields: the code it writes could name no other (C layout
+  // fields are always public). A generic type's fields are walked as
+  // declared, `f.type` naming the type's parameters: the code the walk
+  // writes in the type's body (or in a generic function over the same
+  // parameters) is generic in turn, so each instance sees its own field
+  // types.
   pub fn find_fields(type_name: String, loc: Location, from_mod: String): Array(Field) {
-    all = find_all_fields(type_name, loc)
-    if self.fields_mod.size == 0 || from_mod.size == 0 || self.fields_mod == from_mod {
+    all = find_all_fields(type_name, loc, from_mod)
+    if self.fields_is_clayout || self.fields_mod.size == 0 || from_mod.size == 0 || self.fields_mod == from_mod {
       return all
     }
     out: Array(Field) = []
@@ -158,37 +197,305 @@ pub class Expander {
     out
   }
 
-  pub fn find_all_fields(type_name: String, loc: Location): Array(Field) {
-    found: Array(Field) = []
-    hits = 0
+  pub fn selected_from_mod(from_mod: String, target: String, name: String): Bool {
+    for info in self.program.mods {
+      if info.name == from_mod {
+        for sel in info.selected {
+          if sel.mod_name == target && sel.name == name {
+            return true
+          }
+        }
+        break
+      }
+    }
+    false
+  }
+
+  pub fn mod_is_selective(from_mod: String, target: String): Bool {
+    for info in self.program.mods {
+      if info.name == from_mod {
+        for sel in info.selected {
+          if sel.mod_name == target {
+            return true
+          }
+        }
+        break
+      }
+    }
+    false
+  }
+
+  pub fn type_visible_for_fields(m: String, vis: Bool, from_mod: String, type_name: String, imps: Set(String)): Bool {
+    if from_mod.size == 0 || m == from_mod {
+      return true
+    }
+    if !vis {
+      return false
+    }
+    if m == "prelude" || m.starts_with("prelude_") {
+      return true
+    }
+    if imps.has(m) {
+      if mod_is_selective(from_mod, m) {
+        return selected_from_mod(from_mod, m, type_name)
+      }
+      return !m.starts_with("std.")
+    }
+    false
+  }
+
+  pub fn mod_matches_qual(m: String, qual: String): Bool {
+    m == qual || m.ends_with(".${qual}")
+  }
+
+  pub fn subst_fields(fields: Array(Field), type_params: Array(String), args: Array(TypeName)): Array(Field) {
+    out: Array(Field) = []
+    for f in fields {
+      nf = Field.new(f.loc, f.name, subst_type_name(f.type, type_params, args))
+      nf.default = f.default
+      nf.vis = f.vis
+      nf.set_by_init = f.set_by_init
+      nf.count = f.count
+      out.push(nf)
+    }
+    out
+  }
+
+  pub fn follow_alias_fields(al: AliasDef, loc: Location, orig_name: String, depth: Int): Array(Field) {
+    t = al.target
+    if t.fn_type || t.members.size > 0 || t.nilable || t.name.size == 0 {
+      fail(loc, "unknown type ${orig_name} for fields")
+      return []
+    }
+    fields = find_all_fields_in(t.name, t.mod_name, loc, al.mod_name, orig_name, depth + 1)
+    if t.args.size > 0 && self.fields_type_params.size == t.args.size {
+      sub = subst_fields(fields, self.fields_type_params, t.args)
+      // AliasDef (compiler/ast.av) carries no type_params of its own, so
+      // clearing fields_type_params after substituting al.target.args is sound
+      // and preserves the substituted field types across chained aliases.
+      self.fields_type_params = []
+      return sub
+    }
+    fields
+  }
+
+  pub fn find_all_fields(type_name: String, loc: Location, from_mod: String): Array(Field) {
+    dot = -1
+    i = type_name.size - 1
+    while i >= 0 {
+      if type_name[i] == 46 {
+        dot = i
+        break
+      }
+      i -= 1
+    }
+    if dot > 0 && dot + 1 < type_name.size {
+      return find_all_fields_in(type_name[dot + 1..], type_name[0..dot], loc, from_mod, type_name, 0)
+    }
+    find_all_fields_in(type_name, "", loc, from_mod, type_name, 0)
+  }
+
+  pub fn find_all_fields_in(type_name: String, qual_mod: String, loc: Location, from_mod: String, orig_name: String, depth: Int): Array(Field) {
     self.fields_mod = ""
+    self.fields_is_clayout = false
+    self.fields_type_params = []
+    if depth >= 16 {
+      fail(loc, "unknown type ${orig_name} for fields")
+      return []
+    }
+    imps = Set(String).new()
+    if from_mod.size > 0 {
+      for info in self.program.mods {
+        if info.name == from_mod {
+          for imp in info.imports {
+            imps.add(imp)
+          }
+          break
+        }
+      }
+    }
+    if qual_mod.size > 0 {
+      q_found: Array(Field) = []
+      q_mod = ""
+      q_is_clayout = false
+      q_tparams: Array(String) = []
+      q_al: AliasDef? = nil
+      q_hits = 0
+      for sdef in self.program.structs {
+        if sdef.name == type_name && mod_matches_qual(sdef.mod_name, qual_mod) && (from_mod.size == 0 || sdef.mod_name == from_mod || (imps.has(sdef.mod_name) && sdef.vis)) {
+          q_found = sdef.fields
+          q_mod = sdef.mod_name
+          q_is_clayout = false
+          q_tparams = sdef.type_params
+          q_al = nil
+          q_hits += 1
+        }
+      }
+      for cls in self.program.classes {
+        if cls.name == type_name && mod_matches_qual(cls.mod_name, qual_mod) && (from_mod.size == 0 || cls.mod_name == from_mod || (imps.has(cls.mod_name) && cls.vis)) {
+          q_found = cls.fields
+          q_mod = cls.mod_name
+          q_is_clayout = false
+          q_tparams = cls.type_params
+          q_al = nil
+          q_hits += 1
+        }
+      }
+      for lib_def in self.program.libs {
+        if mod_matches_qual(lib_def.mod_name, qual_mod) && (from_mod.size == 0 || lib_def.mod_name == from_mod || (imps.has(lib_def.mod_name) && lib_def.vis)) {
+          for lay in lib_def.layouts {
+            if lay.name == type_name {
+              q_found = lay.fields
+              q_mod = lib_def.mod_name
+              q_is_clayout = true
+              q_tparams = []
+              q_al = nil
+              q_hits += 1
+            }
+          }
+        }
+      }
+      for al in self.program.aliases {
+        if al.name == type_name && mod_matches_qual(al.mod_name, qual_mod) && (from_mod.size == 0 || al.mod_name == from_mod || (imps.has(al.mod_name) && al.vis)) {
+          q_al = al
+          q_hits += 1
+        }
+      }
+      if q_hits == 1 {
+        if al = q_al {
+          return follow_alias_fields(al, loc, orig_name, depth)
+        }
+        self.fields_mod = q_mod
+        self.fields_is_clayout = q_is_clayout
+        self.fields_type_params = q_tparams
+        return q_found
+      }
+      if q_hits == 0 {
+        fail(loc, "unknown type ${orig_name} for fields")
+      } else {
+        fail(loc, "ambiguous type ${orig_name} for fields")
+      }
+      return q_found
+    }
+    if from_mod.size > 0 {
+      own_found: Array(Field) = []
+      own_mod = ""
+      own_is_clayout = false
+      own_tparams: Array(String) = []
+      own_al: AliasDef? = nil
+      own_hits = 0
+      for sdef in self.program.structs {
+        if sdef.name == type_name && sdef.mod_name == from_mod {
+          own_found = sdef.fields
+          own_mod = sdef.mod_name
+          own_is_clayout = false
+          own_tparams = sdef.type_params
+          own_al = nil
+          own_hits += 1
+        }
+      }
+      for cls in self.program.classes {
+        if cls.name == type_name && cls.mod_name == from_mod {
+          own_found = cls.fields
+          own_mod = cls.mod_name
+          own_is_clayout = false
+          own_tparams = cls.type_params
+          own_al = nil
+          own_hits += 1
+        }
+      }
+      for lib_def in self.program.libs {
+        if lib_def.mod_name == from_mod {
+          for lay in lib_def.layouts {
+            if lay.name == type_name {
+              own_found = lay.fields
+              own_mod = lib_def.mod_name
+              own_is_clayout = true
+              own_tparams = []
+              own_al = nil
+              own_hits += 1
+            }
+          }
+        }
+      }
+      for al in self.program.aliases {
+        if al.name == type_name && al.mod_name == from_mod {
+          own_al = al
+          own_hits += 1
+        }
+      }
+      if own_hits == 1 {
+        if al = own_al {
+          return follow_alias_fields(al, loc, orig_name, depth)
+        }
+        self.fields_mod = own_mod
+        self.fields_is_clayout = own_is_clayout
+        self.fields_type_params = own_tparams
+        return own_found
+      }
+      if own_hits > 1 {
+        fail(loc, "ambiguous type ${orig_name} for fields")
+        return own_found
+      }
+    }
+    found: Array(Field) = []
+    found_mod = ""
+    found_is_clayout = false
+    found_tparams: Array(String) = []
+    found_al: AliasDef? = nil
+    hits = 0
     for sdef in self.program.structs {
-      if sdef.name == type_name {
+      if sdef.name == type_name && type_visible_for_fields(sdef.mod_name, sdef.vis, from_mod, type_name, imps) {
         found = sdef.fields
-        self.fields_mod = sdef.mod_name
+        found_mod = sdef.mod_name
+        found_is_clayout = false
+        found_tparams = sdef.type_params
+        found_al = nil
         hits += 1
       }
     }
     for cls in self.program.classes {
-      if cls.name == type_name {
+      if cls.name == type_name && type_visible_for_fields(cls.mod_name, cls.vis, from_mod, type_name, imps) {
         found = cls.fields
-        self.fields_mod = cls.mod_name
+        found_mod = cls.mod_name
+        found_is_clayout = false
+        found_tparams = cls.type_params
+        found_al = nil
         hits += 1
       }
     }
     for lib_def in self.program.libs {
       for lay in lib_def.layouts {
-        if lay.name == type_name {
+        if lay.name == type_name && type_visible_for_fields(lib_def.mod_name, lib_def.vis, from_mod, type_name, imps) {
           found = lay.fields
+          found_mod = lib_def.mod_name
+          found_is_clayout = true
+          found_tparams = []
+          found_al = nil
           hits += 1
         }
       }
     }
+    for al in self.program.aliases {
+      if al.name == type_name && type_visible_for_fields(al.mod_name, al.vis, from_mod, type_name, imps) {
+        found_al = al
+        hits += 1
+      }
+    }
+    if hits == 1 {
+      if al = found_al {
+        return follow_alias_fields(al, loc, orig_name, depth)
+      }
+      self.fields_mod = found_mod
+      self.fields_is_clayout = found_is_clayout
+      self.fields_type_params = found_tparams
+      return found
+    }
     if hits == 0 {
-      fail(loc, "unknown type ${type_name} for fields")
+      fail(loc, "unknown type ${orig_name} for fields")
     }
     if hits > 1 {
-      fail(loc, "ambiguous type ${type_name} for fields")
+      fail(loc, "ambiguous type ${orig_name} for fields")
     }
     found
   }
@@ -198,6 +505,9 @@ pub class Expander {
       fnn.name = splice_to_ident(sp)
       fnn.emit_name = fnn.name
       fnn.name_splice = nil
+    }
+    if fnn.name == "new" && (fnn.owner.size > 0 || fnn.receiver.is_some()) {
+      fail(fnn.loc, "new is reserved; write initialize")
     }
     if r = fnn.receiver {
       r.type = fill_type_name(r.type)
@@ -220,7 +530,14 @@ pub class Expander {
 
   pub fn fill_type_name(tn: TypeName): TypeName {
     if sp = tn.splice {
-      return splice_to_type(sp)
+      out = splice_to_type(sp)
+      if tn.nilable {
+        out.nilable = true
+      }
+      for b in tn.bounds {
+        out.bounds.push(fill_type_name(b))
+      }
+      return out
     }
     args: Array(TypeName) = []
     for arg in tn.args {
@@ -235,6 +552,11 @@ pub class Expander {
       members.push(fill_type_name(member))
     }
     tn.members = members
+    bounds: Array(TypeName) = []
+    for b in tn.bounds {
+      bounds.push(fill_type_name(b))
+    }
+    tn.bounds = bounds
     tn
   }
 
@@ -242,15 +564,21 @@ pub class Expander {
     k = s.kind
     if k == st_expr {
       if e = s.expr {
-        return stmt_expr(s.loc, fill_expr(e))
+        out = stmt_expr(s.loc, fill_expr(e))
+        out.lead = s.lead
+        out.synthetic = s.synthetic
+        return out
       }
       return s
     }
     if k == st_return {
-      if e = s.expr {
-        return stmt_return_val(s.loc, fill_expr(e))
+      out = if e = s.expr {
+        stmt_return_val(s.loc, fill_expr(e))
+      } else {
+        stmt_return_void(s.loc)
       }
-      return stmt_return_void(s.loc)
+      out.synthetic = s.synthetic
+      return out
     }
     if k == st_if {
       out = Stmt.new(st_if, s.loc)
@@ -258,6 +586,9 @@ pub class Expander {
       out.else_bind = s.else_bind
       out.loop_head = s.loop_head
       out.opt_chain = s.opt_chain
+      out.has_else = s.has_else
+      out.synthetic = s.synthetic
+      out.tuple_arity = s.tuple_arity
       if c = s.cond {
         out.cond = fill_expr(c)
       }
@@ -276,6 +607,8 @@ pub class Expander {
       out = Stmt.new(st_while, s.loc)
       out.for_kind = s.for_kind
       out.latch = s.latch
+      out.synthetic = s.synthetic
+      out.tuple_arity = s.tuple_arity
       if c = s.cond {
         out.cond = fill_expr(c)
       }
@@ -293,6 +626,8 @@ pub class Expander {
     }
     if k == st_release {
       out = Stmt.new(st_release, s.loc)
+      out.synthetic = s.synthetic
+      out.tuple_arity = s.tuple_arity
       if e = s.expr {
         out.expr = fill_expr(e)
       }
@@ -301,6 +636,8 @@ pub class Expander {
     if k == st_pin || k == st_hold || k == st_defer {
       out = Stmt.new(k, s.loc)
       out.defer_expr = s.defer_expr
+      out.synthetic = s.synthetic
+      out.tuple_arity = s.tuple_arity
       if e = s.expr {
         out.expr = fill_expr(e)
       }
@@ -314,6 +651,8 @@ pub class Expander {
       out.op = s.op
       out.for_kind = s.for_kind
       out.step = s.step
+      out.synthetic = s.synthetic
+      out.tuple_arity = s.tuple_arity
       if t = s.target {
         out.target = fill_expr(t)
       }
@@ -326,7 +665,9 @@ pub class Expander {
       return out
     }
     if k == st_quote {
-      return stmt_quote(s.loc, fill_stmt_list(s.body))
+      out = stmt_quote(s.loc, fill_stmt_list(s.body))
+      out.synthetic = s.synthetic
+      return out
     }
     s
   }
@@ -344,6 +685,61 @@ pub class Expander {
     if k == ex_splice {
       return splice_to_expr(e)
     }
+    if k == ex_name {
+      if e.args.size == 0 && e.type_args.size == 0 {
+        return e
+      }
+      out = clone_expr(e)
+      can_type = e.type_args.size > 0
+      for targ in e.type_args {
+        if !type_name_can_fill(targ) {
+          can_type = false
+          break
+        }
+      }
+      can_expr = e.args.size > 0
+      for arg in e.args {
+        if !expr_can_fill(arg) {
+          can_expr = false
+          break
+        }
+      }
+      if can_type || can_expr {
+        if can_type {
+          ta: Array(TypeName) = []
+          for targ in e.type_args {
+            ta.push(fill_type_name(targ))
+          }
+          out.type_args = ta
+          if !can_expr {
+            out.args = []
+          }
+        }
+        if can_expr {
+          args: Array(Expr) = []
+          for arg in e.args {
+            args.push(fill_expr(arg))
+          }
+          out.args = args
+        }
+        return out
+      }
+      is_type = e.ident.size > 0 && e.ident[0] >= 65 && e.ident[0] <= 90
+      if is_type {
+        ta: Array(TypeName) = []
+        for targ in e.type_args {
+          ta.push(fill_type_name(targ))
+        }
+        out.type_args = ta
+      } else {
+        args: Array(Expr) = []
+        for arg in e.args {
+          args.push(fill_expr(arg))
+        }
+        out.args = args
+      }
+      return out
+    }
     if k == ex_call {
       if sp = e.splice {
         e.callee = splice_to_ident(sp)
@@ -357,6 +753,11 @@ pub class Expander {
         args.push(fill_expr(arg))
       }
       e.args = args
+      fe: Array(Expr) = []
+      for field_expr in e.field_exprs {
+        fe.push(fill_expr(field_expr))
+      }
+      e.field_exprs = fe
       if b = e.block {
         i = 0
         while i < b.param_types.size {
@@ -437,10 +838,18 @@ pub class Expander {
       if r = e.right {
         out.right = fill_expr(r)
       }
+      for elem in e.elems {
+        out.elems.push(fill_expr(elem))
+      }
       return out
     }
     if k == ex_struct {
       out = clone_expr(e)
+      ta: Array(TypeName) = []
+      for targ in e.type_args {
+        ta.push(fill_type_name(targ))
+      }
+      out.type_args = ta
       fe: Array(Expr) = []
       for field_expr in e.field_exprs {
         fe.push(fill_expr(field_expr))
@@ -470,6 +879,7 @@ pub class Expander {
     }
     if k == ex_hash_new {
       out = Expr.new(ex_hash_new, e.loc)
+      out.ident = e.ident
       out.bare_name = e.bare_name
       if x = e.size_expr {
         out.size_expr = fill_expr(x)
@@ -504,6 +914,11 @@ pub class Expander {
         out.cond = fill_expr(c)
       }
       for arm in out.cases {
+        for lb in arm.labels {
+          if tn = lb.tname {
+            lb.tname = fill_type_name(tn)
+          }
+        }
         arm.body = fill_stmt_list(arm.body)
       }
       eb: Array(Stmt) = []
@@ -514,6 +929,203 @@ pub class Expander {
       return out
     }
     e
+  }
+
+  pub fn can_splice_as_type(sp: Expr): Bool {
+    inner = splice_payload(sp)
+    if inner.kind == ex_string {
+      if !ident_ok(inner.value_str) {
+        return false
+      }
+      if kw = keyword_table().get(inner.value_str) {
+        return false
+      }
+      return true
+    }
+    if inner.kind == ex_name {
+      if inner.ident == "self" {
+        return false
+      }
+      return true
+    }
+    if inner.kind == ex_field {
+      if walk_field(inner) && inner.ident == "type" {
+        if field = self.ctx_field {
+          return true
+        }
+      }
+      return false
+    }
+    false
+  }
+
+  pub fn type_name_can_fill(tn: TypeName): Bool {
+    if sp = tn.splice {
+      if !can_splice_as_type(sp) {
+        return false
+      }
+      for b in tn.bounds {
+        if !type_name_can_fill(b) {
+          return false
+        }
+      }
+      return true
+    }
+    for arg in tn.args {
+      if !type_name_can_fill(arg) {
+        return false
+      }
+    }
+    if r = tn.ret {
+      if !type_name_can_fill(r) {
+        return false
+      }
+    }
+    for member in tn.members {
+      if !type_name_can_fill(member) {
+        return false
+      }
+    }
+    for b in tn.bounds {
+      if !type_name_can_fill(b) {
+        return false
+      }
+    }
+    true
+  }
+
+  pub fn can_splice_as_expr(sp: Expr): Bool {
+    inner = splice_payload(sp)
+    k = inner.kind
+    if k == ex_int || k == ex_float || k == ex_string || k == ex_bool || k == ex_nil || k == ex_name {
+      return true
+    }
+    if k == ex_field {
+      if walk_field(inner) && inner.ident == "name" {
+        if field = self.ctx_field {
+          return true
+        }
+      }
+      return false
+    }
+    false
+  }
+
+  pub fn expr_can_fill(e: Expr): Bool {
+    k = e.kind
+    if k == ex_splice {
+      return can_splice_as_expr(e)
+    }
+    if k == ex_name {
+      for arg in e.args {
+        if !expr_can_fill(arg) {
+          return false
+        }
+      }
+      return true
+    }
+    if k == ex_call {
+      if r = e.receiver, !expr_can_fill(r) {
+        return false
+      }
+      for arg in e.args {
+        if !expr_can_fill(arg) {
+          return false
+        }
+      }
+      for fe in e.field_exprs {
+        if !expr_can_fill(fe) {
+          return false
+        }
+      }
+      if inner = e.inner, !expr_can_fill(inner) {
+        return false
+      }
+      return true
+    }
+    if k == ex_unary || k == ex_try {
+      if inner = e.inner {
+        return expr_can_fill(inner)
+      }
+      return true
+    }
+    if k == ex_binary {
+      if l = e.left, !expr_can_fill(l) {
+        return false
+      }
+      if r = e.right, !expr_can_fill(r) {
+        return false
+      }
+      return true
+    }
+    if k == ex_field {
+      if obj = e.object {
+        return expr_can_fill(obj)
+      }
+      return true
+    }
+    if k == ex_index {
+      if l = e.left, !expr_can_fill(l) {
+        return false
+      }
+      if r = e.right, !expr_can_fill(r) {
+        return false
+      }
+      for elem in e.elems {
+        if !expr_can_fill(elem) {
+          return false
+        }
+      }
+      return true
+    }
+    if k == ex_struct {
+      for fe in e.field_exprs {
+        if !expr_can_fill(fe) {
+          return false
+        }
+      }
+      return true
+    }
+    if k == ex_array || k == ex_hash_lit {
+      for elem in e.elems {
+        if !expr_can_fill(elem) {
+          return false
+        }
+      }
+      return true
+    }
+    if k == ex_array_new {
+      if sz = e.size_expr, !expr_can_fill(sz) {
+        return false
+      }
+      for fv in e.elems {
+        if !expr_can_fill(fv) {
+          return false
+        }
+      }
+      return true
+    }
+    if k == ex_hash_new {
+      if x = e.size_expr {
+        return expr_can_fill(x)
+      }
+      return true
+    }
+    if k == ex_interp {
+      for p in e.parts {
+        if inner = p.expr, !expr_can_fill(inner) {
+          return false
+        }
+      }
+      return true
+    }
+    if k == ex_switch {
+      if c = e.cond {
+        return expr_can_fill(c)
+      }
+      return true
+    }
+    true
   }
 
   pub fn splice_payload(sp: Expr): Expr {
@@ -531,6 +1143,9 @@ pub class Expander {
       return ident_from_string(inner.value_str, inner.loc)
     }
     if inner.kind == ex_name {
+      if inner.ident == "self" {
+        return ident_from_string(inner.ident, inner.loc)
+      }
       return inner.ident
     }
     if inner.kind == ex_field {
@@ -546,6 +1161,9 @@ pub class Expander {
       return TypeName.new(inner.loc, ident_from_string(inner.value_str, inner.loc))
     }
     if inner.kind == ex_name {
+      if inner.ident == "self" {
+        return TypeName.new(inner.loc, ident_from_string(inner.ident, inner.loc))
+      }
       return TypeName.new(inner.loc, inner.ident)
     }
     if inner.kind == ex_field {
@@ -714,7 +1332,7 @@ pub class Expander {
     id = self.next_id
     self.next_id += 1
     for name in introduced {
-      if name == "self" {
+      if name == "self" || name == "_" {
       } else {
         if !map.has(name) {
           map[name] = "__q${id}_${name}"
@@ -729,8 +1347,11 @@ pub class Expander {
       k = s.kind
       switch k {
         case st_assign {
-          if t = s.target, t.kind == ex_name && t.ident != "_" {
-            into.push(t.ident)
+          if t = s.target {
+            if t.kind == ex_name && t.ident != "_" {
+              into.push(t.ident)
+            }
+            collect_introduced_expr(t, into)
           }
           if v = s.value {
             collect_introduced_expr(v, into)
@@ -738,10 +1359,10 @@ pub class Expander {
         }
         case st_if {
           collect_introduced(s.pre, into)
-          if s.bind.size > 0 {
+          if s.bind.size > 0 && s.bind != "_" {
             into.push(s.bind)
           }
-          if s.else_bind.size > 0 {
+          if s.else_bind.size > 0 && s.else_bind != "_" {
             into.push(s.else_bind)
           }
           if c = s.cond {
@@ -752,6 +1373,9 @@ pub class Expander {
         }
         case st_while {
           collect_introduced(s.pre, into)
+          if e = s.expr {
+            collect_introduced_expr(e, into)
+          }
           if c = s.cond {
             collect_introduced_expr(c, into)
           }
@@ -789,9 +1413,22 @@ pub class Expander {
 
   pub fn collect_introduced_expr(e: Expr, into: Array(String)) {
     k = e.kind
+    if k == ex_name {
+      for arg in e.args {
+        collect_introduced_expr(arg, into)
+      }
+      return
+    }
     if k == ex_call {
+      if inner = e.inner {
+        collect_introduced_expr(inner, into)
+      }
       if b = e.block {
-        into.concat(b.params)
+        for p in b.params {
+          if p.size > 0 && p != "_" {
+            into.push(p)
+          }
+        }
         collect_introduced(b.body, into)
       }
       if r = e.receiver {
@@ -799,6 +1436,9 @@ pub class Expander {
       }
       for arg in e.args {
         collect_introduced_expr(arg, into)
+      }
+      for field_expr in e.field_exprs {
+        collect_introduced_expr(field_expr, into)
       }
       return
     }
@@ -830,6 +1470,9 @@ pub class Expander {
       if r = e.right {
         collect_introduced_expr(r, into)
       }
+      for elem in e.elems {
+        collect_introduced_expr(elem, into)
+      }
       return
     }
     if k == ex_struct {
@@ -853,6 +1496,12 @@ pub class Expander {
       }
       return
     }
+    if k == ex_hash_new {
+      if sz = e.size_expr {
+        collect_introduced_expr(sz, into)
+      }
+      return
+    }
     if k == ex_try {
       if inner = e.inner {
         collect_introduced_expr(inner, into)
@@ -868,7 +1517,7 @@ pub class Expander {
       return
     }
     if k == ex_switch {
-      if expr_is_else_guard(e) && e.ident.size > 0 {
+      if expr_is_else_guard(e) && e.ident.size > 0 && e.ident != "_" {
         into.push(e.ident)
       }
       if c = e.cond {
@@ -876,8 +1525,13 @@ pub class Expander {
       }
       for c in e.cases {
         for label in c.labels {
-          if label.bind.size > 0 {
+          if label.bind.size > 0 && label.bind != "_" {
             into.push(label.bind)
+          }
+          for b in label.binds {
+            if b.size > 0 && b != "_" {
+              into.push(b)
+            }
           }
         }
         collect_introduced(c.body, into)
@@ -887,7 +1541,11 @@ pub class Expander {
     }
     if k == ex_lambda {
       if b = e.block {
-        into.concat(b.params)
+        for p in b.params {
+          if p.size > 0 && p != "_" {
+            into.push(p)
+          }
+        }
         collect_introduced(b.body, into)
       }
     }
@@ -905,15 +1563,21 @@ pub class Expander {
     k = s.kind
     if k == st_expr {
       if e = s.expr {
-        return stmt_expr(s.loc, rename_expr(e, map))
+        out = stmt_expr(s.loc, rename_expr(e, map))
+        out.lead = s.lead
+        out.synthetic = s.synthetic
+        return out
       }
       return s
     }
     if k == st_return {
-      if e = s.expr {
-        return stmt_return_val(s.loc, rename_expr(e, map))
+      out = if e = s.expr {
+        stmt_return_val(s.loc, rename_expr(e, map))
+      } else {
+        stmt_return_void(s.loc)
       }
-      return stmt_return_void(s.loc)
+      out.synthetic = s.synthetic
+      return out
     }
     if k == st_if {
       out = Stmt.new(st_if, s.loc)
@@ -924,6 +1588,9 @@ pub class Expander {
       out.else_bind = s.else_bind
       out.loop_head = s.loop_head
       out.opt_chain = s.opt_chain
+      out.has_else = s.has_else
+      out.synthetic = s.synthetic
+      out.tuple_arity = s.tuple_arity
       if mapped2 = map.get(s.else_bind) {
         out.else_bind = mapped2
       }
@@ -939,6 +1606,8 @@ pub class Expander {
       out = Stmt.new(st_while, s.loc)
       out.for_kind = s.for_kind
       out.latch = s.latch
+      out.synthetic = s.synthetic
+      out.tuple_arity = s.tuple_arity
       if c = s.cond {
         out.cond = rename_expr(c, map)
       }
@@ -955,6 +1624,8 @@ pub class Expander {
       out.op = s.op
       out.for_kind = s.for_kind
       out.step = s.step
+      out.synthetic = s.synthetic
+      out.tuple_arity = s.tuple_arity
       out.declared = s.declared
       if t = s.target {
         out.target = rename_expr(t, map)
@@ -965,10 +1636,14 @@ pub class Expander {
       return out
     }
     if k == st_quote {
-      return stmt_quote(s.loc, rename_stmt_list(s.body, map))
+      out = stmt_quote(s.loc, rename_stmt_list(s.body, map))
+      out.synthetic = s.synthetic
+      return out
     }
     if k == st_release {
       out = Stmt.new(st_release, s.loc)
+      out.synthetic = s.synthetic
+      out.tuple_arity = s.tuple_arity
       if e = s.expr {
         out.expr = rename_expr(e, map)
       }
@@ -979,6 +1654,8 @@ pub class Expander {
       // it captured the paste site's.
       out = Stmt.new(k, s.loc)
       out.defer_expr = s.defer_expr
+      out.synthetic = s.synthetic
+      out.tuple_arity = s.tuple_arity
       if e = s.expr {
         out.expr = rename_expr(e, map)
       }
@@ -991,14 +1668,37 @@ pub class Expander {
   pub fn rename_expr(e: Expr, map: Hash(String, String)): Expr {
     k = e.kind
     if k == ex_name {
-      if mapped = map.get(e.ident) {
-        n = Expr.new(ex_name, e.loc)
-        n.ident = mapped
-        n.implicit_field = e.implicit_field
-        n.bare_name = e.bare_name
-        return n
+      new_ident = e.ident
+      new_mod = e.mod_name
+      changed = false
+      if e.mod_name.size > 0 {
+        dot = 0
+        while dot < e.mod_name.size && e.mod_name[dot] != 46 {
+          dot += 1
+        }
+        head = if dot < e.mod_name.size { e.mod_name[0..dot] } else { e.mod_name }
+        if mapped = map.get(head) {
+          new_mod = if dot < e.mod_name.size { "${mapped}${e.mod_name[dot..]}" } else { mapped }
+          changed = true
+        }
+      } else if mapped = map.get(e.ident) {
+        new_ident = mapped
+        changed = true
       }
-      return e
+      if !changed && e.args.size == 0 {
+        return e
+      }
+      out = clone_expr(e)
+      out.ident = new_ident
+      out.mod_name = new_mod
+      if e.args.size > 0 {
+        args: Array(Expr) = []
+        for arg in e.args {
+          args.push(rename_expr(arg, map))
+        }
+        out.args = args
+      }
+      return out
     }
     if k == ex_call {
       out = clone_expr(e)
@@ -1018,6 +1718,11 @@ pub class Expander {
         args.push(rename_expr(arg, map))
       }
       out.args = args
+      fe: Array(Expr) = []
+      for field_expr in e.field_exprs {
+        fe.push(rename_expr(field_expr, map))
+      }
+      out.field_exprs = fe
       if b = e.block {
         nb = clone_block(b)
         for ix in 0..nb.params.size {
@@ -1067,6 +1772,9 @@ pub class Expander {
       if r = e.right {
         out.right = rename_expr(r, map)
       }
+      for elem in e.elems {
+        out.elems.push(rename_expr(elem, map))
+      }
       return out
     }
     if k == ex_struct {
@@ -1094,6 +1802,13 @@ pub class Expander {
       }
       for i, elem in e.elems {
         out.elems[i] = rename_expr(elem, map)
+      }
+      return out
+    }
+    if k == ex_hash_new {
+      out = clone_expr(e)
+      if sz = e.size_expr {
+        out.size_expr = rename_expr(sz, map)
       }
       return out
     }
@@ -1129,6 +1844,11 @@ pub class Expander {
         for label in arm.labels {
           if mapped = map.get(label.bind) {
             label.bind = mapped
+          }
+          for j in 0..label.binds.size {
+            if mapped = map.get(label.binds[j]) {
+              label.binds[j] = mapped
+            }
           }
         }
         arm.body = rename_stmt_list(arm.body, map)
@@ -1176,6 +1896,9 @@ pub class Expander {
           n.else_bind = s.else_bind
           n.loop_head = s.loop_head
           n.opt_chain = s.opt_chain
+          n.has_else = s.has_else
+          n.synthetic = s.synthetic
+          n.tuple_arity = s.tuple_arity
           n.cond = s.cond
           n.pre = expand_stmt_list(s.pre)
           n.then_body = expand_stmt_list(s.then_body)
@@ -1186,6 +1909,8 @@ pub class Expander {
           n = Stmt.new(st_while, s.loc)
           n.for_kind = s.for_kind
           n.latch = s.latch
+          n.synthetic = s.synthetic
+          n.tuple_arity = s.tuple_arity
           n.cond = s.cond
           n.expr = s.expr
           n.op = s.op
@@ -1196,6 +1921,8 @@ pub class Expander {
         case st_pin, st_hold, st_defer {
           n = Stmt.new(k, s.loc)
           n.defer_expr = s.defer_expr
+          n.synthetic = s.synthetic
+          n.tuple_arity = s.tuple_arity
           n.expr = s.expr
           n.body = expand_stmt_list(s.body)
           out.push(n)

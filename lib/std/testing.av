@@ -96,7 +96,7 @@ fn testing_read(path: String): String {
 // /usr/bin/env.
 fn testing_run(bin: String, args: Array(String), out_path: String, err_path: String): Int {
   if bin.contains("/") {
-    unset = ["AVANT_TEST_LIST", "AVANT_TEST_ONLY", "AVANT_TEST_NAMES", "AVANT_TEST_FILTER", "AVANT_TEST_MATCHES", "AVANT_TEST_RESULTS"]
+    unset = ["AVANT_TEST_LIST", "AVANT_TEST_ONLY", "AVANT_TEST_NAMES", "AVANT_TEST_FILTER", "AVANT_TEST_MATCHES", "AVANT_TEST_RESULTS", "AVANT_JUNIT_FRAGMENT", "AVANT_MUTANT_ID", "AVANT_MUTATE_MAP", "AVANT_MUTATE_FILTER"]
     return avant_testing_fs.avant_process_run_split_env(bin, args, unset, out_path, err_path)
   }
   wrapped: Array(String) = []
@@ -112,6 +112,15 @@ fn testing_run(bin: String, args: Array(String), out_path: String, err_path: Str
   wrapped.push("AVANT_TEST_FILTER")
   wrapped.push("-u")
   wrapped.push("AVANT_TEST_MATCHES")
+  wrapped.push("-u")
+  wrapped.push("AVANT_JUNIT_FRAGMENT")
+  wrapped.push("-u")
+  wrapped.push("AVANT_MUTANT_ID")
+  wrapped.push("-u")
+  wrapped.push("AVANT_MUTATE_MAP")
+  wrapped.push("-u")
+  wrapped.push("AVANT_MUTATE_FILTER")
+  wrapped.push("--")
   wrapped.push(bin)
   wrapped.concat(args)
   avant_testing_fs.avant_process_run_split("/usr/bin/env", wrapped, out_path, err_path)
@@ -460,11 +469,13 @@ pub class Test {
   fn remember_parallel(name: String): Bool {
     if name.size == 0 || name.contains("\n") {
       self.dup = true
+      avant_testing_status.avant_test_fail()
       testing_write("FAIL parallel name must be one line")
       return false
     }
     if note_name(name) {
       self.dup = true
+      avant_testing_status.avant_test_fail()
       testing_write("FAIL duplicate parallel name ${name}")
       return false
     }
@@ -563,17 +574,18 @@ pub class Test {
     }
     base = "${self.temp_dir()}/case"
     out = "${base}.bin"
-    compile_log = "${base}.compile"
+    compile_out = "${base}.compile.out"
+    compile_err = "${base}.compile.err"
     args: Array(String) = []
     args.push("compile")
     args.push(program)
     args.push(out)
     args.push("--debug")
-    code = run_out(compiler, args, compile_log) ?? -1
+    code = testing_run(compiler, args, compile_out, compile_err)
     if code != 0 {
       fail_line(label)
       testing_write("  compile failed")
-      testing_write(testing_read(compile_log))
+      testing_write("${testing_read(compile_out)}${testing_read(compile_err)}")
       return nil
     }
     avant_testing_fs.avant_fs_chmod_x(out)
@@ -663,15 +675,4 @@ pub class Test {
     }
     0
   }
-}
-
-// Runs the program with its stdout and stderr both written to the file
-// out, in the order it wrote them (through sh's redirection, which is
-// what the file then holds): the exit status, or the failure to start sh.
-fn run_out(program: String, args: Array(String), out: String): Int | ProcessError {
-  sh_args = ["-c", "out=$1; shift; exec \"$@\" > \"$out\" 2>&1", "sh", out, program]
-  for a in args {
-    sh_args.push(a)
-  }
-  process.run("/bin/sh", sh_args)
 }

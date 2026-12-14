@@ -1,0 +1,216 @@
+// Regression tests covering literal regex scanner translation in the compiler
+// (possessive quantifiers, escaped character-class range endpoints, caseless
+// character-class ranges, bare and stacked quantifiers, leading `]` as a range
+// lower bound, capture-group counting with leading `]` in character classes,
+// and POSIX collating/equivalence classes) and macro quote expansion
+// preserving synthetic statement flags, tuple destructuring arity, and leading
+// unary operator markers.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Possessive quantifiers (`?+`, `{1,2}+`, `{2}+`, `{1,}+`) stay on PCRE2
+  // instead of treating the trailing `+` as a literal character.
+  t.test("regex-possessive-question-and-brace-quantifiers", () {
+    p = "${dir}/re_possessive.av"
+    bin = "${dir}/re_possessive"
+    _ = fs.write(p, "import std.regex\n\nfn hit(r: regex.Regex, s: String): Bool {\n  if _ = r.find(s) {\n    true\n  } else {\n    false\n  }\n}\n\nfn main {\n  if r1 = regex.Regex.compile(\"a?+\") {\n    if m = r1.find(\"a+\") {\n      puts(\"q:\${m.start}..\${m.end}\")\n    } else {\n      puts(\"q:nil\")\n    }\n    r1.close()\n  } else _ {\n    panic(\"a?+ compile failed\")\n  }\n  if r2 = regex.Regex.compile(\"^a?+$\") {\n    m1 = hit(r2, \"a\")\n    m2 = hit(r2, \"a+\")\n    puts(\"qa:\${m1}:\${m2}\")\n    r2.close()\n  } else _ {\n    panic(\"^a?+$ compile failed\")\n  }\n  if r3 = regex.Regex.compile(\"a{1,2}+\") {\n    if m = r3.find(\"a+\") {\n      puts(\"b12:\${m.start}..\${m.end}\")\n    } else {\n      puts(\"b12:nil\")\n    }\n    r3.close()\n  } else _ {\n    panic(\"a{1,2}+ compile failed\")\n  }\n  if r4 = regex.Regex.compile(\"^a{1,2}+$\") {\n    m1 = hit(r4, \"a\")\n    m2 = hit(r4, \"a+\")\n    puts(\"b12a:\${m1}:\${m2}\")\n    r4.close()\n  } else _ {\n    panic(\"^a{1,2}+$ compile failed\")\n  }\n  if r5 = regex.Regex.compile(\"a{2}+\") {\n    if m = r5.find(\"aa+\") {\n      puts(\"b2:\${m.start}..\${m.end}\")\n    } else {\n      puts(\"b2:nil\")\n    }\n    r5.close()\n  } else _ {\n    panic(\"a{2}+ compile failed\")\n  }\n  if r6 = regex.Regex.compile(\"a{1,}+\") {\n    if m = r6.find(\"a+\") {\n      puts(\"b1:\${m.start}..\${m.end}\")\n    } else {\n      puts(\"b1:nil\")\n    }\n    r6.close()\n  } else _ {\n    panic(\"a{1,}+ compile failed\")\n  }\n}\n")
+    if comp = process.output(compiler, ["compile", p, bin, "--debug"]) {
+      t.check_eq(comp.status, 0, "re_possessive compiles: ${comp.stderr}")
+    } else _ {
+      t.fail("failed to invoke compiler for re_possessive")
+    }
+    if run_res = process.output(bin, []) {
+      t.check_eq(run_res.status, 0, "re_possessive runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "q:0..1\nqa:true:false\nb12:0..1\nb12a:true:false\nb2:0..2\nb1:0..1", "possessive quantifiers match PCRE2 semantics")
+    } else _ {
+      t.fail("failed to run re_possessive")
+    }
+    nil
+  })
+
+  // 2. Escaped character-class range endpoints (`[0-\x39]`, `[\x30-9]`, `[a-\]]`)
+  // stay on PCRE2 rather than using literal `\` as a range endpoint.
+  t.test("regex-escaped-char-class-range-endpoints", () {
+    p = "${dir}/re_escaped_range.av"
+    bin = "${dir}/re_escaped_range"
+    _ = fs.write(p, "import std.regex\n\nfn hit(r: regex.Regex, s: String): Bool {\n  if _ = r.find(s) {\n    true\n  } else {\n    false\n  }\n}\n\nfn main {\n  if r1 = regex.Regex.compile(\"[0-\\\\x39]\") {\n    m5 = hit(r1, \"5\")\n    mx = hit(r1, \"x\")\n    ma = hit(r1, \"A\")\n    puts(\"hi:\${m5}:\${mx}:\${ma}\")\n    r1.close()\n  } else _ {\n    panic(\"[0-\\\\x39] compile failed\")\n  }\n  if r2 = regex.Regex.compile(\"[\\\\x30-9]\") {\n    m5 = hit(r2, \"5\")\n    ma = hit(r2, \"a\")\n    puts(\"lo:\${m5}:\${ma}\")\n    r2.close()\n  } else _ {\n    panic(\"[\\\\x30-9] compile failed\")\n  }\n  switch regex.Regex.compile(\"[a-\\\\]]\") {\n    case r: regex.Regex {\n      r.close()\n      puts(\"inv:ok\")\n    }\n    case regex.RegexError {\n      puts(\"inv:err\")\n    }\n  }\n}\n")
+    if comp = process.output(compiler, ["compile", p, bin, "--debug"]) {
+      t.check_eq(comp.status, 0, "re_escaped_range compiles: ${comp.stderr}")
+      t.check(!comp.stderr.contains("re2c warning"), "re_escaped_range emits no re2c warning: ${comp.stderr}")
+    } else _ {
+      t.fail("failed to invoke compiler for re_escaped_range")
+    }
+    if run_res = process.output(bin, []) {
+      t.check_eq(run_res.status, 0, "re_escaped_range runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "hi:true:false:false\nlo:true:false\ninv:err", "escaped character-class range endpoints match PCRE2")
+    } else _ {
+      t.fail("failed to run re_escaped_range")
+    }
+    nil
+  })
+
+  // 3. Caseless character-class ranges spanning mixed case or non-letters
+  // (`[a-~]` and `[A-z]`) fold their alphabetic sub-ranges accurately.
+  t.test("regex-caseless-char-class-ranges", () {
+    p = "${dir}/re_caseless_range.av"
+    bin = "${dir}/re_caseless_range"
+    _ = fs.write(p, "import std.regex\n\nfn hit(r: regex.Regex, s: String): Bool {\n  if _ = r.find(s) {\n    true\n  } else {\n    false\n  }\n}\n\nfn main {\n  if r1 = regex.Regex.compile(\"[a-~]\", true) {\n    m_up = hit(r1, \"A\")\n    m_tilde = hit(r1, \"~\")\n    m_zero = hit(r1, \"0\")\n    puts(\"tilde:\${m_up}:\${m_tilde}:\${m_zero}\")\n    r1.close()\n  } else _ {\n    panic(\"[a-~] compile failed\")\n  }\n  if r2 = regex.Regex.compile(\"[A-z]\", true) {\n    m_lo = hit(r2, \"a\")\n    m_up = hit(r2, \"Z\")\n    m_us = hit(r2, \"_\")\n    m_zero = hit(r2, \"0\")\n    puts(\"az:\${m_lo}:\${m_up}:\${m_us}:\${m_zero}\")\n    r2.close()\n  } else _ {\n    panic(\"[A-z] compile failed\")\n  }\n}\n")
+    if comp = process.output(compiler, ["compile", p, bin, "--debug"]) {
+      t.check_eq(comp.status, 0, "re_caseless_range compiles: ${comp.stderr}")
+      t.check(!comp.stderr.contains("re2c warning"), "re_caseless_range emits no re2c warning: ${comp.stderr}")
+    } else _ {
+      t.fail("failed to invoke compiler for re_caseless_range")
+    }
+    if run_res = process.output(bin, []) {
+      t.check_eq(run_res.status, 0, "re_caseless_range runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "tilde:true:true:false\naz:true:true:true:false", "caseless character-class ranges fold alphabetic sub-ranges")
+    } else _ {
+      t.fail("failed to run re_caseless_range")
+    }
+    nil
+  })
+
+  // 4. Bare and stacked quantifiers (`*a`, `a+*`, `+a`, `?a`) are rejected by
+  // the scanner translator (stay on PCRE2) and return RegexError at runtime.
+  t.test("regex-bare-and-stacked-quantifiers-rejected", () {
+    p = "${dir}/re_bare_quant.av"
+    bin = "${dir}/re_bare_quant"
+    _ = fs.write(p, "import std.regex\n\nfn main {\n  r1 = switch regex.Regex.compile(\"*a\") {\n    case r: regex.Regex {\n      r.close()\n      \"ok\"\n    }\n    case regex.RegexError {\n      \"err\"\n    }\n  }\n  r2 = switch regex.Regex.compile(\"a+*\") {\n    case r: regex.Regex {\n      r.close()\n      \"ok\"\n    }\n    case regex.RegexError {\n      \"err\"\n    }\n  }\n  r3 = switch regex.Regex.compile(\"+a\") {\n    case r: regex.Regex {\n      r.close()\n      \"ok\"\n    }\n    case regex.RegexError {\n      \"err\"\n    }\n  }\n  r4 = switch regex.Regex.compile(\"?a\") {\n    case r: regex.Regex {\n      r.close()\n      \"ok\"\n    }\n    case regex.RegexError {\n      \"err\"\n    }\n  }\n  puts(\"\${r1}:\${r2}:\${r3}:\${r4}\")\n}\n")
+    if comp = process.output(compiler, ["compile", p, bin, "--debug"]) {
+      t.check_eq(comp.status, 0, "re_bare_quant compiles: ${comp.stderr}")
+      t.check(comp.stderr.contains("re2c: pattern stays on PCRE2 (bare quantifier): *a"), "*a stays on PCRE2: ${comp.stderr}")
+      t.check(comp.stderr.contains("re2c: pattern stays on PCRE2 (bare quantifier): a+*"), "a+* stays on PCRE2: ${comp.stderr}")
+      t.check(comp.stderr.contains("re2c: pattern stays on PCRE2 (bare quantifier): +a"), "+a stays on PCRE2: ${comp.stderr}")
+      t.check(comp.stderr.contains("re2c: pattern stays on PCRE2 (bare quantifier): ?a"), "?a stays on PCRE2: ${comp.stderr}")
+    } else _ {
+      t.fail("failed to invoke compiler for re_bare_quant")
+    }
+    if run_res = process.output(bin, []) {
+      t.check_eq(run_res.status, 0, "re_bare_quant runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "err:err:err:err", "bare and stacked quantifiers return RegexError")
+    } else _ {
+      t.fail("failed to run re_bare_quant")
+    }
+    nil
+  })
+
+  // 5. Leading `]` inside a character class can serve as a range lower bound (`[]-a]`).
+  t.test("regex-leading-rbracket-as-range-lower-bound", () {
+    p = "${dir}/re_leading_rbracket_range.av"
+    bin = "${dir}/re_leading_rbracket_range"
+    _ = fs.write(p, "import std.regex\n\nfn hit(r: regex.Regex, s: String): Bool {\n  if _ = r.find(s) {\n    true\n  } else {\n    false\n  }\n}\n\nfn main {\n  if r = regex.Regex.compile(\"[]-a]\") {\n    m_us = hit(r, \"_\")\n    m_dash = hit(r, \"-\")\n    m_rb = hit(r, \"]\")\n    m_a = hit(r, \"a\")\n    puts(\"\${m_us}:\${m_dash}:\${m_rb}:\${m_a}\")\n    r.close()\n  } else _ {\n    panic(\"[]-a] compile failed\")\n  }\n}\n")
+    if comp = process.output(compiler, ["compile", p, bin, "--debug"]) {
+      t.check_eq(comp.status, 0, "re_leading_rbracket_range compiles: ${comp.stderr}")
+    } else _ {
+      t.fail("failed to invoke compiler for re_leading_rbracket_range")
+    }
+    if run_res = process.output(bin, []) {
+      t.check_eq(run_res.status, 0, "re_leading_rbracket_range runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "true:false:true:true", "[]-a] matches range ]..a and excludes '-'")
+    } else _ {
+      t.fail("failed to run re_leading_rbracket_range")
+    }
+    nil
+  })
+
+  // 6. Capture-group counting treats leading `]` in `[]()]` and `[^]()]` as a
+  // class member rather than closing the character class before `(`.
+  t.test("regex-capture-groups-leading-rbracket-in-class", () {
+    p = "${dir}/re_cap_leading_rbracket.av"
+    bin = "${dir}/re_cap_leading_rbracket"
+    _ = fs.write(p, "import std.regex\n\nfn main {\n  if r1 = regex.Regex.compile(\"[]()]\") {\n    if m = r1.find(\"(\") {\n      g1 = if s = m.group(1) { s } else { \"nil\" }\n      puts(\"pos:\${m.start}..\${m.end}:\${m.group_count()}:\${g1}\")\n    } else {\n      puts(\"pos:nomatch\")\n    }\n    r1.close()\n  } else _ {\n    panic(\"[]()] compile failed\")\n  }\n  if r2 = regex.Regex.compile(\"[^]()]\") {\n    if m = r2.find(\"x\") {\n      g1 = if s = m.group(1) { s } else { \"nil\" }\n      puts(\"neg:\${m.start}..\${m.end}:\${m.group_count()}:\${g1}\")\n    } else {\n      puts(\"neg:nomatch\")\n    }\n    r2.close()\n  } else _ {\n    panic(\"[^]()] compile failed\")\n  }\n}\n")
+    if comp = process.output(compiler, ["compile", p, bin, "--debug"]) {
+      t.check_eq(comp.status, 0, "re_cap_leading_rbracket compiles: ${comp.stderr}")
+    } else _ {
+      t.fail("failed to invoke compiler for re_cap_leading_rbracket")
+    }
+    if run_res = process.output(bin, []) {
+      t.check_eq(run_res.status, 0, "re_cap_leading_rbracket runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "pos:0..1:0:nil\nneg:0..1:0:nil", "[]()] and [^]()] report zero capture groups")
+    } else _ {
+      t.fail("failed to run re_cap_leading_rbracket")
+    }
+    nil
+  })
+
+  // 7. POSIX collating (`[[.a.]]`) and equivalence (`[[=a=]]`) classes stay on
+  // PCRE2 and return RegexError at runtime.
+  t.test("regex-posix-collating-and-equivalence-classes", () {
+    p = "${dir}/re_posix_eq_col.av"
+    bin = "${dir}/re_posix_eq_col"
+    _ = fs.write(p, "import std.regex\n\nfn main {\n  r1 = switch regex.Regex.compile(\"[[=a=]]\") {\n    case r: regex.Regex {\n      r.close()\n      \"ok\"\n    }\n    case regex.RegexError {\n      \"err\"\n    }\n  }\n  r2 = switch regex.Regex.compile(\"[[.a.]]\") {\n    case r: regex.Regex {\n      r.close()\n      \"ok\"\n    }\n    case regex.RegexError {\n      \"err\"\n    }\n  }\n  puts(\"\${r1}:\${r2}\")\n}\n")
+    if comp = process.output(compiler, ["compile", p, bin, "--debug"]) {
+      t.check_eq(comp.status, 0, "re_posix_eq_col compiles: ${comp.stderr}")
+      t.check(comp.stderr.contains("re2c: pattern stays on PCRE2 (POSIX class): [[=a=]]"), "[[=a=]] stays on PCRE2: ${comp.stderr}")
+      t.check(comp.stderr.contains("re2c: pattern stays on PCRE2 (POSIX class): [[.a.]]"), "[[.a.]] stays on PCRE2: ${comp.stderr}")
+    } else _ {
+      t.fail("failed to invoke compiler for re_posix_eq_col")
+    }
+    if run_res = process.output(bin, []) {
+      t.check_eq(run_res.status, 0, "re_posix_eq_col runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "err:err", "POSIX collating and equivalence classes return RegexError")
+    } else _ {
+      t.fail("failed to run re_posix_eq_col")
+    }
+    nil
+  })
+
+  // 8. `for x in s` (Set) and `for c in "hi".chars()` inside `quote { ... }`
+  // preserve synthetic loop bindings and compile and run cleanly.
+  t.test("quote-for-in-set-and-chars-compile-and-run", () {
+    p = "${dir}/quote_for_set_chars.av"
+    _ = fs.write(p, "quote {\n  fn sum_set_and_chars: Int {\n    s: Set(Int) = [10, 20, 30]\n    total = 0\n    for x in s {\n      total += x\n    }\n    n = 0\n    for c in \"hi\".chars() {\n      _ = c\n      n += 1\n    }\n    total + n\n  }\n}\n\nfn main {\n  puts(sum_set_and_chars())\n}\n")
+    if run_res = process.output(compiler, ["run", p]) {
+      t.check_eq(run_res.status, 0, "quote for-in Set and String.chars compiles and runs: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "62", "quote for-in Set and String.chars produces expected sum")
+    } else _ {
+      t.fail("failed to run quote_for_set_chars")
+    }
+    nil
+  })
+
+  // 9. Single-variable `for x in h` (Hash) inside `quote { ... }` is still
+  // rejected with the hash-walk key/value diagnostic.
+  t.test("quote-for-in-hash-single-var-rejected", () {
+    p = "${dir}/quote_for_hash_bad.av"
+    _ = fs.write(p, "quote {\n  fn bad_hash {\n    h = [\"a\": 1, \"b\": 2]\n    for x in h {\n      _ = x\n    }\n  }\n}\n\nfn main {\n  bad_hash()\n}\n")
+    t.rejects(p, "a hash's walk names its key and its value")
+    nil
+  })
+
+  // 10. Tuple destructuring arity mismatch in assignment inside `quote { ... }`
+  // is rejected even after hygienic variable renaming.
+  t.test("quote-tuple-destructure-assign-arity-mismatch-rejected", () {
+    p = "${dir}/quote_tuple_assign_bad.av"
+    _ = fs.write(p, "quote {\n  fn bad {\n    (a, b) = (1, 2, 3)\n    _ = a + b\n  }\n}\n\nfn main {\n  bad()\n}\n")
+    t.rejects(p, "cannot destructure (Int, Int, Int) into 2 variables: expected a 2-element tuple")
+    nil
+  })
+
+  // 11. Tuple destructuring arity mismatch in `for (a, b) in xs` inside
+  // `quote { ... }` is rejected even after hygienic variable renaming.
+  t.test("quote-tuple-destructure-for-arity-mismatch-rejected", () {
+    p = "${dir}/quote_tuple_for_bad.av"
+    _ = fs.write(p, "quote {\n  fn bad_for {\n    xs = [(1, 2, 3)]\n    for (a, b) in xs {\n      _ = a + b\n    }\n  }\n}\n\nfn main {\n  bad_for()\n}\n")
+    t.rejects(p, "cannot destructure (Int, Int, Int) into 2 variables: expected a 2-element tuple")
+    nil
+  })
+
+  // 12. Leading unary operator on a new line inside `quote { ... }` preserves
+  // `Stmt.lead` and is rejected with the accidental-leading-operator diagnostic.
+  t.test("quote-leading-unary-operator-newline-rejected", () {
+    p = "${dir}/quote_leading_unary_bad.av"
+    _ = fs.write(p, "quote {\n  fn bad(x: Int) {\n    _ = x\n    -x\n  }\n}\n\nfn main {\n  bad(1)\n}\n")
+    t.rejects(p, "this line starts with `-`, so it begins a new statement whose value nobody uses")
+    nil
+  })
+
+  t.finish()
+}

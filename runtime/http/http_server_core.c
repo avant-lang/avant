@@ -61,6 +61,7 @@ typedef struct AvantWsConn {
   size_t frag_len;
   size_t frag_cap;
   int frag_opcode;
+  uint32_t frag_frames;
   WsOut *out_head;
   WsOut *out_tail;
   size_t out_bytes;
@@ -133,6 +134,7 @@ typedef struct Conn {
   int64_t head_at;
   int64_t body_at;
   size_t body_from;
+  size_t body_total;
   int64_t out_at;
   size_t out_from;
   /* The kernel's count of the bytes the client has acknowledged when the
@@ -451,14 +453,19 @@ static void conn_read_arm(Conn *conn, struct us_socket_t *s) {
  * other value is ignored. */
 #define WS_WRITE_CHUNK 1073741824
 static size_t http_ws_write_chunk(void) {
-  const char *v = getenv("AVANT_HTTP_WS_WRITE_CHUNK");
-  if (v && v[0] >= '0' && v[0] <= '9') {
-    long n = strtol(v, NULL, 10);
-    if (n >= 4096 && n <= WS_WRITE_CHUNK) {
-      return (size_t)n;
+  size_t chunk = WS_WRITE_CHUNK;
+  pthread_mutex_lock(&avant_env_mu);
+  {
+    const char *v = getenv("AVANT_HTTP_WS_WRITE_CHUNK");
+    if (v && v[0] >= '0' && v[0] <= '9') {
+      long n = strtol(v, NULL, 10);
+      if (n >= 4096 && n <= WS_WRITE_CHUNK) {
+        chunk = (size_t)n;
+      }
     }
   }
-  return WS_WRITE_CHUNK;
+  pthread_mutex_unlock(&avant_env_mu);
+  return chunk;
 }
 
 static HttpLoop *loop_of_socket(struct us_socket_t *s) {
@@ -509,6 +516,7 @@ static void conn_unwatch(Conn *conn, struct us_socket_t *s) {
 static void conn_wait_end(Conn *conn, struct us_socket_t *s) {
   conn->head_at = 0;
   conn->body_at = 0;
+  conn->body_total = 0;
   if (conn->budget) {
     __atomic_sub_fetch(&conn->srv->body_held, conn->budget, __ATOMIC_RELAXED);
     conn->budget = 0;
@@ -831,7 +839,7 @@ static void conn_finish(Conn *conn, struct us_socket_t *s) {
 static void write_response(Conn *conn, struct us_socket_t *s, int32_t status,
                            const char *ctype, size_t ctype_len,
                            const char *head, const char *body, size_t body_len,
-                           const char *conn_header) {
+                           const char *conn_header, int is_head) {
   size_t head_len = head ? strlen(head) : 0;
   char prefix[4096];
   size_t n = 0;
@@ -859,8 +867,9 @@ static void write_response(Conn *conn, struct us_socket_t *s, int32_t status,
     }
   }
   int no_body = (status == 204 || status == 304);
+  size_t wire_body_len = (no_body || is_head) ? 0 : body_len;
+  const char *wire_body = wire_body_len ? body : NULL;
   if (no_body) {
-    body = NULL;
     body_len = 0;
   }
   if (n < sizeof(prefix)) {
@@ -904,17 +913,17 @@ static void write_response(Conn *conn, struct us_socket_t *s, int32_t status,
     } else {
       m = snprintf(line, sizeof(line), "Content-Length: %zu\r\n\r\n", body_len);
     }
-    conn_send(conn, s, line, (size_t)m, body, body_len);
+    conn_send(conn, s, line, (size_t)m, wire_body, wire_body_len);
     return;
   }
-  conn_send(conn, s, prefix, n, body, body_len);
+  conn_send(conn, s, prefix, n, wire_body, wire_body_len);
 }
 
 static void send_error(Conn *conn, struct us_socket_t *s, int32_t status) {
   const char *phrase = reason_phrase(status);
   conn_wait_end(conn, s);
   write_response(conn, s, status, NULL, 0, "Content-Type: text/plain\r\n", phrase,
-                 strlen(phrase), "close");
+                 strlen(phrase), "close", 0);
   conn_finish(conn, s);
 }
 
@@ -960,6 +969,7 @@ typedef struct HttpReply {
   ConnNode *node;
   int keep_alive;
   int minor_version;
+  int is_head;
   int later;
   int ready;
   int64_t deadline;
@@ -1183,8 +1193,9 @@ void avant_http_req_respond(void *reqp, avant_int status, const char *ctype,
   } else if (req->minor_version == 0) {
     conn_header = "keep-alive";
   }
+  int is_head = (req->method_len == 4 && memcmp(req->method, "HEAD", 4) == 0);
   write_response(req->conn, req->sock, (int32_t)status, ctype,
-                 avant_str_n(ctype), head, body, avant_str_n(body), conn_header);
+                 avant_str_n(ctype), head, body, avant_str_n(body), conn_header, is_head);
 }
 
 /* ---- answering later (req.reply, Response.later, HttpReply.send) ---- */
@@ -1217,6 +1228,7 @@ avant_int avant_http_req_reply(avant_int seq) {
   r->node = (ConnNode *)req->conn;
   r->keep_alive = req->keep_alive;
   r->minor_version = req->minor_version;
+  r->is_head = (req->method_len == 4 && memcmp(req->method, "HEAD", 4) == 0);
   r->deadline = http_now_ms() + (int64_t)req->srv->reply_ms;
   pthread_mutex_lock(&g_reply_mu);
   r->id = ++g_reply_next;

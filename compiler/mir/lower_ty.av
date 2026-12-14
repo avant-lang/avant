@@ -87,6 +87,9 @@ pub fn mir_enum_ty(t: Ty): Int {
 // (a class marked Error), `Void` the null pointer. Every other union
 // keeps the tag-and-payloads layout.
 pub fn mir_opt_ref(t: Ty): Ty? {
+  if t.rec {
+    return nil
+  }
   if t.is_union() && t.members.size == 2 && t.includes_void() {
     for m in t.members {
       if !m.is_void() && (m.is_class() || m.is_string() || m.is_bytes() || m.is_array() || m.is_hash() || m.is_buf() || m.is_join()) {
@@ -110,6 +113,9 @@ pub fn mir_is_opt_ref(t: Ty): Bool {
 // one: a named function is its trampoline, a lambda its thunk), so it
 // takes no tag and no more room than the function value.
 pub fn mir_opt_fn(t: Ty): Ty? {
+  if t.rec {
+    return nil
+  }
   if !t.is_union() || t.members.size != 2 || !t.includes_nil() {
     return nil
   }
@@ -140,6 +146,11 @@ pub fn mir_is_opt_word(t: Ty): Bool {
 // Whether a String or Bytes value (both are `ref str`).
 pub fn mir_is_str_ty(t: Ty): Bool {
   t.is_string() || t.is_bytes()
+}
+
+// Whether a non-optional heap reference type other than String/Bytes.
+pub fn mir_is_nonopt_ref(t: Ty): Bool {
+  t.is_class() || t.is_array() || t.is_hash() || t.is_buf() || t.is_join()
 }
 
 // The arity of a string builtin (lower_str.av; calls.av:205-249,
@@ -218,6 +229,11 @@ fn mir_mty_made(t: Ty): String {
   if t.is_array() {
     if e = t.inner {
       return "Array(${mir_mty(e)})"
+    }
+  }
+  if t.is_set() {
+    if k = t.key {
+      return "Set(${mir_mty(k)})"
     }
   }
   if t.is_hash() {

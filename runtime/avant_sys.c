@@ -44,6 +44,15 @@ void avant_io_start_done(int32_t pid, const sigset_t *old);
 static _Thread_local int32_t g_sys_errno;
 static _Thread_local int32_t g_sys_signal;
 
+static int sys_has_nul(const char *s) {
+  if (!s) {
+    return 0;
+  }
+  size_t n = 0;
+  const char *p = avant_str_bytes(s, &n);
+  return p && n > 0 && memchr(p, 0, n) != NULL;
+}
+
 avant_int avant_sys_more_errno(void) {
   return g_sys_errno;
 }
@@ -61,7 +70,31 @@ avant_int avant_sys_more_signal(void) {
  * blocks, so it runs native; the line is C memory until it is copied. */
 static _Thread_local char *g_line;
 static _Thread_local size_t g_line_cap;
+static pthread_once_t g_line_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_line_key;
+static int g_line_keyed;
 static int g_out_tty = -1;
+
+static void cap_free(void);
+
+static void sys_tls_exit(void *p) {
+  (void)p;
+  free(g_line);
+  g_line = NULL;
+  g_line_cap = 0;
+  cap_free();
+}
+
+static void sys_line_key_make(void) {
+  g_line_keyed = pthread_key_create(&g_line_key, sys_tls_exit) == 0;
+}
+
+static void sys_tls_arm(void) {
+  (void)pthread_once(&g_line_once, sys_line_key_make);
+  if (g_line_keyed && !pthread_getspecific(g_line_key)) {
+    (void)pthread_setspecific(g_line_key, (void *)1);
+  }
+}
 
 /* gc-lint: holds nothing (the line is C memory until avant_io_dup). */
 char *avant_sys_read_line(avant_int handle) {
@@ -75,17 +108,30 @@ char *avant_sys_read_line(avant_int handle) {
   if (handle == -1) {
     /* A prompt printed without a newline shows before the program waits
      * for its answer, when a person is reading stdout. */
-    if (g_out_tty < 0) {
-      g_out_tty = isatty(STDOUT_FILENO) ? 1 : 0;
+    int tty = __atomic_load_n(&g_out_tty, __ATOMIC_RELAXED);
+    if (tty < 0) {
+      tty = isatty(STDOUT_FILENO) ? 1 : 0;
+      __atomic_store_n(&g_out_tty, tty, __ATOMIC_RELAXED);
     }
-    if (g_out_tty) {
+    if (tty) {
       fflush(stdout);
     }
   }
+  int had_line = (g_line != NULL);
   avant_task_run_give();
   avant_gc_native_begin();
-  errno = 0;
-  n = getline(&g_line, &g_line_cap, f);
+  for (;;) {
+    errno = 0;
+    n = getline(&g_line, &g_line_cap, f);
+    if (n < 0 && ferror(f) && errno == EINTR) {
+      clearerr(f);
+      continue;
+    }
+    break;
+  }
+  if (!had_line && g_line != NULL) {
+    sys_tls_arm();
+  }
   e = n < 0 && ferror(f) ? (errno ? errno : EIO) : 0;
   avant_gc_native_end();
   avant_task_run_take();
@@ -110,6 +156,10 @@ char *avant_sys_read_line(avant_int handle) {
 /* file_open: the reader of a file (a directory is EISDIR), or 0 with
  * avant_sys_more_errno() telling why. */
 avant_int avant_sys_open(const char *path) {
+  if (sys_has_nul(path)) {
+    g_sys_errno = EINVAL;
+    return 0;
+  }
   /* The open is native, the task's run given back (a FIFO's open waits
    * for its writer): the path is copied into C memory first. */
   char *cpath = strdup(path ? path : "");
@@ -147,6 +197,10 @@ void avant_sys_close(avant_int handle) {
  * 0: does not exist (ENOENT/ENOTDIR); -1: stat failed (g_sys_errno set). */
 avant_int avant_sys_is_dir(const char *path) {
   struct stat st;
+  if (sys_has_nul(path)) {
+    g_sys_errno = EINVAL;
+    return -1;
+  }
   if (!path || path[0] == '\0') {
     g_sys_errno = ENOENT;
     return 0;
@@ -169,6 +223,10 @@ avant_int avant_sys_make_dir(const char *path) {
   size_t n;
   size_t i;
   struct stat st;
+  if (sys_has_nul(path)) {
+    g_sys_errno = EINVAL;
+    return -1;
+  }
   n = path ? strlen(path) : 0;
   if (n == 0) {
     g_sys_errno = ENOENT;
@@ -204,6 +262,10 @@ avant_int avant_sys_make_dir(const char *path) {
 
 /* A file (or a link) removed; a directory is EISDIR. */
 avant_int avant_sys_delete(const char *path) {
+  if (sys_has_nul(path)) {
+    g_sys_errno = EINVAL;
+    return -1;
+  }
   if (unlink(path ? path : "") != 0) {
     g_sys_errno = errno;
     return -1;
@@ -241,6 +303,10 @@ avant_int avant_sys_env_set(const char *name, const char *value) {
 
 /* std.fs's rename: from moved to to, replacing a file there (rename(2)). */
 avant_int avant_sys_rename(const char *from, const char *to) {
+  if (sys_has_nul(from) || sys_has_nul(to)) {
+    g_sys_errno = EINVAL;
+    return -1;
+  }
   if (rename(from ? from : "", to ? to : "") != 0) {
     g_sys_errno = errno;
     return -1;
@@ -255,7 +321,7 @@ avant_int avant_sys_append(const char *path, const char *body) {
   FILE *f;
   size_t n;
   if (!body) {
-    body = "";
+    body = AVANT_STR_EMPTY;
   }
   n = avant_str_n(body);
   if (n > (size_t)AVANT_SIZE_MAX) {
@@ -267,6 +333,10 @@ avant_int avant_sys_append(const char *path, const char *body) {
    * to read): the path is copied and the body pinned first, as
    * avant_sys_write does. */
   {
+    if (sys_has_nul(path)) {
+      g_sys_errno = EINVAL;
+      return -1;
+    }
     char *cpath = strdup(path ? path : "");
     int e = 0;
     int bad = 0;
@@ -308,6 +378,10 @@ avant_int avant_sys_append(const char *path, const char *body) {
 /* The size in bytes of what path names, or -1. */
 avant_int avant_sys_size(const char *path) {
   struct stat st;
+  if (sys_has_nul(path)) {
+    g_sys_errno = EINVAL;
+    return -1;
+  }
   if (stat(path ? path : "", &st) != 0) {
     g_sys_errno = errno;
     return -1;
@@ -412,6 +486,10 @@ void *avant_sys_walk(const char *path) {
   WalkList w = {NULL, 0, 0};
   int err;
   int32_t i;
+  if (sys_has_nul(path)) {
+    g_sys_errno = EINVAL;
+    return NULL;
+  }
   /* The walk is native: the path is copied out of the heap first. */
   char *root = strdup(path ? path : "");
   if (!root) {
@@ -465,7 +543,10 @@ static void child_move(int fd, int target, int errfd) {
     }
     return;
   }
-  if (dup2(fd, target) < 0) {
+  while (dup2(fd, target) < 0) {
+    if (errno == EINTR) {
+      continue;
+    }
     avant_io_child_fail(errfd, 2);
   }
 }
@@ -494,7 +575,10 @@ static int cap_read(int fd, CapBuf *b) {
   if (got == 0) {
     return 0;
   }
-  if (b->big || b->n + (size_t)got > (size_t)AVANT_SIZE_MAX) {
+  if (b->big) {
+    return 1;
+  }
+  if (b->n + (size_t)got > (size_t)AVANT_SIZE_MAX) {
     b->big = 1;
     return 1;
   }
@@ -551,10 +635,16 @@ avant_int avant_sys_capture(const char *path, void *args, const char *input) {
     }
     memcpy(in_c, input, in_n);
   }
+  if (sys_has_nul(path)) {
+    free(in_c);
+    g_sys_errno = EINVAL;
+    return -1;
+  }
   argv = avant_io_build_argv(path ? path : "", args);
   if (!argv) {
+    int e = errno;
     free(in_c);
-    g_sys_errno = ENOMEM;
+    g_sys_errno = e ? e : ENOMEM;
     return -1;
   }
   if (pipe2(fds, O_CLOEXEC) != 0 || pipe2(in_p, O_CLOEXEC) != 0 || pipe2(out_p, O_CLOEXEC) != 0 || pipe2(err_p, O_CLOEXEC) != 0) {
@@ -576,6 +666,9 @@ avant_int avant_sys_capture(const char *path, void *args, const char *input) {
   }
   fflush(stdout);
   fflush(stderr);
+  /* Hold avant_env_mu across fork so a concurrent setenv/unsetenv cannot
+   * leave the child's inherited environ half-mutated for execvp. */
+  avant_gc_lock(&avant_env_mu);
   if (avant_io_start_claim(&start_mask)) {
     pid = fork();
     if (pid == 0) {
@@ -586,6 +679,11 @@ avant_int avant_sys_capture(const char *path, void *args, const char *input) {
   } else {
     pid = -1;
     errno = ECANCELED;
+  }
+  if (pid != 0) {
+    int e = errno;
+    pthread_mutex_unlock(&avant_env_mu);
+    errno = e;
   }
   if (pid < 0) {
     g_sys_errno = errno;
@@ -606,6 +704,18 @@ avant_int avant_sys_capture(const char *path, void *args, const char *input) {
     close(in_p[1]);
     close(out_p[0]);
     close(err_p[0]);
+    /* Relocate any pipe FD <= 2 above STDERR_FILENO so dup2 to 0/1/2 cannot clobber it. */
+    int *keep[4] = { &in_p[0], &out_p[1], &err_p[1], &fds[1] };
+    for (int ki = 0; ki < 4; ki++) {
+      if (*keep[ki] >= 0 && *keep[ki] <= STDERR_FILENO) {
+        int nf = fcntl(*keep[ki], F_DUPFD_CLOEXEC, 3);
+        if (nf < 0) {
+          avant_io_child_fail(fds[1], 2);
+        }
+        close(*keep[ki]);
+        *keep[ki] = nf;
+      }
+    }
     child_move(in_p[0], STDIN_FILENO, fds[1]);
     child_move(out_p[1], STDOUT_FILENO, fds[1]);
     child_move(err_p[1], STDERR_FILENO, fds[1]);
@@ -739,6 +849,9 @@ avant_int avant_sys_capture(const char *path, void *args, const char *input) {
     g_cap[i] = bufs[i].p;
     g_cap_n[i] = bufs[i].n;
   }
+  if (g_cap[0] || g_cap[1]) {
+    sys_tls_arm();
+  }
   if (st == -1) {
     cap_free();
     g_sys_errno = ECHILD;
@@ -769,9 +882,16 @@ avant_int avant_sys_capture(const char *path, void *args, const char *input) {
  * EFBIG when buf would pass its ceiling (nothing appended). */
 avant_int avant_sys_captured_into(avant_int which, void *buf) {
   int i = which == 2 ? 1 : 0;
-  int32_t at = (int32_t)avant_buf_size(buf);
+  int32_t at;
   size_t n = g_cap_n[i];
   uint8_t *dst;
+  if (!buf) {
+    free(g_cap[i]);
+    g_cap[i] = NULL;
+    g_cap_n[i] = 0;
+    return EINVAL;
+  }
+  at = (int32_t)avant_buf_size(buf);
   if (n > (size_t)INT32_MAX - (size_t)at) {
     free(g_cap[i]);
     g_cap[i] = NULL;
@@ -784,7 +904,7 @@ avant_int avant_sys_captured_into(avant_int which, void *buf) {
   AVANT_GC_ROOT(0, &buf);
   avant_buf_ensure(buf, at + (int32_t)n);
   dst = avant_buf_bytes(buf);
-  if (n > 0) {
+  if (n > 0 && dst && g_cap[i]) {
     memcpy(dst + at, g_cap[i], n);
   }
   avant_buf_set_size(buf, at + (int32_t)n);

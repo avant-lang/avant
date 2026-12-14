@@ -28,6 +28,15 @@ static char **g_argv;
 static int g_argv_set;
 static void *g_argv_arr;
 
+static int io_has_nul(const char *s) {
+  if (!s) {
+    return 0;
+  }
+  size_t n = 0;
+  const char *p = avant_str_bytes(s, &n);
+  return p && n > 0 && memchr(p, 0, n) != NULL;
+}
+
 /* gc-lint: holds nothing (every caller passes C memory: argv, file and
  * environment text, directory names, paths). */
 static char *dup_bytes(const char *s, size_t n) {
@@ -138,8 +147,9 @@ int32_t avant_mutant_id(void) {
 }
 
 void *avant_argv(void) {
-  if (g_argv_arr) {
-    return g_argv_arr;
+  AvantArray *cur = __atomic_load_n(&g_argv_arr, __ATOMIC_ACQUIRE);
+  if (cur) {
+    return avant_array_copy(cur, sizeof(char *), AVANT_TYPE_PTRS);
   }
 
   int32_t n = g_argv_set ? g_argc : 0;
@@ -161,8 +171,14 @@ void *avant_argv(void) {
     }
   }
   avant_pin(a);
-  g_argv_arr = a;
-  return a;
+  void *expected = NULL;
+  if (!__atomic_compare_exchange_n(&g_argv_arr, &expected, a, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    avant_unpin(a);
+    cur = (AvantArray *)expected;
+  } else {
+    cur = a;
+  }
+  return avant_array_copy(cur, sizeof(char *), AVANT_TYPE_PTRS);
 }
 
 /* The error of the last failed prelude file or process call on this
@@ -313,6 +329,10 @@ static char *read_all(FILE *f, size_t *np) {
 char *avant_sys_read(const char *path) {
   size_t n = 0;
   char *raw = NULL;
+  if (io_has_nul(path)) {
+    g_sys_errno = EINVAL;
+    return NULL;
+  }
   char *cpath = strdup(path ? path : "");
   if (!cpath) {
     g_sys_errno = ENOMEM;
@@ -348,13 +368,17 @@ avant_int avant_sys_write(const char *path, const char *body) {
   size_t n;
   int rc = 0;
   if (!body) {
-    body = "";
+    body = AVANT_STR_EMPTY;
   }
   n = avant_str_n(body);
   /* The count is an Avant Int: a body past the ceiling (a C string) is
    * EFBIG, never a wrapped count. */
   if (n > (size_t)AVANT_SIZE_MAX) {
     g_sys_errno = EFBIG;
+    return -1;
+  }
+  if (io_has_nul(path)) {
+    g_sys_errno = EINVAL;
     return -1;
   }
   char *cpath = strdup(path ? path : "");
@@ -733,17 +757,24 @@ static char **build_argv(const char *path, void *args) {
   }
   char **argv = (char **)calloc((size_t)extra_n + 2, sizeof(char *));
   if (!argv) {
+    errno = ENOMEM;
     return NULL;
   }
   argv[0] = cstr_dup(path);
   if (!argv[0]) {
     free(argv);
+    errno = ENOMEM;
     return NULL;
   }
   for (i = 0; i < extra_n; i++) {
     /* An element is an Avant String (a view's bytes are its base's). */
     size_t n = 0;
     const char *s = avant_str_bytes(extra_buf ? extra_buf[i] : NULL, &n);
+    if (n > 0 && memchr(s, 0, n) != NULL) {
+      free_argv(argv);
+      errno = EINVAL;
+      return NULL;
+    }
     argv[i + 1] = (char *)malloc(n + 1);
     if (argv[i + 1]) {
       memcpy(argv[i + 1], s, n);
@@ -751,6 +782,7 @@ static char **build_argv(const char *path, void *args) {
     }
     if (!argv[i + 1]) {
       free_argv(argv);
+      errno = ENOMEM;
       return NULL;
     }
   }
@@ -772,17 +804,28 @@ static void child_fail(int errfd, int32_t stage) {
 }
 
 static void child_redirect(const char *file, int fd_a, int fd_b, int errfd) {
-  int fd = open(file, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+  int fd;
+  do {
+    fd = open(file, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+  } while (fd < 0 && errno == EINTR);
   if (fd < 0) {
     child_fail(errfd, 1);
   }
-  if (dup2(fd, fd_a) < 0) {
+  while (dup2(fd, fd_a) < 0) {
+    if (errno == EINTR) {
+      continue;
+    }
     child_fail(errfd, 1);
   }
-  if (fd_b >= 0 && dup2(fd, fd_b) < 0) {
-    child_fail(errfd, 1);
+  if (fd_b >= 0) {
+    while (dup2(fd, fd_b) < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      child_fail(errfd, 1);
+    }
   }
-  if (fd > STDERR_FILENO) {
+  if (fd != fd_a && fd != fd_b) {
     close(fd);
   }
 }
@@ -792,10 +835,14 @@ static void child_redirect(const char *file, int fd_a, int fd_b, int errfd) {
  * group, /dev/null stdin, and default signal dispositions, so the runner
  * can stop the whole job and a job never reads the terminal. */
 static void child_stdin_null(void) {
-  int devnull = open("/dev/null", O_RDONLY);
+  int devnull;
+  do {
+    devnull = open("/dev/null", O_RDONLY);
+  } while (devnull < 0 && errno == EINTR);
   if (devnull >= 0) {
-    dup2(devnull, STDIN_FILENO);
-    if (devnull > STDERR_FILENO) {
+    while (dup2(devnull, STDIN_FILENO) < 0 && errno == EINTR) {
+    }
+    if (devnull != STDIN_FILENO) {
       close(devnull);
     }
   }
@@ -807,6 +854,14 @@ static void child_stdin_null(void) {
  * input as a source file. */
 static void child_exec(const char *path, char **argv, char **envp, const char *out_path, const char *err_path, int job, int no_stdin,
                        int errfd) {
+  if (errfd >= 0 && errfd <= STDERR_FILENO) {
+    int nf = fcntl(errfd, F_DUPFD_CLOEXEC, 3);
+    if (nf < 0) {
+      child_fail(errfd, 1);
+    }
+    close(errfd);
+    errfd = nf;
+  }
   if (job) {
     setpgid(0, 0);
     signal(SIGINT, SIG_DFL);
@@ -1055,7 +1110,7 @@ static char **compose_env(char **envs) {
   for (j = 1; j <= m; j++) {
     int later = 0;
     size_t q;
-    if (!strchr(envs[j], '=')) {
+    if (!strchr(envs[j], '=') || envs[j][0] == '=') {
       continue;
     }
     for (q = j + 1; q <= m && !later; q++) {
@@ -1091,13 +1146,18 @@ static int32_t run_child_env(const char *path, void *args, void *env, const char
   pid_t pid;
   int st = 0;
   sigset_t mask;
-  if (!path) {
+  if (!path || io_has_nul(path) || io_has_nul(out_path) || io_has_nul(err_path)) {
     return 1;
   }
   argv = build_argv(path, args);
   if (!argv) {
     return 1;
   }
+  AVANT_GC_SCOPE(4);
+  AVANT_GC_ROOT(0, &path);
+  AVANT_GC_ROOT(1, &env);
+  AVANT_GC_ROOT(2, &out_path);
+  AVANT_GC_ROOT(3, &err_path);
   envs = build_envs(env);
   if (!envs && env && ((AvantArray *)env)->size > 0) {
     free_argv(argv);
@@ -1105,6 +1165,10 @@ static int32_t run_child_env(const char *path, void *args, void *env, const char
   }
   fflush(stdout);
   fflush(stderr);
+  /* Hold avant_env_mu across fork so a concurrent setenv/unsetenv cannot
+   * leave the child's inherited environ half-mutated; the child never
+   * unlocks it and immediately execs or _exits. */
+  avant_gc_lock(&avant_env_mu);
   if (!start_begin(&mask)) {
     pid = -1;
   } else if (!wait_claim()) {
@@ -1119,6 +1183,7 @@ static int32_t run_child_env(const char *path, void *args, void *env, const char
     wait_begin(pid);
     start_end(&mask);
   }
+  pthread_mutex_unlock(&avant_env_mu);
   if (pid < 0) {
     free_argv(argv);
     if (envs) {
@@ -1169,9 +1234,13 @@ avant_int avant_sys_run(const char *path, void *args, const char *out_path) {
   int e;
   g_sys_errno = 0;
   g_sys_signal = 0;
+  if (io_has_nul(path) || io_has_nul(out_path)) {
+    g_sys_errno = EINVAL;
+    return -1;
+  }
   argv = build_argv(path ? path : "", args);
   if (!argv) {
-    g_sys_errno = ENOMEM;
+    g_sys_errno = errno ? errno : ENOMEM;
     return -1;
   }
   if (pipe2(fds, O_CLOEXEC) != 0) {
@@ -1179,8 +1248,14 @@ avant_int avant_sys_run(const char *path, void *args, const char *out_path) {
     free_argv(argv);
     return -1;
   }
+  AVANT_GC_SCOPE(1);
+  AVANT_GC_ROOT(0, &out_path);
   fflush(stdout);
   fflush(stderr);
+  /* Hold avant_env_mu across fork so a concurrent setenv/unsetenv cannot
+   * leave the child's inherited environ half-mutated; out_path is rooted
+   * above because avant_gc_lock may allow a collection while waiting. */
+  avant_gc_lock(&avant_env_mu);
   if (!start_begin(&mask)) {
     pid = -1;
     errno = ECANCELED;
@@ -1200,6 +1275,9 @@ avant_int avant_sys_run(const char *path, void *args, const char *out_path) {
     start_end(&mask);
     errno = e;
   }
+  e = errno;
+  pthread_mutex_unlock(&avant_env_mu);
+  errno = e;
   if (pid < 0) {
     g_sys_errno = errno;
     close(fds[0]);
@@ -1266,13 +1344,17 @@ avant_int avant_job_start_env(const char *path, void *args, void *env, const cha
   pid_t pid;
   int32_t n;
   sigset_t mask;
-  if (!path || g_njobs >= JOB_MAX) {
+  if (!path || io_has_nul(path) || io_has_nul(out_path) || g_njobs >= JOB_MAX) {
     return -1;
   }
   argv = build_argv(path, args);
   if (!argv) {
     return -1;
   }
+  AVANT_GC_SCOPE(3);
+  AVANT_GC_ROOT(0, &path);
+  AVANT_GC_ROOT(1, &env);
+  AVANT_GC_ROOT(2, &out_path);
   envs = build_envs(env);
   if (!envs && env && ((AvantArray *)env)->size > 0) {
     free_argv(argv);
@@ -1285,6 +1367,10 @@ avant_int avant_job_start_env(const char *path, void *args, void *env, const cha
    * handler stops a job by its group). Jobs are started and waited for on
    * one thread, so only the handler reads the entry meanwhile. */
   pid = -1;
+  /* Hold avant_env_mu across fork so a concurrent setenv/unsetenv cannot
+   * leave the child's inherited environ half-mutated; the child never
+   * unlocks it and immediately execs or _exits. */
+  avant_gc_lock(&avant_env_mu);
   if (start_begin(&mask)) {
     for (n = 0; n < g_jobs_hi && g_jobs[n] != 0; n++) {
     }
@@ -1311,6 +1397,7 @@ avant_int avant_job_start_env(const char *path, void *args, void *env, const cha
     t_job_starting = 0;
     start_end(&mask);
   }
+  pthread_mutex_unlock(&avant_env_mu);
   free_argv(argv);
   if (envs) {
     free_argv(envs);
@@ -1672,6 +1759,9 @@ avant_int avant_fs_unlink(const char *path) {
   if (!path || !path[0]) {
     return 0;
   }
+  if (io_has_nul(path)) {
+    return 1;
+  }
   if (unlink(path) == 0 || errno == ENOENT) {
     return 0;
   }
@@ -1683,7 +1773,7 @@ avant_int avant_fs_unlink(const char *path) {
 avant_int avant_fs_chmod_x(const char *path) {
   struct stat st;
   mode_t add = 0;
-  if (!path || stat(path, &st) != 0) {
+  if (!path || io_has_nul(path) || stat(path, &st) != 0) {
     return 1;
   }
   if (st.st_mode & S_IRUSR) {
@@ -1704,7 +1794,7 @@ avant_int avant_fs_mkdir_p(const char *path) {
   size_t n;
   size_t i;
   struct stat st;
-  if (!path || !path[0]) {
+  if (!path || !path[0] || io_has_nul(path)) {
     return 1;
   }
   n = strlen(path);
@@ -1740,14 +1830,15 @@ avant_int avant_fs_copy(const char *src, const char *dst) {
   size_t n;
   int bad = 0;
   int out_fd;
-  if (!src || !dst || snprintf(tmp, sizeof tmp, "%s.part-XXXXXX", dst) >= (int)sizeof tmp) {
-    return 1;
-  }
-  if (stat(src, &st) != 0) {
+  if (!src || !dst || io_has_nul(src) || io_has_nul(dst) || snprintf(tmp, sizeof tmp, "%s.part-XXXXXX", dst) >= (int)sizeof tmp) {
     return 1;
   }
   in = fopen(src, "rbe");
   if (!in) {
+    return 1;
+  }
+  if (fstat(fileno(in), &st) != 0 || S_ISDIR(st.st_mode)) {
+    fclose(in);
     return 1;
   }
   out_fd = mkostemp(tmp, O_CLOEXEC);
@@ -1755,7 +1846,7 @@ avant_int avant_fs_copy(const char *src, const char *dst) {
     fclose(in);
     return 1;
   }
-  if (fchmod(out_fd, st.st_mode & 07777) != 0) {
+  if (fchmod(out_fd, st.st_mode & 0777) != 0) {
     close(out_fd);
     unlink(tmp);
     fclose(in);
@@ -1774,14 +1865,24 @@ avant_int avant_fs_copy(const char *src, const char *dst) {
   AVANT_GC_ROOT(0, &dst);
   avant_task_run_give();
   avant_gc_native_begin();
-  while ((n = fread(buf, 1, sizeof buf, in)) > 0) {
-    if (fwrite(buf, 1, n, out) != n) {
-      bad = 1;
-      break;
+  for (;;) {
+    errno = 0;
+    n = fread(buf, 1, sizeof buf, in);
+    if (n > 0) {
+      if (write_all(out, buf, n) != 0) {
+        bad = 1;
+        break;
+      }
+      continue;
     }
-  }
-  if (ferror(in)) {
-    bad = 1;
+    if (ferror(in)) {
+      if (errno == EINTR) {
+        clearerr(in);
+        continue;
+      }
+      bad = 1;
+    }
+    break;
   }
   fclose(in);
   if (fclose(out) != 0) {
@@ -1802,7 +1903,7 @@ avant_int avant_fs_path_inside(const char *root, const char *path) {
   char rbuf[4096];
   char pbuf[4096];
   size_t rlen;
-  if (!root || !path) {
+  if (!root || !path || io_has_nul(root) || io_has_nul(path)) {
     return 0;
   }
   if (!realpath(root, rbuf) || !realpath(path, pbuf)) {
@@ -1825,7 +1926,7 @@ char *avant_file_identity(const char *path) {
   struct stat st;
   char buf[160];
   int n;
-  if (!path || stat(path, &st) != 0) {
+  if (!path || io_has_nul(path) || stat(path, &st) != 0) {
     return dup_bytes("", 0);
   }
   n = snprintf(buf, sizeof buf, "%llu:%llu:%lld:%lld.%09ld", (unsigned long long)st.st_dev, (unsigned long long)st.st_ino, (long long)st.st_size, (long long)st.st_ctim.tv_sec, (long)st.st_ctim.tv_nsec);
@@ -1838,7 +1939,7 @@ char *avant_file_identity(const char *path) {
 /* Sets an environment variable for this process and the children it
  * starts. Internal plumbing (the probe cache), no prelude name. */
 void avant_env_set(const char *name, const char *value) {
-  if (name && name[0] && value) {
+  if (name && name[0] && value && !io_has_nul(name) && !io_has_nul(value) && !strchr(name, '=')) {
     AVANT_GC_SCOPE(2);
     AVANT_GC_ROOT(0, &name);
     AVANT_GC_ROOT(1, &value);
@@ -1866,7 +1967,7 @@ char *avant_env_get(const char *name, int32_t *ok) {
   if (ok) {
     *ok = 0;
   }
-  if (!name) {
+  if (!name || io_has_nul(name)) {
     return NULL;
   }
   AVANT_GC_SCOPE(1);
@@ -1896,7 +1997,7 @@ char *avant_env_get(const char *name, int32_t *ok) {
 
 /* gc-lint: holds nothing (the flat copy is its first call; only it is read after). */
 int32_t avant_file_exists(const char *path) {
-  if (!path) {
+  if (!path || io_has_nul(path)) {
     return 0;
   }
   /* A terminated path: a view's bytes are copied first (it allocates;
@@ -2007,6 +2108,10 @@ static void *names_array(char **names, int32_t n) {
 void *avant_sys_list(const char *path) {
   char **names;
   int32_t n;
+  if (io_has_nul(path)) {
+    g_sys_errno = EINVAL;
+    return NULL;
+  }
   int err = list_names(path ? path : "", &names, &n);
   g_sys_errno = err;
   if (err) {
@@ -2039,6 +2144,7 @@ void *avant_sys_list(const char *path) {
 
 static pthread_mutex_t g_tmp_lock = PTHREAD_MUTEX_INITIALIZER;
 static char g_tmp_dir[TMP_PATH_MAX];
+/* 0 = uninit, 1 = ready, 2 = finishing */
 static int g_tmp_ready;
 static int g_tmp_keep;
 static int g_tmp_nested;
@@ -2128,6 +2234,9 @@ avant_int avant_fs_remove_tree(const char *path) {
   if (!path || !path[0]) {
     return 0;
   }
+  if (io_has_nul(path)) {
+    return 1;
+  }
   if (unlink(path) == 0 || errno == ENOENT) {
     return 0;
   }
@@ -2181,12 +2290,19 @@ static void tmp_say_kept(void) {
 }
 
 static void tmp_finish(void) {
-  if (!g_tmp_ready || getpid() != g_tmp_owner) {
+  if (__atomic_load_n(&g_tmp_ready, __ATOMIC_ACQUIRE) != 1) {
     return;
   }
-  g_tmp_ready = 0;
-  if (g_tmp_keep) {
-    if (!g_tmp_nested) {
+  if (getpid() != __atomic_load_n(&g_tmp_owner, __ATOMIC_ACQUIRE)) {
+    return;
+  }
+  int expected = 1;
+  if (!__atomic_compare_exchange_n(&g_tmp_ready, &expected, 2, 0,
+                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    return;
+  }
+  if (__atomic_load_n(&g_tmp_keep, __ATOMIC_ACQUIRE)) {
+    if (!__atomic_load_n(&g_tmp_nested, __ATOMIC_ACQUIRE)) {
       tmp_say_kept();
     }
     return;
@@ -2218,6 +2334,8 @@ static pid_t start_settled(volatile pid_t *at, int *rounds) {
   return p;
 }
 
+static volatile int g_stop_children_claimed = 0;
+
 static void tmp_stop_children(void) {
   struct timespec pause = {0, 10 * 1000 * 1000};
   static pid_t kids[WAIT_MAX];
@@ -2229,6 +2347,9 @@ static void tmp_stop_children(void) {
   int32_t nj;
   int round;
   int settle = 0;
+  if (__atomic_exchange_n(&g_stop_children_claimed, 1, __ATOMIC_ACQ_REL)) {
+    return;
+  }
   __atomic_store_n(&g_stopping, 1, __ATOMIC_SEQ_CST);
   hi = __atomic_load_n(&g_waits_hi, __ATOMIC_SEQ_CST);
   for (i = 0; i < hi && i < WAIT_MAX; i++) {
@@ -2295,7 +2416,7 @@ static void tmp_stop_children(void) {
 static int g_out_failed;
 
 __attribute__((noreturn)) static void out_fail(const char *stream, int e, int at_exit) {
-  g_out_failed = 1;
+  __atomic_store_n(&g_out_failed, 1, __ATOMIC_RELAXED);
   fprintf(stderr, "avant runtime: cannot write to %s: %s\n", stream, e ? strerror(e) : "an earlier write was lost");
   if (at_exit) {
     _exit(1);
@@ -2331,7 +2452,7 @@ static int out_lock_at_exit(void) {
 static void out_check(int at_exit) {
   int e = 0;
   int bad;
-  if (g_out_failed) {
+  if (__atomic_load_n(&g_out_failed, __ATOMIC_RELAXED)) {
     return;
   }
   if (at_exit) {
@@ -2510,7 +2631,7 @@ static void sig_on_notify(int sig) {
   int saved = errno;
   unsigned char b = (unsigned char)sig;
   int i;
-  int n = g_sig_nslots;
+  int n = __atomic_load_n(&g_sig_nslots, __ATOMIC_ACQUIRE);
   for (i = 0; i < n; i++) {
     if (g_sig_slots[i].mask & (1u << sig)) {
       ssize_t w = write(g_sig_slots[i].fd[1], &b, 1);
@@ -2540,12 +2661,10 @@ avant_int avant_sys_signal_notify(avant_int mask) {
   }
   pthread_mutex_lock(&g_sig_mu);
   slot = g_sig_nslots;
-  if (slot >= SIG_SLOTS || pipe(g_sig_slots[slot].fd) != 0) {
+  if (slot >= SIG_SLOTS || pipe2(g_sig_slots[slot].fd, O_CLOEXEC) != 0) {
     pthread_mutex_unlock(&g_sig_mu);
     return -2;
   }
-  fcntl(g_sig_slots[slot].fd[0], F_SETFD, FD_CLOEXEC);
-  fcntl(g_sig_slots[slot].fd[1], F_SETFD, FD_CLOEXEC);
   fcntl(g_sig_slots[slot].fd[1], F_SETFL, O_NONBLOCK);
   g_sig_slots[slot].mask = (uint32_t)mask;
   __atomic_store_n(&g_sig_nslots, slot + 1, __ATOMIC_RELEASE);
@@ -2568,7 +2687,7 @@ avant_int avant_sys_signal_notify(avant_int mask) {
 avant_int avant_sys_signal_wait(avant_int slot) {
   unsigned char b = 0;
   ssize_t r;
-  if (slot < 0 || slot >= g_sig_nslots) {
+  if (slot < 0 || slot >= __atomic_load_n(&g_sig_nslots, __ATOMIC_ACQUIRE)) {
     return 0;
   }
   avant_task_wait_begin();
@@ -2581,6 +2700,7 @@ avant_int avant_sys_signal_wait(avant_int slot) {
   return r == 1 ? (avant_int)b : 0;
 }
 
+/* Caller must hold avant_env_mu (see tmp_create). */
 static int tmp_env_on(const char *name) {
   const char *v = getenv(name);
   return v && v[0] && !(v[0] == '0' && v[1] == 0);
@@ -2592,13 +2712,29 @@ static void tmp_die(const char *what, const char *path) {
 }
 
 static void tmp_create(void) {
-  const char *base = getenv("TMPDIR");
+  char base_buf[TMP_PATH_MAX];
+  const char *base = "/tmp";
   char marker[TMP_PATH_MAX + 32];
   size_t n;
   int fd;
-  if (!base || !base[0]) {
-    base = "/tmp";
+  pthread_mutex_lock(&avant_env_mu);
+  {
+    const char *ev = getenv("TMPDIR");
+    if (ev && ev[0]) {
+      size_t elen = strlen(ev);
+      if (elen < sizeof base_buf) {
+        memcpy(base_buf, ev, elen + 1);
+        base = base_buf;
+      } else {
+        memcpy(base_buf, ev, sizeof base_buf - 1);
+        base_buf[sizeof base_buf - 1] = '\0';
+        pthread_mutex_unlock(&avant_env_mu);
+        errno = ENAMETOOLONG;
+        tmp_die("use TMPDIR", base_buf);
+      }
+    }
   }
+  pthread_mutex_unlock(&avant_env_mu);
   n = strlen(base);
   while (n > 1 && base[n - 1] == '/') {
     n--;
@@ -2607,7 +2743,7 @@ static void tmp_create(void) {
     errno = ENAMETOOLONG;
     tmp_die("use TMPDIR", base);
   }
-  g_tmp_nested = access(marker, F_OK) == 0;
+  __atomic_store_n(&g_tmp_nested, access(marker, F_OK) == 0, __ATOMIC_RELEASE);
   if (snprintf(g_tmp_dir, sizeof g_tmp_dir, "%.*s/avant-XXXXXX", (int)n, base) >= (int)sizeof g_tmp_dir) {
     errno = ENAMETOOLONG;
     tmp_die("use TMPDIR", base);
@@ -2615,9 +2751,12 @@ static void tmp_create(void) {
   if (!mkdtemp(g_tmp_dir)) {
     tmp_die("create a temporary directory under", base);
   }
-  g_tmp_owner = getpid();
-  g_tmp_keep = tmp_env_on("AVANT_KEEP_TMP");
-  g_tmp_ready = 1;
+  __atomic_store_n(&g_tmp_owner, getpid(), __ATOMIC_RELEASE);
+  /* tmp_env_on requires avant_env_mu to protect getenv against setenv. */
+  pthread_mutex_lock(&avant_env_mu);
+  __atomic_store_n(&g_tmp_keep, tmp_env_on("AVANT_KEEP_TMP"), __ATOMIC_RELEASE);
+  pthread_mutex_unlock(&avant_env_mu);
+  __atomic_store_n(&g_tmp_ready, 1, __ATOMIC_RELEASE);
   atexit(tmp_finish);
   tmp_catch(SIGINT);
   tmp_catch(SIGTERM);
@@ -2645,17 +2784,28 @@ static void tmp_create(void) {
   if (fd >= 0) {
     close(fd);
   }
+  pthread_mutex_lock(&avant_env_mu);
   setenv("TMPDIR", g_tmp_dir, 1);
+  pthread_mutex_unlock(&avant_env_mu);
 }
 
 /* The process's scratch directory, created on first call. */
 char *avant_tmp_dir(void) {
+  char path[TMP_PATH_MAX];
+  size_t len;
   pthread_mutex_lock(&g_tmp_lock);
-  if (!g_tmp_ready || g_tmp_owner != getpid()) {
+  int st = __atomic_load_n(&g_tmp_ready, __ATOMIC_ACQUIRE);
+  pid_t own = __atomic_load_n(&g_tmp_owner, __ATOMIC_ACQUIRE);
+  if (st == 0 || own != getpid()) {
     tmp_create();
+  } else if (st == 2) {
+    pthread_mutex_unlock(&g_tmp_lock);
+    return dup_bytes("", 0);
   }
+  len = strlen(g_tmp_dir);
+  memcpy(path, g_tmp_dir, len + 1);
   pthread_mutex_unlock(&g_tmp_lock);
-  return dup_bytes(g_tmp_dir, strlen(g_tmp_dir));
+  return dup_bytes(path, len);
 }
 
 /* A fresh, created directory inside the scratch directory (std.testing's
@@ -2663,8 +2813,13 @@ char *avant_tmp_dir(void) {
 char *avant_tmp_new_dir(void) {
   char path[TMP_PATH_MAX + 32];
   pthread_mutex_lock(&g_tmp_lock);
-  if (!g_tmp_ready || g_tmp_owner != getpid()) {
+  int st = __atomic_load_n(&g_tmp_ready, __ATOMIC_ACQUIRE);
+  pid_t own = __atomic_load_n(&g_tmp_owner, __ATOMIC_ACQUIRE);
+  if (st == 0 || own != getpid()) {
     tmp_create();
+  } else if (st == 2) {
+    pthread_mutex_unlock(&g_tmp_lock);
+    return dup_bytes("", 0);
   }
   for (;;) {
     g_tmp_seq++;
@@ -2683,8 +2838,10 @@ char *avant_tmp_new_dir(void) {
 /* --keep-tmp: keep this process's directory and every nested one. */
 void avant_tmp_keep(void) {
   pthread_mutex_lock(&g_tmp_lock);
-  g_tmp_keep = 1;
+  __atomic_store_n(&g_tmp_keep, 1, __ATOMIC_RELEASE);
+  pthread_mutex_lock(&avant_env_mu);
   setenv("AVANT_KEEP_TMP", "1", 1);
+  pthread_mutex_unlock(&avant_env_mu);
   pthread_mutex_unlock(&g_tmp_lock);
 }
 

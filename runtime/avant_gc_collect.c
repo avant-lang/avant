@@ -96,7 +96,7 @@ void gc_finalizers_young_sweep(void) {
         *pp = f->next;
         f->obj = NULL;
         f->next = gc_fin_pending;
-        gc_fin_pending = f;
+        __atomic_store_n(&gc_fin_pending, f, __ATOMIC_RELEASE);
       }
     } else {
       pp = &f->next;
@@ -117,7 +117,7 @@ static void gc_finalizers_full_sweep(void) {
       *pp = f->next;
       f->obj = NULL;
       f->next = gc_fin_pending;
-      gc_fin_pending = f;
+      __atomic_store_n(&gc_fin_pending, f, __ATOMIC_RELEASE);
     } else {
       pp = &f->next;
     }
@@ -144,7 +144,11 @@ static int32_t gc_fin_call_trampoline(void *code, void *env) {
   return 0;
 }
 
-static void gc_finalizers_run_pending(void) {
+int gc_finalizers_has_pending(void) {
+  return __atomic_load_n(&gc_fin_pending, __ATOMIC_ACQUIRE) != NULL;
+}
+
+void gc_finalizers_run_pending(void) {
   for (;;) {
     GcFinalizer *f;
     pthread_mutex_lock(&gc_fin_mu);
@@ -153,7 +157,7 @@ static void gc_finalizers_run_pending(void) {
       pthread_mutex_unlock(&gc_fin_mu);
       return;
     }
-    gc_fin_pending = f->next;
+    __atomic_store_n(&gc_fin_pending, f->next, __ATOMIC_RELEASE);
     f->next = gc_fin_running;
     gc_fin_running = f;
     pthread_mutex_unlock(&gc_fin_mu);
@@ -163,6 +167,7 @@ static void gc_finalizers_run_pending(void) {
     }
 
     pthread_mutex_lock(&gc_fin_mu);
+    int had_heap_env = (f->env && avant_is_heap(f->env));
     {
       GcFinalizer **pp = &gc_fin_running;
       while (*pp) {
@@ -175,6 +180,11 @@ static void gc_finalizers_run_pending(void) {
     }
     pthread_mutex_unlock(&gc_fin_mu);
     free(f);
+    if (had_heap_env) {
+      gc_lock(&gc_heap.world);
+      gc_proof_break(PROOF_REF_LOST);
+      pthread_mutex_unlock(&gc_heap.world);
+    }
   }
 }
 
@@ -208,7 +218,11 @@ void avant_gc_finalizer_add(void *obj, void *code, void *env) {
   f->env = env;
   f->next = gc_fin_head;
   gc_fin_head = f;
+  int has_pending = (gc_fin_pending != NULL);
   pthread_mutex_unlock(&gc_fin_mu);
+  if (has_pending && !gc_thread.collecting && !gc_thread.nogc) {
+    gc_finalizers_run_pending();
+  }
 }
 
 void avant_gc_finalizer_remove(void *obj) {
@@ -1142,27 +1156,13 @@ static void gc_collect_finish(int full, int complete, GcWhy why, uint64_t t0, in
   if (gc_heap.quarantine) {
     gc_quarantine_seal();
   }
-  int run_fin = (gc_fin_pending != NULL);
-  if (run_fin) {
+  if (gc_fin_pending != NULL || gc_fin_running != NULL) {
     gc_proof_break(PROOF_REF_LOST);
   }
   gc_heap.stress_now = 0;
   gc_thread.collecting = 0;
   if (resume) {
     gc_resume_world();
-  }
-  if (run_fin) {
-    int saved_nozero = gc_thread.los_nozero;
-    gc_thread.los_nozero = 0;
-    pthread_mutex_unlock(&gc_heap.world);
-    gc_finalizers_run_pending();
-    gc_alloc_sync();
-    gc_lock(&gc_heap.world);
-    if (atomic_load_explicit(&g_avant_shared, memory_order_acquire)) {
-      gc_tl_settle(&gc_thread);
-      gc_fast_clear();
-    }
-    gc_thread.los_nozero = saved_nozero;
   }
 }
 
@@ -1441,6 +1441,9 @@ void avant_gc_heap_goal_collect(void) {
   gc_lock(&gc_heap.world);
   gc_maybe_collect();
   pthread_mutex_unlock(&gc_heap.world);
+  if (!gc_thread.collecting && !gc_thread.nogc && gc_finalizers_has_pending()) {
+    gc_finalizers_run_pending();
+  }
 }
 
 /* The name of the function that holds ADDR, from the executable's own
@@ -1575,6 +1578,7 @@ void avant_gc_collect_young(void) {
     gc_collect(GC_YOUNG, 1, GC_WHY_EXPLICIT);
   }
   pthread_mutex_unlock(&gc_heap.world);
+  gc_finalizers_run_pending();
 }
 
 void avant_gc_collect(void) {
@@ -1597,6 +1601,7 @@ void avant_gc_collect(void) {
   }
   gc_collect(GC_FULL, 1, GC_WHY_EXPLICIT);
   pthread_mutex_unlock(&gc_heap.world);
+  gc_finalizers_run_pending();
 }
 
 /* A full collection that then returns every free resident byte to the
@@ -1623,6 +1628,7 @@ void avant_gc_release(void) {
   gc_collect(GC_FULL, 1, GC_WHY_EXPLICIT);
   gc_heap_return_all();
   pthread_mutex_unlock(&gc_heap.world);
+  gc_finalizers_run_pending();
 }
 
 /* A fixed young budget of MB MiB from now on, as AVANT_YOUNG_MB sets one
@@ -1647,6 +1653,20 @@ void avant_gc_young_fixed(avant_int mb) {
   avant_young_bytes = gc_heap.set.young_fixed;
   gc_fast_clear();
   pthread_mutex_unlock(&gc_heap.world);
+}
+
+__attribute__((visibility("hidden"))) int avant_gc_hold_depth(void) {
+  return gc_thread.hold;
+}
+
+/* Unwind any direct gc.hold entries opened below a recovery point. */
+__attribute__((visibility("hidden"))) void avant_gc_hold_restore(int depth) {
+  if (depth < 0) {
+    depth = 0;
+  }
+  while (gc_thread.hold > depth) {
+    avant_gc_hold_end();
+  }
 }
 
 /* `gc.hold { }` (std.gc): GcThread.hold's comment.
@@ -1707,4 +1727,7 @@ void avant_gc_hold_end(void) {
     gc_maybe_collect();
   }
   pthread_mutex_unlock(&gc_heap.world);
+  if (!gc_thread.collecting && !gc_thread.nogc) {
+    gc_finalizers_run_pending();
+  }
 }

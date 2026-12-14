@@ -727,3 +727,40 @@ pub fn mir_bare_local(o: MOperand): Int {
   }
   -1
 }
+
+// Whether a MIR type transitively contains any GC reference kind.
+pub fn mir_ty_has_refkind(ts: MTypes, ty: Int, seen: Array(Bool)): Bool {
+  if ts.is_refkind(ty) {
+    return true
+  }
+  if ts.kind(ty) == mk_agg {
+    lay = ts.layout_of(ty)
+    if lay >= 0 && lay < seen.size {
+      if seen[lay] {
+        return false
+      }
+      seen[lay] = true
+      l = ts.layouts[lay]
+      for field in l.fields {
+        if mir_ty_has_refkind(ts, field, seen) {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+// V10 on a C union layout: none of its fields may transitively hold a GC reference.
+pub fn mir_verify_cunion_layout(v: MVerifier, l: MLayout) {
+  if l.kind != mlk_cunion {
+    return
+  }
+  ts = v.ts
+  for x, field in l.fields {
+    seen = Array(Bool).new(ts.layouts.size, false)
+    if mir_ty_has_refkind(ts, field, seen) {
+      v.merr(10, "field ${x} of C union %${l.name} holds a GC reference (${ts.text(field)})")
+    }
+  }
+}

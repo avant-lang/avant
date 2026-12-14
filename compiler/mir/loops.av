@@ -146,25 +146,43 @@ fn lv_stmt_copy(st: MStmt): MStmt {
 // The runtime helpers (and libc) that never change the size of an
 // existing Array or Buf: they read, allocate new objects, or write
 // elements. Every name not matched here is assumed to resize.
+pub fn mir_has_finalizers(m: MModule): Bool {
+  m.has_finalizers || m.extern_index.has("avant_gc_finalizer_add")
+}
+
+pub fn mir_rt_may_collect(m: MModule, name: String): Bool {
+  if r = m.rt.find(name) {
+    return r.cls != 1
+  }
+  true
+}
+
 pub fn mir_lv_keeps_sizes(name: String): Bool {
   // A key's own hash and == run inside these entries, and the program's
   // code may change any Array there.
   if name.starts_with("avant_hash_") && name.ends_with("_uk") {
     return false
   }
-  pre = ["avant_str_", "avant_trap_", "avant_gc_", "avant_barrier", "avant_type_map", "avant_cov_", "avant_checked_", "avant_clock_", "avant_puts_", "avant_is_", "avant_hash_", "avant_hasher_", "avant_bytes_", "avant_array_contains_", "avant_array_sum_", "avant_array_index_", "avant_array_min_", "avant_array_max_", "avant_array_sort_", "avant_array_fill_", "avant_bits_", "avant_array_walk_"]
+  pre = ["avant_str_", "avant_trap_", "avant_barrier", "avant_type_map", "avant_cov_", "avant_checked_", "avant_clock_", "avant_puts_", "avant_is_", "avant_hash_", "avant_hasher_", "avant_bytes_", "avant_array_contains_", "avant_array_sum_", "avant_array_index_", "avant_array_min_", "avant_array_max_", "avant_array_sort_", "avant_array_fill_", "avant_bits_", "avant_array_walk_"]
   for st in pre {
     if name.starts_with(st) {
       return true
     }
   }
-  exact = ["avant_alloc", "avant_alloc_unzeroed", "avant_pin", "avant_unpin", "avant_pin_field", "avant_release_range", "avant_array_get_ptr", "avant_array_set_ptr", "avant_array_copy", "avant_array_reverse", "avant_buf_size", "avant_buf_starts", "avant_buf_to_str", "avant_buf_new", "avant_buf_new_filled", "memset", "memcpy", "printf", "fabs", "floor", "sqrt", "exp", "ceil", "round", "trunc", "sin", "cos", "tan", "log", "log2", "log10", "pow", "atan2", "copysign", "__avant_type_maps"]
+  exact = ["avant_alloc", "avant_alloc_unzeroed", "avant_pin", "avant_unpin", "avant_pin_field", "avant_release_range", "avant_gc_quiet_enter", "avant_gc_quiet_leave", "avant_gc_hold_begin", "avant_gc_enter", "avant_gc_leave", "avant_gc_root_begin", "avant_gc_frame_enter", "avant_gc_frame_leave", "avant_gc_finalizer_remove", "avant_gc_poll", "avant_array_get_ptr", "avant_array_set_ptr", "avant_array_copy", "avant_array_reverse", "avant_buf_size", "avant_buf_starts", "avant_buf_to_str", "avant_buf_new", "avant_buf_new_filled", "memset", "memcpy", "printf", "fabs", "floor", "sqrt", "exp", "ceil", "round", "trunc", "sin", "cos", "tan", "log", "log2", "log10", "pow", "atan2", "copysign", "__avant_type_maps"]
   for i in 0..exact.size {
     if name == exact[i] {
       return true
     }
   }
   false
+}
+
+pub fn mir_lv_keeps_sizes_in(m: MModule, name: String): Bool {
+  if mir_has_finalizers(m) && mir_rt_may_collect(m, name) {
+    return false
+  }
+  mir_lv_keeps_sizes(name)
 }
 
 // Whether local h holds, at statement j of blk, the result of an
@@ -244,7 +262,7 @@ fn lv_stmt_keeps(m: MModule, f: MFunc, blk: MBlock, j: Int, keep: Array(Bool)): 
   if st.callee.starts_with("av.") {
     return false
   }
-  mir_lv_keeps_sizes(st.callee)
+  mir_lv_keeps_sizes_in(m, st.callee)
 }
 
 // The summary: keep[i] when m.funcs[i] (and everything it calls) never
@@ -862,7 +880,10 @@ fn lv_val_def(lp: LvLoop, ts: MTypes, b: Int, k: Int, depth: Int, out: LvVal) {
       }
       return
     }
-    if (r.kind == mrk_binary || r.kind == mrk_checked) && (r.op == mop_add || r.op == mop_sub) {
+    // Exclude wrapping `&+`/`&-` (mrk_binary) on 32-bit integers so 32-bit
+    // wraparound cannot be folded in 64-bit arithmetic.
+    dst = mir_stmt_def(st)
+    if (r.kind == mrk_checked || (r.kind == mrk_binary && dst >= 0 && lp.f.locals[dst].ty == mt_i64)) && (r.op == mop_add || r.op == mop_sub) {
       if a = r.a, lv_small_const(r.b, c) {
         lv_val_at(lp, ts, b, k, a, depth + 1, out)
         if out.kind >= 1 && out.kind <= 3 {
@@ -1134,7 +1155,9 @@ fn lv_bound(lp: LvLoop, ts: MTypes, hb: MBlock, pos: Int, o: MOperand, depth: In
             return lv_bound(lp, ts, hb, k, a, depth + 1)
           }
         }
-        if (rv.kind == mrk_binary || rv.kind == mrk_checked) && (rv.op == mop_add || rv.op == mop_sub) && lv_small_const(rv.b, c) {
+        // Exclude wrapping `&+`/`&-` (mrk_binary) on 32-bit integers so 32-bit
+        // wraparound cannot be folded in 64-bit arithmetic.
+        if (rv.kind == mrk_checked || (rv.kind == mrk_binary && f.locals[n].ty == mt_i64)) && (rv.op == mop_add || rv.op == mop_sub) && lv_small_const(rv.b, c) {
           if a = rv.a {
             if rv.op == mop_add {
               lp.boff += c[0]

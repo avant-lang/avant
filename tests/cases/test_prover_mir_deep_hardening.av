@@ -1,0 +1,603 @@
+// Deep regression tests for prover/facts soundness, finalizer-aware MIR
+// optimization and walk safepoints, shadow-renaming of ADT bindings,
+// macro hygiene and quote expansion, and constant initialization ordering.
+
+import std.testing
+import std.sync
+import std.gc
+import std.fs
+
+fn zap_arr(a: Array(Int)) {
+  a.clear()
+}
+
+struct FakeSized {
+  pub n: Int
+
+  pub fn size: Int {
+    self.n
+  }
+}
+
+class ImplicitIdx {
+  pub i: Int = 0
+
+  fn bump_oob {
+    self.i = 999
+  }
+
+  pub fn read_after_bump(xs: Array(Int)): Int {
+    if i >= 0 && i < xs.size {
+      self.bump_oob()
+      return xs[i]
+    }
+    0
+  }
+}
+
+struct MutHashKey {
+  pub arr: Array(Int)
+
+  pub fn hash(h: Hasher) {
+    self.arr.clear()
+    h.add(1)
+  }
+
+  pub fn equals(other: MutHashKey): Bool {
+    true
+  }
+}
+
+class FinTok {
+  pub id: Int
+
+  pub fn initialize(self.id) {
+  }
+}
+
+fn drop_clear_tok(id: Int, target: sync.Mutex(Array(Int))) {
+  tok = FinTok.new(id)
+  gc.finalize(tok, () {
+    target.with((xs) { xs.clear() })
+  })
+  _ = tok.id
+}
+
+fn drop_churn_tok(id: Int, counter: sync.AtomicInt) {
+  tok = FinTok.new(id)
+  gc.finalize(tok, () {
+    tmp: Array(String) = []
+    for k in 0..32 {
+      tmp.push("fin-${id}-${k}")
+    }
+    _ = counter.fetch_add(tmp.size)
+  })
+  _ = tok.id
+}
+
+enum Payload {
+  empty
+  mk(Int)
+  pair(Int, String)
+}
+
+const quoted_const_val = if true {
+  v = 17
+  quote {
+    v = 999
+    _ = v
+  }
+  v
+} else {
+  0
+}
+
+struct QuotedDefaultBox {
+  pub val: Int = if true {
+    tmp = 23
+    quote {
+      tmp = 888
+      _ = tmp
+    }
+    tmp
+  } else {
+    0
+  }
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("array-truncate-registered-as-shrinking", () {
+    h1 = spawn {
+      xs = [10, 20, 30]
+      i = 1
+      out = 0
+      if i >= 0 && i < xs.size {
+        xs.truncate(0)
+        out = xs[i]
+      }
+      out
+    }
+    t.check_err(h1.join(), "Array.truncate(0) invalidates guarded index bounds")
+
+    h2 = spawn {
+      xs = [10, 20, 30]
+      total = 0
+      for i in 0..xs.size {
+        xs.truncate(0)
+        total += xs[i]
+      }
+      total
+    }
+    t.check_err(h2.join(), "Array.truncate(0) inside loop traps on OOB")
+    nil
+  })
+
+  t.test("nonneg-sub-underflow-and-cap-overflow-bounds", () {
+    h1 = spawn {
+      xs = [10, 20, 30]
+      a = 1
+      b = 5
+      idx = a - b
+      out = 0
+      if idx < xs.size {
+        out = xs[idx]
+      }
+      out
+    }
+    t.check_err(h1.join(), "subtraction of two nonneg ints underflowing negative traps on OOB")
+
+    h2 = spawn {
+      x = 4611686018427387900
+      y = 4611686018427387900
+      out = 0
+      if x >= 0 && x < 5000000000000000000 && y >= 0 && y < 5000000000000000000 {
+        x += y
+        out = x + y
+      }
+      out
+    }
+    t.check_err(h2.join(), "cap addition near overflow bound traps cleanly")
+
+    h3 = spawn {
+      a = 3037000500
+      if a >= 0 && a < 4000000000 {
+        a *= a
+      }
+      a
+    }
+    t.check_err(h3.join(), "cap compound multiplication overflow traps cleanly")
+    nil
+  })
+
+  t.test("custom-size-method-does-not-elide-checks", () {
+    h1 = spawn {
+      fs = FakeSized { n: -1 }
+      i = fs.size()
+      xs = [10, 20]
+      out = 0
+      if i < xs.size {
+        out = xs[i]
+      }
+      out
+    }
+    t.check_err(h1.join(), "custom .size returning -1 does not elide negative bounds check")
+
+    h2 = spawn {
+      fs = FakeSized { n: 1000 }
+      n = fs.size()
+      xs = [10, 20]
+      total = 0
+      i = 0
+      while i < n {
+        total += xs[i]
+        i += 1
+      }
+      total
+    }
+    t.check_err(h2.join(), "custom .size returning 1000 does not elide upper bounds check")
+
+    h3 = spawn {
+      fs = FakeSized { n: 9223372036854775800 }
+      fs.size() + 100
+    }
+    t.check_err(h3.join(), "custom .size near Int64 max does not elide overflow check")
+    nil
+  })
+
+  t.test("implicit-self-field-excluded-from-local-facts", () {
+    h = spawn {
+      obj = ImplicitIdx.new()
+      xs = [10, 20, 30]
+      obj.read_after_bump(xs)
+    }
+    t.check_err(h.join(), "implicit self field mutated by helper method traps on OOB")
+    nil
+  })
+
+  t.test("short-circuit-and-rhs-facts-not-applied-to-lhs", () {
+    h1 = spawn {
+      xs = [10, 20]
+      i = 99
+      out = 0
+      if xs[i] == 0 && i < xs.size {
+        out = 1
+      }
+      out
+    }
+    t.check_err(h1.join(), "short-circuit && RHS bounds fact does not elide LHS index check")
+
+    h2 = spawn {
+      d = 0
+      out = 0
+      if 10 / d == 1 && d > 0 {
+        out = 1
+      }
+      out
+    }
+    t.check_err(h2.join(), "short-circuit && RHS non-zero fact does not elide LHS div check")
+    nil
+  })
+
+  t.test("branch-and-hold-pin-defer-invalidate-guards", () {
+    h1 = spawn {
+      d = 1
+      flag = true
+      out = 0
+      if d > 0 {
+        if flag {
+          d = 0
+        }
+        out = 10 / d
+      }
+      out
+    }
+    t.check_err(h1.join(), "branch mutating guarded divisor traps on div-by-zero")
+
+    h2 = spawn {
+      xs = [10, 20]
+      i = 0
+      flag = true
+      out = 0
+      if i >= 0 && i < xs.size {
+        if flag {
+          i = 99
+        }
+        out = xs[i]
+      }
+      out
+    }
+    t.check_err(h2.join(), "branch mutating guarded index traps on OOB")
+
+    h3 = spawn {
+      d = 1
+      out = 0
+      if d > 0 {
+        gc.hold {
+          defer { d = 0 }
+          _ = d
+        }
+        out = 10 / d
+      }
+      out
+    }
+    t.check_err(h3.join(), "defer inside gc.hold mutating guarded divisor traps on div-by-zero")
+
+    h4 = spawn {
+      xs = [10, 20]
+      i = 0
+      out = 0
+      if i >= 0 && i < xs.size {
+        pin(xs) {
+          defer { i = 99 }
+          _ = i
+        }
+        out = xs[i]
+      }
+      out
+    }
+    t.check_err(h4.join(), "defer inside pin mutating guarded index traps on OOB")
+    nil
+  })
+
+  t.test("while-cond-and-if-chain-assigned-index-invalidation", () {
+    h1 = spawn {
+      xs = [1, 2, 3]
+      i = 0
+      steps = 0
+      if i >= 0 && i < xs.size {
+        while xs[i] > 0 {
+          i = 999
+          steps += 1
+        }
+      }
+      steps
+    }
+    t.check_err(h1.join(), "while loop body mutating index traps on next while condition check")
+
+    h2 = spawn {
+      xs = [10, 20]
+      i = 0
+      sel = 1
+      out = 0
+      if i >= 0 && i < xs.size {
+        if sel == 0 {
+          i = 0
+        } else if sel == 1 {
+          i = 99
+        } else {
+          i = 1
+        }
+        out = xs[i]
+      }
+      out
+    }
+    t.check_err(h2.join(), "if-else-if chain mutating index traps on OOB")
+    nil
+  })
+
+  t.test("hash-lit-and-hash-new-and-gc-collect-facts", () {
+    h1 = spawn {
+      xs = [10, 20, 30]
+      total = 0
+      for i in 0..xs.size {
+        _ = [MutHashKey { arr: xs }: 1]
+        total += xs[i]
+      }
+      total
+    }
+    t.check_err(h1.join(), "hash literal key hook clearing array inside loop traps on OOB")
+
+    h2 = spawn {
+      m = sync.Mutex(Array(Int)).new([10, 20, 30, 40])
+      drop_clear_tok(1, m)
+      n = m.with((xs) { xs.size })
+      total = 0
+      for i in 0..n {
+        gc.collect()
+        total += m.with((xs) { xs[i] })
+      }
+      total
+    }
+    t.check_err(h2.join(), "gc.collect running finalizer that shrinks array traps on next index")
+
+    h3 = spawn {
+      xs = [10, 20]
+      n = xs.size
+      _ = Hash(Int, Int).new(if true {
+        n = 1000
+        4
+      } else {
+        4
+      })
+      i = 0
+      while i < n {
+        xs[i] = 42
+        i += 1
+      }
+      xs.size
+    }
+    t.check_err(h3.join(), "Hash.new capacity expr mutating size var does not forge bounds fact")
+
+    h4 = spawn {
+      xs = [10, 20]
+      i = 0
+      out = 0
+      if i >= 0 && i < xs.size {
+        _ = Hash(Int, Int).new(if true {
+          i = 1000
+          4
+        } else {
+          4
+        })
+        out = xs[i]
+      }
+      out
+    }
+    t.check_err(h4.join(), "Hash.new capacity expr mutating index var traps on OOB")
+    nil
+  })
+
+  t.test("finalizer-aware-walks-and-safepoints", () {
+    // 1. #gc.finalize(obj, cb) snapshots obj before evaluating cb.
+    snap_ran = sync.AtomicInt.new(0)
+    o = FinTok.new(1)
+    gc.finalize(o, if true {
+      o = FinTok.new(2)
+      () { _ = snap_ran.fetch_add(1) }
+    } else {
+      () { }
+    })
+    gc.collect()
+    gc.collect()
+    t.check_eq(snap_ran.load(), 1, "gc.finalize snapshots obj before evaluating callback")
+    t.check_eq(o.id, 2, "reassigned obj remains live after snapshotted obj is finalized")
+
+    // 2. Finalizers running during allocation safepoints across for, each, sort,
+    //    parallel, hash.each, and reduce stay memory-safe.
+    fin_work = sync.AtomicInt.new(0)
+    for k in 0..16 {
+      drop_churn_tok(k, fin_work)
+    }
+
+    xs = [5, 1, 4, 2, 3, 8, 6, 7]
+    for_sum = 0
+    for i in 0..xs.size {
+      s = "for-alloc-${i}"
+      for_sum += xs[i] + s.size - s.size
+    }
+    t.check_eq(for_sum, 36, "for loop with finalizer module completes accurately")
+
+    each_sum = 0
+    xs.each((x) {
+      s = "each-alloc-${x}"
+      each_sum += x + s.size - s.size
+    })
+    t.check_eq(each_sum, 36, "Array.each with finalizer module completes accurately")
+
+    sorted = xs.clone()
+    sorted.sort((a, b) {
+      _ = "sort-alloc-${a}-${b}"
+      a < b
+    })
+    t.check_eq(sorted[0], 1, "Array.sort with finalizer module min element")
+    t.check_eq(sorted[7], 8, "Array.sort with finalizer module max element")
+
+    par = xs.parallel((x) {
+      s = "par-alloc-${x}"
+      x * 2 + s.size - s.size
+    })
+    t.check_eq(par.size, 8, "Array.parallel with finalizer module preserves size")
+    t.check_eq(par[0] + par[7], 24, "Array.parallel with finalizer module preserves values")
+
+    ht: Hash(Int, Int) = [1: 10, 2: 20, 3: 30, 4: 40]
+    h_sum = 0
+    ht.each((k, v) {
+      s = "hash-alloc-${k}-${v}"
+      h_sum += v + s.size - s.size
+    })
+    t.check_eq(h_sum, 100, "Hash.each with finalizer module completes accurately")
+
+    red = xs.reduce(0, (acc, x) {
+      s = "red-alloc-${x}"
+      acc + x + s.size - s.size
+    })
+    t.check_eq(red, 36, "Array.reduce with finalizer module completes accurately")
+
+    gc.collect()
+    gc.collect()
+    t.check(fin_work.load() > 0, "finalizer allocation churn ran cleanly")
+
+    // 3. Mutating/reordering walked collections under finalizer-aware walk guards.
+    // Clearing/truncating during each/reduce terminates early without reading OOB;
+    // reordering during each/reduce/sort or clearing/adding during Hash.each traps.
+    a_clr = [10, 20, 30, 40]
+    clr_tot = 0
+    a_clr.each((x) {
+      _ = "walk-each-clr-${x}"
+      if x == 10 {
+        zap_arr(a_clr)
+      }
+      clr_tot += x
+    })
+    t.check_eq(clr_tot, 10, "Array.each clearing array stops early without OOB read")
+
+    a_trunc = [10, 20, 30, 40]
+    trunc_tot = a_trunc.reduce(0, (acc, x) {
+      _ = "walk-red-trunc-${x}"
+      if x == 10 {
+        a_trunc.truncate(0)
+      }
+      acc + x
+    })
+    t.check_eq(trunc_tot, 10, "Array.reduce truncating array stops early without OOB read")
+
+    h_each = spawn {
+      a = [10, 20, 30, 40]
+      b = a
+      tot = 0
+      a.each((x) {
+        _ = "walk-each-${x}"
+        b.reverse()
+        tot += x
+      })
+      tot
+    }
+    t.check_err(h_each.join(), "Array.each reordering array in finalizer module traps safely")
+
+    h_sort = spawn {
+      a = [4, 2, 5, 1, 3]
+      a.sort((x, y) {
+        _ = "walk-sort-${x}-${y}"
+        zap_arr(a)
+        x < y
+      })
+      a.size
+    }
+    t.check_err(h_sort.join(), "Array.sort clearing array in finalizer module traps safely")
+
+    h_hash = spawn {
+      h: Hash(Int, Int) = [1: 10, 2: 20, 3: 30]
+      tot = 0
+      h.each((k, v) {
+        _ = "walk-hash-${k}"
+        h.clear()
+        tot += v
+      })
+      tot
+    }
+    t.check_err(h_hash.join(), "Hash.each clearing hash in finalizer module traps safely")
+
+    h_red = spawn {
+      a = [10, 20, 30, 40]
+      b = a
+      a.reduce(0, (acc, x) {
+        _ = "walk-red-${x}"
+        b.reverse()
+        acc + x
+      })
+    }
+    t.check_err(h_red.join(), "Array.reduce reordering array in finalizer module traps safely")
+    nil
+  })
+
+  t.test("shadow-rename-preserves-adt-payload-bindings", () {
+    x = "outer"
+    got_mk = 0
+    got_pair = ""
+    inner_after = 0
+    for x in [10] {
+      p1 = Payload.mk(42)
+      got_mk = switch p1 {
+        case mk (x) { x + 1 }
+        case pair (x, y) { x + y.size }
+        case empty { -1 }
+      }
+      p2 = Payload.pair(7, "ok")
+      got_pair = switch p2 {
+        case pair (x, y) { "${x}:${y}" }
+        case mk (x) { "${x}" }
+        case empty { "" }
+      }
+      inner_after = x
+    }
+    t.check_eq(got_mk, 43, "ADT case mk(x) binds payload without clobbering shadowed local")
+    t.check_eq(got_pair, "7:ok", "ADT case pair(x, y) binds payloads without clobbering shadowed local")
+    t.check_eq(inner_after, 10, "shadowed loop local preserved after ADT switch")
+    t.check_eq(x, "outer", "outer local preserved after shadowed loop and ADT switch")
+    nil
+  })
+
+  t.test("macro-hygiene-and-quote-in-const-and-defaults", () {
+    local_v = 100
+    quote {
+      local_v = 555
+      t.check_eq(local_v, 555, "quoted local sees its own binding")
+    }
+    t.check_eq(local_v, 100, "quoted local does not capture caller local of same name")
+    t.check_eq(quoted_const_val, 17, "quote expansion inside const initializer stays hygienic")
+    box = QuotedDefaultBox { }
+    t.check_eq(box.val, 23, "quote expansion inside struct field default stays hygienic")
+    nil
+  })
+
+  t.test("const-order-implicit-ops-and-defaults", () {
+    dir = t.temp_dir()
+    cases = [
+      ["const_order_struct_default.av", "fn get_later: Int {\n  later_val\n}\nstruct DefBox {\n  pub x: Int\n  pub v: Int = get_later()\n}\nconst early_box = DefBox { x: 1 }\nconst later_val = [42][0]\nfn main {\n  puts(early_box.v)\n}\n", "computed after it"],
+      ["const_order_class_default.av", "fn get_later: Int {\n  later_val\n}\nclass DefCls {\n  pub x: Int\n  pub v: Int = get_later()\n  fn initialize(self.x) {}\n}\nconst early_cls = DefCls.new(1)\nconst later_val = [42][0]\nfn main {\n  puts(early_cls.v)\n}\n", "computed after it"],
+      ["const_order_eq.av", "struct EqKey {\n  pub x: Int\n  fn equals(other: EqKey): Bool {\n    self.x == other.x && later_flag\n  }\n  fn hash(h: Hasher) {\n    h.add(self.x)\n  }\n}\nconst early_eq = EqKey { x: 1 } == EqKey { x: 1 }\nconst later_flag = [1].size == 1\nfn main {\n  puts(early_eq)\n}\n", "computed after it"],
+      ["const_order_hash.av", "struct HashKey {\n  pub x: Int\n  pub fn hash(h: Hasher) {\n    h.add(self.x + later_seed)\n  }\n  pub fn equals(other: HashKey): Bool {\n    self.x == other.x\n  }\n}\nconst early_tbl = [HashKey { x: 1 }: 10]\nconst later_seed = [7][0]\nfn main {\n  puts(early_tbl.size)\n}\n", "computed after it"],
+      ["const_order_compare.av", "struct OrdKey {\n  pub x: Int\n  fn compare(other: OrdKey): Int {\n    (self.x + later_off) - other.x\n  }\n}\nconst early_ord = OrdKey { x: 1 } < OrdKey { x: 2 }\nconst later_off = [5][0]\nfn main {\n  puts(early_ord)\n}\n", "computed after it"],
+    ]
+    for c in cases {
+      p = "${dir}/${c[0]}"
+      _ = fs.write(p, c[1])
+      t.rejects(p, c[2])
+    }
+    nil
+  })
+
+  t.finish()
+}

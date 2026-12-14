@@ -1,0 +1,379 @@
+// Regression tests covering local panic/exit shadowing across nil-coalesce,
+// conditional, and fallible-void tails; deferred mutation scanning on early
+// exits (return, break, continue, try, and Mutex.with); recursive function
+// types and compound-wrapped recursive Array elements; recursive nilable union
+// round-tripping in std.json; switch-arm shadowing hygiene; parameter-default
+// write checking for shadowed bindings and struct field mutations; and untyped
+// nil array and Set union literal checking.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1a. Local void-returning panic shadowing builtin panic in ?? RHS must be
+  // rejected at compile time rather than crashing or dereferencing NULL.
+  t.test("local-panic-shadow-nil-coalesce-void-rejected", () {
+    p = "${dir}/local_panic_nil_coalesce_void.av"
+    _ = fs.write(p, "fn main {\n  s: String? = nil\n  panic = (m: String) {\n    puts(m)\n  }\n  x: String = s ?? panic(\"fallback\")\n  puts(x)\n}\n")
+    out_p = "${dir}/local_panic_nil_coalesce_void.bin"
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "void local panic in ?? RHS must be rejected cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.size > 0 && !res.stderr.contains("internal error"), "compiler emits frontend diagnostic without internal error for void local panic in ?? RHS: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile local_panic_nil_coalesce_void")
+    }
+    nil
+  })
+
+  // 1b. Local void-returning exit shadowing builtin exit in ?? RHS must be
+  // rejected at compile time rather than being treated as diverging.
+  t.test("local-exit-shadow-nil-coalesce-void-rejected", () {
+    p = "${dir}/local_exit_nil_coalesce_void.av"
+    _ = fs.write(p, "fn main {\n  s: String? = nil\n  exit = (code: Int) {\n    puts(code)\n  }\n  x: String = s ?? exit(1)\n  puts(x)\n}\n")
+    out_p = "${dir}/local_exit_nil_coalesce_void.bin"
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "void local exit in ?? RHS must be rejected cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.size > 0 && !res.stderr.contains("internal error"), "compiler emits frontend diagnostic without internal error for void local exit in ?? RHS: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile local_exit_nil_coalesce_void")
+    }
+    nil
+  })
+
+  // 1c. Local String-returning panic shadowing builtin panic in ?? RHS compiles
+  // and returns the fallback string.
+  t.test("local-panic-shadow-nil-coalesce-string", () {
+    p = "${dir}/local_panic_nil_coalesce_str.av"
+    _ = fs.write(p, "fn main {\n  s: String? = nil\n  panic = (m: String): String {\n    \"ok:\" + m\n  }\n  x: String = s ?? panic(\"fb\")\n  puts(x)\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "String-returning local panic in ?? RHS compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "ok:fb", "local panic fallback returns ok:fb")
+    } else _ {
+      t.fail("failed to run local_panic_nil_coalesce_str")
+    }
+    nil
+  })
+
+  // 1d. Local Int-returning panic in if/else branch compiles and returns 42.
+  t.test("local-panic-shadow-if-else-branch", () {
+    p = "${dir}/local_panic_if_else.av"
+    _ = fs.write(p, "fn pick(cond: Bool): Int {\n  panic = (m: String): Int {\n    _ = m\n    42\n  }\n  if cond {\n    1\n  } else {\n    panic(\"x\")\n  }\n}\n\nfn main {\n  puts(\"\${pick(false)},\${pick(true)}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "local Int-returning panic in if/else compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42,1", "if/else with local panic returns 42 and 1")
+    } else _ {
+      t.fail("failed to run local_panic_if_else")
+    }
+    nil
+  })
+
+  // 1e. Local Int-returning panic in both branches of if/else compiles and
+  // returns 2 or 3.
+  t.test("local-panic-shadow-both-if-branches", () {
+    p = "${dir}/local_panic_both_branches.av"
+    _ = fs.write(p, "fn pick(b: Bool): Int {\n  panic = (x: Int): Int {\n    x + 1\n  }\n  if b {\n    panic(1)\n  } else {\n    panic(2)\n  }\n}\n\nfn main {\n  puts(\"\${pick(true)},\${pick(false)}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "local Int-returning panic in both if branches compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2,3", "both-branch local panic returns 2 and 3")
+    } else _ {
+      t.fail("failed to run local_panic_both_branches")
+    }
+    nil
+  })
+
+  // 1f. Void | E function and Void | E lambda ending in a local void panic
+  // call compile and run cleanly.
+  t.test("local-panic-shadow-fallible-void-fn-and-lambda", () {
+    p = "${dir}/local_panic_void_error.av"
+    _ = fs.write(p, "class E: Error {\n  pub message: String = \"\"\n}\n\nfn run_fn: Void | E {\n  panic = (x: Int) {\n    puts(\"fn:\${x}\")\n  }\n  panic(1)\n}\n\nfn main: Void | E {\n  run_fn()?\n  f: fn(): Void | E = (): Void | E {\n    panic = (x: Int) {\n      puts(\"lam:\${x}\")\n    }\n    panic(2)\n  }\n  f()?\n  panic = (x: Int) {\n    puts(\"main:\${x}\")\n  }\n  panic(3)\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "Void | E function and lambda ending in local panic compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "fn:1\nlam:2\nmain:3", "local panic runs in Void | E function, lambda, and main")
+    } else _ {
+      t.fail("failed to run local_panic_void_error")
+    }
+    nil
+  })
+
+  // 2a. Deferred mutation of a variable captured by a pending spawn must be
+  // rejected when an early return skips h.join().
+  t.test("defer-pending-spawn-early-return-rejected", () {
+    p = "${dir}/defer_spawn_early_return.av"
+    _ = fs.write(p, "fn f(cond: Bool): Int {\n  xs = [1, 2, 3]\n  defer {\n    xs.push(4)\n  }\n  h = spawn {\n    xs.size\n  }\n  if cond {\n    return 0\n  }\n  _ = h.join()\n  1\n}\n\nfn main {\n  puts(f(true))\n}\n")
+    out_p = "${dir}/defer_spawn_early_return.bin"
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "defer mutation with early return before join must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("cannot mutate xs"), "diagnostic reports cannot mutate xs: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile defer_spawn_early_return")
+    }
+    nil
+  })
+
+  // 2b. Deferred mutation of a variable captured by a pending spawn must be
+  // rejected when an early break skips h.join().
+  t.test("defer-pending-spawn-early-break-rejected", () {
+    p = "${dir}/defer_spawn_early_break.av"
+    _ = fs.write(p, "fn f(cond: Bool): Int {\n  while true {\n    xs = [1, 2, 3]\n    defer {\n      xs.push(4)\n    }\n    h = spawn {\n      xs.size\n    }\n    if cond {\n      break\n    }\n    _ = h.join()\n    break\n  }\n  0\n}\n\nfn main {\n  puts(f(true))\n}\n")
+    out_p = "${dir}/defer_spawn_early_break.bin"
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "defer mutation with early break before join must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("cannot mutate xs"), "diagnostic reports cannot mutate xs: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile defer_spawn_early_break")
+    }
+    nil
+  })
+
+  // 2c. Deferred mutation of a variable captured by a pending spawn must be
+  // rejected when an early continue skips h.join().
+  t.test("defer-pending-spawn-early-continue-rejected", () {
+    p = "${dir}/defer_spawn_early_continue.av"
+    _ = fs.write(p, "fn f: Int {\n  i = 0\n  while i < 2 {\n    i = i + 1\n    xs = [1, 2, 3]\n    defer {\n      xs.push(4)\n    }\n    h = spawn {\n      xs.size\n    }\n    if i == 1 {\n      continue\n    }\n    _ = h.join()\n  }\n  0\n}\n\nfn main {\n  puts(f())\n}\n")
+    out_p = "${dir}/defer_spawn_early_continue.bin"
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "defer mutation with early continue before join must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("cannot mutate xs"), "diagnostic reports cannot mutate xs: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile defer_spawn_early_continue")
+    }
+    nil
+  })
+
+  // 2d. Deferred mutation of a variable captured by a pending spawn must be
+  // rejected when an early ? (try) exit skips h.join().
+  t.test("defer-pending-spawn-early-try-rejected", () {
+    p = "${dir}/defer_spawn_early_try.av"
+    _ = fs.write(p, "class E: Error {\n  pub message: String = \"\"\n}\n\nfn maybe_fail(b: Bool): Int | E {\n  if b {\n    return E.new()\n  }\n  1\n}\n\nfn f(cond: Bool): Int | E {\n  xs = [1, 2, 3]\n  defer {\n    xs.push(4)\n  }\n  h = spawn {\n    xs.size\n  }\n  _ = maybe_fail(cond)?\n  _ = h.join()\n  1\n}\n\nfn main {\n  _ = f(true)\n}\n")
+    out_p = "${dir}/defer_spawn_early_try.bin"
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "defer mutation with early ? before join must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("cannot mutate xs"), "diagnostic reports cannot mutate xs: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile defer_spawn_early_try")
+    }
+    nil
+  })
+
+  // 2e. Deferred mutation of a variable captured by a pending spawn inside
+  // Mutex.with must be rejected when an early return skips h.join().
+  t.test("defer-pending-spawn-early-return-in-mutex-with-rejected", () {
+    p = "${dir}/defer_spawn_early_mutex_with.av"
+    _ = fs.write(p, "import std.sync\n\nfn f(cond: Bool): Int {\n  m = sync.Mutex(Int).new(0)\n  m.with (v): Int {\n    _ = v\n    xs = [1, 2, 3]\n    defer {\n      xs.push(4)\n    }\n    h = spawn {\n      xs.size\n    }\n    if cond {\n      return 0\n    }\n    _ = h.join()\n    1\n  }\n}\n\nfn main {\n  puts(f(true))\n}\n")
+    out_p = "${dir}/defer_spawn_early_mutex_with.bin"
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "defer mutation with early return in Mutex.with before join must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("cannot mutate xs"), "diagnostic reports cannot mutate xs: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile defer_spawn_early_mutex_with")
+    }
+    nil
+  })
+
+  // 3a. Recursive function types (union with fn(Array(Self)), struct field,
+  // and ADT enum payload) compile and run cleanly without MIR stack overflow.
+  t.test("recursive-fn-types-compile-and-run", () {
+    p = "${dir}/recursive_fn_types.av"
+    _ = fs.write(p, "type F = Nil | fn(Array(F)): Int\n\nstruct SelfFn {\n  pub f: fn(SelfFn): Int\n}\n\nenum FnEnum {\n  a(fn(FnEnum): Int)\n  b\n}\n\nfn main {\n  f1: F = (xs: Array(F)): Int {\n    xs.size\n  }\n  r1 = switch f1 {\n    case g: fn(Array(F)): Int { g([nil, nil, nil]) }\n    else { 0 }\n  }\n\n  sf = SelfFn { f: (s: SelfFn): Int {\n    _ = s\n    40\n  } }\n  r2 = sf.f(sf)\n\n  fe = FnEnum.a((e: FnEnum): Int {\n    switch e {\n      case b { 50 }\n      case a(_) { 51 }\n    }\n  })\n  r3 = switch fe {\n    case a(g) { g(FnEnum.b) }\n    case b { 0 }\n  }\n\n  puts(\"\${r1},\${r2},\${r3}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "recursive fn types compile and run cleanly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "3,40,50", "all recursive fn type forms evaluate to expected values")
+    } else _ {
+      t.fail("failed to run recursive_fn_types")
+    }
+    nil
+  })
+
+  // 3b. Compound-wrapped recursive Array elements (Array(Node?), Array(Expr?),
+  // and Array((S, Int))) compile and run cleanly.
+  t.test("compound-wrapped-recursive-array-elements", () {
+    p = "${dir}/compound_recursive_array_elements.av"
+    _ = fs.write(p, "struct Node {\n  pub children: Array(Node?)\n}\n\nenum Expr {\n  leaf(Int)\n  list(Array(Expr?))\n}\n\nstruct S {\n  pub xs: Array((S, Int))\n}\n\nfn main {\n  leaf_node = Node { children: [] }\n  root = Node { children: [nil, leaf_node] }\n  r1 = root.children.size\n\n  ex = Expr.list([Expr.leaf(1), nil, Expr.leaf(2)])\n  r2 = switch ex {\n    case list(xs) { xs.size }\n    case leaf(_) { 0 }\n  }\n\n  s0 = S { xs: [] }\n  s1 = S { xs: [(s0, 9)] }\n  r3 = s1.xs.size\n\n  puts(\"\${r1},\${r2},\${r3}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "compound-wrapped recursive Array elements compile and run cleanly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2,3,1", "all compound-wrapped recursive Array forms report expected sizes")
+    } else _ {
+      t.fail("failed to run compound_recursive_array_elements")
+    }
+    nil
+  })
+
+  // 4a. Recursive 2-member nilable Array union (type J = Array(J)?) encodes
+  // and decodes cleanly in std.json without compiler stack overflow.
+  t.test("json-recursive-nilable-array-roundtrip", () {
+    p = "${dir}/json_rec_nilable_array.av"
+    _ = fs.write(p, "import std.json\n\ntype J = Array(J)?\n\nfn main {\n  inner: Array(J) = []\n  x: J = [nil, inner]\n  s = json.encode(x)\n  y: J = if v = json.decode(s, J) { v } else _ { nil }\n  puts(json.encode(y))\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "json encode/decode on Array(J)? compiles and runs without stack overflow: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "[null,[]]", "Array(J)? round-trips cleanly through json.encode and json.decode")
+    } else _ {
+      t.fail("failed to run json_rec_nilable_array")
+    }
+    nil
+  })
+
+  // 4b. Recursive 2-member nilable Hash union (type H = Hash(String, H)?)
+  // encodes and decodes cleanly in std.json without compiler stack overflow.
+  t.test("json-recursive-nilable-hash-roundtrip", () {
+    p = "${dir}/json_rec_nilable_hash.av"
+    _ = fs.write(p, "import std.json\n\ntype H = Hash(String, H)?\n\nfn main {\n  h = Hash(String, H).new()\n  h[\"a\"] = nil\n  x: H = h\n  s = json.encode(x)\n  y: H = if v = json.decode(s, H) { v } else _ { nil }\n  puts(json.encode(y))\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "json encode/decode on Hash(String, H)? compiles and runs without stack overflow: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "{\"a\":null}", "Hash(String, H)? round-trips cleanly through json.encode and json.decode")
+    } else _ {
+      t.fail("failed to run json_rec_nilable_hash")
+    }
+    nil
+  })
+
+  // 5a. Union switch arm shadowing must not clobber an outer variable of the
+  // same name in either expression or statement switch forms.
+  t.test("switch-arm-shadowing-union-expr-and-stmt", () {
+    p = "${dir}/switch_shadow_union.av"
+    _ = fs.write(p, "fn opt_int: Int? {\n  10\n}\n\nfn main {\n  x = 1\n  r1 = x + (switch opt_int() {\n    case x: Int { x }\n    else { 0 }\n  }) + x\n  acc = 0\n  switch opt_int() {\n    case x: Int { acc = x }\n    else {}\n  }\n  r2 = x + acc + x\n  puts(\"\${r1},\${r2}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "union switch arm shadowing compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "12,12", "union switch expr and stmt preserve outer x == 1 (12, not 21)")
+    } else _ {
+      t.fail("failed to run switch_shadow_union")
+    }
+    nil
+  })
+
+  // 5b. ADT enum switch arm shadowing must not clobber an outer variable of
+  // the same name in either expression or statement switch forms.
+  t.test("switch-arm-shadowing-adt-expr-and-stmt", () {
+    p = "${dir}/switch_shadow_adt.av"
+    _ = fs.write(p, "enum Opt {\n  some(Int)\n  none\n}\n\nfn make_opt: Opt {\n  Opt.some(10)\n}\n\nfn main {\n  x = 1\n  r1 = x + (switch make_opt() {\n    case some(x) { x }\n    case none { 0 }\n  }) + x\n  acc = 0\n  switch make_opt() {\n    case some(x) { acc = x }\n    case none {}\n  }\n  r2 = x + acc + x\n  puts(\"\${r1},\${r2}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "ADT switch arm shadowing compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "12,12", "ADT switch expr and stmt preserve outer x == 1 (12, not 21)")
+    } else _ {
+      t.fail("failed to run switch_shadow_adt")
+    }
+    nil
+  })
+
+  // 5c. Nested switch inside a parameter default shadowing x preserves the
+  // outer arm binding (returns 52, not 72).
+  t.test("switch-arm-shadowing-nested-in-param-default", () {
+    p = "${dir}/switch_shadow_nested_default.av"
+    _ = fs.write(p, "fn opt_a: Int? {\n  10\n}\n\nfn opt_b: Int? {\n  30\n}\n\nfn f(x: Int, y: Int = switch opt_a() {\n  case x: Int {\n    x + (switch opt_b() {\n      case x: Int { x }\n      else { 0 }\n    }) + x\n  }\n  else { 0 }\n}): Int {\n  x + y + x\n}\n\nfn main {\n  puts(f(1))\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "nested switch in param default compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "52", "nested switch in param default preserves outer arm binding (52, not 72)")
+    } else _ {
+      t.fail("failed to run switch_shadow_nested_default")
+    }
+    nil
+  })
+
+  // 6a. Parameter default with a for-loop variable shadowing an earlier
+  // parameter compiles and returns the expected sum without mutating x.
+  t.test("param-default-for-loop-shadowing-param", () {
+    p = "${dir}/param_default_for_shadow.av"
+    _ = fs.write(p, "fn f(x: Int, y: Int = if true {\n  s = 0\n  for x in [10, 20, 30] {\n    s = s + x\n  }\n  s\n} else {\n  0\n}): Int {\n  x + y\n}\n\nfn main {\n  puts(f(1))\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "for-loop shadowing earlier param in default compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "61", "for-loop in param default computes sum 60 without mutating x == 1")
+    } else _ {
+      t.fail("failed to run param_default_for_shadow")
+    }
+    nil
+  })
+
+  // 6b. Parameter default with a switch-arm binding shadowing an earlier
+  // parameter and mutating that local compiles and preserves the parameter.
+  t.test("param-default-switch-arm-shadowing-param-assign", () {
+    p = "${dir}/param_default_switch_shadow_assign.av"
+    _ = fs.write(p, "fn opt: Int? {\n  10\n}\n\nfn f(a: Int, b: Int = switch opt() {\n  case a: Int {\n    a = a + 1\n    a\n  }\n  else { 0 }\n}): Int {\n  a + b\n}\n\nfn main {\n  puts(f(5))\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "switch-arm shadowing earlier param with assignment in default compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "16", "switch-arm assignment in param default returns 11 without mutating a == 5")
+    } else _ {
+      t.fail("failed to run param_default_switch_shadow_assign")
+    }
+    nil
+  })
+
+  // 6c. Parameter default assigning a field on an earlier struct parameter
+  // (a.x = 99) must be rejected at compile time.
+  t.test("param-default-struct-field-assign-rejected", () {
+    p = "${dir}/param_default_struct_field_assign.av"
+    _ = fs.write(p, "struct S {\n  pub x: Int\n}\n\nfn f(a: S, b: Int = if true {\n  a.x = 99\n  1\n} else {\n  0\n}): Int {\n  a.x + b\n}\n\nfn main {\n  puts(f(S { x: 1 }))\n}\n")
+    out_p = "${dir}/param_default_struct_field_assign.bin"
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "a.x = 99 in param default must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("assigns to the earlier parameter a"), "compiler emits default write-checker diagnostic for a.x = 99: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile param_default_struct_field_assign")
+    }
+    nil
+  })
+
+  // 6d. Parameter default taking the address of a field on an earlier struct
+  // parameter (&a.x) must be rejected at compile time by the default checker.
+  t.test("param-default-struct-field-addr-of-rejected", () {
+    p = "${dir}/param_default_struct_field_addr.av"
+    _ = fs.write(p, "lib C {\n  fun touch(p: Ptr(Int)): Int\n}\n\nstruct S {\n  pub x: Int\n}\n\nfn f(a: S, b: Int = C.touch(&a.x)): Int {\n  a.x + b\n}\n\nfn main {\n  puts(f(S { x: 1 }))\n}\n")
+    out_p = "${dir}/param_default_struct_field_addr.bin"
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "&a.x in param default must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("assigns to the earlier parameter a"), "compiler rejects &a.x in param default via default write checker: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile param_default_struct_field_addr")
+    }
+    nil
+  })
+
+  // 7a. Untyped [nil] array literal must be rejected by the type checker
+  // rather than leaking a MIR refusal ("an array of Nil").
+  t.test("untyped-nil-array-literal-checker-rejected", () {
+    p = "${dir}/untyped_nil_array.av"
+    _ = fs.write(p, "fn main {\n  xs = [nil]\n  _ = xs\n}\n")
+    out_p = "${dir}/untyped_nil_array.bin"
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "untyped [nil] must be rejected cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.size > 0 && !res.stderr.contains("an array of Nil"), "checker rejects [nil] directly without MIR refusal: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile untyped_nil_array")
+    }
+    nil
+  })
+
+  // 7b. Assigning a hash literal [1: 2] to Set(Int) must be rejected cleanly
+  // without leaking internal "expected Bool" diagnostics.
+  t.test("set-from-hash-literal-no-expected-bool-leak", () {
+    p = "${dir}/set_from_hash_literal.av"
+    _ = fs.write(p, "fn main {\n  s: Set(Int) = [1: 2]\n  _ = s\n}\n")
+    out_p = "${dir}/set_from_hash_literal.bin"
+    if res = process.output(compiler, ["compile", p, out_p]) {
+      t.check(res.status > 0 && res.status < 128, "Set(Int) = [1: 2] must be rejected cleanly (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.size > 0 && !res.stderr.contains("expected Bool"), "diagnostic does not leak expected Bool: ${res.stderr}")
+    } else _ {
+      t.fail("failed to compile set_from_hash_literal")
+    }
+    nil
+  })
+
+  // 7c. Empty and non-empty array-style literals targeting a nilable Set
+  // union (Set(Int)?) compile and run cleanly.
+  t.test("set-nilable-union-empty-and-nonempty-literals", () {
+    p = "${dir}/set_nilable_union_literals.av"
+    _ = fs.write(p, "fn main {\n  s1: Set(Int)? = []\n  s2: Set(Int)? = [1, 2]\n  n1 = switch s1 {\n    case s: Set(Int) { s.size }\n    else { -1 }\n  }\n  n2 = switch s2 {\n    case s: Set(Int) {\n      r = if s.has(1) && s.has(2) { s.size } else { -2 }\n      r\n    }\n    else { -1 }\n  }\n  puts(\"\${n1},\${n2}\")\n}\n")
+    if res = process.output(compiler, ["run", p]) {
+      t.check_eq(res.status, 0, "Set(Int)? empty and non-empty literals compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "0,2", "Set(Int)? = [] has size 0 and Set(Int)? = [1, 2] has size 2 with elements 1 and 2")
+    } else _ {
+      t.fail("failed to run set_nilable_union_literals")
+    }
+    nil
+  })
+
+  t.finish()
+}

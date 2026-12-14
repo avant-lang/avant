@@ -23,6 +23,7 @@ import ast
 import resolve
 import checker.names
 import checker
+import checker.spawn
 
 // The walk over one `initialize`: the required fields, the fields whose
 // zero needs a store, the ones read or exposed before they were set
@@ -31,11 +32,13 @@ import checker
 class InitWalk {
   pub cls: String = ""
   pub ty: Ty
+  pub self_name: String = "self"
   pub required: Array(String) = []
   pub stores: Array(String) = []
   pub dirty: Array(String) = []
   pub exits: Array(String)? = nil
   pub failed: Bool = false
+  pub inline_depth: Int = 0
 
   fn initialize(self.cls, self.ty) {
   }
@@ -135,13 +138,9 @@ pub fn (checker_self: Checker) check_class_init(cdef: ClassDef, ty: Ty) {
   if w.required.size == 0 && w.stores.size == 0 {
     return
   }
-  init: Function? = nil
-  for m in cdef.methods {
-    if m.name == "initialize" {
-      init = m
-    }
-  }
+  init = class_initialize_of(checker_self.program, cdef)
   if f = init {
+    w.self_name = fn_self_name(f)
     set: Array(String) = []
     out = checker_self.init_stmts(w, f.body, set)
     if w.failed {
@@ -204,7 +203,7 @@ pub fn (checker_self: Checker) init_stmts(w: InitWalk, stmts: Array(Stmt), start
 // sets, or "".
 fn (w: InitWalk) written(target: Expr): String {
   if target.kind == ex_field {
-    if obj = target.object, obj.kind == ex_name && obj.ident == "self", ft = w.ty.field_named(target.ident) {
+    if obj = target.object, obj.kind == ex_name && obj.ident == w.self_name, ft = w.ty.field_named(target.ident) {
       return target.ident
     }
   }
@@ -248,6 +247,9 @@ pub fn (checker_self: Checker) init_stmt(w: InitWalk, st: Stmt, set: Array(Strin
     }
     if v3 = st.value {
       checker_self.init_expr(w, v3, set, false)
+    }
+    if w.inline_depth > 0 {
+      return nil
     }
     miss = w.missing(set)
     if miss.size > 0 && !w.failed {
@@ -390,7 +392,7 @@ pub fn (checker_self: Checker) init_switch(w: InitWalk, e: Expr, set: Array(Stri
 
 pub fn init_switch_exhaustive(e: Expr): Bool {
   if c = e.cond, ct = c.ty {
-    return ct.is_enum() || ct.is_union() || ct.is_bool()
+    return ct.is_enum() || ct.is_adt() || ct.is_union() || ct.is_bool()
   }
   false
 }
@@ -441,7 +443,7 @@ pub fn (checker_self: Checker) init_expr(w: InitWalk, e: Expr, set: Array(String
   }
   k = e.kind
   if k == ex_name {
-    if e.ident == "self" {
+    if e.ident == w.self_name {
       checker_self.init_escape(w, e.loc, set, "self is used as a value")
       return
     }
@@ -457,7 +459,7 @@ pub fn (checker_self: Checker) init_expr(w: InitWalk, e: Expr, set: Array(String
   }
   if k == ex_field {
     if obj = e.object {
-      if obj.kind == ex_name && obj.ident == "self" {
+      if obj.kind == ex_name && obj.ident == w.self_name {
         if ft = w.ty.field_named(e.ident) {
           if deferred {
             checker_self.init_escape(w, e.loc, set, "a lambda uses the receiver")
@@ -474,20 +476,39 @@ pub fn (checker_self: Checker) init_expr(w: InitWalk, e: Expr, set: Array(String
     return
   }
   if k == ex_call {
+    if inn = e.inner {
+      checker_self.init_expr(w, inn, set, deferred)
+    }
+    ord_i = 0
+    while ord_i < e.args.size {
+      ai = ord_i
+      if ord = e.arg_order, ord.size == e.args.size {
+        ai = ord[ord_i]
+      }
+      checker_self.init_expr(w, e.args[ai], set, deferred)
+      ord_i += 1
+    }
     if r = e.receiver {
-      if r.kind == ex_name && r.ident == "self" {
+      if r.kind == ex_name && r.ident == w.self_name {
         checker_self.init_escape(w, e.loc, set, "a method of self is called")
       } else {
         checker_self.init_expr(w, r, set, deferred)
       }
     }
-    for a in e.args {
-      checker_self.init_expr(w, a, set, deferred)
-    }
     if b = e.block {
       // A trailing block (`each`, `times`, ...) may run any number of
       // times: what it reads is checked, what it sets does not count.
-      checker_self.init_stmts(w, b.body, set)
+      if deferred || is_builtin_spawn_call(e) || e.callee == "parallel" {
+        checker_self.init_block(w, b.body, set, true)
+      } else {
+        if b.paren {
+          w.inline_depth += 1
+        }
+        checker_self.init_stmts(w, b.body, set)
+        if b.paren {
+          w.inline_depth -= 1
+        }
+      }
     }
     return
   }
@@ -498,7 +519,17 @@ pub fn (checker_self: Checker) init_expr(w: InitWalk, e: Expr, set: Array(String
     return
   }
   if k == ex_switch {
-    checker_self.init_switch(w, e, set)
+    if deferred {
+      if sc = e.cond {
+        checker_self.init_expr(w, sc, set, true)
+      }
+      for cs in e.cases {
+        checker_self.init_block(w, cs.body, set, true)
+      }
+      checker_self.init_block(w, e.else_body, set, true)
+    } else {
+      checker_self.init_switch(w, e, set)
+    }
     return
   }
   if l = e.left {
@@ -537,7 +568,17 @@ pub fn (checker_self: Checker) init_expr(w: InitWalk, e: Expr, set: Array(String
     }
   }
   if b3 = e.block {
-    checker_self.init_stmts(w, b3.body, set)
+    if deferred {
+      checker_self.init_block(w, b3.body, set, true)
+    } else {
+      if b3.paren {
+        w.inline_depth += 1
+      }
+      checker_self.init_stmts(w, b3.body, set)
+      if b3.paren {
+        w.inline_depth -= 1
+      }
+    }
   }
 }
 

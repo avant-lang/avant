@@ -81,44 +81,37 @@ pub fn (lw: MirLower) key_leaves_of(kty: Int): Array(MirKeyLeaf) {
   out
 }
 
-// Whether the struct ty, or a struct among its fields at any depth,
-// defines its own == (the checker's key_by_methods): its hash is keyed by
-// its type's hash and equality.
+// Whether the checker instantiated user key functions (`__avant_key_hash`
+// and `__avant_key_eq`, checker/equality.av key_fns) for ty: its hash is
+// keyed by its type's hash and equality (`_uk`). Checking `lw_key_syms`
+// directly keeps MIR in lockstep with visibility-aware checker resolution.
 pub fn (lw: MirLower) key_by_methods(ty: Ty, seen: Array(String)): Bool {
-  key = "${ty.mod_name}.${ty.name}"
-  if !ty.is_struct() || seen.has(key) {
+  if !ty.is_struct() && !ty.is_enum() {
     return false
   }
-  for ms in lw.lw_syms.methods {
-    if ms.is_method_of(ty) && ms.name == "==" && !ms.node.lazy {
-      return true
-    }
-  }
-  seen.push(key)
-  for f in ty.fields {
-    if lw.key_by_methods(f.ty, seen) {
-      return true
-    }
-  }
-  false
+  ck = canon_ty_key(ty)
+  lw.lw_key_syms.has("__avant_key_hash:${ck}") && lw.lw_key_syms.has("__avant_key_eq:${ck}")
 }
 
 // How a hash passes its key: 0 an integer (the `_ik` entries), 1 a String
 // (`_sk`), 2 a struct by address (`_xk`), 3 a struct of integer, Bool and
 // enum fields of 1, 2, 4 or 8 bytes, passed as the integer of its fields
-// (`_ik`), 4 a struct hashed and compared by its type's methods, by
-// address (`_uk`).
+// (`_ik`), 4 a struct or unit enum hashed and compared by its type's
+// methods, by address (`_uk`).
 pub fn (lw: MirLower) hash_key_class(ht: Ty, loc: Location): Int {
   k = mir_hash_key(ht)
   if k.is_string() {
     return 1
   }
-  if !k.is_struct() {
+  if !k.is_struct() && !k.is_enum() {
     return 0
   }
   seen: Array(String) = []
   if lw.key_by_methods(k, seen) {
     return 4
+  }
+  if !k.is_struct() {
+    return 0
   }
   kty = lw.ty_at(k, loc, "a hash key")
   if lw.failed() {
@@ -306,13 +299,16 @@ pub fn (lw: MirLower) hash_key_arg(ht: Ty, k: MOperand, loc: Location): MOperand
     return k
   }
   kty = lw.ty_at(mir_hash_key(ht), loc, "a hash key")
-  if lw.failed() || kty == mt_i64 {
+  if lw.failed() {
     return k
   }
   b = lw.lw_b
   if kc == 2 || kc == 4 {
     t = lw.hold(k, kty)
     return lw.tmp(b.types.ptr_to(kty), b.rv_addr_raw(b.pl(t)))
+  }
+  if kty == mt_i64 {
+    return k
   }
   if kc == 3 {
     t = lw.hold(k, kty)
@@ -464,15 +460,18 @@ pub fn mir_key_part(ht: Ty, k: Expr, h: Expr): MirKeyPart? {
 // 0).
 pub fn (lw: MirLower) key_part_ops(kp: MirKeyPart): Array(MOperand) {
   b = lw.lw_b
+  out: Array(MOperand) = []
   ops = lw.lower_args_rev(kp.args)
+  if lw.failed() || !lw.open_now() {
+    return out
+  }
   i = 0
   while i < ops.size {
     ops[i] = lw.snap(ops[i], kp.src)
     i += 1
   }
   s = lw.lower_expr(kp.src)
-  out: Array(MOperand) = []
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
     return out
   }
   sty = if kp.buf { lw.ety(kp.src) } else { mt_str }
@@ -577,7 +576,10 @@ pub fn (lw: MirLower) lower_hash_new(e: Expr): MOperand {
   }
   if x = e.size_expr {
     nv = lw.lower_expr(x)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return b.copy_local(b.temp(ty))
+      }
       return b.c_i32(0)
     }
     lw.at(e.loc)
@@ -661,7 +663,7 @@ pub fn (lw: MirLower) hash_create_typed(e: Expr, ht: Ty, ty: Int, d: Int): MOper
     if lw.failed() {
       return b.c_i32(0)
     }
-    seen_key = "${mir_mty(kt)}"
+    seen_key = canon_ty_key(kt)
     if lw.lw_ffi.ukey_seen.add(seen_key) {
       lw.lw_ffi.ukeys.push(kt)
       lw.lw_ffi.ukey_locs.push(e.loc)
@@ -679,9 +681,7 @@ pub fn (lw: MirLower) hash_create_typed(e: Expr, ht: Ty, ty: Int, d: Int): MOper
 // __avant_key_eq, checker/equality.av key_fns) for the key type kt; ""
 // after refusing when the checker made none.
 pub fn (lw: MirLower) key_fn_sym(name: String, kt: Ty, loc: Location): String {
-  params: Array(Ty) = []
-  params.push(kt)
-  if sym = lw.lw_fn_syms.get(sig_mangle(name, params)) {
+  if sym = lw.lw_key_syms.get("${name}:${canon_ty_key(kt)}") {
     return sym
   }
   lw.refuse(loc, "a Hash keyed by ${kt.show()} made where its key functions are not written")
@@ -776,20 +776,31 @@ pub fn (lw: MirLower) lower_hash_store(st: Stmt, t: Expr, arr: Expr, ix: Expr, h
   }
   if v = st.value {
     vty = lw.ty_at(mir_hash_val(ht), st.loc, "a hash value")
-    val = lw.snap(lw.snap(lw.hash_val_lowered(v, vty, ht), ix), arr)
+    val0 = lw.hash_val_lowered(v, vty, ht)
+    if lw.failed() || !lw.open_now() {
+      return
+    }
+    val = lw.snap(lw.snap(val0, ix), arr)
     if kp = mir_key_part(ht, ix, arr) {
       kops = lw.key_part_ops(kp)
+      if lw.failed() || !lw.open_now() {
+        return
+      }
       h1 = lw.lower_expr(arr)
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
         return
       }
       lw.at(st.loc)
       lw.part_set(kp, ht, h1, kops, val, vty, st.loc)
       return
     }
-    key = lw.snap(lw.lower_expr(ix), arr)
+    key0 = lw.lower_expr(ix)
+    if lw.failed() || !lw.open_now() {
+      return
+    }
+    key = lw.snap(key0, arr)
     h = lw.lower_expr(arr)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return
     }
     lw.at(st.loc)
@@ -845,9 +856,19 @@ pub fn (lw: MirLower) lower_hash_lit(e: Expr): MOperand {
     vty = lw.ty_at(mir_hash_val(ht), e.loc, "a hash value")
     i = 0
     while i + 1 < e.elems.size {
-      key = lw.snap(lw.lower_expr(e.elems[i]), e.elems[i + 1])
+      key0 = lw.lower_expr(e.elems[i])
+      if lw.failed() || !lw.open_now() {
+        if !lw.failed() {
+          return h
+        }
+        return b.c_i32(0)
+      }
+      key = lw.snap(key0, e.elems[i + 1])
       val = lw.hash_val_lowered(e.elems[i + 1], vty, ht)
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
+        if !lw.failed() {
+          return h
+        }
         return b.c_i32(0)
       }
       lw.at(e.elems[i].loc)
@@ -861,14 +882,20 @@ pub fn (lw: MirLower) lower_hash_lit(e: Expr): MOperand {
 // Arguments last to first (the old hash and Buf methods evaluate them so),
 // then the receiver; each snapshotted before a later switch.
 pub fn (lw: MirLower) args_then_recv(args: Array(Expr), recv: Expr): Array(MOperand) {
+  out: Array(MOperand) = []
   ops = lw.lower_args_rev(args)
+  if lw.failed() || !lw.open_now() {
+    return out
+  }
   i = 0
   while i < ops.size {
     ops[i] = lw.snap(ops[i], recv)
     i += 1
   }
   r = lw.lower_expr(recv)
-  out: Array(MOperand) = []
+  if lw.failed() || !lw.open_now() {
+    return out
+  }
   out.push(r)
   out.concat(ops)
   out
@@ -890,7 +917,7 @@ pub fn (lw: MirLower) hash_delete_stmt(e: Expr): Bool {
     }
     f = lw.hash_op(ht, "del", e.loc)
     ops = lw.args_then_recv(e.args, recv)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
       return true
     }
     lw.at(e.loc)
@@ -933,7 +960,10 @@ pub fn (lw: MirLower) lower_set_lit(e: Expr, st: Ty): MOperand {
   }
   for el in e.elems {
     v = lw.lower_expr(el)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() {
+        return h
+      }
       return b.c_i32(0)
     }
     lw.at(el.loc)
@@ -969,7 +999,10 @@ pub fn (lw: MirLower) set_member(e: Expr, recv: Expr, ht: Ty, name: String, args
   }
   if name == "values" && args.size == 0 {
     ops0 = lw.args_then_recv(args, recv)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() && ty != mt_void {
+        return b.copy_local(b.temp(ty))
+      }
       return zero
     }
     lw.at(e.loc)
@@ -991,8 +1024,17 @@ pub fn (lw: MirLower) set_member(e: Expr, recv: Expr, ht: Ty, name: String, args
   if op != "take" {
     if kp = mir_key_part(ht, args[0], recv) {
       kops = lw.key_part_ops(kp)
+      if lw.failed() || !lw.open_now() {
+        if !lw.failed() && ty != mt_void {
+          return b.copy_local(b.temp(ty))
+        }
+        return zero
+      }
       h1 = lw.lower_expr(recv)
-      if lw.failed() {
+      if lw.failed() || !lw.open_now() {
+        if !lw.failed() && ty != mt_void {
+          return b.copy_local(b.temp(ty))
+        }
         return zero
       }
       lw.at(e.loc)
@@ -1005,7 +1047,10 @@ pub fn (lw: MirLower) set_member(e: Expr, recv: Expr, ht: Ty, name: String, args
     }
   }
   ops = lw.args_then_recv(args, recv)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() && ty != mt_void {
+      return b.copy_local(b.temp(ty))
+    }
     return zero
   }
   lw.at(e.loc)
@@ -1075,7 +1120,10 @@ pub fn (lw: MirLower) hash_member(e: Expr, recv: Expr, ht: Ty, name: String, arg
     }
   }
   ops = lw.args_then_recv(args, recv)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() && ty != mt_void {
+      return b.copy_local(b.temp(ty))
+    }
     return zero
   }
   lw.at(e.loc)
@@ -1100,13 +1148,30 @@ pub fn (lw: MirLower) hash_member(e: Expr, recv: Expr, ht: Ty, name: String, arg
 // hash_inc does.
 pub fn (lw: MirLower) hash_part_member(e: Expr, recv: Expr, name: String, args: Array(Expr), kp: MirKeyPart, vty: Int): MOperand {
   b = lw.lw_b
+  ret = if name == "has" { mt_bool } else { vty }
   by = b.c_int(vty, 1)
   if args.size > 1 {
-    by = lw.snap(lw.lower_expr(args[1]), args[0])
+    by = lw.lower_expr(args[1])
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() && ret != mt_void {
+        return b.copy_local(b.temp(ret))
+      }
+      return b.c_i32(0)
+    }
+    by = lw.snap(by, args[0])
   }
   kops = lw.key_part_ops(kp)
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() && ret != mt_void {
+      return b.copy_local(b.temp(ret))
+    }
+    return b.c_i32(0)
+  }
   h = lw.lower_expr(recv)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() && ret != mt_void {
+      return b.copy_local(b.temp(ret))
+    }
     return b.c_i32(0)
   }
   lw.at(e.loc)
@@ -1133,7 +1198,10 @@ pub fn (lw: MirLower) buf_member(e: Expr, recv: Expr, name: String, args: Array(
     // stop): the bounds, then the receiver.
     ty1 = lw.ety(e)
     ops1 = lw.args_then_recv(args, recv)
-    if lw.failed() {
+    if lw.failed() || !lw.open_now() {
+      if !lw.failed() && ty1 != mt_void {
+        return b.copy_local(b.temp(ty1))
+      }
       return zero
     }
     lw.at(e.loc)
@@ -1240,7 +1308,10 @@ pub fn (lw: MirLower) buf_member(e: Expr, recv: Expr, name: String, args: Array(
   }
   ty = lw.ety(e)
   ops = lw.args_then_recv(args, recv)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() && ty != mt_void {
+      return b.copy_local(b.temp(ty))
+    }
     return zero
   }
   lw.at(e.loc)
@@ -1249,6 +1320,11 @@ pub fn (lw: MirLower) buf_member(e: Expr, recv: Expr, name: String, args: Array(
     c = ops[1]
     if (c.kind != mok_int || c.ival < 0 || c.ival > 255) && !expr_known_u8(args[0]) {
       ops[1] = lw.byte_checked(c, e.loc)
+    }
+  }
+  if name == "push_fmt_f" {
+    if at = args[0].ty, !at.is_float() {
+      ops[1] = lw.tmp(mt_f64, b.rv_cast(ops[1], mt_f64))
     }
   }
   if name == "starts_with" {
@@ -1263,30 +1339,37 @@ fn expr_known_u8(e: Expr): Bool {
     v = e.int_bits.wrap_i()
     return v >= 0 && v <= 255
   }
-  if e.kind == ex_binary {
-    if e.op == tk_amp {
-      if r = e.right, r.kind == ex_int {
-        m = r.int_bits.wrap_i()
-        return m >= 0 && m <= 255
+  if e.kind == ex_binary && e.resolved.size == 0 && e.op_form == 0 {
+    if et = e.ty, et.is_integer() {
+      if e.op == tk_amp {
+        if r = e.right, r.kind == ex_int {
+          m = r.int_bits.wrap_i()
+          return m >= 0 && m <= 255
+        }
+        if l = e.left, l.kind == ex_int {
+          m = l.int_bits.wrap_i()
+          return m >= 0 && m <= 255
+        }
       }
-      if l = e.left, l.kind == ex_int {
-        m = l.int_bits.wrap_i()
-        return m >= 0 && m <= 255
-      }
-    }
-    if e.op == tk_pipe {
-      if l = e.left, r = e.right {
-        return expr_known_u8(l) && expr_known_u8(r)
+      if e.op == tk_pipe {
+        if l = e.left, r = e.right {
+          return expr_known_u8(l) && expr_known_u8(r)
+        }
       }
     }
   }
-  if e.kind == ex_index {
+  if e.kind == ex_index && e.resolved.size == 0 {
     if arr = e.left, at = arr.ty, at.is_bytes() || at.is_string() || at.is_buf() {
       return true
     }
   }
-  if e.kind == ex_call && e.method_call && (e.callee == "to_i" || e.callee == "wrap_i") && e.args.size == 0 {
-    if obj = e.object {
+  if e.kind == ex_call && e.resolved.size == 0 && (e.callee == "to_i" || e.callee == "wrap_i") && e.args.size == 0 {
+    if obj = e.receiver, ot = obj.ty, ot.is_integer() {
+      return expr_known_u8(obj)
+    }
+  }
+  if e.kind == ex_field && e.method_call && e.resolved.size == 0 && (e.ident == "to_i" || e.ident == "wrap_i") {
+    if obj = e.object, ot = obj.ty, ot.is_integer() {
       return expr_known_u8(obj)
     }
   }
@@ -1314,7 +1397,7 @@ pub fn (lw: MirLower) buf_push_interp(e: Expr, recv: Expr, arg: Expr): MOperand 
     if inner = part.expr {
       if it = inner.ty {
         v = lw.lower_expr(inner)
-        if lw.failed() {
+        if lw.failed() || !lw.open_now() {
           return zero
         }
         lw.at(inner.loc)
@@ -1343,7 +1426,7 @@ pub fn (lw: MirLower) buf_push_interp(e: Expr, recv: Expr, arg: Expr): MOperand 
     }
   }
   r = lw.lower_expr(recv)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
     return zero
   }
   lw.at(e.loc)
@@ -1397,7 +1480,10 @@ pub fn (lw: MirLower) str_heap_member(e: Expr, recv: Expr, rt: Ty, name: String,
   }
   ty = lw.ety(e)
   ops = lw.args_then_recv(args, recv)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() && ty != mt_void {
+      return lw.lw_b.copy_local(lw.lw_b.temp(ty))
+    }
     return lw.lw_b.c_i32(0)
   }
   lw.at(e.loc)
@@ -1423,7 +1509,10 @@ pub fn (lw: MirLower) heap_builtin(e: Expr, c: String): MOperand? {
   }
   ty = lw.ety(e)
   ops = lw.lower_args(e.args)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() && ty != mt_void {
+      return b.copy_local(b.temp(ty))
+    }
     return b.c_i32(0)
   }
   lw.at(e.loc)
@@ -1441,7 +1530,10 @@ pub fn (lw: MirLower) buf_new_filled(e: Expr): MOperand {
   b = lw.lw_b
   ty = lw.ety(e)
   ops = lw.lower_args(e.args)
-  if lw.failed() {
+  if lw.failed() || !lw.open_now() {
+    if !lw.failed() && ty != mt_void {
+      return b.copy_local(b.temp(ty))
+    }
     return b.c_i32(0)
   }
   lw.at(e.loc)

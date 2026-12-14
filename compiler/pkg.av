@@ -28,6 +28,12 @@ pub fn pkg_git_missing {
   diag_puts("avant fetch: git not found on PATH (${process.env("PATH") ?? ""})")
 }
 
+fn pkg_git_safe_args(args: Array(String)): Array(String) {
+  out: Array(String) = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never"]
+  out.concat(args)
+  out
+}
+
 pub fn pkg_git(args: Array(String), what: String, tag: String): Bool {
   git = pkg_git_bin()
   if git.size == 0 {
@@ -35,8 +41,7 @@ pub fn pkg_git(args: Array(String), what: String, tag: String): Bool {
     return false
   }
   log = "${tmp_new_dir()}/git-${tag}.log"
-  full_args: Array(String) = ["-c", "core.hooksPath=/dev/null"]
-  full_args.concat(args)
+  full_args = pkg_git_safe_args(args)
   code = tool_run_out(git, full_args, log)
   if code != 0 {
     diag_puts("avant fetch: git ${what} failed (${code})")
@@ -58,8 +63,7 @@ pub fn pkg_git_out(args: Array(String), what: String, tag: String): String {
     return ""
   }
   log = "${tmp_new_dir()}/git-${tag}.log"
-  full_args: Array(String) = ["-c", "core.hooksPath=/dev/null"]
-  full_args.concat(args)
+  full_args = pkg_git_safe_args(args)
   code = tool_run_out(git, full_args, log)
   if code != 0 {
     diag_puts("avant fetch: git ${what} failed (${code})")
@@ -86,7 +90,7 @@ pub fn pkg_git_ask(args: Array(String), tag: String): String {
   }
   out = "${tmp_new_dir()}/git-${tag}.out"
   err = "${tmp_new_dir()}/git-${tag}.err"
-  code = tool_run_split(git, args, out, err)
+  code = tool_run_split(git, pkg_git_safe_args(args), out, err)
   if code != 0 {
     return ""
   }
@@ -97,34 +101,18 @@ pub fn pkg_git_ask(args: Array(String), tag: String): String {
 }
 
 pub fn pkg_join(dir: String, leaf: String): String {
-  if dir == "." {
-    return leaf
-  }
-  if dir.size > 0 && dir[dir.size - 1] == 47 {
-    return "${dir}${leaf}"
-  }
-  "${dir}/${leaf}"
+  join_dir(dir, leaf)
 }
 
 // A directory as an absolute path, for git, which runs elsewhere.
 pub fn pkg_abs_dir(dir: String): String {
-  if dir.size > 0 && dir[0] == 47 {
-    return dir
-  }
-  cwd = cwd_physical()
-  if dir == "." || dir.size == 0 {
-    return cwd
-  }
-  if dir.starts_with("./") {
-    return "${cwd}/${dir[2..]}"
-  }
-  "${cwd}/${dir}"
+  join_abs(cwd_physical(), dir)
 }
 
 // Whether git is a remote URL (https://, http://, ssh://, git://, or
 // scp-like host:path) and never a local path or option flag.
 pub fn pkg_is_remote_git(git: String): Bool {
-  if git.size == 0 || git[0] == 45 || git[0] == 47 {
+  if git.size == 0 || git[0] == 45 || git[0] == 47 || git[0] == 58 || git.contains("::") {
     return false
   }
   if git.starts_with("https://") || git.starts_with("http://") || git.starts_with("ssh://") || git.starts_with("git://") {
@@ -149,11 +137,14 @@ pub fn pkg_is_remote_git(git: String): Bool {
 // a relative path is read from the directory of the manifest that names
 // it, not from wherever fetch runs. Leading `-` is refused.
 pub fn pkg_git_source(git: String, manifest_dir: String): String {
-  if git.size == 0 || git[0] == 45 {
+  if git.size == 0 || git[0] == 45 || git[0] == 58 || git.contains("::") {
     return ""
   }
-  if git.contains("://") || git[0] == 47 {
+  if git.contains("://") {
     return git
+  }
+  if git[0] == 47 {
+    return normalize_path(git)
   }
   for c in git.bytes {
     if c == 47 {
@@ -163,24 +154,22 @@ pub fn pkg_git_source(git: String, manifest_dir: String): String {
       return git
     }
   }
-  base = pkg_abs_dir(manifest_dir)
-  rel = git
-  while rel.starts_with("./") {
-    rel = rel[2..]
-  }
-  "${base}/${rel}"
+  join_dir(pkg_abs_dir(manifest_dir), git)
 }
 
 // The commit rev names in the checkout at dest: a full SHA as written,
 // else the remote's branch, a tag, or anything else git resolves; ""
 // when nothing does.
 pub fn pkg_resolve(dest: String, rev: String, tag: String): String {
+  if rev.size == 0 || rev[0] == 45 {
+    return ""
+  }
   if pkg_is_sha(rev) {
-    got = pkg_git_ask(["-C", dest, "rev-parse", "--verify", "${rev}^{commit}"], "${tag}-sha")
+    got = pkg_git_ask(["-C", dest, "rev-parse", "--verify", "--end-of-options", "${rev}^{commit}"], "${tag}-sha")
     return got
   }
   for cand in ["refs/remotes/origin/${rev}", "refs/tags/${rev}", rev] {
-    got = pkg_git_ask(["-C", dest, "rev-parse", "--verify", "${cand}^{commit}"], "${tag}-rev")
+    got = pkg_git_ask(["-C", dest, "rev-parse", "--verify", "--end-of-options", "${cand}^{commit}"], "${tag}-rev")
     if pkg_is_sha(got) {
       return got
     }
@@ -288,7 +277,7 @@ pub fn pkg_fetch(dir: String, update: Bool): Bool {
     }
     // The commit the lockfile already chose, while git and rev are the
     // ones it was fetched with.
-    locked_sha = if ent = lock.find(dep.name), ent.git == dep.git && (ent.rev.size == 0 || ent.rev == dep.rev) {
+    locked_sha = if ent = lock.find(dep.name), ent.git == dep.git && ent.rev == dep.rev && (!pkg_is_sha(dep.rev) || pkg_same_sha(dep.rev, ent.sha)) {
       ent.sha
     } else {
       ""
@@ -317,9 +306,10 @@ pub fn pkg_fetch(dir: String, update: Bool): Bool {
       return false
     }
     sha = ""
-    wanted = locked_sha
-    if wanted.size == 0 && pkg_is_sha(rev) {
-      wanted = rev
+    wanted = if pkg_is_sha(rev) {
+      rev
+    } else {
+      locked_sha
     }
     if wanted.size > 0 {
       sha = pkg_resolve(dest, wanted, tag)
@@ -384,7 +374,7 @@ pub fn pkg_fetch(dir: String, update: Bool): Bool {
 // untracked files), "" when there are none; nil when git cannot say.
 pub fn pkg_status(dest: String, tag: String): String? {
   out = "${tmp_new_dir()}/git-${tag}-status.out"
-  code = tool_run_out(pkg_git_bin(), ["-C", dest, "status", "--porcelain"], out)
+  code = tool_run_out(pkg_git_bin(), pkg_git_safe_args(["-C", dest, "status", "--porcelain"]), out)
   text = (fs.read(out) ?? "").strip()
   if code != 0 {
     diag_puts("avant fetch: cannot read the state of ${dest} (git status failed)")

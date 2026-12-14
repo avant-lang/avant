@@ -1,0 +1,202 @@
+// Regression tests covering deferred generic call inference under wider
+// expected types; receiver-directed generic method inference with Error bounds
+// and deferred union splits; inferred generic struct literals and constructors
+// through public and private generic type aliases; inline return inside
+// Mutex.with, each, and Array.new preserving pending spawns; pending spawn
+// tracking across 0-or-more loops, walks, and early exits; and specialized
+// external methods, builtin and Ptr receivers, and type-method filtering
+// during trailing-block absorption.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Deferred generic method and free-function inference when the result
+  // flows into a wider expected type (optional or union) after type parameters
+  // are already bound.
+  t.test("deferred-generic-inference-wider-expected-type", () {
+    p1 = "${dir}/deferred_wider_expected.av"
+    _ = fs.write(p1, "struct MyErr: Error {\n  pub fn message: String {\n    \"err\"\n  }\n}\n\nclass Box {\n  pub val: Int\n\n  pub fn initialize(self.val) {}\n\n  pub fn apply(f: fn(Int): U): U {\n    f(self.val)\n  }\n}\n\nfn apply_fn(v: T, f: fn(T): U): U {\n  f(v)\n}\n\nfn method_opt(b: Box): Int? {\n  x: Int? = b.apply((v) { v + 1 })\n  x\n}\n\nfn method_err(b: Box): Int | MyErr {\n  x: Int | MyErr = b.apply((v) { v + 2 })\n  x\n}\n\nfn fn_opt(v: Int): Int? {\n  x: Int? = apply_fn(v, (n) { n + 3 })\n  x\n}\n\nfn fn_err(v: Int): Int | MyErr {\n  x: Int | MyErr = apply_fn(v, (n) { n + 4 })\n  x\n}\n\nfn unwrap_err(r: Int | MyErr): Int {\n  switch r {\n    case n: Int {\n      n\n    }\n    case MyErr {\n      0\n    }\n  }\n}\n\nfn main {\n  b = Box.new(10)\n  a = method_opt(b) ?? 0\n  c = unwrap_err(method_err(b))\n  d = fn_opt(10) ?? 0\n  e = unwrap_err(fn_err(10))\n  puts(\"\${a},\${c},\${d},\${e}\")\n}\n")
+    if res = process.output(compiler, ["run", p1]) {
+      t.check_eq(res.status, 0, "deferred generic method and free function with wider expected types compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "11,12,13,14", "deferred generic calls produce expected values")
+    } else _ {
+      t.fail("failed to run deferred_wider_expected")
+    }
+    nil
+  })
+
+  // 2. Receiver-directed generic method inference with Error-bounded type
+  // parameters and deferred union splits resolved by later arguments.
+  t.test("receiver-generic-error-bounds-and-deferred-union-split", () {
+    p1 = "${dir}/recv_err_bound_union_split.av"
+    _ = fs.write(p1, "struct MyErr: Error {\n  pub msg: String\n\n  pub fn message: String {\n    self.msg\n  }\n}\n\nclass Box(T) {\n  pub val: T\n\n  pub fn initialize(self.val) {}\n}\n\nfn (b: Box(T)) unwrap_or(r: T | E: Error): T {\n  v = r else _ {\n    return b.val\n  }\n  v\n}\n\nfn (b: Box(T)) split_err(r: U | E: Error, fallback: U): U {\n  _ = b\n  v = r else _ {\n    return fallback\n  }\n  v\n}\n\nfn (b: Box(T)) take_first(u: A | B, fallback: A, tag: B): A {\n  _ = b\n  _ = tag\n  switch u {\n    case a: A {\n      a\n    }\n    case B {\n      fallback\n    }\n  }\n}\n\nfn make_ok(flag: Bool): Int | MyErr {\n  if flag {\n    42\n  } else {\n    MyErr { msg: \"fail\" }\n  }\n}\n\nfn make_val(flag: Bool): Int | String {\n  if flag {\n    7\n  } else {\n    \"str\"\n  }\n}\n\nfn main {\n  b = Box(Int).new(99)\n  r1 = b.unwrap_or(make_ok(true))\n  r2 = b.unwrap_or(make_ok(false))\n  r3 = b.split_err(make_ok(true), 0)\n  r4 = b.take_first(make_val(true), 5, \"hint\")\n  r5 = b.take_first(make_val(false), 5, \"hint\")\n  puts(\"\${r1},\${r2},\${r3},\${r4},\${r5}\")\n}\n")
+    if res = process.output(compiler, ["run", p1]) {
+      t.check_eq(res.status, 0, "receiver-directed generic methods with Error bounds and deferred union splits compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42,99,42,7,5", "receiver-directed union inference returns expected values")
+    } else _ {
+      t.fail("failed to run recv_err_bound_union_split")
+    }
+    nil
+  })
+
+  // 3. Inferred generic struct literals and .new constructors through public
+  // generic type aliases across modules, while private generic aliases remain
+  // rejected.
+  t.test("generic-alias-inferred-struct-literal-and-constructor", () {
+    sub = "${dir}/generic_alias_mod"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/m.av", "struct PrivateBox(T) {\n  pub x: T\n}\n\nclass PrivateCell(T) {\n  pub val: T\n\n  pub fn initialize(self.val) {}\n}\n\npub type B = PrivateBox\npub type CB = PrivateCell\ntype PrivB = PrivateBox\ntype PrivCB = PrivateCell\n")
+
+    qual_p = "${sub}/main_qual.av"
+    _ = fs.write(qual_p, "import m\n\nfn main {\n  s1 = m.B { x: 42 }\n  c1 = m.CB.new(44)\n  puts(\"\${s1.x},\${c1.val}\")\n}\n")
+    if res = process.output(compiler, ["run", qual_p]) {
+      t.check_eq(res.status, 0, "qualified inferred generic struct literal and .new through public generic aliases compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42,44", "qualified alias values match expected fields")
+    } else _ {
+      t.fail("failed to run main_qual")
+    }
+
+    sel_p = "${sub}/main_sel.av"
+    _ = fs.write(sel_p, "import m { B, CB }\n\nfn main {\n  s2 = B { x: 43 }\n  c2 = CB.new(45)\n  puts(\"\${s2.x},\${c2.val}\")\n}\n")
+    if res = process.output(compiler, ["run", sel_p]) {
+      t.check_eq(res.status, 0, "imported inferred generic struct literal and .new through public generic aliases compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "43,45", "imported alias values match expected fields")
+    } else _ {
+      t.fail("failed to run main_sel")
+    }
+
+    bad_s = "${sub}/main_bad_struct.av"
+    _ = fs.write(bad_s, "import m\n\nfn main {\n  s = m.PrivB { x: 42 }\n  puts(s.x)\n}\n")
+    if res = process.output(compiler, ["check", bad_s]) {
+      t.check(res.status > 0 && res.status < 128, "private generic struct alias must be rejected cross-module (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "reports private struct alias error cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check main_bad_struct")
+    }
+
+    bad_c = "${sub}/main_bad_class.av"
+    _ = fs.write(bad_c, "import m\n\nfn main {\n  c = m.PrivCB.new(42)\n  puts(c.val)\n}\n")
+    if res = process.output(compiler, ["check", bad_c]) {
+      t.check(res.status > 0 && res.status < 128, "private generic class alias must be rejected cross-module (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "reports private class alias error cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check main_bad_class")
+    }
+    nil
+  })
+
+  // 4. Inline return inside Mutex.with, each, and Array.new must preserve
+  // pending spawns (both newly spawned in the returning branch and outer
+  // pending spawns).
+  t.test("inline-return-preserves-pending-spawns", () {
+    cases = [
+      ["mutex_branch_spawn_return", "import std.sync\n\nfn run(cond: Bool) {\n  xs = [1, 2, 3]\n  mu = sync.Mutex(Int).new(0)\n  mu.with((v) {\n    _ = v\n    if cond {\n      t = spawn { xs.sum() }\n      _ = t\n      return\n    }\n  })\n  xs.push(1)\n}\n\nfn main {\n  run(true)\n}\n"],
+      ["each_branch_spawn_return", "fn run(cond: Bool) {\n  xs = [1, 2, 3]\n  [1, 2].each((v) {\n    _ = v\n    if cond {\n      t = spawn { xs.sum() }\n      _ = t\n      return\n    }\n  })\n  xs.push(1)\n}\n\nfn main {\n  run(true)\n}\n"],
+      ["array_new_branch_spawn_return", "fn run(cond: Bool) {\n  xs = [1, 2, 3]\n  _ = Array(Int).new(2, (i) {\n    if cond {\n      t = spawn { xs.sum() }\n      _ = t\n      return i\n    }\n    i\n  })\n  xs.push(1)\n}\n\nfn main {\n  run(true)\n}\n"],
+      ["mutex_outer_spawn_return", "import std.sync\n\nfn main {\n  xs = [1, 2, 3]\n  mu = sync.Mutex(Int).new(0)\n  t = spawn { xs.sum() }\n  mu.with((v) {\n    _ = v\n    return\n  })\n  xs.push(1)\n  _ = t.join()\n}\n"],
+      ["each_outer_spawn_return", "fn main {\n  xs = [1, 2, 3]\n  t = spawn { xs.sum() }\n  [1, 2].each((v) {\n    _ = v\n    return\n  })\n  xs.push(1)\n  _ = t.join()\n}\n"],
+      ["array_new_outer_spawn_return", "fn main {\n  xs = [1, 2, 3]\n  t = spawn { xs.sum() }\n  _ = Array(Int).new(2, (i) {\n    return i\n  })\n  xs.push(1)\n  _ = t.join()\n}\n"],
+    ]
+    for c in cases {
+      name = c[0]
+      src = c[1]
+      p = "${dir}/inline_return_${name}.av"
+      _ = fs.write(p, src)
+      if res = process.output(compiler, ["check", p]) {
+        t.check(res.status > 0 && res.status < 128, "${name} must preserve pending spawn across inline return (status=${res.status}): ${res.stderr}")
+        t.check(res.stderr.contains("E4000") && res.stderr.contains("cannot mutate xs") && !res.stderr.contains("internal error"), "${name} reports E4000 cleanly: ${res.stderr}")
+      } else _ {
+        t.fail("failed to check inline_return_${name}")
+      }
+    }
+    nil
+  })
+
+  // 5. Pending spawns across 0-or-more loops and walks, early break/continue,
+  // early inline return, and newly spawned handles abandoned on early exits.
+  t.test("pending-spawns-zero-or-more-loops-walks-and-early-exits", () {
+    cases = [
+      ["while_zero_iters", "fn run(cond: Bool) {\n  xs = [1, 2, 3]\n  h = spawn { xs.sum() }\n  while cond {\n    _ = h.join()\n  }\n  xs.push(1)\n}\n\nfn main {\n  run(false)\n}\n"],
+      ["array_new_zero_iters", "fn run(n: Int) {\n  xs = [1, 2, 3]\n  h = spawn { xs.sum() }\n  _ = Array(Int).new(n, (i) {\n    _ = h.join()\n    i\n  })\n  xs.push(1)\n}\n\nfn main {\n  run(0)\n}\n"],
+      ["each_zero_iters", "fn run(items: Array(Int)) {\n  xs = [1, 2, 3]\n  h = spawn { xs.sum() }\n  items.each (x) {\n    _ = x\n    _ = h.join()\n  }\n  xs.push(1)\n}\n\nfn main {\n  run([])\n}\n"],
+      ["map_zero_iters", "fn run(items: Array(Int)) {\n  xs = [1, 2, 3]\n  h = spawn { xs.sum() }\n  _ = items.map (x) {\n    _ = h.join()\n    x\n  }\n  xs.push(1)\n}\n\nfn main {\n  run([])\n}\n"],
+      ["while_new_spawn_early_break", "fn run(cond: Bool) {\n  xs = [1, 2, 3]\n  while cond {\n    t = spawn { xs.sum() }\n    if cond {\n      break\n    }\n    _ = t.join()\n  }\n  xs.push(1)\n}\n\nfn main {\n  run(true)\n}\n"],
+      ["for_new_spawn_early_continue", "fn run(items: Array(Int)) {\n  xs = [1, 2, 3]\n  for x in items {\n    t = spawn { xs.sum() }\n    if x == 0 {\n      continue\n    }\n    _ = t.join()\n  }\n  xs.push(1)\n}\n\nfn main {\n  run([0])\n}\n"],
+      ["for_new_spawn_early_break", "fn run(items: Array(Int)) {\n  xs = [1, 2, 3]\n  for x in items {\n    t = spawn { xs.sum() }\n    if x == 0 {\n      break\n    }\n    _ = t.join()\n  }\n  xs.push(1)\n}\n\nfn main {\n  run([0])\n}\n"],
+      ["mutex_early_inline_return", "import std.sync\n\nfn run(cond: Bool) {\n  xs = [1, 2, 3]\n  mu = sync.Mutex(Int).new(0)\n  h = spawn { xs.sum() }\n  mu.with (v) {\n    _ = v\n    if cond {\n      return\n    }\n    _ = h.join()\n  }\n  xs.push(1)\n}\n\nfn main {\n  run(true)\n}\n"],
+      ["array_new_early_inline_return", "fn run(n: Int) {\n  xs = [1, 2, 3]\n  h = spawn { xs.sum() }\n  _ = Array(Int).new(n, (i) {\n    if i == 0 {\n      return 0\n    }\n    _ = h.join()\n    i\n  })\n  xs.push(1)\n}\n\nfn main {\n  run(1)\n}\n"],
+      ["each_inline_early_return", "fn run(items: Array(Int)) {\n  xs = [1, 2, 3]\n  h = spawn { xs.sum() }\n  items.each (x) {\n    if x == 0 {\n      return\n    }\n    _ = h.join()\n  }\n  xs.push(1)\n}\n\nfn main {\n  run([0])\n}\n"],
+      ["each_inline_new_spawn_early_return", "fn run(items: Array(Int)) {\n  xs = [1, 2, 3]\n  items.each (x) {\n    t = spawn { xs.sum() }\n    if x == 0 {\n      return\n    }\n    _ = t.join()\n  }\n  xs.push(1)\n}\n\nfn main {\n  run([0])\n}\n"],
+    ]
+    for c in cases {
+      name = c[0]
+      src = c[1]
+      p = "${dir}/pending_${name}.av"
+      _ = fs.write(p, src)
+      if res = process.output(compiler, ["check", p]) {
+        t.check(res.status > 0 && res.status < 128, "${name} must reject mutation while spawn may still be pending (status=${res.status}): ${res.stderr}")
+        t.check(res.stderr.contains("E4000") && res.stderr.contains("cannot mutate xs") && !res.stderr.contains("internal error"), "${name} reports E4000 cleanly: ${res.stderr}")
+      } else _ {
+        t.fail("failed to check pending_${name}")
+      }
+    }
+    nil
+  })
+
+  // 6. Specialized external methods, builtin Buf and Ptr(Void) external
+  // methods, and type-method exclusion in trailing-block absorption.
+  t.test("specialized-external-methods-builtin-ptr-receivers-and-block-absorption", () {
+    p1 = "${dir}/specialized_pair_ok.av"
+    _ = fs.write(p1, "struct Pair(T, U) {\n  pub a: T\n  pub b: U\n}\n\nfn label: String {\n  \"free\"\n}\n\nfn (p: Pair(T, String)) label: String {\n  p.b\n}\n\nfn (p: Pair(T, Int)) call_label: String {\n  _ = p\n  label()\n}\n\nfn (p: Pair(T, String)) run(f: fn(): Int): Int {\n  _ = p\n  f()\n}\n\nfn main {\n  p1 = Pair(Int, Int) { a: 1, b: 2 }\n  p2 = Pair(Int, String) { a: 1, b: \"hi\" }\n  puts(\"\${p1.call_label()},\${p2.label()},\${p2.run () { 7 }}\")\n}\n")
+    if res = process.output(compiler, ["run", p1]) {
+      t.check_eq(res.status, 0, "specialized external method fits Pair(Int, String) and does not collide with free fn on Pair(Int, Int): ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "free,hi,7", "Pair(Int, Int) calls free label() while Pair(Int, String) calls specialized methods")
+    } else _ {
+      t.fail("failed to run specialized_pair_ok")
+    }
+
+    p2 = "${dir}/specialized_pair_bad_call.av"
+    _ = fs.write(p2, "struct Pair(T, U) {\n  pub a: T\n  pub b: U\n}\n\nfn (p: Pair(T, String)) label: String {\n  p.b\n}\n\nfn main {\n  p = Pair(Int, Int) { a: 1, b: 2 }\n  puts(p.label())\n}\n")
+    if res = process.output(compiler, ["check", p2]) {
+      t.check(res.status > 0 && res.status < 128, "calling specialized Pair(T, String).label on Pair(Int, Int) must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "reports missing method cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check specialized_pair_bad_call")
+    }
+
+    p3 = "${dir}/specialized_pair_bad_block.av"
+    _ = fs.write(p3, "struct Pair(T, U) {\n  pub a: T\n  pub b: U\n}\n\nfn (p: Pair(T, String)) run(f: fn(): Int): Int {\n  _ = p\n  f()\n}\n\nfn main {\n  p = Pair(Int, Int) { a: 1, b: 2 }\n  puts(p.run () { 7 })\n}\n")
+    if res = process.output(compiler, ["check", p3]) {
+      t.check(res.status > 0 && res.status < 128, "calling specialized Pair(T, String).run with trailing lambda on Pair(Int, Int) must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "reports specialized trailing-lambda error cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check specialized_pair_bad_block")
+    }
+
+    p4 = "${dir}/builtin_buf_and_ptr_receiver.av"
+    _ = fs.write(p4, "lib ext {\n  fun v_new: Ptr(Void)\n}\n\nfn (b: Buf) helper: Int {\n  b.size\n}\n\nfn (b: Buf) twice: Int {\n  b.helper() * 2\n}\n\nfn (p: Ptr(Void)) tag: Int {\n  _ = p\n  21\n}\n\nfn (p: Ptr(Void)) doubled_tag: Int {\n  p.tag() * 2\n}\n\nfn main {\n  b = Buf.new(4)\n  b.push_byte(1)\n  b.push_byte(2)\n  b.push_byte(3)\n  p = ext.v_new()\n  puts(\"\${b.twice()},\${p.doubled_tag()}\")\n}\n")
+    if res = process.output(compiler, ["check", p4]) {
+      t.check_eq(res.status, 0, "Buf and Ptr(Void) external methods check cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check builtin_buf_and_ptr_receiver")
+    }
+
+    p5 = "${dir}/type_method_not_absorbed_as_instance_block.av"
+    _ = fs.write(p5, "class Foo {\n  pub x: Int\n\n  pub fn initialize(self.x) {}\n\n  pub fn self.apply(f: fn(): Int): Int {\n    f()\n  }\n\n  pub fn apply: Int {\n    self.x\n  }\n}\n\nfn main {\n  f = Foo.new(5)\n  puts(\"\${Foo.apply(() { 9 })},\${f.apply()}\")\n}\n")
+    if res = process.output(compiler, ["run", p5]) {
+      t.check_eq(res.status, 0, "type method Foo.apply(fn) and instance method f.apply() coexist cleanly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "9,5", "Foo.apply and f.apply return expected values")
+    } else _ {
+      t.fail("failed to run type_method_not_absorbed_as_instance_block")
+    }
+    nil
+  })
+
+  t.finish()
+}

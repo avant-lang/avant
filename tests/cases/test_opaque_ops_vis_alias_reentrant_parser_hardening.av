@@ -1,0 +1,272 @@
+// Regression tests covering opaque-call reachability for unchecked compound
+// assignments, json.decode field defaults, and Hash.clone key hooks; lexical
+// scope vs visibility of private late interface opt-ins; short last-name module
+// qualifiers in compile-time consts and enums; pinned type-alias fallback and
+// constants under local shadowing plus dotted-module and aliased field
+// diagnostics; generic function values, typed lambdas in deferred calls,
+// Set(T)/Set(T)? inference, nested array literal widening, and reentrant
+// ExprCtx pre-checked and target-expr state; and parser handling of capitalized
+// variable names and parenthesized tuple comparisons before statement blocks.
+
+import std.fs
+import std.process
+import std.testing
+
+// Extract the MIR text belonging to a single function from `avant dump` output.
+fn extract_mir_fn(dump: String, marker: String): String {
+  lines = dump.split("\n")
+  out = ""
+  in_fn = false
+  for line in lines {
+    if !in_fn {
+      if line.starts_with("fn ") && line.contains(marker) {
+        in_fn = true
+        out = "${line}\n"
+      }
+    } else {
+      out = "${out}${line}\n"
+      if line == "}" {
+        break
+      }
+    }
+  }
+  out
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Opaque-call reachability for unchecked compound assignments,
+  // json.decode field defaults, and Hash.clone key hooks must keep
+  // check.bounds in MIR when gc.collect() is reachable.
+  t.test("opaque-unchecked-compound-json-decode-clone", () {
+    // 1a. Unchecked compound assignment a += b where Acc.+ calls gc.collect().
+    p_compound = "${dir}/opaque_compound_assign.av"
+    _ = fs.write(p_compound, "import std.gc\n\nstruct Acc {\n  pub v: Int\n\n  pub fn +(other: Acc): Acc {\n    gc.collect()\n    Acc { v: self.v + other.v }\n  }\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    helper()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn helper {\n  a = Acc { v: 1 }\n  b = Acc { v: 2 }\n  a += b\n  _ = a\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_compound]) {
+      t.check_eq(dump_res.status, 0, "dump opaque_compound_assign succeeds: ${dump_res.stderr}")
+      main_mir = extract_mir_fn(dump_res.stdout, "main(")
+      t.check(main_mir.size > 0, "MIR dump of opaque_compound_assign contains main")
+      t.check(main_mir.contains("check.bounds"), "unchecked compound assign calling gc.collect() preserves check.bounds in main MIR")
+    } else _ {
+      t.fail("failed to dump opaque_compound_assign.av")
+    }
+    if run_res = process.output(compiler, ["run", p_compound]) {
+      t.check_eq(run_res.status, 0, "opaque_compound_assign runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "opaque_compound_assign prints expected values")
+    } else _ {
+      t.fail("failed to run opaque_compound_assign.av")
+    }
+
+    // 1b. Unchecked json.decode("{}", Cfg) where Cfg field default calls gc.collect().
+    p_json = "${dir}/opaque_json_decode_default.av"
+    _ = fs.write(p_json, "import std.gc\nimport std.json\n\nfn default_n: Int {\n  gc.collect()\n  42\n}\n\nstruct Cfg {\n  pub n: Int = default_n()\n}\n\nfn main {\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    helper()\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn helper {\n  _ = json.decode(\"{}\", Cfg)\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_json]) {
+      t.check_eq(dump_res.status, 0, "dump opaque_json_decode_default succeeds: ${dump_res.stderr}")
+      main_mir = extract_mir_fn(dump_res.stdout, "main(")
+      t.check(main_mir.size > 0, "MIR dump of opaque_json_decode_default contains main")
+      t.check(main_mir.contains("check.bounds"), "unchecked json.decode with field default calling gc.collect() preserves check.bounds in main MIR")
+    } else _ {
+      t.fail("failed to dump opaque_json_decode_default.av")
+    }
+    if run_res = process.output(compiler, ["run", p_json]) {
+      t.check_eq(run_res.status, 0, "opaque_json_decode_default runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "opaque_json_decode_default prints expected values")
+    } else _ {
+      t.fail("failed to run opaque_json_decode_default.av")
+    }
+
+    // 1c. Unchecked h.clone() on Hash(Key, Int) where Key.hash calls gc.collect().
+    p_clone = "${dir}/opaque_hash_clone.av"
+    _ = fs.write(p_clone, "import std.gc\n\nstruct Key {\n  pub id: Int\n\n  pub fn hash(h: Hasher) {\n    gc.collect()\n    h.add(self.id)\n  }\n\n  pub fn equals(other: Key): Bool {\n    self.id == other.id\n  }\n}\n\nfn main {\n  h = [Key { id: 1 }: 10]\n  xs = [10, 20, 30]\n  i = 0\n  while i < xs.size {\n    helper(h)\n    puts(xs[i])\n    i += 1\n  }\n}\n\nfn helper(h: Hash(Key, Int)) {\n  _ = h.clone()\n}\n")
+    if dump_res = process.output(compiler, ["dump", p_clone]) {
+      t.check_eq(dump_res.status, 0, "dump opaque_hash_clone succeeds: ${dump_res.stderr}")
+      main_mir = extract_mir_fn(dump_res.stdout, "main(")
+      t.check(main_mir.size > 0, "MIR dump of opaque_hash_clone contains main")
+      t.check(main_mir.contains("check.bounds"), "unchecked Hash.clone with Key.hash calling gc.collect() preserves check.bounds in main MIR")
+    } else _ {
+      t.fail("failed to dump opaque_hash_clone.av")
+    }
+    if run_res = process.output(compiler, ["run", p_clone]) {
+      t.check_eq(run_res.status, 0, "opaque_hash_clone runs cleanly: ${run_res.stderr}")
+      t.check_eq(run_res.stdout.strip(), "10\n20\n30", "opaque_hash_clone prints expected values")
+    } else _ {
+      t.fail("failed to run opaque_hash_clone.av")
+    }
+    nil
+  })
+
+  // 2. Private late interface opt-ins must resolve default method bodies in
+  // the interface's defining module while restricting visibility to the
+  // opting-in module.
+  t.test("private-late-optin-lexical-scope-and-visibility", () {
+    sub = "${dir}/priv_optin_scope"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/a.av", "fn helper(s: String): String {\n  \"from_a:\${s}\"\n}\n\npub interface Greet {\n  fn tag: String\n  fn greet: String {\n    helper(self.tag())\n  }\n}\n")
+    p_main = "${sub}/main.av"
+    _ = fs.write(p_main, "import a\n\nfn helper(s: String): String {\n  \"HIJACKED:\${s}\"\n}\n\nstruct S {\n  pub name: String\n}\n\npub fn (s: S) tag: String {\n  s.name\n}\n\nS: a.Greet\n\nfn main {\n  puts(S { name: \"x\" }.greet())\n}\n")
+    if res = process.output(compiler, ["run", p_main]) {
+      t.check_eq(res.status, 0, "private late opt-in default method compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "from_a:x", "private late opt-in resolves helper in interface defining module a")
+    } else _ {
+      t.fail("failed to run priv_optin_scope/main.av")
+    }
+
+    // Unrelated third module must not be able to call the private opt-in method.
+    _ = fs.write("${sub}/b.av", "import a\n\nfn helper(s: String): String {\n  \"HIJACKED_B:\${s}\"\n}\n\npub struct S {\n  pub name: String\n}\n\npub fn (s: S) tag: String {\n  s.name\n}\n\nS: a.Greet\n\npub fn via_b: String {\n  S { name: \"y\" }.greet()\n}\n")
+    p_other = "${sub}/other.av"
+    _ = fs.write(p_other, "import a\nimport b\n\nfn main {\n  _ = b.via_b()\n  s = b.S { name: \"z\" }\n  puts(s.greet())\n}\n")
+    if res = process.output(compiler, ["run", p_other]) {
+      t.check(res.status > 0 && res.status < 128, "unrelated third module cannot call private late opt-in method: ${res.stderr}")
+      t.check(res.stderr.contains("greet"), "unrelated third module failure mentions greet: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run priv_optin_scope/other.av")
+    }
+    nil
+  })
+
+  // 3. Short last-name module qualifiers must resolve exported constants in
+  // compile-time const expressions, enum member values, and switch case labels.
+  t.test("short-mod-qualifiers-in-consts-and-enums", () {
+    sub = "${dir}/short_mod_consts_enums"
+    _ = fs.make_dir("${sub}/pkg")
+    _ = fs.write("${sub}/pkg/codes.av", "pub const http_ok = 200\n")
+    p_main = "${sub}/main.av"
+    _ = fs.write(p_main, "import pkg.codes\n\nconst doubled = codes.http_ok * 2\n\nenum Status {\n  ok = codes.http_ok\n  not_found = 404\n}\n\nfn classify(x: Int): String {\n  switch x {\n    case doubled {\n      \"doubled\"\n    }\n    case codes.http_ok {\n      \"ok\"\n    }\n    else {\n      \"other\"\n    }\n  }\n}\n\nfn main {\n  st = Status.from_i(200) ?? Status.not_found\n  puts(\"\${st}:\${doubled}:\${classify(400)}:\${classify(200)}\")\n}\n")
+    if res = process.output(compiler, ["run", p_main]) {
+      t.check_eq(res.status, 0, "short module-qualified consts, enums, and switch cases compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "ok:400:doubled:ok", "short module-qualified const and enum values match expected output")
+    } else _ {
+      t.fail("failed to run short_mod_consts_enums/main.av")
+    }
+    nil
+  })
+
+  // 4. Pinned type-alias fallback under local shadowing, non-generic alias
+  // builtin constants, and dotted-module / aliased-field diagnostics.
+  t.test("pinned-alias-fallback-constants-and-diagnostics", () {
+    // 4a. Builtin type alias with shadowed target name must not fall back to local variable.
+    p_flt_bad = "${dir}/pinned_float_to_s.av"
+    _ = fs.write(p_flt_bad, "type MyFloat = Float64\n\nfn main {\n  Float64 = 42\n  puts(MyFloat.to_s())\n  _ = Float64\n}\n")
+    if res = process.output(compiler, ["run", p_flt_bad]) {
+      t.check(res.status > 0 && res.status < 128, "MyFloat.to_s() under local Float64 shadow fails at compile time: ${res.stderr}")
+      t.check(res.stderr.contains("has no type-level function to_s"), "MyFloat.to_s() reports missing type-level function: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run pinned_float_to_s.av")
+    }
+
+    // 4b. Module-qualified type alias with shadowed target name must not fall back to local variable.
+    p_rx_bad = "${dir}/pinned_regex_to_s.av"
+    _ = fs.write(p_rx_bad, "import std.regex\n\ntype Rx = regex.Regex\n\nfn main {\n  Regex = 42\n  puts(Rx.to_s())\n  _ = Regex\n}\n")
+    if res = process.output(compiler, ["run", p_rx_bad]) {
+      t.check(res.status > 0 && res.status < 128, "Rx.to_s() under local Regex shadow fails at compile time: ${res.stderr}")
+      t.check(res.stderr.contains("has no type-level function to_s"), "Rx.to_s() reports missing type-level function: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run pinned_regex_to_s.av")
+    }
+
+    // 4c. Non-generic check_field alias constants under local shadowing.
+    p_consts = "${dir}/pinned_alias_consts.av"
+    _ = fs.write(p_consts, "type MyFloat = Float64\ntype MyInt = Int32\n\nfn main {\n  Float64 = 1\n  Int32 = 2\n  p = MyFloat.pi\n  m = MyInt.max\n  puts(\"\${p > 3.14}:\${m}\")\n  _ = Float64\n  _ = Int32\n}\n")
+    if res = process.output(compiler, ["run", p_consts]) {
+      t.check_eq(res.status, 0, "MyFloat.pi and MyInt.max under local shadowing compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "true:2147483647", "MyFloat.pi and MyInt.max return builtin constants")
+    } else _ {
+      t.fail("failed to run pinned_alias_consts.av")
+    }
+
+    // 4d. Dotted-module instance method call on type receiver reports instance method error.
+    sub_dot = "${dir}/dotted_mod_diag"
+    _ = fs.make_dir("${sub_dot}/pkg")
+    _ = fs.write("${sub_dot}/pkg/sub.av", "pub struct Box {\n  pub v: Int\n\n  pub fn inst: Int {\n    self.v\n  }\n}\n")
+    p_dot = "${sub_dot}/main.av"
+    _ = fs.write(p_dot, "import pkg.sub\n\nfn main {\n  _ = pkg.sub.Box.inst()\n}\n")
+    if res = process.output(compiler, ["run", p_dot]) {
+      t.check(res.status > 0 && res.status < 128, "pkg.sub.Box.inst() fails at compile time: ${res.stderr}")
+      t.check(res.stderr.contains("is an instance method"), "pkg.sub.Box.inst() reports instance method diagnostic: ${res.stderr}")
+      t.check(!res.stderr.contains("unknown name pkg"), "pkg.sub.Box.inst() does not report unknown name pkg: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run dotted_mod_diag/main.av")
+    }
+
+    // 4e. Module-qualified alias missing field reports missing type-level function.
+    sub_al = "${dir}/mod_alias_field_diag"
+    _ = fs.make_dir(sub_al)
+    _ = fs.write("${sub_al}/m.av", "pub struct Target {\n  pub v: Int\n}\n\npub type Alias = Target\n")
+    p_al = "${sub_al}/main.av"
+    _ = fs.write(p_al, "import m\n\nfn main {\n  _ = m.Alias.missing\n}\n")
+    if res = process.output(compiler, ["run", p_al]) {
+      t.check(res.status > 0 && res.status < 128, "m.Alias.missing fails at compile time: ${res.stderr}")
+      t.check(res.stderr.contains("has no type-level function"), "m.Alias.missing reports missing type-level function: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run mod_alias_field_diag/main.av")
+    }
+    nil
+  })
+
+  // 5. Generic fn values, typed lambdas in deferred calls, Set(T)/Set(T)?
+  // inference, nested array literal widening, and reentrant ExprCtx state.
+  t.test("generic-fn-typed-lambda-set-infer-nested-arr-reentrant-ctx", () {
+    // 5a. Generic fn values, typed lambdas in deferred calls, Set(T)/Set(T)?
+    // inference, and nested array literal widening.
+    p_gen = "${dir}/generic_fn_set_nested.av"
+    _ = fs.write(p_gen, "struct Mapper(T, U) {\n  pub f: fn(T): U\n}\n\nfn inc(x: Int): Int {\n  x + 1\n}\n\nfn wrap(f: fn(T): U): fn(T): U {\n  f\n}\n\nstruct Runner {}\n\nfn (r: Runner) wrap(f: fn(T): U): fn(T): U {\n  f\n}\n\nfn map_set(s: Set(T), f: fn(T): U): Array(U) {\n  out: Array(U) = []\n  for x in s {\n    out.push(f(x))\n  }\n  out\n}\n\nstruct Bag(T) {\n  pub items: Set(T)\n}\n\nstruct Holder(T) {\n  pub s: Set(T)?\n}\n\nclass BoxSet(T) {\n  pub items: Set(T)\n\n  pub fn initialize(self.items) {}\n}\n\nfn take(xs: Array(Array(Int | String))): String {\n  \"\${xs[0][0]}\"\n}\n\nfn main {\n  m = Mapper { f: inc }\n  wf = wrap((x: Int) { x + 1 })\n  rf = Runner {}.wrap((x: Int) { x + 1 })\n  ms = map_set([1, 2, 3], (x) { x * 2 })\n  ms_sum = 0\n  for v in ms {\n    ms_sum += v\n  }\n  bag = Bag { items: [1, 2, 3] }\n  h = Holder { s: [1, 2, 2, 3] }\n  h_sz = if inner = h.s { inner.size } else { 0 }\n  bs = BoxSet.new([1, 2, 3])\n  nested = take([[1]])\n  puts(\"\${m.f(41)}:\${wf(10)}:\${rf(20)}:\${ms_sum}:\${bag.items.size}:\${h_sz}:\${bs.items.size}:\${nested}\")\n}\n")
+    if res = process.output(compiler, ["run", p_gen]) {
+      t.check_eq(res.status, 0, "generic fn values, typed lambdas, Set inference, and nested array widening compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42:11:21:12:3:3:3:1", "all generic inference and widening expressions produce expected results")
+    } else _ {
+      t.fail("failed to run generic_fn_set_nested.av")
+    }
+
+    // 5b. Reentrant pre_exprs stack across nested receiver rewrites.
+    sub_pre = "${dir}/reentrant_pre_exprs"
+    _ = fs.make_dir(sub_pre)
+    _ = fs.write("${sub_pre}/m.av", "pub enum Color {\n  red\n  wrong\n}\n\npub fn get_color: Color {\n  Color.red\n}\n")
+    p_pre = "${sub_pre}/main.av"
+    _ = fs.write(p_pre, "import m\n\nfn get_color: m.Color {\n  m.Color.wrong\n}\n\nclass NumBox {\n  pub vals: Array(Int)\n\n  pub fn initialize(self.vals) {}\n\n  pub fn [](i: Int): Int {\n    self.vals[i]\n  }\n\n  pub fn []=(i: Int, v: Int) {\n    self.vals[i] = v\n    puts(\"box:\${i}:\${v}\")\n  }\n}\n\nfn (s: String) to_box: NumBox {\n  NumBox.new([s.size])\n}\n\nfn main {\n  b = m.get_color().to_s().to_box()\n  b[0] += 5\n}\n")
+    if res = process.output(compiler, ["run", p_pre]) {
+      t.check_eq(res.status, 0, "nested pre-checked receiver chain compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "box:0:8", "nested pre_exprs preserves m.get_color() as Color.red (size 3 + 5 = 8)")
+    } else _ {
+      t.fail("failed to run reentrant_pre_exprs/main.av")
+    }
+
+    // 5c. Reentrant target_expr save/restore when LHS subexpression assigns.
+    p_tgt = "${dir}/reentrant_target_expr.av"
+    _ = fs.write(p_tgt, "lib c_hooks {\n  struct Hook {\n    cb: (fn(Int32): Int32)?\n    tag: Int32\n  }\n\n  fun calloc(nmemb: Int, size: Int): Ptr(Void)\n  fun free(p: Ptr(Void))\n}\n\nfn triple(x: Int32): Int32 {\n  x * 3\n}\n\nfn main {\n  raw = c_hooks.calloc(1, Hook.size)\n  hp = raw.as(Hook)\n  hp.tag = 7\n  arr = [hp]\n  idx = [1]\n  arr[if true {\n    idx[0] = 0\n    idx[0]\n  } else {\n    0\n  }].cb = triple\n  puts(\"\${idx[0]}:\${hp.tag.to_i()}\")\n  c_hooks.free(raw)\n}\n")
+    if res = process.output(compiler, ["run", p_tgt]) {
+      t.check_eq(res.status, 0, "C function-pointer field assignment with inner LHS assignment compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "0:7", "inner LHS assignment executes and preserves C fn-pointer target_expr")
+    } else _ {
+      t.fail("failed to run reentrant_target_expr.av")
+    }
+    nil
+  })
+
+  // 6. Parser support for capitalized variable names before statement blocks
+  // and parenthesized multi-element tuples in condition heads.
+  t.test("parser-capitalized-cond-and-paren-tuple-head", () {
+    p_cap = "${dir}/parser_capitalized_cond.av"
+    _ = fs.write(p_cap, "fn pick(Flag: Bool, x: Int): Int {\n  if Flag {\n    x\n  } else {\n    0\n  }\n}\n\nfn main {\n  puts(\"\${pick(true, 9)}:\${pick(false, 9)}\")\n}\n")
+    if res = process.output(compiler, ["run", p_cap]) {
+      t.check_eq(res.status, 0, "capitalized variable name before if block compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "9:0", "pick(true/false) produces expected output")
+    } else _ {
+      t.fail("failed to run parser_capitalized_cond.av")
+    }
+
+    p_tup = "${dir}/parser_paren_tuple_head.av"
+    _ = fs.write(p_tup, "fn main {\n  a = 1\n  b = 2\n  p = (1, 2)\n  if p == (a, b) {\n    puts(\"same\")\n  }\n}\n")
+    if res = process.output(compiler, ["run", p_tup]) {
+      t.check_eq(res.status, 0, "parenthesized tuple comparison before if block compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "same", "tuple equality in if-head prints same")
+    } else _ {
+      t.fail("failed to run parser_paren_tuple_head.av")
+    }
+    nil
+  })
+
+  t.finish()
+}

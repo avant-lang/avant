@@ -126,6 +126,7 @@ pub class Ty {
   // before the call picks its function: the literal may still become the
   // Set a parameter asks for (Checker.lit_set_fits).
   pub lit_arr: Bool = false
+  pub lit_has_nil: Bool = false
   // A recursive alias's union (`type J = Int | Array(J)`): a union named
   // by its alias (name, mod_name, label), whose members reach this same
   // Ty again inside an Array's element or a Hash's value. It is one type
@@ -182,6 +183,8 @@ pub class Ty {
   pub fn is_hash: Bool { self.kind == tyk_hash }
   // A Set(T): a hash of T to Bool named "Set" (ty_set), whose members
   // are the set's (add, contains, delete, ...), not the hash's.
+  // Note: because Set(T) uses tyk_hash, is_hash() returns true for Set(T)
+  // as well (relied on by ty_holds_mutable_ref_seen below).
   pub fn is_set: Bool { self.kind == tyk_hash && self.name == "Set" }
   pub fn is_buf: Bool { self.kind == tyk_buf }
   pub fn is_bytes: Bool { self.kind == tyk_bytes }
@@ -368,6 +371,9 @@ pub class Ty {
       return self.name == other.name
     }
     if k == tyk_union {
+      if self.rec != other.rec {
+        return false
+      }
       if self.rec && other.rec {
         return self.name == other.name && self.mod_name == other.mod_name
       }
@@ -384,6 +390,9 @@ pub class Ty {
       return true
     }
     if k == tyk_iface {
+      if self.mod_name.size > 0 && other.mod_name.size > 0 && self.mod_name != other.mod_name {
+        return false
+      }
       if self.name == other.name && self.ty_args.size == other.ty_args.size {
         for i, ty_arg in self.ty_args {
           if !ty_arg.same_as(other.ty_args[i]) {
@@ -929,7 +938,7 @@ pub fn ty_has_var(ty: Ty): Bool {
 fn mangle_ty_arg(ty: Ty): String {
   s = mangle_ty(ty)
   k = ty.kind
-  if k == tyk_union || k == tyk_array || k == tyk_ptr || k == tyk_join || k == tyk_hash || k == tyk_fn {
+  if k == tyk_union || k == tyk_array || k == tyk_carray || k == tyk_ptr || k == tyk_join || k == tyk_hash || k == tyk_fn {
     return "L_${s}_R"
   }
   s
@@ -981,6 +990,12 @@ pub fn mangle_ty(ty: Ty): String {
       return "Array_${mangle_ty_arg(e)}"
     }
     return "Array"
+  }
+  if k == tyk_carray {
+    if e = ty.inner {
+      return "CArray_${ty.count}_${mangle_ty_arg(e)}"
+    }
+    return "CArray_${ty.count}"
   }
   if k == tyk_ptr {
     if e = ty.inner {
@@ -1056,6 +1071,95 @@ pub fn mangle_ty(ty: Ty): String {
     return ty.emit_base
   }
   ty.name
+}
+
+// Injective structural key for a type, used for generic instantiation caches
+// so compound types (Array(Int), Int | String, Ptr(Int), fn(...)) can never
+// collide with user-defined nominal types (Array_Int, Int_String, etc.).
+pub fn canon_ty_key(ty: Ty): String {
+  if ty.c_scalar > 0 {
+    return "CS(${ty.c_scalar})"
+  }
+  k = ty.kind
+  if k == tyk_join {
+    if e = ty.inner {
+      return "J(${canon_ty_key(e)})"
+    }
+    return "J()"
+  }
+  if k == tyk_array {
+    if e = ty.inner {
+      return "A(${canon_ty_key(e)})"
+    }
+    return "A()"
+  }
+  if ty.is_set() {
+    if ke = ty.key {
+      return "S(${canon_ty_key(ke)})"
+    }
+    return "S()"
+  }
+  if k == tyk_hash {
+    ks = if ke = ty.key { canon_ty_key(ke) } else { "" }
+    vs = if va = ty.val { canon_ty_key(va) } else { "" }
+    return "H(${ks},${vs})"
+  }
+  if k == tyk_ptr {
+    if e = ty.inner {
+      return "P(${canon_ty_key(e)})"
+    }
+    return "P()"
+  }
+  if k == tyk_carray {
+    es = if e = ty.inner { canon_ty_key(e) } else { "" }
+    return "CA(${es};${ty.count})"
+  }
+  if k == tyk_union && ty.rec {
+    return "RU(${ty.mod_name}::${ty.name})"
+  }
+  if k == tyk_union {
+    buf = Buf.new()
+    buf.push_str("U(")
+    for i, m in ty.members {
+      if i > 0 {
+        buf.push_str("|")
+      }
+      buf.push_str(canon_ty_key(m))
+    }
+    buf.push_str(")")
+    return buf.to_s()
+  }
+  if k == tyk_fn {
+    buf = Buf.new()
+    buf.push_str("F(")
+    for i, m in ty.members {
+      if i > 0 {
+        buf.push_str(",")
+      }
+      buf.push_str(canon_ty_key(m))
+    }
+    buf.push_str("->")
+    if r = ty.inner {
+      buf.push_str(canon_ty_key(r))
+    } else {
+      buf.push_str("Void")
+    }
+    buf.push_str(")")
+    return buf.to_s()
+  }
+  if ty.origin.size > 0 && ty.ty_args.size > 0 {
+    buf = Buf.new()
+    buf.push_str("G(${ty.mod_name}::${ty.origin}<")
+    for i, a in ty.ty_args {
+      if i > 0 {
+        buf.push_str(",")
+      }
+      buf.push_str(canon_ty_key(a))
+    }
+    buf.push_str(">)")
+    return buf.to_s()
+  }
+  "N(${k}:${ty.mod_name}::${ty.name})"
 }
 
 pub fn mod_emit_prefix(mod_name: String): String {
@@ -1214,6 +1318,10 @@ pub fn ty_app(kind: Int, name: String, origin: String, label: String, args: Arra
 
 pub fn ty_flatten_into(ty: Ty, into: Array(Ty)) {
   if ty.is_union() {
+    if ty.rec && ty.members.size == 0 {
+      into.push(ty)
+      return
+    }
     for member in ty.members {
       ty_flatten_into(member, into)
     }
@@ -1228,6 +1336,11 @@ pub fn ty_flatten_into(ty: Ty, into: Array(Ty)) {
 // sort before `Nil`). The other members by shown name; equal shown names
 // (same-named types from different modules) are ordered by their
 // module-qualified key, so both written orders build one member list.
+// Union member ordering: Nil is always tag 0 (and Void next), so all-zero
+// bytes already represent nil for every nilable union, both single-word and
+// tagged, including inside inline C arrays (T[N]). Do not add explicit nil
+// tag initialization loops in lowering; they are unnecessary and obscure
+// this invariant.
 pub fn ty_member_before(a: Ty, b: Ty): Bool {
   if a.is_nil() || b.is_nil() {
     return a.is_nil() && !b.is_nil()
@@ -1316,6 +1429,15 @@ pub fn ty_qual_key(ty: Ty): String {
     buf.push_str(")")
     return buf.to_s()
   }
+  if k == tyk_carray {
+    if e = ty.inner {
+      buf.push_str(ty_qual_key(e))
+    }
+    buf.push_str("[")
+    buf.push_str(ty.count.to_s())
+    buf.push_str("]")
+    return buf.to_s()
+  }
   if ty.mod_name.size > 0 {
     buf.push_str(ty.mod_name)
     buf.push_str(".")
@@ -1399,7 +1521,9 @@ pub fn ty_union_build(types: Array(Ty)): Ty {
 }
 
 // The recursive aliases t holds in its parts (an Array's element, a
-// Hash's key or value, a union's member), each once; not looking into one.
+// Hash's key or value, a union's member, a function type's parameter or
+// return type, a JoinHandle or Ptr inner type, or a generic's type
+// arguments), each once; not looking into one.
 pub fn ty_rec_parts(t: Ty, out: Array(Ty)) {
   if t.rec {
     for o in out {
@@ -1410,7 +1534,7 @@ pub fn ty_rec_parts(t: Ty, out: Array(Ty)) {
     out.push(t)
     return
   }
-  if t.is_array() || t.is_hash() || t.is_union() {
+  if t.is_array() || t.is_carray() || t.is_hash() || t.is_union() || t.is_fn() || t.is_join() || t.is_ptr() {
     if i = t.inner {
       ty_rec_parts(i, out)
     }
@@ -1423,6 +1547,9 @@ pub fn ty_rec_parts(t: Ty, out: Array(Ty)) {
     for m in t.members {
       ty_rec_parts(m, out)
     }
+  }
+  for a in t.ty_args {
+    ty_rec_parts(a, out)
   }
 }
 
@@ -1496,7 +1623,7 @@ pub fn ty_nilable(inner: Ty): Ty {
 // rule for a `fun` signature (checker/register.av) read this one
 // definition.
 pub fn ty_opt_ref(t: Ty): Ty? {
-  if !t.is_union() || t.members.size != 2 {
+  if t.rec || !t.is_union() || t.members.size != 2 {
     return nil
   }
   for m in t.members {
@@ -1852,26 +1979,59 @@ pub fn ty_has_zero(t: Ty): Bool {
 }
 
 // Whether a value of type t is, or holds, a reference to an object that
-// can change: a class, an array, a hash, a Buf, or a struct or union
-// holding one. Copies of such a value share the object. A String and
-// Bytes cannot change; a number, a Bool, a function value, a pointer and
-// a JoinHandle are not counted.
+// can change or be consumed: a class, an array, a hash/Set, a Buf, a
+// Task/JoinHandle, or a struct or union holding one. Copies of such a
+// value share the underlying object or single-use handle. A String and
+// Bytes cannot change; a number, a Bool, a function value, and a pointer
+// are not counted.
 pub fn ty_holds_mutable_ref(t: Ty): Bool {
-  if t.is_class() || t.is_array() || t.is_hash() || t.is_buf() {
+  ty_holds_mutable_ref_seen(t, Set(String).new())
+}
+
+fn ty_holds_mutable_ref_seen(t: Ty, seen: Set(String)): Bool {
+  // t.is_hash() also covers Set(T), which shares tyk_hash (see is_hash/is_set above).
+  if t.is_class() || t.is_array() || t.is_hash() || t.is_buf() || t.is_join() {
     return true
   }
+  if t.is_carray() {
+    if ce = t.inner {
+      return ty_holds_mutable_ref_seen(ce, seen)
+    }
+    return false
+  }
   if t.is_union() {
+    if t.name.size > 0 && !seen.add("U:${t.mod_name}::${t.name}") {
+      return false
+    }
     for m in t.members {
-      if ty_holds_mutable_ref(m) {
+      if ty_holds_mutable_ref_seen(m, seen) {
         return true
       }
     }
     return false
   }
   if t.is_struct() {
+    if !seen.add("S:${t.mod_name}::${t.name}") {
+      return false
+    }
     for f in t.fields {
-      if ty_holds_mutable_ref(f.ty) {
+      if ty_holds_mutable_ref_seen(f.ty, seen) {
         return true
+      }
+    }
+    return false
+  }
+  if t.is_adt() {
+    if !seen.add("A:${t.mod_name}::${t.name}") {
+      return false
+    }
+    if info = t.members_of {
+      for row in info.payloads {
+        for pt in row {
+          if ty_holds_mutable_ref_seen(pt, seen) {
+            return true
+          }
+        }
       }
     }
   }
@@ -1883,6 +2043,12 @@ pub fn ty_holds_mutable_ref(t: Ty): Bool {
 pub fn ty_zero_stores(t: Ty): Bool {
   if t.is_string() {
     return true
+  }
+  if t.is_carray() {
+    if e = t.inner {
+      return ty_zero_stores(e)
+    }
+    return false
   }
   if t.is_struct() {
     for f in t.fields {
@@ -1897,27 +2063,61 @@ pub fn ty_zero_stores(t: Ty): Bool {
 // Whether a value of t holds a Ptr: the type itself, a struct field, a
 // union's member (an optional's value).
 pub fn ty_holds_ptr(t: Ty): Bool {
+  ty_holds_ptr_seen(t, Set(String).new())
+}
+
+fn ty_holds_ptr_seen(t: Ty, seen: Set(String)): Bool {
   if t.is_ptr() {
     return true
   }
-  if t.is_carray() {
+  if t.is_carray() || t.is_array() {
     if ce = t.inner {
-      return ty_holds_ptr(ce)
+      return ty_holds_ptr_seen(ce, seen)
+    }
+    return false
+  }
+  if t.is_hash() {
+    if k = t.key, ty_holds_ptr_seen(k, seen) {
+      return true
+    }
+    if v = t.val, ty_holds_ptr_seen(v, seen) {
+      return true
     }
     return false
   }
   if t.is_union() {
+    if t.name.size > 0 && !seen.add("U:${canon_ty_key(t)}") {
+      return false
+    }
     for m in t.members {
-      if ty_holds_ptr(m) {
+      if ty_holds_ptr_seen(m, seen) {
         return true
       }
     }
     return false
   }
-  if t.is_struct() {
+  if t.is_struct() || t.is_class() || t.is_clayout() {
+    if !seen.add("F:${canon_ty_key(t)}") {
+      return false
+    }
     for f in t.fields {
-      if ty_holds_ptr(f.ty) {
+      if ty_holds_ptr_seen(f.ty, seen) {
         return true
+      }
+    }
+    return false
+  }
+  if t.is_adt() {
+    if !seen.add("A:${canon_ty_key(t)}") {
+      return false
+    }
+    if info = t.members_of {
+      for row in info.payloads {
+        for pt in row {
+          if ty_holds_ptr_seen(pt, seen) {
+            return true
+          }
+        }
       }
     }
   }

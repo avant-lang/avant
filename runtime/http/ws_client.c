@@ -26,6 +26,7 @@ typedef struct WsClient {
   size_t frag_len;
   size_t frag_cap;
   int frag_opcode;
+  uint32_t frag_frames;
   size_t max_message; /* the largest message taken (1009 past it) */
   char expected_accept[29];
   int handshake_done;
@@ -55,12 +56,16 @@ typedef struct WsClient {
   size_t in_bytes;
   WsOut *out_head;
   WsOut *out_tail;
+  size_t out_bytes;
   pthread_mutex_t mu;
   pthread_cond_t cond;
   int users; /* operations in progress on it, under g_ws_client_mu */
 } WsClient;
 
 #define WS_CLIENT_INBOX_MAX (64u * 1024u * 1024u)
+#define WS_CLIENT_OUT_MAX (1024u * 1024u)
+#define WS_CLIENT_MAX_TIMEOUT_MS 3153600000000LL
+#define WS_CLIENT_MAX_FRAG_FRAMES 1024u
 
 static void ws_client_fail(WsClient *c, int code);
 
@@ -69,20 +74,37 @@ static void ws_client_inbox_push(WsClient *c, int is_text, int is_close,
   size_t charge = len <= SIZE_MAX - sizeof(WsClientMsg) ? len + sizeof(WsClientMsg) : SIZE_MAX;
   pthread_mutex_lock(&c->mu);
   if (!is_close && (charge > WS_CLIENT_INBOX_MAX || c->in_bytes > WS_CLIENT_INBOX_MAX - charge)) {
+    pthread_mutex_unlock(&c->mu);
+    ws_client_fail(c, 1009);
+    pthread_mutex_lock(&c->mu);
     c->closed = 1;
     pthread_cond_broadcast(&c->cond);
     pthread_mutex_unlock(&c->mu);
-    ws_client_fail(c, 1009);
     return;
   }
   pthread_mutex_unlock(&c->mu);
   WsClientMsg *m = (WsClientMsg *)calloc(1, sizeof(WsClientMsg));
-  if (!m) { return; }
+  if (!m) {
+    if (is_close) {
+      pthread_mutex_lock(&c->mu);
+      pthread_cond_broadcast(&c->cond);
+      pthread_mutex_unlock(&c->mu);
+    }
+    return;
+  }
   m->is_text = is_text;
   m->is_close = is_close;
   if (len > 0) {
     m->data = (char *)malloc(len);
-    if (!m->data) { free(m); return; }
+    if (!m->data) {
+      free(m);
+      if (is_close) {
+        pthread_mutex_lock(&c->mu);
+        pthread_cond_broadcast(&c->cond);
+        pthread_mutex_unlock(&c->mu);
+      }
+      return;
+    }
     memcpy(m->data, data, len);
   }
   m->len = len;
@@ -90,7 +112,11 @@ static void ws_client_inbox_push(WsClient *c, int is_text, int is_close,
   if (c->in_tail) { c->in_tail->next = m; } else { c->in_head = m; }
   c->in_tail = m;
   c->in_bytes += charge;
-  pthread_cond_signal(&c->cond);
+  if (is_close) {
+    pthread_cond_broadcast(&c->cond);
+  } else {
+    pthread_cond_signal(&c->cond);
+  }
   pthread_mutex_unlock(&c->mu);
 }
 
@@ -110,6 +136,11 @@ static void ws_client_flush(WsClient *c) {
                                     want, 0);
       if (written < 0) { written = 0; }
       node->off += (size_t)written;
+      if (c->out_bytes >= (size_t)written) {
+        c->out_bytes -= (size_t)written;
+      } else {
+        c->out_bytes = 0;
+      }
       if (written < want) {
         full = 1;
         break;
@@ -117,7 +148,10 @@ static void ws_client_flush(WsClient *c) {
     }
     if (full) { break; }
     c->out_head = node->next;
-    if (!c->out_head) { c->out_tail = NULL; }
+    if (!c->out_head) {
+      c->out_tail = NULL;
+      c->out_bytes = 0;
+    }
     free(node->data);
     free(node);
   }
@@ -177,10 +211,23 @@ static int ws_client_send_frame(WsClient *c, int opcode, const char *payload,
       header[header_len++] = (char)(len >> (j * 8));
     }
   }
+  if (len > SIZE_MAX - (header_len + 4)) { return 2; }
+  framed_len = header_len + 4 + len;
+  pthread_mutex_lock(&c->mu);
+  if (c->closed) {
+    pthread_mutex_unlock(&c->mu);
+    return 0;
+  }
+  if (opcode != 8 && c->out_bytes > 0 &&
+      (framed_len > WS_CLIENT_OUT_MAX ||
+       c->out_bytes > WS_CLIENT_OUT_MAX - framed_len)) {
+    pthread_mutex_unlock(&c->mu);
+    return 2;
+  }
+  pthread_mutex_unlock(&c->mu);
   ws_client_random(mask, 4);
   memcpy(header + header_len, mask, 4);
   header_len += 4;
-  framed_len = header_len + len;
   framed = (char *)malloc(framed_len ? framed_len : 1);
   if (!framed) { return 2; }
   memcpy(framed, header, header_len);
@@ -198,8 +245,17 @@ static int ws_client_send_frame(WsClient *c, int opcode, const char *payload,
     free(node);
     return 0;
   }
+  if (opcode != 8 && c->out_bytes > 0 &&
+      (framed_len > WS_CLIENT_OUT_MAX ||
+       c->out_bytes > WS_CLIENT_OUT_MAX - framed_len)) {
+    pthread_mutex_unlock(&c->mu);
+    free(framed);
+    free(node);
+    return 2;
+  }
   if (c->out_tail) { c->out_tail->next = node; } else { c->out_head = node; }
   c->out_tail = node;
+  c->out_bytes += framed_len;
   pthread_mutex_unlock(&c->mu);
   if (c->loop) { us_wakeup_loop(c->loop); }
   return 1;
@@ -301,6 +357,7 @@ static void ws_client_fail(WsClient *c, int code) {
  * lock, so a reader holding the mutex could miss the change it waited
  * for. */
 static void ws_client_process(WsClient *c) {
+  size_t off = 0;
   if (c->failed || c->close_clean) {
     /* Nothing more is read once the connection has failed or the
      * server's close frame has come (RFC 6455 5.5.1: nothing follows it);
@@ -308,21 +365,18 @@ static void ws_client_process(WsClient *c) {
      * close as another end. */
     return;
   }
-  for (;;) {
-    unsigned char *buf = (unsigned char *)c->buf;
-    size_t len = c->len;
+  while (off < c->len) {
+    unsigned char *buf = (unsigned char *)c->buf + off;
+    size_t len = c->len - off;
     if (!c->handshake_done) {
       size_t head_len = 0;
       int hs = ws_client_handshake((const char *)buf, len, c->expected_accept,
                                    &head_len);
       if (hs == 0) {
-        return;
+        break;
       }
       if (hs > 0) {
-        if (c->len > head_len) {
-          memmove(c->buf, c->buf + head_len, c->len - head_len);
-        }
-        c->len -= head_len;
+        off += head_len;
       }
       pthread_mutex_lock(&c->mu);
       c->handshake_done = 1;
@@ -332,8 +386,7 @@ static void ws_client_process(WsClient *c) {
       }
       pthread_cond_broadcast(&c->cond);
       pthread_mutex_unlock(&c->mu);
-      if (hs < 0) { return; }
-      if (c->len == 0) { return; }
+      if (hs < 0) { break; }
       continue;
     }
     {
@@ -349,12 +402,18 @@ static void ws_client_process(WsClient *c) {
         if (st != WS_FRAME_PARTIAL) {
           ws_client_fail(c, st);
         }
-        return;
+        break;
       }
       frame_len = f.header_len + payload_len;
       payload = buf + f.header_len;
       if (opcode == 9) {
-        ws_client_send_frame(c, 10, (const char *)payload, payload_len);
+        int rc = ws_client_send_frame(c, 10, (const char *)payload, payload_len);
+        if (rc == 2) {
+          ws_client_fail(c, 1008);
+          break;
+        } else if (rc == 0) {
+          break;
+        }
       } else if (opcode == 10) {
         /* A pong: nothing to do. */
       } else if (opcode == 8) {
@@ -365,7 +424,7 @@ static void ws_client_process(WsClient *c) {
         st = ws_close_payload(payload, payload_len, &code, &reason, &reason_len);
         if (st) {
           ws_client_fail(c, st);
-          return;
+          break;
         }
         pthread_mutex_lock(&c->mu);
         c->close_code = code;
@@ -383,27 +442,33 @@ static void ws_client_process(WsClient *c) {
         }
         pthread_mutex_lock(&c->mu);
         c->closed = 1;
+        pthread_cond_broadcast(&c->cond);
         pthread_mutex_unlock(&c->mu);
         ws_client_inbox_push(c, 0, 1, NULL, 0);
-        if (c->len > frame_len) {
-          memmove(c->buf, c->buf + frame_len, c->len - frame_len);
-        }
-        c->len -= frame_len;
-        return;
+        off += frame_len;
+        break;
       } else if (opcode == 0 || !fin) {
         /* A fragment: ws_frame_next has checked that it begins a message
          * or continues the one begun, and that the message stays within
          * the limit. */
+        if (opcode != 0) {
+          c->frag_opcode = opcode;
+          c->frag_frames = 1;
+        } else {
+          if (++c->frag_frames > WS_CLIENT_MAX_FRAG_FRAMES) {
+            ws_client_fail(c, 1009);
+            break;
+          }
+        }
         if (c->frag_len + payload_len > c->frag_cap) {
           size_t want = c->frag_cap ? c->frag_cap * 2 : 1024;
           char *next;
           while (want < c->frag_len + payload_len) { want *= 2; }
           next = (char *)realloc(c->frag, want);
-          if (!next) { ws_client_fail(c, 1011); return; }
+          if (!next) { ws_client_fail(c, 1011); break; }
           c->frag = next;
           c->frag_cap = want;
         }
-        if (opcode != 0) { c->frag_opcode = opcode; }
         if (payload_len > 0) {
           memcpy(c->frag + c->frag_len, payload, payload_len);
         }
@@ -412,27 +477,33 @@ static void ws_client_process(WsClient *c) {
           if (c->frag_opcode == 1 &&
               !ws_utf8_valid((const unsigned char *)c->frag, c->frag_len)) {
             ws_client_fail(c, 1007);
-            return;
+            break;
           }
           ws_client_inbox_push(c, c->frag_opcode == 1, 0, c->frag,
                                c->frag_len);
           c->frag_len = 0;
           c->frag_opcode = -1;
+          c->frag_frames = 0;
         }
       } else {
         if (opcode == 1 && !ws_utf8_valid(payload, payload_len)) {
           ws_client_fail(c, 1007);
-          return;
+          break;
         }
         ws_client_inbox_push(c, opcode == 1, 0, (const char *)payload,
                              payload_len);
       }
-      if (c->len > frame_len) {
-        memmove(c->buf, c->buf + frame_len, c->len - frame_len);
+      off += frame_len;
+      if (c->failed || c->close_clean) {
+        break;
       }
-      c->len -= frame_len;
-      if (c->len == 0) { return; }
     }
+  }
+  if (off > 0) {
+    if (c->len > off) {
+      memmove(c->buf, c->buf + off, c->len - off);
+    }
+    c->len -= off;
   }
 }
 
@@ -508,6 +579,7 @@ static struct us_socket_t *ws_client_on_close(struct us_socket_t *s, int code,
   (void)reason;
   pthread_mutex_lock(&c->mu);
   c->closed = 1;
+  pthread_cond_broadcast(&c->cond);
   pthread_mutex_unlock(&c->mu);
   ws_client_inbox_push(c, 0, 1, NULL, 0);
   return s;
@@ -585,6 +657,8 @@ static void ws_client_free(WsClient *c) {
     free(c->out_head);
     c->out_head = next;
   }
+  c->out_tail = NULL;
+  c->out_bytes = 0;
   if (c->ctx) { us_socket_context_free(0, c->ctx); }
   if (c->loop) { us_loop_free(c->loop); }
   free(c->buf);
@@ -698,18 +772,24 @@ avant_int avant_ws_client_connect(const char *host, avant_int port,
    * snprintf would have written, so a target or a host longer than about
    * 1,900 bytes overran both buffers (glibc's fortified memcpy stopped
    * the program: "buffer overflow detected", SIGABRT). */
-#define WS_CLIENT_HANDSHAKE "GET %s HTTP/1.1\r\nHost: %s:%d\r\n" \
-                            "Upgrade: websocket\r\nConnection: Upgrade\r\n" \
-                            "Sec-WebSocket-Key: %s\r\n" \
-                            "Sec-WebSocket-Version: 13\r\n%s\r\n"
+#define WS_CLIENT_HANDSHAKE_V4 "GET %s HTTP/1.1\r\nHost: %s:%d\r\n" \
+                               "Upgrade: websocket\r\nConnection: Upgrade\r\n" \
+                               "Sec-WebSocket-Key: %s\r\n" \
+                               "Sec-WebSocket-Version: 13\r\n%s\r\n"
+#define WS_CLIENT_HANDSHAKE_V6 "GET %s HTTP/1.1\r\nHost: [%s]:%d\r\n" \
+                               "Upgrade: websocket\r\nConnection: Upgrade\r\n" \
+                               "Sec-WebSocket-Key: %s\r\n" \
+                               "Sec-WebSocket-Version: 13\r\n%s\r\n"
   const char *eh = extra_headers ? extra_headers : "";
-  request_len = snprintf(NULL, 0, WS_CLIENT_HANDSHAKE, target, host,
+  const char *fmt = strchr(host, ':') ? WS_CLIENT_HANDSHAKE_V6 : WS_CLIENT_HANDSHAKE_V4;
+  request_len = snprintf(NULL, 0, fmt, target, host,
                          (int)port, key_b64, eh);
   c->request = request_len > 0 ? (char *)malloc((size_t)request_len + 1) : NULL;
   if (!c->request) { ws_client_free(c); set_status(4); return 0; }
-  snprintf(c->request, (size_t)request_len + 1, WS_CLIENT_HANDSHAKE, target,
+  snprintf(c->request, (size_t)request_len + 1, fmt, target,
            host, (int)port, key_b64, eh);
-#undef WS_CLIENT_HANDSHAKE
+#undef WS_CLIENT_HANDSHAKE_V4
+#undef WS_CLIENT_HANDSHAKE_V6
   c->request_len = (size_t)request_len;
   {
     struct us_socket_t *sock = http_connect_native(c->ctx, host, port);
@@ -731,12 +811,16 @@ avant_int avant_ws_client_connect(const char *host, avant_int port,
     set_status(1);
     return 0;
   }
-  clock_gettime(CLOCK_MONOTONIC, &deadline);
-  deadline.tv_sec += timeout_ms <= 0 ? 10 : timeout_ms / 1000;
-  deadline.tv_nsec += (timeout_ms <= 0 ? 0 : (timeout_ms % 1000)) * 1000000L;
-  if (deadline.tv_nsec >= 1000000000L) {
-    deadline.tv_sec++;
-    deadline.tv_nsec -= 1000000000L;
+  {
+    avant_int clamped_ms = timeout_ms <= 0 ? 10000
+      : (timeout_ms > WS_CLIENT_MAX_TIMEOUT_MS ? WS_CLIENT_MAX_TIMEOUT_MS : timeout_ms);
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += clamped_ms / 1000;
+    deadline.tv_nsec += (long)(clamped_ms % 1000) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) {
+      deadline.tv_sec++;
+      deadline.tv_nsec -= 1000000000L;
+    }
   }
   /* The handshake wait is native (rule 2), the task's run given back;
    * host, target and the key are not read after it. */
@@ -750,6 +834,7 @@ avant_int avant_ws_client_connect(const char *host, avant_int port,
   {
     int ok = c->handshake_ok;
     int failed = c->failed;
+    int closed = c->closed;
     int answered = c->handshake_done;
     pthread_mutex_unlock(&c->mu);
     avant_task_run_take();
@@ -761,9 +846,8 @@ avant_int avant_ws_client_connect(const char *host, avant_int port,
       avant_gc_native_end();
       avant_task_run_take();
       ws_client_free(c);
-      /* A refused handshake is 3 (std.ws: "handshake failed"); it was
-       * reported as a failure to connect. */
-      set_status(!failed ? 2 : answered ? 3 : 1);
+      /* A refused handshake or immediate EOF is 3 (std.ws: "handshake failed"). */
+      set_status((!failed && !closed) ? 2 : (answered || closed) ? 3 : 1);
       return 0;
     }
   }
@@ -953,9 +1037,10 @@ char *avant_ws_client_recv(avant_int id, avant_int timeout_ms) {
     }
   } else {
     struct timespec deadline;
+    avant_int clamped_ms = timeout_ms > WS_CLIENT_MAX_TIMEOUT_MS ? WS_CLIENT_MAX_TIMEOUT_MS : timeout_ms;
     clock_gettime(CLOCK_MONOTONIC, &deadline);
-    deadline.tv_sec += timeout_ms / 1000;
-    deadline.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    deadline.tv_sec += clamped_ms / 1000;
+    deadline.tv_nsec += (long)(clamped_ms % 1000) * 1000000L;
     if (deadline.tv_nsec >= 1000000000L) {
       deadline.tv_sec++;
       deadline.tv_nsec -= 1000000000L;

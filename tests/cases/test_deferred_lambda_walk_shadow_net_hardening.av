@@ -1,0 +1,260 @@
+// Regression tests covering compound generic return types in deferred lambdas
+// and function-type matching, all-leaving Bool predicates and comparators in
+// collection walks, deferred untyped lambdas in constructors and type-level
+// methods, local value shadowing of imported generic classes and generic type
+// aliases, and HTTP/WebSocket URL authority parsing, redirect scheme handling,
+// and fragmented continuation frame caps.
+
+import std.fs
+import std.http
+import std.net
+import std.process
+import std.sync
+import std.testing
+import std.ws
+
+fn read_until_eof_bytes(conn: net.TcpConn): Bytes {
+  buf = Buf.new()
+  while buf.size < 65536 {
+    if n = conn.read_into(buf, 4096) {
+      if n == 0 {
+        break
+      }
+    } else _ {
+      break
+    }
+  }
+  buf.to_bytes()
+}
+
+fn read_http_head(conn: net.TcpConn): String {
+  buf = Buf.new()
+  while buf.size < 8192 {
+    if n = conn.read_into(buf, 1024) {
+      if n == 0 {
+        break
+      }
+      if buf.to_s().contains("\r\n\r\n") {
+        break
+      }
+    } else _ {
+      break
+    }
+  }
+  buf.to_s()
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Compound generic return types in deferred lambdas and function-value
+  // matching, plus rejection of mismatched lambda return shapes.
+  t.test("compound-generic-return-deferred-lambdas-and-fn-matching", () {
+    p_ok = "${dir}/compound_generic_ret_ok.av"
+    _ = fs.write(p_ok, "fn apply(f: fn(Int): Array(T)): Array(T) {\n  f(1)\n}\n\nfn wrap(x: Int): Array(Int) {\n  [x]\n}\n\nfn call_wrap(x: T, f: fn(T): Array(U)): Array(U) {\n  f(x)\n}\n\nfn main {\n  a = apply((n) {\n    [n]\n  })\n  b = apply((n): Array(Int) {\n    [n]\n  })\n  c = call_wrap(7, wrap)\n  puts(\"\${a.size},\${a[0]},\${b[0]},\${c[0]}\")\n}\n")
+    if res = process.output(compiler, ["run", p_ok]) {
+      t.check_eq(res.status, 0, "compound generic return deferred lambdas and function values compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "1,1,1,7", "compound generic return calls produce expected values")
+    } else _ {
+      t.fail("failed to run compound_generic_ret_ok")
+    }
+
+    p_bad = "${dir}/compound_generic_ret_bad.av"
+    _ = fs.write(p_bad, "fn apply(f: fn(Int): Array(T)): Array(T) {\n  f(1)\n}\n\nfn main {\n  _ = apply((n) {\n    n\n  })\n}\n")
+    if res = process.output(compiler, ["check", p_bad]) {
+      t.check(res.status > 0 && res.status < 128, "mismatched lambda return shape for fn(Int): Array(T) must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(!res.stderr.contains("internal error"), "reports mismatched lambda return shape cleanly: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check compound_generic_ret_bad")
+    }
+    nil
+  })
+
+  // 2. All-leaving Bool predicates and comparators inside collection walks
+  // (any, all, find, select, sort) with pin and gc.hold blocks.
+  t.test("all-leaving-bool-predicates-and-comparators", () {
+    p1 = "${dir}/all_leaving_walk_bool.av"
+    _ = fs.write(p1, "import std.gc\n\nfn main {\n  s = \"tag\"\n  a = [1].any((x): Bool {\n    pin(s) {\n      if x == 1 {\n        return true\n      } else {\n        return false\n      }\n    }\n  })\n  b = [1].all((x): Bool {\n    _ = x\n    gc.hold {\n      return true\n    }\n  })\n  c = [1].find((x): Bool {\n    _ = x\n    pin(s) {\n      return true\n    }\n  }) ?? 0\n  d = [1].select((x): Bool {\n    _ = x\n    pin(s) {\n      return true\n    }\n  })\n  e = [2, 1]\n  e.sort (x, y) {\n    if x < y {\n      return true\n    } else {\n      return false\n    }\n  }\n  puts(\"\${a},\${b},\${c},\${d.size},\${e[0]},\${e[1]}\")\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p1]) {
+      t.check_eq(res.status, 0, "all-leaving Bool predicates and comparators compile and verify cleanly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "true,true,1,1,1,2", "all-leaving Bool walk results match expected values")
+    } else _ {
+      t.fail("failed to run all_leaving_walk_bool")
+    }
+    nil
+  })
+
+  // 3. Deferred untyped lambdas in class constructors and non-generic /
+  // owner-generic type-level methods, while type-level methods with their own
+  // type parameters remain cleanly rejected.
+  t.test("deferred-lambdas-on-constructors-and-type-methods", () {
+    p_ok = "${dir}/deferred_ctor_and_type_method.av"
+    _ = fs.write(p_ok, "class Runner {\n  pub f: fn(Int): Int\n\n  pub fn initialize(self.f) {}\n}\n\nclass Box(T) {\n  pub f: fn(T): T\n\n  pub fn initialize(self.f) {}\n\n  pub fn self.build(xs: Array(T), seed: T, f: fn(T): T): Array(T) {\n    out = xs\n    out.push(f(seed))\n    out\n  }\n}\n\nclass Registry {\n  pub fn self.apply(n: Int, f: fn(Int): Int): Int {\n    f(n)\n  }\n\n  pub fn self.run(f: fn(Int): Int): Int {\n    f(5)\n  }\n}\n\nfn main {\n  r = Runner.new((x) {\n    x + 1\n  })\n  b = Box(Int).new((x) {\n    x + 1\n  })\n  v1 = (r.f)(41)\n  v2 = (b.f)(10)\n  v3 = Registry.apply(12, (x) {\n    x * 2\n  })\n  v4 = Box(Int).build([], 12, (x) {\n    x * 2\n  })\n  v5 = Registry.run (x) {\n    x + 3\n  }\n  puts(\"\${v1},\${v2},\${v3},\${v4[0]},\${v5}\")\n}\n")
+    if res = process.output(compiler, ["run", p_ok]) {
+      t.check_eq(res.status, 0, "deferred untyped lambdas on constructors and type-level methods compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "42,11,24,24,8", "deferred constructor and type-level method calls produce expected values")
+    } else _ {
+      t.fail("failed to run deferred_ctor_and_type_method")
+    }
+
+    p_bad = "${dir}/type_method_own_generic_param.av"
+    _ = fs.write(p_bad, "class Maker {\n  pub fn self.gen(x: T, f: fn(T): T): T {\n    f(x)\n  }\n}\n\nfn main {\n  _ = Maker.gen(1, (x) {\n    x + 1\n  })\n}\n")
+    if res = process.output(compiler, ["check", p_bad]) {
+      t.check(res.status > 0 && res.status < 128, "type-level method with its own type parameter must be rejected (status=${res.status}): ${res.stderr}")
+      t.check(res.stderr.contains("has type parameters of its own"), "reports own type parameter diagnostic on type-level method: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check type_method_own_generic_param")
+    }
+    nil
+  })
+
+  // 4. Local value bindings shadowing imported generic type aliases and generic
+  // classes must resolve as value calls rather than generic type applications
+  // even when the call argument starts with an uppercase identifier.
+  t.test("local-value-shadowing-imported-generic-class-and-alias", () {
+    sub = "${dir}/shadow_generic_mod"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/m.av", "pub class Box(T) {\n  pub val: T\n\n  pub fn initialize(self.val) {}\n}\n\npub type MyBox = Box\npub type MyWrap = Box\n")
+
+    p_main = "${sub}/main.av"
+    _ = fs.write(p_main, "import m { MyBox, MyWrap }\n\nstruct Wrap {\n  pub n: Int\n}\n\nfn main {\n  X = 1\n  Y = 2\n  MyBox = (x: Int): Int {\n    x + 1\n  }\n  MyWrap = (x: Int): Wrap {\n    Wrap { n: x + 10 }\n  }\n  a = MyBox(X).to_s()\n  b = MyWrap(Y).n\n  c = m.MyBox(Int).new(7).val\n  puts(\"\${a},\${b},\${c}\")\n}\n")
+    if res = process.output(compiler, ["run", p_main]) {
+      t.check_eq(res.status, 0, "local value bindings shadowing imported generic aliases compile and run: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "2,12,7", "shadowed value calls and qualified generic alias produce expected values")
+    } else _ {
+      t.fail("failed to run shadow_generic_mod/main.av")
+    }
+    nil
+  })
+
+  // 5. HTTP/WebSocket URL authority validation, case-insensitive HTTP redirect
+  // handling, non-HTTP redirect rejection, and WebSocket continuation frame cap.
+  t.test("http-ws-url-authority-redirect-and-continuation-cap", () {
+    // Unbracketed IPv6 literal with port must fail URL parsing immediately, not
+    // attempt a TCP connection.
+    if _ = http.get("http://::1:8080/") {
+      t.fail("http.get on unbracketed IPv6 authority must fail")
+    } else e {
+      t.check(e.message.contains("invalid URL"), "http.get rejects unbracketed IPv6 authority as invalid URL: ${e.message}")
+    }
+
+    if _ = ws.connect("ws://::1:8080/") {
+      t.fail("ws.connect on unbracketed IPv6 authority must fail")
+    } else e {
+      t.check(e.message.contains("invalid URL"), "ws.connect rejects unbracketed IPv6 authority as invalid URL: ${e.message}")
+    }
+
+    port_ch = sync.Channel(Int).new(1)
+    closer_ch = sync.Channel(http.ServerCloser).new(1)
+    srv_h = spawn {
+      if srv = http.listen(0, host: "127.0.0.1") {
+        port = srv.port()
+        srv.get("/ok", (req) {
+          _ = req
+          http.Response.text("ok")
+        })
+        srv.get("/redir-upper", (req) {
+          _ = req
+          http.Response.text("", 302).header("Location", "HTTP://127.0.0.1:${port}/ok")
+        })
+        srv.get("/redir-https", (req) {
+          _ = req
+          http.Response.text("", 302).header("Location", "HTTPS://example.com/a")
+        })
+        srv.get("/redir-ftp", (req) {
+          _ = req
+          http.Response.text("", 302).header("Location", "ftp://example.com/a")
+        })
+        srv.websocket("/ws", (conn, msg) {
+          _ = conn
+          _ = msg
+        })
+        port_ch.send(port)
+        closer_ch.send(srv.closer())
+        srv.serve()
+      } else _ {
+        port_ch.send(0)
+      }
+      0
+    }
+
+    port = port_ch.recv() ?? 0
+    t.check(port > 0, "loopback HTTP/WS server bound")
+    if port > 0 {
+      // Case-insensitive HTTP:// redirect is followed cleanly.
+      if resp = http.get("http://127.0.0.1:${port}/redir-upper", follow: true) {
+        t.check_eq(resp.status, 200, "case-insensitive HTTP:// redirect returns 200")
+        t.check_eq(resp.body_text() ?? "", "ok", "case-insensitive HTTP:// redirect reaches /ok")
+      } else e {
+        t.fail("case-insensitive HTTP:// redirect failed: ${e.message}")
+      }
+
+      // Case-insensitive HTTPS:// and non-HTTP schemes are rejected as invalid
+      // redirect locations rather than requested as relative paths.
+      if _ = http.get("http://127.0.0.1:${port}/redir-https", follow: true) {
+        t.fail("HTTPS:// redirect must be rejected")
+      } else e {
+        t.check(e.message.contains("invalid redirect location"), "HTTPS:// redirect rejected as invalid redirect location: ${e.message}")
+      }
+
+      if _ = http.get("http://127.0.0.1:${port}/redir-ftp", follow: true) {
+        t.fail("ftp:// redirect must be rejected")
+      } else e {
+        t.check(e.message.contains("invalid redirect location"), "ftp:// redirect rejected as invalid redirect location: ${e.message}")
+      }
+
+      // Raw TCP client sends an initial 0-byte non-final text frame followed by
+      // 1026 0-byte continuation frames; the server enforces the continuation
+      // cap and closes with status code 1009 (0x03 0xF1).
+      if conn = net.TcpConn.connect("127.0.0.1", port) {
+        _ = conn.set_read_timeout(2000)
+        handshake = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        _ = conn.write(handshake)
+        head = read_http_head(conn)
+        t.check(head.contains("101 Switching Protocols"), "raw WebSocket upgrade succeeded")
+
+        frames = Buf.new(6162)
+        // Initial non-final masked text frame with 0-byte payload.
+        frames.push_byte(0x01)
+        frames.push_byte(0x80)
+        frames.push_byte(0x00)
+        frames.push_byte(0x00)
+        frames.push_byte(0x00)
+        frames.push_byte(0x00)
+        // 1026 non-final masked continuation frames with 0-byte payload.
+        i = 0
+        while i < 1026 {
+          frames.push_byte(0x00)
+          frames.push_byte(0x80)
+          frames.push_byte(0x00)
+          frames.push_byte(0x00)
+          frames.push_byte(0x00)
+          frames.push_byte(0x00)
+          i += 1
+        }
+        _ = conn.write(frames.to_bytes())
+
+        reply = read_until_eof_bytes(conn)
+        t.check(reply.size >= 4, "server sent WebSocket close frame on continuation cap (got ${reply.size} bytes)")
+        if reply.size >= 4 {
+          t.check_eq(reply[0], 0x88, "server close frame opcode is 0x88")
+          t.check_eq(reply[2], 0x03, "server close code high byte is 0x03 (1009)")
+          t.check_eq(reply[3], 0xF1, "server close code low byte is 0xF1 (1009)")
+        }
+        conn.close()
+      } else _ {
+        t.fail("failed to connect raw TCP socket to loopback WS server")
+      }
+
+      if closer = closer_ch.recv() {
+        closer.close()
+      }
+    }
+    _ = srv_h.join()
+    nil
+  })
+
+  t.finish()
+}

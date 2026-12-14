@@ -1,0 +1,244 @@
+// Regression tests for compiler/MIR lowering, concurrency isolation,
+// InitWalk, FFI/LLVM codegen, and HTTP/TLS/stdlib edge cases.
+
+import std.testing
+import std.sync
+import std.gc
+import std.fs
+import std.http
+import std.json
+import std.time
+import std.process
+
+struct ReadItem {
+  pub name: String
+
+  pub fn read_after_clear(xs: Array(ReadItem)): Int {
+    xs.clear()
+    self.name.size
+  }
+}
+
+class BoxVal {
+  pub v: Int
+
+  fn initialize(self.v) {
+  }
+}
+
+struct MutOpItem {
+  pub b: BoxVal
+  pub x: Int
+
+  fn +(xs: Array(MutOpItem)): Int {
+    self.x += 1
+    xs.clear()
+    self.b.v
+  }
+}
+
+const class SelfHolder {
+  pub items: Array(Int)
+
+  fn initialize(self.items) {
+  }
+
+  pub fn make_fn: fn(): Int {
+    () { self.items.size }
+  }
+}
+
+fn make_generic_cb(tag: T, arr: Array(Int)): fn(): Int {
+  _ = tag
+  () { arr[0] }
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("numeric-fmt-float-and-buf-push-fmt-f", () {
+    b = Buf.new()
+    ni: Int = 5
+    n32: Int32 = -7.to_i32()
+    u64: UInt64 = 12.to_u64()
+    b.push_fmt_f(ni, 2)
+    b.push_byte(44)
+    b.push_fmt_f(n32, 1)
+    b.push_byte(44)
+    b.push_fmt_f(u64, 0)
+    t.check_eq(b.to_s(), "5.00,-7.0,12", "Buf.push_fmt_f accepts integer types")
+    t.check_eq(fmt_float(ni, 2), "5.00", "fmt_float accepts Int")
+    t.check_eq(fmt_float(n32, 1), "-7.0", "fmt_float accepts Int32")
+    t.check_eq(fmt_float(u64, 0), "12", "fmt_float accepts UInt64")
+    nil
+  })
+
+  t.test("tagged-union-channel-send", () {
+    ch = sync.Channel(Int | Array(Int)).new(4)
+    xs = [10, 20, 30]
+    t.check(ch.send(xs), "Channel(Int | Array(Int)).send(Array) succeeds")
+    t.check(ch.try_send(42), "Channel(Int | Array(Int)).try_send(Int) succeeds")
+    v1 = ch.recv()
+    got_sum = if u = v1 {
+      switch u {
+        case a: Array(Int) { a[0] + a[1] + a[2] }
+        case n: Int { n }
+      }
+    } else {
+      -1
+    }
+    t.check_eq(got_sum, 60, "received Array(Int) from union channel")
+    v2 = ch.recv()
+    got_n = if u = v2 {
+      switch u {
+        case a: Array(Int) { a.size }
+        case n: Int { n }
+      }
+    } else {
+      -1
+    }
+    t.check_eq(got_n, 42, "received Int from union channel")
+    nil
+  })
+
+  t.test("shared-closure-freezes-self-and-monomorphs", () {
+    h1 = spawn {
+      arr = [1, 2, 3]
+      holder = SelfHolder.new(arr)
+      ch = sync.Channel(fn(): Int).new(1)
+      f = holder.make_fn()
+      _ = ch.send(f)
+      arr.push(4)
+      arr.size
+    }
+    t.check_err(h1.join(), "shared closure capturing self freezes underlying Array")
+
+    h2 = spawn {
+      a1 = [1]
+      a2 = [2]
+      _ = make_generic_cb(1, a1)
+      cb = make_generic_cb("hi", a2)
+      ch = sync.Channel(fn(): Int).new(1)
+      _ = ch.send(cb)
+      a2.push(3)
+      a2.size
+    }
+    t.check_err(h2.join(), "second generic monomorphization of shared closure freezes Array")
+    nil
+  })
+
+  t.test("element-receiver-snapshot-and-binary-op-hold", () {
+    xs = [ReadItem { name: "hello" }]
+    t.check_eq(xs[0].read_after_clear(xs), 5, "read-only struct method on Array element reads stack snapshot")
+
+    h = spawn {
+      ys = [MutOpItem { b: BoxVal.new(7), x: 1 }]
+      ys[0] + ys
+    }
+    t.check_err(h.join(), "mutating binary-op struct method on Array element holds Array")
+    nil
+  })
+
+  t.test("http-unix-path-limit-and-non-socket-file-preserved", () {
+    long_path = "/tmp/"
+    for i in 0..120 {
+      _ = i
+      long_path = "${long_path}a"
+    }
+    if _ = http.listen_unix(long_path) {
+      t.check(false, "http.listen_unix must reject path >= 108 bytes")
+    } else _ {
+      t.check(true, "http.listen_unix rejects path >= 108 bytes")
+    }
+    if _ = http.get_unix(long_path, "/") {
+      t.check(false, "http.get_unix must reject path >= 108 bytes")
+    } else _ {
+      t.check(true, "http.get_unix rejects path >= 108 bytes")
+    }
+
+    dir = t.temp_dir()
+    reg_file = "${dir}/keep.txt"
+    _ = fs.write(reg_file, "do-not-delete")
+    if _ = http.listen_unix(reg_file) {
+      t.check(false, "http.listen_unix must refuse existing regular file")
+    } else _ {
+      t.check(true, "http.listen_unix refuses existing regular file")
+    }
+    content = fs.read(reg_file) ?? ""
+    t.check_eq(content, "do-not-delete", "http.listen_unix preserves regular file contents")
+    nil
+  })
+
+  t.test("json-builder-and-time-diff-ms", () {
+    t1 = time.from_unix_ms(1000)
+    t2 = time.from_unix_ms(1005)
+    t.check_eq(t1.diff_ms(t2), -5, "Time.diff_ms negative delta exact")
+
+    jb = json.Json.object()
+    _ = jb.key("k").value(7).end()
+    t.check_eq(jb.to_s(), "{\"k\":7}", "JsonBuilder valid object")
+    nil
+  })
+
+  t.test("compiler-refusals-and-cross-module-generics", () {
+    dir = t.temp_dir()
+    refusal_cases = [
+      ["init_fn_field_call.av", "class Boom {\n  pub cb: fn()\n  fn initialize {\n    self.cb()\n    self.cb = () {}\n  }\n}\nfn main {\n  _ = Boom.new()\n}\n", "before"],
+      ["init_spawn_escape.av", "const class Cfg {\n  pub a: Int\n  pub b: Array(Int)\n  fn initialize {\n    self.a = 1\n    t = spawn { self.a }\n    self.b = [42]\n    _ = t.join()\n  }\n}\nfn main {\n  _ = Cfg.new()\n}\n", "before"],
+      ["parallel_in_const_init.av", "const class Cfg {\n  pub s: String = \"\"\n  fn initialize {\n    xs = [1, 2]\n    _ = xs.parallel((x) {\n      self.s = \"\${x}\"\n      x\n    })\n  }\n}\nfn main {\n  _ = Cfg.new()\n}\n", "const class"],
+      ["finalize_mutable_capture.av", "import std.gc\nclass Tok { pub x: Int = 0 }\nclass Mutable { pub n: Int = 0 }\nfn main {\n  m = Mutable.new()\n  tok = Tok.new()\n  gc.finalize(tok, () {\n    m.n += 1\n  })\n}\n", "cannot cross to another thread"],
+    ]
+    for c in refusal_cases {
+      p = "${dir}/${c[0]}"
+      _ = fs.write(p, c[1])
+      t.rejects(p, c[2])
+    }
+
+    // Cross-module generic disambiguation in unify_ty (both same-kind and struct-vs-class):
+    compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+    _ = fs.write("${dir}/mod_a.av", "pub struct Wrap(T) {\n  pub x: T\n}\npub class Box(T) {\n  pub x: T\n  pub fn initialize(self.x) {}\n}\n")
+    _ = fs.write("${dir}/mod_b.av", "pub class Wrap(T) {\n  pub y: T\n  pub fn initialize(self.y) {}\n}\npub class Box(T) {\n  pub y: T\n  pub fn initialize(self.y) {}\n}\n")
+    cross_src = "import mod_a\nimport mod_b\nfn unwrap(v: mod_a.Wrap(T)): T { v.x }\nfn unwrap(v: mod_b.Wrap(T)): T { v.y }\nfn unbox(v: mod_a.Box(T)): T { v.x }\nfn unbox(v: mod_b.Box(T)): T { v.y }\nfn main {\n  a = mod_a.Wrap { x: \"s\" }\n  b = mod_b.Wrap.new(42)\n  c = mod_a.Box.new(\"c\")\n  d = mod_b.Box.new(99)\n  puts(\"\${unwrap(a)}:\${unwrap(b)}:\${unbox(c)}:\${unbox(d)}\")\n}\n"
+    cross_p = "${dir}/cross_main.av"
+    _ = fs.write(cross_p, cross_src)
+    if res = process.output(compiler, ["run", cross_p]) {
+      t.check_eq(res.status, 0, "cross-module generic unify_ty compiles and runs")
+      t.check_eq(res.stdout.strip(), "s:42:c:99", "cross-module generic unify_ty disambiguates both struct-vs-class and same-kind generics")
+    } else _ {
+      t.fail("cross-module generic unify_ty capture failed")
+    }
+
+    // Distinct C scalar callback widths sharing the same Avant function (Float32 vs Float64 and Int8 vs Int):
+    cb_c = "${dir}/cb_helper.c"
+    _ = fs.write(cb_c, "#include <stdint.h>\n#pragma GCC diagnostic ignored \"-Wbuiltin-declaration-mismatch\"\nfloat call_f32(float (*cb)(float), float x) { return cb(x); }\ndouble call_f64(double (*cb)(double), double x) { return cb(x); }\nint8_t call_i8(int8_t (*cb)(int8_t), int8_t x) { return cb(x); }\nint64_t call_i64(int64_t (*cb)(int64_t), int64_t x) { return cb(x); }\nint32_t sqrt(const char *msg) { return msg && msg[0] == 'h' ? 7 : 0; }\n")
+    cb_av = "${dir}/cb_main.av"
+    _ = fs.write(cb_av, "lib C {\n  fun call_f32(cb: fn(Float32): Float32, x: Float32): Float32\n  fun call_f64(cb: fn(Float64): Float64, x: Float64): Float64\n  fun call_i8(cb: fn(Int8): Int8, x: Int8): Int8\n  fun call_i64(cb: fn(Int): Int, x: Int): Int\n  fun sqrt(msg: String): Int32\n}\nfn add_one_f(x: Float64): Float64 { x + 1.0 }\nfn add_one_i(x: Int): Int { x + 1 }\nfn main {\n  a = C.call_f32(add_one_f, 1.0)\n  b = C.call_f64(add_one_f, 2.0)\n  c = C.call_i8(add_one_i, 10)\n  d = C.call_i64(add_one_i, 100000)\n  e = C.sqrt(\"hi\").to_i()\n  puts(\"\${fmt_float(a, 1)},\${fmt_float(b, 1)},\${c},\${d},\${e}\")\n}\n")
+    cb_bin = "${dir}/cb_main.bin"
+    if cres = process.output(compiler, ["compile", cb_av, cb_bin, "--cc", cb_c]) {
+      t.check_eq(cres.status, 0, "distinct C scalar callback thunks and libm-name FFI compile cleanly")
+      if rres = process.output(cb_bin, []) {
+        t.check_eq(rres.status, 0, "distinct C scalar callback thunks run cleanly")
+        t.check_eq(rres.stdout.strip(), "2.0,3.0,11,100001,7", "distinct C scalar callback thunks and libm-name FFI produce exact values")
+      } else _ {
+        t.fail("cb_main run failed")
+      }
+    } else _ {
+      t.fail("cb_main compile failed")
+    }
+
+    // check_lambda_against error recovery does not leak loop_depth:
+    lam_p = "${dir}/lam_err.av"
+    _ = fs.write(lam_p, "fn take(f: fn(Int): Int) {}\nfn main {\n  i = 0\n  while i < 1 {\n    take((x: Int): String { \"bad\" })\n    break\n  }\n}\n")
+    if res2 = process.output(compiler, ["check", lam_p]) {
+      t.check(res2.status != 0, "lambda return mismatch exits non-zero")
+      err_out = "${res2.stdout}${res2.stderr}"
+      t.check(err_out.contains("expected Int"), "lambda return mismatch reported")
+      t.check(!err_out.contains("break is only valid inside a loop"), "lambda return mismatch does not leak loop_depth")
+    } else _ {
+      t.fail("lambda error recovery capture failed")
+    }
+    nil
+  })
+
+  t.finish()
+}

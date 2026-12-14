@@ -64,6 +64,7 @@ pub fn (checker_self: Checker) check_shared_verb(expr: Expr, object: Ty): Ty? {
     }
     for a in expr.args {
       got = checker_self.check_expr_as(a, checker_self.t_int())
+      checker_self.register_spawn_pending_expr(a, "")
       if !got.is_int() {
         checker_self.fail(a.loc, "the bounds of a slice are Int, got ${got.show()}")
         return res
@@ -96,6 +97,10 @@ pub fn (checker_self: Checker) check_search_verb(expr: Expr, object: Ty): Ty {
   } else if c == "count" {
     res = checker_self.t_int()
   }
+  if expr.block.is_some() {
+    checker_self.fail(expr.loc, checker_self.stray_block_text(expr))
+    return res
+  }
   most = if c == "index_of" { 2 } else { 1 }
   if expr.args.size < 1 || expr.args.size > most {
     shape = "one pattern: a String, Bytes, Buf or a byte"
@@ -106,6 +111,7 @@ pub fn (checker_self: Checker) check_search_verb(expr: Expr, object: Ty): Ty {
     return res
   }
   got = checker_self.check_expr(expr.args[0])
+  checker_self.register_spawn_pending_expr(expr.args[0], "")
   if c == "eq_ignore_ascii_case" && !(got.is_string() || got.is_bytes() || got.is_buf()) {
     checker_self.fail(expr.args[0].loc, "eq_ignore_ascii_case compares with a String, Bytes or Buf, got ${got.show()}")
     return res
@@ -128,14 +134,18 @@ pub fn (checker_self: Checker) check_search_verb(expr: Expr, object: Ty): Ty {
 // by the element's == as `index_of(v)` does; `from` outside 0..size traps
 // as the slice xs[from..] does.
 pub fn (checker_self: Checker) search_array_from(expr: Expr, e: Ty) {
+  if (e.is_class() || e.is_enum()) && !checker_self.user_op(e, "==") && checker_self.user_op_in_owner_mod(e, "==") {
+    checker_self.fail(expr.loc, "method ${e.show()}.equals of module ${e.mod_name} is private to its module; mark it pub")
+    return
+  }
   if !(e.is_integer() || e.is_float() || e.is_bool() || e.is_string() || (e.is_class() && !checker_self.user_op(e, "=="))) {
     seen: Array(String) = []
     missing = checker_self.eq_missing(e, seen)
-    if missing.size > 0 || (e.is_union() && !e.is_nilable()) {
+    if missing.size > 0 {
       checker_self.fail(expr.loc, "${expr.callee} compares the elements with ==: ${checker_self.eq_refusal(e, missing)}")
       return
     }
-    if e.is_struct() {
+    if e.is_struct() || e.is_adt() {
       checker_self.derive_eq_method(e, expr.loc)
     }
   }
@@ -202,17 +212,18 @@ pub fn (checker_self: Checker) check_array_verb(expr: Expr, array: Ty, e: Ty): T
   if c == "first" || c == "last" {
     checker_self.call_verb_template(expr, "__avant_${c}", e)
   } else if c == "unique" {
-    if e.is_integer() || e.is_string() || e.is_bytes() || e.is_bool() || e.is_enum() {
+    seen_key: Array(String) = []
+    if e.is_integer() || e.is_string() || e.is_bool() || (e.is_enum() && checker_self.key_problem(e, seen_key, "", "a Set element").size == 0) {
       // A key type: one pass with a Set of the values seen.
       checker_self.call_verb_template(expr, "__avant_unique", e)
     } else {
       seen: Array(String) = []
       missing = checker_self.eq_missing(e, seen)
-      if missing.size > 0 || (e.is_union() && !e.is_nilable()) {
+      if missing.size > 0 {
         checker_self.fail(expr.loc, "unique compares the elements with ==: ${checker_self.eq_refusal(e, missing)}")
         return res
       }
-      if e.is_struct() {
+      if e.is_struct() || e.is_adt() {
         checker_self.derive_eq_method(e, expr.loc)
       }
       checker_self.call_verb_template(expr, "__avant_unique_eq", e)
@@ -237,7 +248,15 @@ pub fn (checker_self: Checker) check_binary_search(expr: Expr, array: Ty, e: Ty)
   if checker_self.has_err() {
     return res
   }
-  if checker_self.is_ordered_ty(e) {
+  if e.is_bool() {
+    if checker_self.call_verb_template(expr, "__avant_binary_search_bool", e) {
+      expr.callee = "__avant_binary_search"
+    }
+  } else if e.is_bytes() {
+    if checker_self.call_verb_template(expr, "__avant_binary_search_bytes", e) {
+      expr.callee = "__avant_binary_search"
+    }
+  } else if checker_self.is_ordered_ty(e) {
     checker_self.call_verb_template(expr, "__avant_binary_search", e)
   } else if checker_self.has_order(e, expr.loc) {
     checker_self.call_verb_template(expr, "__avant_binary_search_ord", e)
@@ -256,6 +275,10 @@ pub fn (checker_self: Checker) check_binary_search(expr: Expr, array: Ty, e: Ty)
 // type from the lambda.
 pub fn (checker_self: Checker) check_sort_by(expr: Expr, array: Ty, e: Ty): Ty {
   res = checker_self.t_void()
+  if expr.block.is_some() {
+    checker_self.fail(expr.loc, checker_self.stray_block_text(expr))
+    return res
+  }
   key = Expr.new(ex_lambda, expr.loc)
   // A lambda stays the argument: sort_by is not among the verbs whose
   // lambda becomes the call's block (absorb_lambda_arg).
@@ -272,17 +295,36 @@ pub fn (checker_self: Checker) check_sort_by(expr: Expr, array: Ty, e: Ty): Ty {
   } else {
     return res
   }
-  if sig = checker_self.verb_template("__avant_sort_by") {
+  key_want = ty_fn([e], ty_var("K"))
+  key_ty = checker_self.check_expr_as(key, key_want)
+  if checker_self.has_err() {
+    return res
+  }
+  tmpl = "__avant_sort_by"
+  if key_ty.is_fn() {
+    if kt = key_ty.inner {
+      if kt.is_bytes() {
+        tmpl = "__avant_sort_by_bytes"
+      } else if kt.is_bool() {
+        tmpl = "__avant_sort_by_bool"
+      }
+    }
+  }
+  if sig = checker_self.verb_template(tmpl) {
     args: Array(Expr) = []
     args.push(recv)
     args.push(key)
     expr.args = args
-    expr.block = nil
     expr.receiver = nil
-    expr.callee = "__avant_sort_by"
+    expr.callee = tmpl
     expr.method_call = false
     // A key without an order is the instance's error, reported here.
-    checker_self.check_expr(expr)
+    checker_self.set_pre_checked(recv, array)
+    checker_self.set_pre_checked(key, key_ty)
+    checker_self.check_call(expr, false, checker_self.t_int())
+    checker_self.clear_pre_checked()
+    checker_self.clear_pre_checked()
+    expr.callee = "__avant_sort_by"
   }
   res
 }
@@ -322,6 +364,7 @@ pub fn (checker_self: Checker) check_array_change(expr: Expr, array: Ty, e: Ty):
   }
   if c == "insert" || c == "delete_at" || c == "try_delete_at" {
     got = checker_self.check_expr_as(expr.args[0], checker_self.t_int())
+    checker_self.register_spawn_pending_expr(expr.args[0], "")
     if !got.is_int() {
       checker_self.fail(expr.args[0].loc, "the position is an Int, got ${got.show()}")
       return res
@@ -347,7 +390,7 @@ pub fn (checker_self: Checker) check_array_change(expr: Expr, array: Ty, e: Ty):
   }
   if c == "shuffle" || c == "shuffled" {
     r = checker_self.check_expr(expr.args[0])
-    if !(r.is_class() && r.name == "Random") {
+    if !(r.is_class() && r.name == "Random" && r.mod_name == "std.random") {
       checker_self.fail(expr.args[0].loc, "${c} takes a Random (import std.random; random.Random.new(seed)), got ${r.show()}")
       return res
     }
@@ -420,11 +463,12 @@ pub fn (checker_self: Checker) call_verb_template_of(expr: Expr, name: String, s
   false
 }
 
-// The template name's generic function, registered in the program's
-// root module the first time it is needed (as equality.av eq_template).
+// The template name's generic function, registered in the current
+// module the first time it is needed (as equality.av eq_template).
 pub fn (checker_self: Checker) verb_template(name: String): FuncSig? {
+  mod = if checker_self.current_module.size > 0 { checker_self.current_module } else { checker_self.root_module }
   for sig in checker_self.functions {
-    if sig.name == name && sig.node.generic {
+    if sig.name == name && sig.node.generic && sig.node.mod_name == mod {
       return sig
     }
   }
@@ -437,14 +481,15 @@ pub fn (checker_self: Checker) verb_template(name: String): FuncSig? {
     return nil
   }
   fnn = p.functions[0]
-  fnn.mod_name = checker_self.root_module
+  fnn.mod_name = mod
+  fnn.type_params = collect_fn_type_params(fnn, Hash(String, Int).new())
   checker_self.program.functions.push(fnn)
   saved = checker_self.current_module
   checker_self.current_module = fnn.mod_name
   checker_self.register_function(fnn)
   checker_self.current_module = saved
   for sig2 in checker_self.functions {
-    if sig2.name == name && sig2.node.generic {
+    if sig2.name == name && sig2.node.generic && sig2.node.mod_name == mod {
       return sig2
     }
   }
@@ -476,6 +521,12 @@ pub fn verb_template_source(name: String): String {
   if name == "__avant_unique_eq" {
     return "fn __avant_unique_eq(xs: Array(T)): Array(T) {\n  out: Array(T) = []\n  for x in xs {\n    if !out.has(x) {\n      out.push(x)\n    }\n  }\n  out\n}\n"
   }
+  if name == "__avant_binary_search_bool" {
+    return "fn __avant_binary_search_bool(xs: Array(T), v: T): Int? {\n  lo = 0\n  hi = xs.size\n  while lo < hi {\n    mid = lo + (hi - lo) / 2\n    if !xs[mid] && v {\n      lo = mid + 1\n    } else {\n      hi = mid\n    }\n  }\n  if lo < xs.size && xs[lo] == v {\n    return lo\n  }\n  nil\n}\n"
+  }
+  if name == "__avant_binary_search_bytes" {
+    return "fn __avant_binary_search_bytes(xs: Array(T), v: T): Int? {\n  lo = 0\n  hi = xs.size\n  while lo < hi {\n    mid = lo + (hi - lo) / 2\n    if xs[mid].to_s() < v.to_s() {\n      lo = mid + 1\n    } else {\n      hi = mid\n    }\n  }\n  if lo < xs.size && xs[lo] == v {\n    return lo\n  }\n  nil\n}\n"
+  }
   if name == "__avant_binary_search" || name == "__avant_binary_search_ord" {
     found = "xs[lo] == v"
     if name == "__avant_binary_search_ord" {
@@ -483,8 +534,14 @@ pub fn verb_template_source(name: String): String {
     }
     return "fn ${name}(xs: Array(T), v: T): Int? {\n  lo = 0\n  hi = xs.size\n  while lo < hi {\n    mid = lo + (hi - lo) / 2\n    if xs[mid] < v {\n      lo = mid + 1\n    } else {\n      hi = mid\n    }\n  }\n  if lo < xs.size && ${found} {\n    return lo\n  }\n  nil\n}\n"
   }
-  if name == "__avant_sort_by" {
-    return "fn __avant_sort_by(xs: Array(T), key: fn(T): K) {\n  n = xs.size\n  if n < 2 {\n    return\n  }\n  keys: Array(K) = []\n  keys.reserve(n)\n  for i in 0..n {\n    keys.push(key(xs[i]))\n  }\n  order = Array(Int).new(n, (i) { i })\n  order.sort((a, b) { keys[a] < keys[b] })\n  ys = xs.dup()\n  for i in 0..n {\n    xs[i] = ys[order[i]]\n  }\n}\n"
+  if name == "__avant_sort_by" || name == "__avant_sort_by_bytes" || name == "__avant_sort_by_bool" {
+    cmp = "keys[a] < keys[b]"
+    if name == "__avant_sort_by_bytes" {
+      cmp = "keys[a].to_s() < keys[b].to_s()"
+    } else if name == "__avant_sort_by_bool" {
+      cmp = "!keys[a] && keys[b]"
+    }
+    return "fn ${name}(xs: Array(T), key: fn(T): K) {\n  n = xs.size\n  if n < 2 {\n    return\n  }\n  keys: Array(K) = []\n  keys.reserve(n)\n  for i in 0..n {\n    keys.push(key(xs[i]))\n  }\n  order = Array(Int).new(n, (i) { i })\n  order.sort((a, b) { ${cmp} })\n  ys = xs.dup()\n  for i in 0..n {\n    xs[i] = ys[order[i]]\n  }\n}\n"
   }
   if name == "__avant_fill" {
     return "fn __avant_fill(xs: Array(T), v: T) {\n  i = 0\n  while i < xs.size {\n    xs[i] = v\n    i += 1\n  }\n}\n"
@@ -528,6 +585,27 @@ pub fn (checker_self: Checker) check_array_fn_verb(expr: Expr, array: Ty, e: Ty)
       return e
     }
     acc_ty = checker_self.check_expr(expr.args[0])
+    checker_self.register_spawn_pending_expr(expr.args[0], "")
+    if acc_ty.is_void() {
+      checker_self.fail(expr.args[0].loc, "Void is not a value; use Ptr(Void) or omit a return type")
+      return checker_self.t_int()
+    }
+    if acc_ty.is_nil() {
+      checker_self.fail(expr.args[0].loc, "reduce initial value cannot be Nil; give it a typed variable such as init: T? = nil")
+      return checker_self.t_int()
+    }
+    if acc_ty.is_opaque() {
+      checker_self.fail(expr.args[0].loc, "${acc_ty.show()} is opaque; use Ptr(${acc_ty.show()})")
+      return checker_self.t_int()
+    }
+    if acc_ty.is_clayout() {
+      checker_self.fail(expr.args[0].loc, "${acc_ty.show()} is a C layout; use Ptr(${acc_ty.show()})")
+      return checker_self.t_int()
+    }
+    if acc_ty.is_hasher() {
+      checker_self.fail(expr.args[0].loc, hasher_held_text("a reduce accumulator"))
+      return checker_self.t_int()
+    }
     b = Block.new(expr.loc)
     if bl = expr.block {
       b = bl
@@ -537,6 +615,10 @@ pub fn (checker_self: Checker) check_array_fn_verb(expr: Expr, array: Ty, e: Ty)
     }
     if b.params.size != 2 {
       checker_self.fail(b.loc, "reduce takes a function of two parameters: (acc, x) { ... }")
+      return acc_ty
+    }
+    if b.params[0] != "_" && b.params[0] == b.params[1] {
+      checker_self.fail(b.loc, "duplicate parameter ${b.params[0]} in reduce block")
       return acc_ty
     }
     saved_for = checker_self.walk.for_names.size
@@ -551,8 +633,10 @@ pub fn (checker_self: Checker) check_array_fn_verb(expr: Expr, array: Ty, e: Ty)
     checker_self.note_for_var(b.params[0], 6)
     checker_self.note_for_var(b.params[1], 6)
     checker_self.loop_depth += 1
+    checker_self.loop_defer_depths.push(checker_self.active_defers.size)
     bt = checker_self.check_walk_value(b, "reduce", acc_ty)
     checker_self.loop_depth -= 1
+    checker_self.loop_defer_depths.pop()
     if !checker_self.has_err() {
       checker_self.note_block_walk_proof(expr, b, array, e)
     }
@@ -596,12 +680,14 @@ pub fn (checker_self: Checker) check_array_fn_verb(expr: Expr, array: Ty, e: Ty)
   checker_self.push_scope()
   checker_self.bind_walk_param(expr, b, array, e)
   checker_self.loop_depth += 1
+  checker_self.loop_defer_depths.push(checker_self.active_defers.size)
   want = checker_self.t_bool()
   if c == "min_by" || c == "max_by" || c == "map" || c == "flat_map" {
     want = checker_self.inline_result(b)
   }
   bt = checker_self.check_walk_value(b, c, want)
   checker_self.loop_depth -= 1
+  checker_self.loop_defer_depths.pop()
   if !checker_self.has_err() {
     checker_self.note_block_walk_proof(expr, b, array, e)
   }
@@ -613,6 +699,13 @@ pub fn (checker_self: Checker) check_array_fn_verb(expr: Expr, array: Ty, e: Ty)
     return res
   }
   if c == "min_by" || c == "max_by" {
+    if !want.is_var() {
+      if !ty_assignable(bt, want) {
+        checker_self.fail(b.loc, "${c} block must return ${want.show()}, got ${bt.show()}")
+        return res
+      }
+      bt = want
+    }
     if !(bt.is_integer() || bt.is_float() || bt.is_string() || bt.is_bytes()) {
       checker_self.fail(b.loc, "the key of ${c} must be a number, a String or Bytes, got ${bt.show()}")
     }
@@ -631,6 +724,18 @@ pub fn (checker_self: Checker) check_array_fn_verb(expr: Expr, array: Ty, e: Ty)
     }
     if bt.is_nil() {
       checker_self.fail(b.loc, "map block cannot return Nil; add an explicit return type such as : T?")
+      return res
+    }
+    if bt.is_opaque() {
+      checker_self.fail(b.loc, "${bt.show()} is opaque; use Ptr(${bt.show()})")
+      return res
+    }
+    if bt.is_clayout() {
+      checker_self.fail(b.loc, "${bt.show()} is a C layout; use Ptr(${bt.show()})")
+      return res
+    }
+    if bt.is_hasher() {
+      checker_self.fail(b.loc, hasher_held_text("an Array"))
       return res
     }
     return ty_array(bt)
@@ -684,6 +789,10 @@ pub fn (checker_self: Checker) check_hash_delete_if(expr: Expr, hash: Ty, is_set
     checker_self.fail(b.loc, "delete_if on ${hash.show()} takes a function of ${what}, ${form}")
     return res
   }
+  if !is_set && b.params[0] != "_" && b.params[0] == b.params[1] {
+    checker_self.fail(b.loc, "duplicate parameter ${b.params[0]} in delete_if block")
+    return res
+  }
   if k = hash.key {
     saved_for = checker_self.walk.for_names.size
     checker_self.refuse_block_param_outer(b, "delete_if")
@@ -697,8 +806,10 @@ pub fn (checker_self: Checker) check_hash_delete_if(expr: Expr, hash: Ty, is_set
       }
     }
     checker_self.loop_depth += 1
+    checker_self.loop_defer_depths.push(checker_self.active_defers.size)
     bt = checker_self.check_walk_value(b, "delete_if", checker_self.t_bool())
     checker_self.loop_depth -= 1
+    checker_self.loop_defer_depths.pop()
     checker_self.pop_scope()
     checker_self.end_for_vars(saved_for)
     if !checker_self.has_err() && !bt.is_bool() {

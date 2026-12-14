@@ -238,6 +238,90 @@ void avant_array_hold(void **slot, uint64_t elem_size, const char *name, const c
   avant_array_freeze(*slot, 1);
 }
 
+int32_t avant_array_is_deep_frozen(void *arr) {
+  if (!arr) {
+    return 1;
+  }
+  AvantArray *a = (AvantArray *)arr;
+  int32_t cap = arr_cap_word(a);
+  if (cap >= 0) {
+    return 0;
+  }
+  int32_t holds = 0;
+  for (int i = 0; i < g_arr_hold_n; i++) {
+    if (!g_arr_holds[i].walk && g_arr_holds[i].slot && *g_arr_holds[i].slot == arr) {
+      holds++;
+    }
+  }
+  return (cap & 0x7fffffff) > holds ? 1 : 0;
+}
+
+static _Thread_local void ***g_freeze_vis;
+static _Thread_local size_t g_freeze_vis_n;
+static _Thread_local size_t g_freeze_vis_cap;
+static pthread_once_t g_freeze_vis_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_freeze_vis_key;
+static int g_freeze_vis_keyed;
+
+static void freeze_vis_exit(void *p) {
+  (void)p;
+  free(g_freeze_vis);
+  g_freeze_vis = NULL;
+  g_freeze_vis_n = 0;
+  g_freeze_vis_cap = 0;
+}
+
+static void freeze_vis_key_make(void) {
+  g_freeze_vis_keyed = pthread_key_create(&g_freeze_vis_key, freeze_vis_exit) == 0;
+}
+
+__attribute__((visibility("hidden"))) size_t avant_freeze_visit_depth(void) {
+  return g_freeze_vis_n;
+}
+
+__attribute__((visibility("hidden"))) void avant_freeze_visit_drop(size_t n) {
+  if (g_freeze_vis_n > n) {
+    g_freeze_vis_n = n;
+  }
+}
+
+int32_t avant_freeze_visit_enter(void **slot) {
+  if (!slot || !*slot) {
+    return 1;
+  }
+  void *obj = *slot;
+  for (size_t i = 0; i < g_freeze_vis_n; i++) {
+    if (*g_freeze_vis[i] == obj) {
+      return 1;
+    }
+  }
+  if (g_freeze_vis_n == g_freeze_vis_cap) {
+    size_t ncap = g_freeze_vis_cap ? g_freeze_vis_cap * 2 : 16;
+    void ***np = (void ***)realloc(g_freeze_vis, ncap * sizeof(void **));
+    if (!np) {
+      g_freeze_vis_n = 0;
+      avant_trap_text("out of memory in freeze visited stack");
+    }
+    if (!g_freeze_vis) {
+      (void)pthread_once(&g_freeze_vis_once, freeze_vis_key_make);
+      if (g_freeze_vis_keyed) {
+        (void)pthread_setspecific(g_freeze_vis_key, (void *)1);
+      }
+    }
+    g_freeze_vis = np;
+    g_freeze_vis_cap = ncap;
+  }
+  g_freeze_vis[g_freeze_vis_n++] = slot;
+  return 0;
+}
+
+void avant_freeze_visit_leave(void **slot) {
+  (void)slot;
+  if (g_freeze_vis_n > 0) {
+    g_freeze_vis_n--;
+  }
+}
+
 void avant_array_unhold(void **slot) {
   ArrHold *h;
   if (g_arr_hold_n <= 0 || g_arr_holds[g_arr_hold_n - 1].slot != slot || g_arr_holds[g_arr_hold_n - 1].walk) {
@@ -436,6 +520,18 @@ static void array_grow(AvantArray *a, int64_t min_cap, uint64_t elem_size, uint3
     avant_trap_array_size(elem_size);
   }
   int32_t ncap = a->cap ? a->cap : 4;
+  if (!a->cap && __builtin_expect(elem_size > UINT32_MAX / 4u, 0)) {
+    uint64_t max_n = avant_array_max(elem_size);
+    if ((uint64_t)min_cap > max_n) {
+      avant_trap_array_size(elem_size);
+    }
+    if ((uint64_t)ncap > max_n) {
+      ncap = (int32_t)max_n;
+    }
+    if (ncap < min_cap) {
+      ncap = (int32_t)min_cap;
+    }
+  }
   while (ncap < min_cap) {
     /* Past 2^30 elements a doubling leaves int32_t (one-byte elements,
      * whose room is still under ARRAY_GROW_FAST_BYTES there). */
@@ -2012,6 +2108,10 @@ avant_int avant_bwt_transform(void *input_arr, void *sa_arr, void *rank_arr, voi
   if (!input || !sa_raw || !rank || !tmp_raw || !count || !out || n <= 0) {
     return 0;
   }
+  if (rank_arr == count_arr || sa_arr == tmp_arr || input_arr == out_arr ||
+      rank == count || sa_raw == tmp_raw || input == out) {
+    avant_trap_text("avant_bwt_transform: aliased buffers");
+  }
   /* Work in 32-bit indices inside the caller's 64-bit sa/tmp scratch buffers
    * (halving cache footprint during prefix doubling). */
   int32_t *sa = (int32_t *)sa_raw;
@@ -2097,6 +2197,9 @@ void avant_bwt_inverse(void *bwt_arr, void *next_arr, void *out_arr, avant_int s
   /* start names an element (out of range it would read past next). */
   if (!bwt || !next || !out || n <= 0 || start < 0 || start >= n) {
     return;
+  }
+  if (bwt_arr == out_arr || bwt == out) {
+    avant_trap_text("avant_bwt_inverse: aliased buffers");
   }
   memset(counts, 0, sizeof(counts));
   for (i = 0; i < n; i++) {
