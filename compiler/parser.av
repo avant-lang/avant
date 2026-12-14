@@ -66,6 +66,17 @@ pub class TypeBody {
   comptimes: Array(ComptimeWalk) = []
 }
 
+class ForBody {
+  pub body: Array(Stmt) = []
+  pub latched: Bool = false
+}
+
+class ContainerNewHead {
+  pub targs: Array(TypeName) = []
+  pub type_arg: Expr? = nil
+  pub meth_loc: Location? = nil
+}
+
 pub class Parser {
   source: Source
   tokens: Array(Token)
@@ -2826,6 +2837,33 @@ pub class Parser {
     }
   }
 
+  fn parse_for_body: ForBody {
+    seen_d = self.defers_seen
+    seen_q = self.quotes_seen
+    fb = ForBody.new()
+    fb.body = self.parse_block()
+    self.refuse_for_else()
+    fb.latched = self.defers_seen > seen_d || self.quotes_seen > seen_q
+    fb
+  }
+
+  fn finish_for_body(s: Stmt, loc: Location, counter: String, fb: ForBody, use_step: Bool) {
+    if fb.latched {
+      s.body.concat(fb.body)
+    } else {
+      s.body.concat(for_advance(fb.body, counter, loc))
+    }
+    n_before = s.body.size
+    if use_step {
+      for_step(loc, counter, s.body)
+    } else {
+      s.body.push(for_inc(loc, counter))
+    }
+    if fb.latched {
+      s.latch = s.body.size - n_before
+    }
+  }
+
   pub fn parse_for: Stmt {
     loc = expect(tk_for).loc
     self.skip_newlines()
@@ -2909,18 +2947,14 @@ pub class Parser {
         self.skip_newlines()
       }
       by = rb.by
-      seen_range = self.defers_seen
-      quotes_range = self.quotes_seen
-      raw_body = self.parse_block()
-      self.refuse_for_else()
+      fb = parse_for_body()
       end_name = "__for${id}_end"
       pending = false
       if _ = rb.named {
         pending = true
       }
-      range_latched = self.defers_seen > seen_range || self.quotes_seen > quotes_range
       if rb.down || pending {
-        return range_loop(loc, var_tok.value, first, end_expr, end_name, incl, rb, raw_body, range_latched)
+        return range_loop(loc, var_tok.value, first, end_expr, end_name, incl, rb, fb.body, fb.latched)
       }
       s = Stmt.new(st_while, loc)
       s.for_kind = 1
@@ -2936,17 +2970,7 @@ pub class Parser {
       }
       s.cond = for_binary(loc, op, for_name_expr(loc, var_tok.value), for_name_expr(loc, end_name))
       self.for_by = by
-      if range_latched {
-        // A body with a defer or quote: deferred blocks run before the
-        // step, and `continue` reaches the step as the body's end does.
-        s.body = raw_body
-        n_range = s.body.size
-        for_step(loc, var_tok.value, s.body)
-        s.latch = s.body.size - n_range
-      } else {
-        s.body = for_advance(raw_body, var_tok.value, loc)
-        for_step(loc, var_tok.value, s.body)
-      }
+      finish_for_body(s, loc, var_tok.value, fb, true)
       self.for_last = ""
       self.for_incl = false
       self.for_by = 1
@@ -2956,10 +2980,7 @@ pub class Parser {
       fail(self.current().loc, "for ... by takes a range (for i in a..b by 2); to visit every k-th element, walk the positions: for i in 0..xs.size by k")
       self.bump()
     }
-    seen_walk = self.defers_seen
-    quotes_walk = self.quotes_seen
-    raw_body2 = self.parse_block()
-    self.refuse_for_else()
+    fb2 = parse_for_body()
     self.for_last = ""
     self.for_incl = false
     xs_name = "__for${id}_xs"
@@ -2999,24 +3020,7 @@ pub class Parser {
         s2.body.push(tset)
       }
     }
-    latched = self.defers_seen > seen_walk || self.quotes_seen > quotes_walk
-    if latched {
-      s2.body.concat(raw_body2)
-    } else {
-      adv = for_advance(raw_body2, idx_name, loc)
-      s2.body.concat(adv)
-    }
-    n_walk = s2.body.size
-    if pos_name.size > 0 {
-      // A step, as a range's: a lambda that captures the position keeps
-      // that iteration's value.
-      for_step(loc, idx_name, s2.body)
-    } else {
-      s2.body.push(for_inc(loc, idx_name))
-    }
-    if latched {
-      s2.latch = s2.body.size - n_walk
-    }
+    finish_for_body(s2, loc, idx_name, fb2, pos_name.size > 0)
     s2
   }
 
@@ -4128,23 +4132,40 @@ pub class Parser {
     e
   }
 
-  pub fn parse_array_new(tok: Token): Expr {
+  fn parse_container_new_head(tok: Token, arity: Int, label: String): ContainerNewHead {
+    head = ContainerNewHead.new()
     expect(tk_l_paren)
     self.skip_newlines()
-    elem = self.parse_type_name()
+    head.targs.push(self.parse_type_name())
     self.skip_newlines()
+    if arity == 2 {
+      expect(tk_comma)
+      self.skip_newlines()
+      head.targs.push(self.parse_type_name())
+      self.skip_newlines()
+    }
     expect(tk_r_paren)
     self.skip_newlines()
     if self.type_argument_end() {
-      return self.type_as_argument(tok, [elem])
+      head.type_arg = self.type_as_argument(tok, head.targs)
+      return head
     }
     expect(tk_dot)
     self.skip_newlines()
     meth = self.take_name_after_dot()
-    if meth.value == "new" {
-    } else {
-      fail(meth.loc, "Array(T) only supports .new")
+    if meth.value != "new" {
+      fail(meth.loc, "${label} only supports .new")
     }
+    head.meth_loc = meth.loc
+    head
+  }
+
+  pub fn parse_array_new(tok: Token): Expr {
+    head = parse_container_new_head(tok, 1, "Array(T)")
+    if ta = head.type_arg {
+      return ta
+    }
+    elem = head.targs[0]
     expect(tk_l_paren)
     self.skip_newlines()
     // Inside the parentheses the arguments read as any call's do, also in
@@ -4184,22 +4205,11 @@ pub class Parser {
   // `Set(T).new()`: the hash-new node with the element as its key type
   // and no value type, ident "Set".
   pub fn parse_set_new(tok: Token): Expr {
-    expect(tk_l_paren)
-    self.skip_newlines()
-    elem = self.parse_type_name()
-    self.skip_newlines()
-    expect(tk_r_paren)
-    self.skip_newlines()
-    if self.type_argument_end() {
-      return self.type_as_argument(tok, [elem])
+    head = parse_container_new_head(tok, 1, "Set(T)")
+    if ta = head.type_arg {
+      return ta
     }
-    expect(tk_dot)
-    self.skip_newlines()
-    meth = self.take_name_after_dot()
-    if meth.value != "new" {
-      fail(meth.loc, "Set(T) only supports .new")
-    }
-    bare: Location? = meth.loc
+    bare = head.meth_loc
     if self.current().kind == tk_l_paren {
       self.bump()
       self.skip_newlines()
@@ -4208,33 +4218,17 @@ pub class Parser {
     }
     e = Expr.new(ex_hash_new, tok.loc)
     e.ident = "Set"
-    e.key_type = elem
+    e.key_type = head.targs[0]
     e.bare_name = bare
     e
   }
 
   pub fn parse_hash_new(tok: Token): Expr {
-    expect(tk_l_paren)
-    self.skip_newlines()
-    key = self.parse_type_name()
-    self.skip_newlines()
-    expect(tk_comma)
-    self.skip_newlines()
-    val = self.parse_type_name()
-    self.skip_newlines()
-    expect(tk_r_paren)
-    self.skip_newlines()
-    if self.type_argument_end() {
-      return self.type_as_argument(tok, [key, val])
+    head = parse_container_new_head(tok, 2, "Hash(K, V)")
+    if ta = head.type_arg {
+      return ta
     }
-    expect(tk_dot)
-    self.skip_newlines()
-    meth = self.take_name_after_dot()
-    if meth.value == "new" {
-    } else {
-      fail(meth.loc, "Hash(K, V) only supports .new")
-    }
-    bare: Location? = meth.loc
+    bare = head.meth_loc
     // `Hash(K, V).new(capacity)`: room for that many entries.
     cap: Expr? = nil
     if self.current().kind == tk_l_paren {
@@ -4252,8 +4246,8 @@ pub class Parser {
     }
     e = Expr.new(ex_hash_new, tok.loc)
     e.size_expr = cap
-    e.key_type = key
-    e.val_type = val
+    e.key_type = head.targs[0]
+    e.val_type = head.targs[1]
     e.bare_name = bare
     e
   }
