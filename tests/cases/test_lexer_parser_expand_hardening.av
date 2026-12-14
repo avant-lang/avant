@@ -1,0 +1,150 @@
+// Regression tests covering postfix struct-literal qualifier validation,
+// while-else jump rejection, malformed and truncated UTF-8 character literals,
+// and lexical collision-free quote hygiene.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  t.test("postfix-struct-literal-requires-module-qualifier", () {
+    p_call = "${dir}/recv_discard_call.av"
+    _ = fs.write(p_call, "struct Point {\n  x: Int\n}\nfn side_effect: Int {\n  puts(\"ran\")\n  1\n}\nfn main {\n  p = side_effect().Point { x: 42 }\n  puts(p.x)\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "check", p_call]) {
+      t.check(res.status != 0, "call receiver before struct literal must be rejected, not silently discarded")
+    } else _ {
+      t.fail("failed to run compiler on recv_discard_call")
+    }
+
+    p_empty = "${dir}/recv_discard_empty.av"
+    _ = fs.write(p_empty, "struct Empty {}\nfn side_effect: Int {\n  puts(\"ran\")\n  1\n}\nfn main {\n  e = side_effect().Empty {}\n  puts(\"done\")\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "check", p_empty]) {
+      t.check(res.status != 0, "call receiver before empty struct literal must be rejected")
+    } else _ {
+      t.fail("failed to run compiler on recv_discard_empty")
+    }
+
+    p_if = "${dir}/recv_discard_if.av"
+    _ = fs.write(p_if, "struct Point {\n  x: Int\n}\nfn side_effect: Int {\n  1\n}\nfn main {\n  if side_effect().Point { x: 42 } {\n    puts(\"x\")\n  }\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "check", p_if]) {
+      t.check(res.status != 0, "call receiver before misplaced struct literal must be rejected")
+    } else _ {
+      t.fail("failed to run compiler on recv_discard_if")
+    }
+  })
+
+  t.test("while-else-forbids-bare-continue-and-break", () {
+    p_bare_cont = "${dir}/while_else_bare_cont.av"
+    _ = fs.write(p_bare_cont, "struct Err : Error {\n  message: String\n}\nfn fail_it: Int | Err {\n  Err { message: \"bad\" }\n}\nfn main {\n  while v = fail_it() {\n    puts(v)\n  } else e {\n    continue\n  }\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "check", p_bare_cont]) {
+      t.check(res.status != 0, "bare continue in while-else must be rejected")
+      t.check(res.stderr.contains("continue cannot leave a while's else block"), "expected while-else continue diagnostic, got: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run compiler on while_else_bare_cont")
+    }
+
+    p_outer_cont = "${dir}/while_else_outer_cont.av"
+    _ = fs.write(p_outer_cont, "struct Err : Error {\n  message: String\n}\nfn fail_it: Int | Err {\n  Err { message: \"bad\" }\n}\nfn main {\n  for i in 0..3 {\n    while v = fail_it() {\n      puts(v)\n    } else e {\n      continue\n    }\n  }\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "check", p_outer_cont]) {
+      t.check(res.status != 0, "continue in while-else inside outer for must be rejected instead of looping forever")
+      t.check(res.stderr.contains("continue cannot leave a while's else block"), "expected while-else continue diagnostic, got: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run compiler on while_else_outer_cont")
+    }
+
+    p_bare_brk = "${dir}/while_else_bare_brk.av"
+    _ = fs.write(p_bare_brk, "struct Err : Error {\n  message: String\n}\nfn fail_it: Int | Err {\n  Err { message: \"bad\" }\n}\nfn main {\n  while v = fail_it() {\n    puts(v)\n  } else e {\n    break\n  }\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "check", p_bare_brk]) {
+      t.check(res.status != 0, "bare break in while-else must be rejected")
+      t.check(res.stderr.contains("break cannot leave a while's else block"), "expected while-else break diagnostic, got: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run compiler on while_else_bare_brk")
+    }
+
+    p_inner_ok = "${dir}/while_else_inner_loop_ok.av"
+    _ = fs.write(p_inner_ok, "struct Err : Error {\n  message: String\n}\nfn fail_it: Int | Err {\n  Err { message: \"bad\" }\n}\nfn main {\n  while v = fail_it() {\n    puts(v)\n  } else e {\n    for i in 0..3 {\n      if i == 1 {\n        continue\n      }\n      if i == 2 {\n        break\n      }\n      puts(i)\n    }\n  }\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p_inner_ok]) {
+      t.check_eq(res.status, 0, "inner loop inside while-else may still use break and continue: ${res.stderr}")
+      t.check_eq(res.stdout, "0\n", "inner loop inside while-else prints 0")
+    } else _ {
+      t.fail("failed to run compiler on while_else_inner_loop_ok")
+    }
+  })
+
+  t.test("lexer-invalid-and-truncated-utf8-char-literal", () {
+    p_f8 = "${dir}/utf8_f8.av"
+    _ = fs.write(p_f8, "fn main {\n  c = '${chr(248)}'\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "check", p_f8]) {
+      t.check(res.status != 0, "invalid 0xF8 lead byte in char literal must fail")
+      t.check(res.stderr.contains("not valid ASCII or UTF-8"), "0xF8 must not be reported as 3-byte UTF-8, got: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run compiler on utf8_f8")
+    }
+
+    p_80 = "${dir}/utf8_80.av"
+    _ = fs.write(p_80, "fn main {\n  c = '${chr(128)}'\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "check", p_80]) {
+      t.check(res.status != 0, "stray continuation byte 0x80 in char literal must fail")
+      t.check(res.stderr.contains("not valid ASCII or UTF-8"), "0x80 must not be reported as 1 bytes in UTF-8, got: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run compiler on utf8_80")
+    }
+
+    p_trunc = "${dir}/utf8_trunc.av"
+    _ = fs.write(p_trunc, "fn main {\n  a = '${chr(226)}'\n  b = @\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "check", p_trunc]) {
+      t.check(res.status != 0, "truncated UTF-8 lead byte in char literal must fail")
+      t.check(res.stderr.contains("unexpected character @"), "truncated UTF-8 char literal must not swallow the following line: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run compiler on utf8_trunc")
+    }
+  })
+
+  t.test("quote-hygiene-avoids-existing-q-names", () {
+    p_q0 = "${dir}/quote_q0.av"
+    _ = fs.write(p_q0, "fn main {\n  __q0_tmp = 100\n  __q1_tmp = 200\n  quote {\n    tmp = 42\n  }\n  puts(\"\${__q0_tmp}:\${__q1_tmp}\")\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p_q0]) {
+      t.check_eq(res.status, 0, "quote hygiene must not collide with outer __q0_tmp/__q1_tmp: ${res.stderr}")
+      t.check_eq(res.stdout, "100:200\n", "outer __q0_tmp and __q1_tmp must keep their values")
+    } else _ {
+      t.fail("failed to run compiler on quote_q0")
+    }
+  })
+
+  t.test("quote-hygiene-preserves-outer-compound-assign", () {
+    p_comp = "${dir}/quote_compound.av"
+    _ = fs.write(p_comp, "fn main {\n  total = 0\n  quote {\n    total += 1\n  }\n  puts(total)\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p_comp]) {
+      t.check_eq(res.status, 0, "compound assign inside quote must update outer variable: ${res.stderr}")
+      t.check_eq(res.stdout, "1\n", "outer total must be incremented to 1")
+    } else _ {
+      t.fail("failed to run compiler on quote_compound")
+    }
+  })
+
+  t.test("quote-hygiene-scopes-nested-binders-lexically", () {
+    p_lam = "${dir}/quote_scope_lambda.av"
+    _ = fs.write(p_lam, "fn helper(x: Int): Int {\n  x + 1\n}\nfn main {\n  x = 10\n  quote {\n    a = helper(x)\n    f = (helper: Int, x: Int) { helper + x }\n    puts(a + f(1, 2))\n  }\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p_lam]) {
+      t.check_eq(res.status, 0, "inner lambda params in quote must not rename outer free references: ${res.stderr}")
+      t.check_eq(res.stdout, "14\n", "outer helper(x) + inner f(1, 2) must equal 14")
+    } else _ {
+      t.fail("failed to run compiler on quote_scope_lambda")
+    }
+
+    p_if = "${dir}/quote_scope_if.av"
+    _ = fs.write(p_if, "fn main {\n  v = 10\n  opt: Int? = 5\n  quote {\n    a = v\n    if v = opt {\n      puts(\"\${a}:\${v}\")\n    }\n  }\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p_if]) {
+      t.check_eq(res.status, 0, "if-bind inside quote must not rename earlier outer reads: ${res.stderr}")
+      t.check_eq(res.stdout, "10:5\n", "earlier outer v and inner bound v must both resolve cleanly")
+    } else _ {
+      t.fail("failed to run compiler on quote_scope_if")
+    }
+  })
+
+  t.finish()
+}
