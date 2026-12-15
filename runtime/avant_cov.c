@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "avant_rt.h"
 #include "avant_gc.h"
 
@@ -125,7 +126,7 @@ static int should_report(void) {
     return forced;
   }
 
-  fd = open("/proc/self/cmdline", O_RDONLY);
+  fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
   if (fd >= 0) {
     n = read(fd, buf, (ssize_t)sizeof(buf) - 1);
     close(fd);
@@ -190,7 +191,7 @@ static const char *display_path(const char *path) {
 }
 
 static int parse_map(const char *path) {
-  FILE *f = fopen(path, "rb");
+  FILE *f = fopen(path, "rbe");
   if (!f) {
     return -1;
   }
@@ -275,7 +276,7 @@ static int open_hits(const char *map_path) {
   memcpy(hits_path, map_path, n);
   memcpy(hits_path + n, ".hits", 6);
 
-  int fd = open(hits_path, O_RDWR | O_CREAT, 0644);
+  int fd = open(hits_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
   free(hits_path);
   if (fd < 0) {
     return -1;
@@ -585,7 +586,7 @@ static void write_lcov(void) {
   if (strcmp(out_path, AVANT_LCOV_DEFAULT) == 0) {
     mkdir("coverage", 0777);
   }
-  out = fopen(out_path, "w");
+  out = fopen(out_path, "we");
   if (!out) {
     goto done;
   }

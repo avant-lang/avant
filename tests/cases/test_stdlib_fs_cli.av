@@ -1,0 +1,106 @@
+// Regression tests verifying:
+// 1. fs.remove_dir_all does not follow a symlink to a directory even when the
+//    path ends with a trailing slash.
+// 2. testing.Test.parallel rejects names containing \r or \0 instead of
+//    silently skipping failing parallel tests.
+// 3. Root [c] sources and --cc compile .c files whose basename starts with '-'.
+// 4. Relative TMPDIR is canonicalized to an absolute path so child processes
+//    changing directories still see a valid TMPDIR.
+// 5. JUnit XML comments sanitize control bytes in AVANT_TEST_CPU.
+
+import std.fs
+import std.process
+import std.testing
+
+fn mkdir_p(p: String) {
+  _ = process.output("/bin/mkdir", ["-p", p])
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  raw_compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  compiler = if rp = process.output("/usr/bin/realpath", [raw_compiler]) {
+    if rp.status == 0 && rp.stdout.strip().size > 0 { rp.stdout.strip() } else { raw_compiler }
+  } else {
+    raw_compiler
+  }
+  dir = t.temp_dir()
+
+  t.test("remove-dir-all-trailing-slash-does-not-follow-symlink", () {
+    base = "${dir}/sym_slash"
+    mkdir_p("${base}/victim")
+    _ = fs.write("${base}/victim/precious.txt", "KEEP")
+    _ = process.output("/bin/ln", ["-s", "${base}/victim", "${base}/link"])
+    _ = fs.remove_dir_all("${base}/link/")
+    t.check(fs.exists("${base}/victim/precious.txt"), "trailing-slash symlink target must remain intact")
+    t.check(!fs.exists("${base}/link"), "symlink itself must be unlinked")
+  })
+
+  t.test("parallel-test-name-with-cr-or-nul-rejected", () {
+    d = "${dir}/par_cr"
+    mkdir_p(d)
+    _ = fs.write("${d}/test_cr.av", "import std.testing\nfn main: Int {\n  t = testing.Test.new()\n  t.parallel(\"case\\r\", () {\n    t.check(false, \"must fail\")\n  })\n  t.finish()\n}\n")
+    if r1 = process.output("/usr/bin/env", [compiler, "test", "${d}/test_cr.av"]) {
+      t.check(r1.status != 0, "parallel name containing CR must fail instead of silent skip")
+    } else {
+      t.check(false, "failed to run avant test on test_cr.av")
+    }
+
+    _ = fs.write("${d}/test_nul.av", "import std.testing\nfn main: Int {\n  t = testing.Test.new()\n  t.parallel(\"case\\0x\", () {\n    t.check(false, \"must fail\")\n  })\n  t.finish()\n}\n")
+    if r2 = process.output("/usr/bin/env", [compiler, "test", "${d}/test_nul.av"]) {
+      t.check(r2.status != 0, "parallel name containing NUL must fail")
+    } else {
+      t.check(false, "failed to run avant test on test_nul.av")
+    }
+  })
+
+  t.test("leading-dash-c-source-in-root-manifest-and-cc-flag", () {
+    d = "${dir}/dash_c"
+    mkdir_p(d)
+    _ = fs.write("${d}/-helper.c", "int dash_val(void) { return 42; }\n")
+    _ = fs.write("${d}/avant.toml", "[package]\nname = \"dash_c\"\nversion = \"0.1.0\"\n\n[c]\nsources = [\"-helper.c\"]\n")
+    _ = fs.write("${d}/main.av", "lib H {\n  fun dash_val: Int32\n}\nfn main {\n  puts(H.dash_val())\n}\n")
+    if r1 = process.output("/bin/sh", ["-c", "cd \"${d}\" && \"${compiler}\" run main.av"]) {
+      t.check(r1.status == 0 && r1.stdout.strip() == "42", "root [c] source -helper.c must compile and run: ${r1.stdout}${r1.stderr}")
+    } else {
+      t.check(false, "failed to run dash_c manifest compile")
+    }
+
+    d2 = "${dir}/dash_cc"
+    mkdir_p(d2)
+    _ = fs.write("${d2}/-extra.c", "int extra_val(void) { return 7; }\n")
+    _ = fs.write("${d2}/main.av", "lib E {\n  fun extra_val: Int32\n}\nfn main {\n  puts(E.extra_val())\n}\n")
+    if r2 = process.output("/bin/sh", ["-c", "cd \"${d2}\" && \"${compiler}\" run --cc -extra.c main.av"]) {
+      t.check(r2.status == 0 && r2.stdout.strip() == "7", "--cc -extra.c must compile and run: ${r2.stderr}")
+    } else {
+      t.check(false, "failed to run --cc -extra.c")
+    }
+  })
+
+  t.test("relative-tmpdir-canonicalized-for-child-processes", () {
+    d = "${dir}/reltmp_proj"
+    mkdir_p("${d}/reltmp")
+    mkdir_p("${d}/sub")
+    _ = fs.write("${d}/test_reltmp.av", "import std.process\nimport std.testing\nfn main: Int {\n  t = testing.Test.new()\n  t.test(\"subdir\", () {\n    if out = process.output(\"/bin/sh\", [\"-c\", \"cd \\\"${d}/sub\\\" && test -d \\\"\\$TMPDIR\\\"\"]) {\n      t.check(out.status == 0, \"TMPDIR valid from subdir\")\n    } else {\n      t.check(false, \"sh failed\")\n    }\n  })\n  t.finish()\n}\n")
+    if r = process.output("/bin/sh", ["-c", "cd \"${d}\" && TMPDIR=reltmp \"${compiler}\" test test_reltmp.av"]) {
+      t.check(r.status == 0, "relative TMPDIR must work when child changes directory: ${r.stdout}${r.stderr}")
+    } else {
+      t.check(false, "failed to run relative TMPDIR probe")
+    }
+  })
+
+  t.test("junit-xml-comment-sanitizes-control-bytes-in-cpu-env", () {
+    d = "${dir}/junit_ctrl"
+    mkdir_p(d)
+    _ = fs.write("${d}/test_ok.av", "import std.testing\nfn main: Int {\n  t = testing.Test.new()\n  t.test(\"ok\", () { t.check(true, \"ok\") })\n  t.finish()\n}\n")
+    _ = process.output("/bin/sh", ["-c", "AVANT_TEST_CPU=$(printf '\\001') \"${compiler}\" test --junit \"${d}/out.xml\" \"${d}/test_ok.av\""])
+    if raw = fs.read("${d}/out.xml") {
+      t.check(raw.contains("<testsuites"), "JUnit XML was written")
+      t.check(!raw.contains("\x01"), "JUnit XML comment must not contain raw control byte 0x01")
+    } else {
+      t.check(false, "JUnit XML file not created")
+    }
+  })
+
+  t.finish()
+}

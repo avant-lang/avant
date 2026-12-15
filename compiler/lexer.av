@@ -85,19 +85,22 @@ pub fn push_utf8(buf: Buf, v: Int) {
   }
 }
 
-// The number of bytes of the UTF-8 sequence that lead byte c starts (1 for
-// a byte that starts none).
+// The number of bytes of the UTF-8 sequence that lead byte c starts (0 for
+// an invalid lead/continuation byte, 1 for ASCII).
 pub fn utf8_len(c: Int): Int {
-  if c >= 240 && c < 248 {
-    return 4
+  if c < 128 {
+    return 1
   }
-  if c >= 224 {
-    return 3
-  }
-  if c >= 192 {
+  if c >= 194 && c < 224 {
     return 2
   }
-  1
+  if c >= 224 && c < 240 {
+    return 3
+  }
+  if c >= 240 && c < 245 {
+    return 4
+  }
+  0
 }
 
 pub class Lexer {
@@ -611,8 +614,13 @@ pub class Lexer {
       }
     } else if c >= 128 {
       n = utf8_len(c)
-      i = 0
-      while i < n && !self.at_end() {
+      self.bump()
+      if n == 0 {
+        self.skip_char_rest()
+        return fail_tok(loc, "a character literal is one byte, and this byte is not valid ASCII or UTF-8: write a String or \\xNN")
+      }
+      i = 1
+      while i < n && !self.at_end() && self.peek() >= 128 && self.peek() < 192 {
         self.bump()
         i += 1
       }

@@ -2231,27 +2231,49 @@ static void tmp_empty_with(int fd, int depth, char *buf, long size) {
  * path is gone. */
 avant_int avant_fs_remove_tree(const char *path) {
   int fd;
+  char *trimmed = NULL;
+  const char *target;
+  size_t len;
   if (!path || !path[0]) {
     return 0;
   }
   if (io_has_nul(path)) {
     return 1;
   }
-  if (unlink(path) == 0 || errno == ENOENT) {
+  len = strlen(path);
+  target = path;
+  if (len > 1 && path[len - 1] == '/') {
+    while (len > 1 && path[len - 1] == '/') {
+      len--;
+    }
+    trimmed = (char *)malloc(len + 1);
+    if (!trimmed) {
+      return 1;
+    }
+    memcpy(trimmed, path, len);
+    trimmed[len] = '\0';
+    target = trimmed;
+  }
+  if (unlink(target) == 0 || errno == ENOENT) {
+    free(trimmed);
     return 0;
   }
   if (errno != EISDIR && errno != EPERM) {
+    free(trimmed);
     return 1;
   }
-  fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  fd = open(target, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0) {
+    free(trimmed);
     return 1;
   }
   tmp_empty_dir(fd, 0);
   close(fd);
-  if (rmdir(path) == 0 || errno == ENOENT) {
+  if (rmdir(target) == 0 || errno == ENOENT) {
+    free(trimmed);
     return 0;
   }
+  free(trimmed);
   return 1;
 }
 
@@ -2713,6 +2735,7 @@ static void tmp_die(const char *what, const char *path) {
 
 static void tmp_create(void) {
   char base_buf[TMP_PATH_MAX];
+  char abs_buf[TMP_PATH_MAX];
   const char *base = "/tmp";
   char marker[TMP_PATH_MAX + 32];
   size_t n;
@@ -2735,6 +2758,17 @@ static void tmp_create(void) {
     }
   }
   pthread_mutex_unlock(&avant_env_mu);
+  if (base[0] != '/') {
+    char cwd[TMP_PATH_MAX];
+    if (!getcwd(cwd, sizeof cwd)) {
+      tmp_die("resolve TMPDIR", base);
+    }
+    if (snprintf(abs_buf, sizeof abs_buf, "%s/%s", cwd, base) >= (int)sizeof abs_buf) {
+      errno = ENAMETOOLONG;
+      tmp_die("use TMPDIR", base);
+    }
+    base = abs_buf;
+  }
   n = strlen(base);
   while (n > 1 && base[n - 1] == '/') {
     n--;

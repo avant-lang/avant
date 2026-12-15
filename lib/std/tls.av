@@ -421,7 +421,8 @@ fn te_is_chunked(val: String): Int {
   last = ""
   count = 0
   for part in toks {
-    t = part.strip().to_ascii_lower()
+    base = if semi = part.index_of(";") { part[..semi] } else { part }
+    t = base.strip().to_ascii_lower()
     if t.size == 0 {
       continue
     }
@@ -832,11 +833,11 @@ fn find_header_end(data: Bytes): Int? {
 }
 
 pub fn https_request(method: String, url: String, body: Bytes = "".bytes, headers: Hash(String, String) = [:], insecure: Bool = false, ca_file: String = "", timeout_ms: Int = 10000, max_response: Int = 4194304): HttpsResponse | TlsError {
-  if method.size == 0 || has_ctl_token(method) {
+  if method.size == 0 || is_http_token_bad(method) {
     return TlsError { msg: "invalid HTTP method" }
   }
   for k, v in headers {
-    if k.size == 0 || has_ctl_token(k) || k.contains(":") || has_ctl_header_val(v) {
+    if k.size == 0 || is_http_token_bad(k) || has_ctl_header_val(v) {
       return TlsError { msg: "invalid HTTP header: ${k}" }
     }
   }
@@ -955,7 +956,7 @@ pub fn https_request(method: String, url: String, body: Bytes = "".bytes, header
       }
       if col = lines[i].index_of(":") {
         k = lines[i][..col]
-        if k.size == 0 || has_ctl_token(k) {
+        if k.size == 0 || is_http_token_bad(k) {
           return TlsError { msg: "invalid header name in HTTP response" }
         }
         v = lines[i][(col + 1)..].strip()
@@ -1083,6 +1084,17 @@ fn has_ctl_token(s: String): Bool {
   false
 }
 
+// RFC 9110 section 5.6.2 tchar check for HTTP method and header field names.
+fn is_http_token_bad(s: String): Bool {
+  for b in s.bytes {
+    ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39 || b == 42 || b == 43 || b == 45 || b == 46 || b == 94 || b == 95 || b == 96 || b == 124 || b == 126
+    if !ok {
+      return true
+    }
+  }
+  false
+}
+
 fn clamp_i32_ms(ms: Int): Int32 {
   if ms > 2147483647 {
     return 2147483647.to_i32()
@@ -1132,7 +1144,7 @@ pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply, max_b
   }
   method = req_parts[0]
   path = req_parts[1]
-  if method.size == 0 || path.size == 0 || has_ctl_token(method) || has_ctl_token(path) {
+  if method.size == 0 || path.size == 0 || is_http_token_bad(method) || has_ctl_token(path) {
     return TlsError { msg: "invalid HTTP request target" }
   }
   hs: Hash(String, String) = [:]
@@ -1144,7 +1156,7 @@ pub fn serve_https_conn(conn: Conn, handler: fn(HttpsRequest): HttpsReply, max_b
   for i in 1..lines.size {
     if col = lines[i].index_of(":") {
       k = lines[i][..col]
-      if k.size == 0 || has_ctl_token(k) {
+      if k.size == 0 || is_http_token_bad(k) {
         return TlsError { msg: "invalid HTTP header name" }
       }
       v = lines[i][(col + 1)..].strip()
@@ -1597,7 +1609,7 @@ pub fn wss_connect(url: String, insecure: Bool = false, ca_file: String = "", ti
     }
     if col = lines[i].index_of(":") {
       k = lines[i][..col]
-      if k.size == 0 || has_ctl_token(k) {
+      if k.size == 0 || is_http_token_bad(k) {
         conn.close()
         return TlsError { msg: "invalid header name in wss upgrade response" }
       }
@@ -1663,7 +1675,7 @@ pub fn accept_wss(conn: Conn, timeout_ms: Int = 30000): WssConn | TlsError {
   for i in 1..lines.size {
     if col = lines[i].index_of(":") {
       k = lines[i][..col]
-      if k.size == 0 || has_ctl_token(k) {
+      if k.size == 0 || is_http_token_bad(k) {
         return TlsError { msg: "not a valid websocket upgrade request" }
       }
       v = lines[i][(col + 1)..].strip()

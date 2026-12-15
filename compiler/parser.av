@@ -2609,6 +2609,7 @@ pub class Parser {
           fail(self.current().loc, "a while's else names the failure it reads: write `while v = f() { } else e { }`; to end the loop at any failure, leave the else out")
         }
         head.else_body = self.parse_block()
+        refuse_while_else_jumps(head.else_body)
       }
     }
     t = Expr.new(ex_bool, loc)
@@ -2622,6 +2623,43 @@ pub class Parser {
     head.else_body.push(Stmt.new(st_break, loc))
     s.body.push(head)
     s
+  }
+
+  // `while v = f() { } else e { }` desugars into a synthetic `while true`
+  // whose else branch runs once after the loop ends. Reject bare `break` or
+  // `continue` inside that else branch (stopping at nested loops/closures)
+  // so `continue` cannot re-enter the synthetic loop forever.
+  pub fn refuse_while_else_jumps(stmts: Array(Stmt)) {
+    for st in stmts {
+      k = st.kind
+      if k == st_continue {
+        fail(st.loc, "continue cannot leave a while's else block: the loop has already ended")
+      } else if k == st_break {
+        fail(st.loc, "break cannot leave a while's else block: the loop has already ended")
+      } else if k == st_if {
+        refuse_while_else_jumps(st.then_body)
+        refuse_while_else_jumps(st.else_body)
+      } else if k == st_pin || k == st_hold || k == st_quote {
+        refuse_while_else_jumps(st.body)
+      } else if k == st_expr || k == st_return {
+        if e = st.expr {
+          refuse_while_else_jumps_expr(e)
+        }
+      } else if k == st_assign {
+        if v = st.value {
+          refuse_while_else_jumps_expr(v)
+        }
+      }
+    }
+  }
+
+  pub fn refuse_while_else_jumps_expr(e: Expr) {
+    if e.kind == ex_switch {
+      for arm in e.cases {
+        refuse_while_else_jumps(arm.body)
+      }
+      refuse_while_else_jumps(e.else_body)
+    }
   }
 
   pub fn for_name_expr(loc: Location, name: String): Expr {
@@ -3553,16 +3591,15 @@ pub class Parser {
               call.receiver = cur
               call.bare_name = field.loc
               cur = call
-            } else if self.allow_struct_lit {
-              if self.struct_literal_ahead(field.value) {
-                cur = parse_struct_literal(field, qual_of(cur))
+            } else {
+              qual = qual_of(cur)
+              if qual.size > 0 && self.allow_struct_lit && self.struct_literal_ahead(field.value) {
+                cur = parse_struct_literal(field, qual)
+              } else if qual.size > 0 && misplaced_literal_ahead(field.value) {
+                cur = parse_misplaced_literal(field, qual)
               } else {
                 cur = make_field_expr(at, cur, field.value, field.loc)
               }
-            } else if misplaced_literal_ahead(field.value) {
-              cur = parse_misplaced_literal(field, qual_of(cur))
-            } else {
-              cur = make_field_expr(at, cur, field.value, field.loc)
             }
           }
         }

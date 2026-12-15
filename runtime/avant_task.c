@@ -1360,7 +1360,7 @@ static long tile_cpus_in_list(const char *path) {
   long n = 0;
   size_t len;
   size_t k = 0;
-  FILE *fp = fopen(path, "r");
+  FILE *fp = fopen(path, "re");
   if (!fp) {
     return 1;
   }

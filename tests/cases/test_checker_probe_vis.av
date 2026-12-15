@@ -1,0 +1,94 @@
+// Regression tests covering ProbeState rollback of speculative generic
+// instantiations, deferred-tuple overload disambiguation on instance and type
+// methods, private late opt-in visibility override in interface bound checks,
+// and bare tail return in Void-union value blocks.
+
+import std.fs
+import std.process
+import std.testing
+
+fn mkdir_p(p: String) {
+  _ = process.output("/bin/mkdir", ["-p", p])
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  t.test("probe-state-rolls-back-speculative-generic-instantiation", () {
+    p_fn = "${dir}/probe_rollback_fn.av"
+    _ = fs.write(p_fn, "interface HasFoo {\n  fn foo: Int\n}\n\nstruct Box(T: HasFoo) {\n  pub v: T\n  pub fn call_foo: Int {\n    self.v.foo()\n  }\n}\n\nstruct Trigger(T) {\n  pub x: T\n}\n\nfn apply(a: T, f: fn(Box(T)): Int): Int {\n  1\n}\n\nfn apply(a: T, f: fn(T): Int): Int {\n  f(a)\n}\n\nfn main {\n  r = apply(1, (x) { x + 1 })\n  tr = Trigger(Int) { x: r }\n  puts(tr.x)\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p_fn]) {
+      t.check_eq(res.status, 0, "rejected generic fn overload must roll back speculative Box(Int): ${res.stderr}")
+      t.check_eq(res.stdout, "2\n", "winning generic fn overload prints 2")
+    } else _ {
+      t.fail("failed to run compiler on probe_rollback_fn")
+    }
+
+    p_meth = "${dir}/probe_rollback_meth.av"
+    _ = fs.write(p_meth, "interface HasFoo {\n  fn foo: Int\n}\n\nstruct Box(T: HasFoo) {\n  pub v: T\n  pub fn call_foo: Int {\n    self.v.foo()\n  }\n}\n\nstruct Trigger(T) {\n  pub x: T\n}\n\nstruct Runner {\n  pub fn apply(a: T, f: fn(Box(T)): Int): Int {\n    1\n  }\n  pub fn apply(a: T, f: fn(T): Int): Int {\n    f(a)\n  }\n}\n\nfn main {\n  rn = Runner {}\n  r = rn.apply(1, (x) { x + 1 })\n  tr = Trigger(Int) { x: r }\n  puts(tr.x)\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p_meth]) {
+      t.check_eq(res.status, 0, "rejected generic method overload must roll back speculative Box(Int): ${res.stderr}")
+      t.check_eq(res.stdout, "2\n", "winning generic method overload prints 2")
+    } else _ {
+      t.fail("failed to run compiler on probe_rollback_meth")
+    }
+  })
+
+  t.test("deferred-tuple-overload-disambiguation", () {
+    p_inst = "${dir}/method_deferred_tuple.av"
+    _ = fs.write(p_inst, "struct Box {\n  fn take(p: (Array(Int), String)): Int {\n    1\n  }\n  fn take(p: (Array(Int), Int)): Int {\n    2\n  }\n}\n\nfn main {\n  b = Box {}\n  puts(b.take(([], 42)))\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p_inst]) {
+      t.check_eq(res.status, 0, "instance method overload disambiguates deferred tuple sibling: ${res.stderr}")
+      t.check_eq(res.stdout, "2\n", "instance method prints 2")
+    } else _ {
+      t.fail("failed to run compiler on method_deferred_tuple")
+    }
+
+    p_type = "${dir}/type_method_deferred_tuple.av"
+    _ = fs.write(p_type, "struct Box {\n  fn self.take(p: (Array(Int), String)): Int {\n    1\n  }\n  fn self.take(p: (Array(Int), Int)): Int {\n    2\n  }\n}\n\nfn main {\n  puts(Box.take(([], 42)))\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p_type]) {
+      t.check_eq(res.status, 0, "type method overload disambiguates deferred tuple sibling: ${res.stderr}")
+      t.check_eq(res.stdout, "2\n", "type method prints 2")
+    } else _ {
+      t.fail("failed to run compiler on type_method_deferred_tuple")
+    }
+  })
+
+  t.test("private-opt-in-default-method-sees-vis-mod-override-bounds", () {
+    d_vis = "${dir}/vis_mod_override"
+    mkdir_p(d_vis)
+    _ = fs.write("${d_vis}/a.av", "pub struct S {\n  pub x: Int\n}\n")
+    _ = fs.write("${d_vis}/iface.av", "pub interface I1 {\n  fn m1: Int\n}\n\npub fn use_i1(v: T: I1): Int {\n  v.m1()\n}\n\npub interface I2 {\n  fn m2: Int {\n    use_i1(self)\n  }\n}\n")
+    _ = fs.write("${d_vis}/main.av", "import a\nimport iface\n\npub fn (s: a.S) m1: Int {\n  s.x\n}\n\na.S : iface.I1\na.S : iface.I2\n\nfn main {\n  s = a.S { x: 7 }\n  puts(s.m2())\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", "${d_vis}/main.av"]) {
+      t.check_eq(res.status, 0, "private opt-in default method sees sibling private opt-in bound: ${res.stderr}")
+      t.check_eq(res.stdout, "7\n", "private opt-in default method prints 7")
+    } else _ {
+      t.fail("failed to run compiler on vis_mod_override")
+    }
+  })
+
+  t.test("value-block-accepts-bare-tail-return-for-void-union", () {
+    p_map = "${dir}/map_void_err_return.av"
+    _ = fs.write(p_map, "struct MyErr : Error {\n  pub message: String = \"err\"\n}\n\nfn main {\n  xs = [0, 1]\n  ys = xs.map((x): Void | MyErr {\n    if x == 0 {\n      return MyErr {}\n    }\n    return\n  })\n  puts(ys.size)\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p_map]) {
+      t.check_eq(res.status, 0, "map lambda returning Void | Error accepts bare tail return: ${res.stderr}")
+      t.check_eq(res.stdout, "2\n", "map Void | Error prints 2")
+    } else _ {
+      t.fail("failed to run compiler on map_void_err_return")
+    }
+
+    p_arr = "${dir}/arr_new_void_err_return.av"
+    _ = fs.write(p_arr, "struct MyErr : Error {\n  pub message: String = \"err\"\n}\n\nfn main {\n  ys = Array(Void | MyErr).new(2, (i) {\n    if i == 0 {\n      return MyErr {}\n    }\n    return\n  })\n  puts(ys.size)\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", p_arr]) {
+      t.check_eq(res.status, 0, "Array.new lambda returning Void | Error accepts bare tail return: ${res.stderr}")
+      t.check_eq(res.stdout, "2\n", "Array.new Void | Error prints 2")
+    } else _ {
+      t.fail("failed to run compiler on arr_new_void_err_return")
+    }
+  })
+
+  t.finish()
+}

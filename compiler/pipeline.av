@@ -1007,7 +1007,7 @@ pub fn build_pkg_c(unit: PkgCUnit, job: LinkJob): Bool {
         diag_puts("package ${unit.name}: C source ${src} escapes the package directory")
         return false
       }
-      args.push(src_path)
+      args.push(cc_input_path(src_path))
       if run_cc(args) != 0 {
         diag_puts("package ${unit.name}: failed to compile its C source ${src}")
         return false
@@ -1282,6 +1282,13 @@ fn cc_object(path: String): String {
   compile_c_file(path)
 }
 
+fn cc_input_path(path: String): String {
+  if path.starts_with("-") {
+    return "./${path}"
+  }
+  path
+}
+
 pub fn compile_c_file(path: String): String {
   if !fs.exists(path) {
     diag_puts("C source is missing: ${path}")
@@ -1299,7 +1306,7 @@ pub fn compile_c_file(path: String): String {
   args.push("-D_FORTIFY_SOURCE=2")
   args.push("-o")
   args.push(obj)
-  args.push(path)
+  args.push(cc_input_path(path))
   code = run_cc(args)
   if code != 0 {
     diag_puts("failed to compile C: ${path}")

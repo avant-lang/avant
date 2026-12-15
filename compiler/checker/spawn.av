@@ -328,16 +328,10 @@ pub fn (checker_self: Checker) check_const_class_decls(fns: Array(Function)) {
     rw.add(fnn)
   }
   for fnn in all {
-    in_init = ""
+    in_init = init_store_in_init(fnn)
     owner_const: Ty? = nil
     if fnn.owner.size > 0 {
-      om = fnn.owner_mod
-      if om.size == 0 {
-        om = fnn.mod_name
-      }
-      if fnn.name == "initialize" && !fnn.type_method {
-        in_init = "${om}.${fnn.owner}"
-      }
+      om = if fnn.owner_mod.size > 0 { fnn.owner_mod } else { fnn.mod_name }
       if cty = checker_self.resolver.get_named_for(om, fnn.owner), cty.is_class() && cty.is_const {
         owner_const = cty
       }
@@ -360,6 +354,22 @@ pub fn (checker_self: Checker) check_const_class_decls(fns: Array(Function)) {
 pub const store_kind_const_class = 0
 pub const store_kind_handle = 1
 pub const store_kind_startup_const = 2
+
+// Returns `"<owner_mod>.<owner>"` when fnn is an owner-module constructor
+// `initialize` (matching ast.av:class_initialize_of and
+// visibility.av:class_init_methods), else "". Cross-module external
+// `initialize` methods are ordinary methods and do not receive constructor
+// field-write privilege.
+pub fn init_store_in_init(fnn: Function): String {
+  if fnn.name != "initialize" || fnn.type_method || fnn.owner.size == 0 {
+    return ""
+  }
+  om = if fnn.owner_mod.size > 0 { fnn.owner_mod } else { fnn.mod_name }
+  if fnn.mod_name != om {
+    return ""
+  }
+  "${om}.${fnn.owner}"
+}
 
 pub class InitStoreCtx {
   pub kind: Int = 0
@@ -1695,16 +1705,10 @@ pub fn (checker_self: Checker) check_handle_classes(fns: Array(Function)) {
   }
   for fnn in all {
     // An initialize sets its own object's fields: "MODULE.Class".
-    in_init = ""
+    in_init = init_store_in_init(fnn)
     owner_ty: Ty? = nil
     if fnn.owner.size > 0 {
-      om = fnn.owner_mod
-      if om.size == 0 {
-        om = fnn.mod_name
-      }
-      if fnn.name == "initialize" && !fnn.type_method {
-        in_init = "${om}.${fnn.owner}"
-      }
+      om = if fnn.owner_mod.size > 0 { fnn.owner_mod } else { fnn.mod_name }
       owner_ty = checker_self.resolver.get_named_for(om, fnn.owner)
     }
     sname = fn_self_name(fnn)

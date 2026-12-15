@@ -147,7 +147,7 @@ __attribute__((noinline, no_sanitize("thread"))) static void hs_report_stalled(u
       continue;
     }
     snprintf(path, sizeof path, "/proc/self/task/%d/comm", t->tid);
-    if ((fp = fopen(path, "r"))) {
+    if ((fp = fopen(path, "re"))) {
       if (fgets(name, sizeof name, fp)) {
         name[strcspn(name, "\n")] = 0;
       }

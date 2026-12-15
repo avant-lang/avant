@@ -62,9 +62,11 @@ pub fn path_link_target(path: String): String {
   ""
 }
 
-// Canonicalizes path separators and current-directory segments: collapses
-// repeated `/` and `/./`, strips leading `./` (keeping `.` when the whole
-// path is `.` or `./`), and strips trailing `/` except for `/`.
+// Canonicalizes path separators, current-directory segments, and lexical `..`
+// segments: collapses repeated `/` and `/./`, collapses `a/..` (preserving
+// leading `..` on relative paths and dropping `..` at `/` on absolute paths),
+// strips leading `./` (keeping `.` when the whole path is `.` or `./`), and
+// strips trailing `/` except for `/`.
 pub fn normalize_path(p: String): String {
   if p.size == 0 {
     return ""
@@ -73,6 +75,14 @@ pub fn normalize_path(p: String): String {
   parts: Array(String) = []
   for seg in p.split("/") {
     if seg.size == 0 || seg == "." {
+      continue
+    }
+    if seg == ".." {
+      if parts.size > 0 && parts[parts.size - 1] != ".." {
+        _ = parts.pop()
+      } else if !is_abs {
+        parts.push("..")
+      }
       continue
     }
     parts.push(seg)
@@ -91,6 +101,55 @@ pub fn normalize_path(p: String): String {
     buf.push_str(seg)
   }
   buf.to_s()
+}
+
+// Resolves symbolic links component-by-component (up to 40 hops, matching
+// POSIX SYMLOOP_MAX) so directory and file symlinks canonicalize to the same
+// physical path for cycle detection and module deduplication.
+pub fn canonical_file_path(path: String): String {
+  cur = normalize_path(path)
+  if cur.size == 0 {
+    return cur
+  }
+  hops = 0
+  while hops < 40 {
+    is_abs = cur[0] == 47
+    segs: Array(String) = []
+    for seg in cur.split("/") {
+      if seg.size > 0 {
+        segs.push(seg)
+      }
+    }
+    expanded = false
+    prefix = if is_abs { "" } else { "" }
+    for i, seg in segs {
+      prefix = if i == 0 {
+        if is_abs { "/${seg}" } else { seg }
+      } else {
+        "${prefix}/${seg}"
+      }
+      if path_is_link(prefix) {
+        tgt = path_link_target(prefix)
+        if tgt.size > 0 {
+          base = join_abs(path_dirname(prefix), tgt)
+          rest = Buf.new()
+          rest.push_str(base)
+          for j in i + 1..segs.size {
+            rest.push_byte(47)
+            rest.push_str(segs[j])
+          }
+          cur = normalize_path(rest.to_s())
+          hops += 1
+          expanded = true
+          break
+        }
+      }
+    }
+    if !expanded {
+      return cur
+    }
+  }
+  cur
 }
 
 pub fn path_basename(path: String): String {
@@ -143,10 +202,7 @@ pub fn path_under(dir: String, path: String): Bool {
   d = normalize_path(dir)
   p = normalize_path(path)
   if d == "." {
-    if p.size == 0 {
-      return false
-    }
-    if p[0] == 47 {
+    if p.size == 0 || p[0] == 47 || p == ".." || p.starts_with("../") {
       return false
     }
     return true
@@ -709,7 +765,8 @@ pub class Loader {
   }
 
   pub fn load_file(path: String): Program? {
-    if path_in_list(self.stack, path) {
+    canon = canonical_file_path(path)
+    if path_in_list(self.stack, canon) {
       buf = Buf.new()
       buf.push_str("import cycle: ")
       for i, name in self.stack {
@@ -719,14 +776,14 @@ pub class Loader {
         buf.push_str(module_label(name))
       }
       buf.push_str(" -> ")
-      buf.push_str(module_label(path))
+      buf.push_str(module_label(canon))
       fail(Location.new(path, 1, 1, 0), buf.to_s())
       return nil
     }
-    if id = self.loaded.get(path) {
+    if id = self.loaded.get(canon) {
       return self.programs[id]
     }
-    self.stack.push(path)
+    self.stack.push(canon)
     if file = source_read(path) {
       lex = Lexer.new(file)
       tokens = lex.tokenize()
@@ -765,7 +822,7 @@ pub class Loader {
       note_module_path(name, path, program.loc)
       tag_module(program, name, path)
       self.programs.push(program)
-      self.loaded[path] = self.programs.size - 1
+      self.loaded[canon] = self.programs.size - 1
       seen = Hash(String, Int).new()
       seen_path = Hash(String, String).new()
       imports: Array(String) = []
@@ -780,13 +837,14 @@ pub class Loader {
         if child == "" {
           continue
         }
-        if prior = seen_path.get(child) {
+        child_canon = canonical_file_path(child)
+        if prior = seen_path.get(child_canon) {
           fail(imp.loc, "import ${prior} and ${imp.name} open the same file ${child}")
           continue
         }
-        seen_path[child] = imp.name
+        seen_path[child_canon] = imp.name
         load_file(child)
-        target = module_label(child)
+        target = module_label(child_canon)
         imports.push(target)
         for si in 0..imp.items.size {
           selected.push(SelectImport.new(imp.item_locs[si], target, imp.items[si]))
@@ -796,7 +854,7 @@ pub class Loader {
       info.imports = imports
       info.selected = selected
       self.mods.push(info)
-      self.order.push(path)
+      self.order.push(canon)
       self.stack.pop()
       return program
     }
@@ -806,7 +864,7 @@ pub class Loader {
   }
 
   pub fn merge(root_path: String): Program? {
-    if id = self.loaded.get(root_path) {
+    if id = self.loaded.get(canonical_file_path(root_path)) {
       root = self.programs[id]
       merged = Program.new(root.loc)
       for name in self.order {

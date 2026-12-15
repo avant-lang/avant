@@ -33,6 +33,8 @@ pub class Expander {
   fields_is_clayout: Bool = false
   // The type parameters of the generic type find_all_fields found last (empty once substituted).
   fields_type_params: Array(String) = []
+  // Existing `__q*` names in the enclosing function so fresh hygienic names never collide.
+  avoid_names: Hash(String, Bool) = Hash(String, Bool).new()
   failed: Bool = false
   pub err: CompileError? = nil
   pub errors: DiagBag = DiagBag.new()
@@ -72,6 +74,8 @@ pub class Expander {
     self.program.comptimes = []
     fns = program_all_functions(self.program)
     for f in fns {
+      self.avoid_names = Hash(String, Bool).new()
+      collect_q_names_fn(f)
       f.body = expand_stmt_list(f.body)
       for p in f.params {
         if d = p.default {
@@ -81,6 +85,8 @@ pub class Expander {
     }
     for idef in self.program.interfaces {
       for m in idef.methods {
+        self.avoid_names = Hash(String, Bool).new()
+        collect_q_names_fn(m)
         if m.has_body {
           m.body = expand_stmt_list(m.body)
         }
@@ -91,6 +97,7 @@ pub class Expander {
         }
       }
     }
+    self.avoid_names = Hash(String, Bool).new()
     for sdef in self.program.structs {
       for fl in sdef.fields {
         if d = fl.default {
@@ -1280,275 +1287,188 @@ pub class Expander {
     s
   }
 
-  pub fn hygiene_function(fnn: Function) {
-    introduced: Array(String) = []
-    for param in fnn.params {
-      if param.name == "self" {
-      } else {
-        introduced.push(param.name)
-      }
+  pub fn note_q_name(name: String) {
+    if name.starts_with("__q") {
+      self.avoid_names[name] = true
+    }
+  }
+
+  pub fn collect_q_names_fn(fnn: Function) {
+    for p in fnn.params {
+      note_q_name(p.name)
     }
     if r = fnn.receiver {
-      if r.name == "self" {
-      } else {
-        introduced.push(r.name)
+      note_q_name(r.name)
+    }
+    collect_q_names_stmts(fnn.body)
+  }
+
+  pub fn collect_q_names_stmts(body: Array(Stmt)) {
+    for s in body {
+      note_q_name(s.bind)
+      note_q_name(s.else_bind)
+      if t = s.target {
+        collect_q_names_expr(t)
+      }
+      if v = s.value {
+        collect_q_names_expr(v)
+      }
+      if c = s.cond {
+        collect_q_names_expr(c)
+      }
+      if e = s.expr {
+        collect_q_names_expr(e)
+      }
+      collect_q_names_stmts(s.pre)
+      collect_q_names_stmts(s.body)
+      collect_q_names_stmts(s.then_body)
+      collect_q_names_stmts(s.else_body)
+    }
+  }
+
+  pub fn collect_q_names_expr(e: Expr) {
+    note_q_name(e.ident)
+    note_q_name(e.callee)
+    if l = e.left {
+      collect_q_names_expr(l)
+    }
+    if r = e.right {
+      collect_q_names_expr(r)
+    }
+    if o = e.object {
+      collect_q_names_expr(o)
+    }
+    if c = e.cond {
+      collect_q_names_expr(c)
+    }
+    if rv = e.receiver {
+      collect_q_names_expr(rv)
+    }
+    if inn = e.inner {
+      collect_q_names_expr(inn)
+    }
+    if sz = e.size_expr {
+      collect_q_names_expr(sz)
+    }
+    for a in e.args {
+      collect_q_names_expr(a)
+    }
+    for el in e.elems {
+      collect_q_names_expr(el)
+    }
+    for fe in e.field_exprs {
+      collect_q_names_expr(fe)
+    }
+    for p in e.parts {
+      if pe = p.expr {
+        collect_q_names_expr(pe)
       }
     }
-    collect_introduced(fnn.body, introduced)
-    map = rename_map(introduced)
-    if map.size == 0 {
-      return
+    if b = e.block {
+      for bp in b.params {
+        note_q_name(bp)
+      }
+      collect_q_names_stmts(b.body)
     }
+    for arm in e.cases {
+      for lb in arm.labels {
+        note_q_name(lb.bind)
+        for bname in lb.binds {
+          note_q_name(bname)
+        }
+      }
+      collect_q_names_stmts(arm.body)
+    }
+    collect_q_names_stmts(e.else_body)
+  }
+
+  pub fn fresh_hygiene_name(id: Int, name: String): String {
+    cand = "__q${id}_${name}"
+    while self.avoid_names.has(cand) {
+      self.next_id += 1
+      cand = "__q${self.next_id}_${name}"
+    }
+    self.avoid_names[cand] = true
+    cand
+  }
+
+  pub fn extend_hygiene_map(outer: Hash(String, String), names: Array(String), shadow: Bool): Hash(String, String) {
+    to_add: Array(String) = []
+    seen = Hash(String, Bool).new()
+    for name in names {
+      if name.size == 0 || name == "self" || name == "_" || seen.has(name) {
+        continue
+      }
+      if !shadow && outer.has(name) {
+        continue
+      }
+      seen[name] = true
+      to_add.push(name)
+    }
+    if to_add.size == 0 {
+      return outer
+    }
+    out = Hash(String, String).new()
+    for k, v in outer {
+      out[k] = v
+    }
+    id = self.next_id
+    self.next_id += 1
+    for name in to_add {
+      out[name] = fresh_hygiene_name(id, name)
+    }
+    out
+  }
+
+  pub fn collect_block_assigns(body: Array(Stmt), into: Array(String)) {
+    for s in body {
+      k = s.kind
+      if k == st_assign {
+        if (s.op == tk_eq || s.op == 0), t = s.target, t.kind == ex_name, t.ident != "_" {
+          into.push(t.ident)
+        }
+      } else if k == st_pin || k == st_hold || k == st_quote {
+        // The names a `pin` or `gc.hold` block assigns are the quote's too.
+        collect_block_assigns(s.body, into)
+      }
+    }
+  }
+
+  pub fn hygiene_block(body: Array(Stmt), outer: Hash(String, String)): Array(Stmt) {
+    introduced: Array(String) = []
+    collect_block_assigns(body, introduced)
+    local_map = extend_hygiene_map(outer, introduced, false)
+    rename_stmt_list(body, local_map)
+  }
+
+  pub fn hygiene_function(fnn: Function) {
+    sig_names: Array(String) = []
     for param in fnn.params {
-      if mapped = map.get(param.name) {
+      if param.name != "self" {
+        sig_names.push(param.name)
+      }
+    }
+    if r = fnn.receiver, r.name != "self" {
+      sig_names.push(r.name)
+    }
+    fmap = extend_hygiene_map(Hash(String, String).new(), sig_names, true)
+    for param in fnn.params {
+      if mapped = fmap.get(param.name) {
         param.name = mapped
       }
       // A default may name an earlier parameter, renamed with it.
       if d = param.default {
-        param.default = rename_expr(d, map)
+        param.default = rename_expr(d, fmap)
       }
     }
-    if r = fnn.receiver, mapped = map.get(r.name) {
+    if r = fnn.receiver, mapped = fmap.get(r.name) {
       r.name = mapped
     }
-    fnn.body = rename_stmt_list(fnn.body, map)
+    fnn.body = hygiene_block(fnn.body, fmap)
   }
 
   pub fn hygiene_stmts(body: Array(Stmt)): Array(Stmt) {
-    introduced: Array(String) = []
-    collect_introduced(body, introduced)
-    map = rename_map(introduced)
-    if map.size == 0 {
-      return body
-    }
-    rename_stmt_list(body, map)
-  }
-
-  pub fn rename_map(introduced: Array(String)): Hash(String, String) {
-    map = Hash(String, String).new()
-    if introduced.size == 0 {
-      return map
-    }
-    id = self.next_id
-    self.next_id += 1
-    for name in introduced {
-      if name == "self" || name == "_" {
-      } else {
-        if !map.has(name) {
-          map[name] = "__q${id}_${name}"
-        }
-      }
-    }
-    map
-  }
-
-  pub fn collect_introduced(body: Array(Stmt), into: Array(String)) {
-    for s in body {
-      k = s.kind
-      switch k {
-        case st_assign {
-          if t = s.target {
-            if t.kind == ex_name && t.ident != "_" {
-              into.push(t.ident)
-            }
-            collect_introduced_expr(t, into)
-          }
-          if v = s.value {
-            collect_introduced_expr(v, into)
-          }
-        }
-        case st_if {
-          collect_introduced(s.pre, into)
-          if s.bind.size > 0 && s.bind != "_" {
-            into.push(s.bind)
-          }
-          if s.else_bind.size > 0 && s.else_bind != "_" {
-            into.push(s.else_bind)
-          }
-          if c = s.cond {
-            collect_introduced_expr(c, into)
-          }
-          collect_introduced(s.then_body, into)
-          collect_introduced(s.else_body, into)
-        }
-        case st_while {
-          collect_introduced(s.pre, into)
-          if e = s.expr {
-            collect_introduced_expr(e, into)
-          }
-          if c = s.cond {
-            collect_introduced_expr(c, into)
-          }
-          collect_introduced(s.body, into)
-        }
-        case st_quote {
-          collect_introduced(s.body, into)
-        }
-        case st_pin, st_hold, st_defer {
-          // The names a `pin` block assigns are the quote's too (a
-          // `gc.hold` block's as well).
-          if pe = s.expr {
-            collect_introduced_expr(pe, into)
-          }
-          collect_introduced(s.body, into)
-        }
-        case st_release {
-          if re = s.expr {
-            collect_introduced_expr(re, into)
-          }
-        }
-        case st_expr {
-          if e = s.expr {
-            collect_introduced_expr(e, into)
-          }
-        }
-        case st_return {
-          if e = s.expr {
-            collect_introduced_expr(e, into)
-          }
-        }
-      }
-    }
-  }
-
-  pub fn collect_introduced_expr(e: Expr, into: Array(String)) {
-    k = e.kind
-    if k == ex_name {
-      for arg in e.args {
-        collect_introduced_expr(arg, into)
-      }
-      return
-    }
-    if k == ex_call {
-      if inner = e.inner {
-        collect_introduced_expr(inner, into)
-      }
-      if b = e.block {
-        for p in b.params {
-          if p.size > 0 && p != "_" {
-            into.push(p)
-          }
-        }
-        collect_introduced(b.body, into)
-      }
-      if r = e.receiver {
-        collect_introduced_expr(r, into)
-      }
-      for arg in e.args {
-        collect_introduced_expr(arg, into)
-      }
-      for field_expr in e.field_exprs {
-        collect_introduced_expr(field_expr, into)
-      }
-      return
-    }
-    if k == ex_unary {
-      if inner = e.inner {
-        collect_introduced_expr(inner, into)
-      }
-      return
-    }
-    if k == ex_binary {
-      if l = e.left {
-        collect_introduced_expr(l, into)
-      }
-      if r = e.right {
-        collect_introduced_expr(r, into)
-      }
-      return
-    }
-    if k == ex_field {
-      if obj = e.object {
-        collect_introduced_expr(obj, into)
-      }
-      return
-    }
-    if k == ex_index {
-      if l = e.left {
-        collect_introduced_expr(l, into)
-      }
-      if r = e.right {
-        collect_introduced_expr(r, into)
-      }
-      for elem in e.elems {
-        collect_introduced_expr(elem, into)
-      }
-      return
-    }
-    if k == ex_struct {
-      for field_expr in e.field_exprs {
-        collect_introduced_expr(field_expr, into)
-      }
-      return
-    }
-    if k == ex_array || k == ex_hash_lit {
-      for elem in e.elems {
-        collect_introduced_expr(elem, into)
-      }
-      return
-    }
-    if k == ex_array_new {
-      if sz = e.size_expr {
-        collect_introduced_expr(sz, into)
-      }
-      for fv in e.elems {
-        collect_introduced_expr(fv, into)
-      }
-      return
-    }
-    if k == ex_hash_new {
-      if sz = e.size_expr {
-        collect_introduced_expr(sz, into)
-      }
-      return
-    }
-    if k == ex_try {
-      if inner = e.inner {
-        collect_introduced_expr(inner, into)
-      }
-      return
-    }
-    if k == ex_interp {
-      for p in e.parts {
-        if inner = p.expr {
-          collect_introduced_expr(inner, into)
-        }
-      }
-      return
-    }
-    if k == ex_switch {
-      if expr_is_else_guard(e) && e.ident.size > 0 && e.ident != "_" {
-        into.push(e.ident)
-      }
-      if c = e.cond {
-        collect_introduced_expr(c, into)
-      }
-      for c in e.cases {
-        for label in c.labels {
-          if label.bind.size > 0 && label.bind != "_" {
-            into.push(label.bind)
-          }
-          for b in label.binds {
-            if b.size > 0 && b != "_" {
-              into.push(b)
-            }
-          }
-        }
-        collect_introduced(c.body, into)
-      }
-      collect_introduced(e.else_body, into)
-      return
-    }
-    if k == ex_lambda {
-      if b = e.block {
-        for p in b.params {
-          if p.size > 0 && p != "_" {
-            into.push(p)
-          }
-        }
-        collect_introduced(b.body, into)
-      }
-    }
+    hygiene_block(body, Hash(String, String).new())
   }
 
   pub fn rename_stmt_list(body: Array(Stmt), map: Hash(String, String)): Array(Stmt) {
@@ -1580,43 +1500,51 @@ pub class Expander {
       return out
     }
     if k == st_if {
+      pre_names: Array(String) = []
+      collect_block_assigns(s.pre, pre_names)
+      imap = extend_hygiene_map(map, pre_names, false)
       out = Stmt.new(st_if, s.loc)
       out.bind = s.bind
-      if mapped = map.get(s.bind) {
-        out.bind = mapped
-      }
       out.else_bind = s.else_bind
       out.loop_head = s.loop_head
       out.opt_chain = s.opt_chain
       out.has_else = s.has_else
       out.synthetic = s.synthetic
       out.tuple_arity = s.tuple_arity
-      if mapped2 = map.get(s.else_bind) {
+      if c = s.cond {
+        out.cond = rename_expr(c, imap)
+      }
+      out.pre = rename_stmt_list(s.pre, imap)
+      then_map = if s.bind.size > 0 { extend_hygiene_map(imap, [s.bind], true) } else { imap }
+      if mapped = then_map.get(s.bind) {
+        out.bind = mapped
+      }
+      out.then_body = hygiene_block(s.then_body, then_map)
+      else_map = if s.else_bind.size > 0 { extend_hygiene_map(imap, [s.else_bind], true) } else { imap }
+      if mapped2 = else_map.get(s.else_bind) {
         out.else_bind = mapped2
       }
-      if c = s.cond {
-        out.cond = rename_expr(c, map)
-      }
-      out.pre = rename_stmt_list(s.pre, map)
-      out.then_body = rename_stmt_list(s.then_body, map)
-      out.else_body = rename_stmt_list(s.else_body, map)
+      out.else_body = hygiene_block(s.else_body, else_map)
       return out
     }
     if k == st_while {
+      pre_names: Array(String) = []
+      collect_block_assigns(s.pre, pre_names)
+      wmap = extend_hygiene_map(map, pre_names, false)
       out = Stmt.new(st_while, s.loc)
       out.for_kind = s.for_kind
       out.latch = s.latch
       out.synthetic = s.synthetic
       out.tuple_arity = s.tuple_arity
       if c = s.cond {
-        out.cond = rename_expr(c, map)
+        out.cond = rename_expr(c, wmap)
       }
       if e = s.expr {
-        out.expr = rename_expr(e, map)
+        out.expr = rename_expr(e, wmap)
       }
       out.op = s.op
-      out.pre = rename_stmt_list(s.pre, map)
-      out.body = rename_stmt_list(s.body, map)
+      out.pre = rename_stmt_list(s.pre, wmap)
+      out.body = hygiene_block(s.body, wmap)
       return out
     }
     if k == st_assign {
@@ -1659,7 +1587,7 @@ pub class Expander {
       if e = s.expr {
         out.expr = rename_expr(e, map)
       }
-      out.body = rename_stmt_list(s.body, map)
+      out.body = if k == st_defer { hygiene_block(s.body, map) } else { rename_stmt_list(s.body, map) }
       return out
     }
     s
@@ -1725,12 +1653,13 @@ pub class Expander {
       out.field_exprs = fe
       if b = e.block {
         nb = clone_block(b)
+        bmap = extend_hygiene_map(map, nb.params, true)
         for ix in 0..nb.params.size {
-          if mapped = map.get(nb.params[ix]) {
+          if mapped = bmap.get(nb.params[ix]) {
             nb.params[ix] = mapped
           }
         }
-        nb.body = rename_stmt_list(b.body, map)
+        nb.body = hygiene_block(b.body, bmap)
         out.block = nb
       }
       return out
@@ -1830,43 +1759,59 @@ pub class Expander {
     }
     if k == ex_switch {
       out = clone_expr(e)
-      if expr_is_else_guard(e) {
-        if mapped0 = map.get(e.ident) {
-          out.ident = mapped0
-        }
-      }
       if c = e.cond {
         out.cond = rename_expr(c, map)
       }
       i = 0
       while i < out.cases.size {
         arm = out.cases[i]
+        arm_binds: Array(String) = []
         for label in arm.labels {
-          if mapped = map.get(label.bind) {
+          if label.bind.size > 0 {
+            arm_binds.push(label.bind)
+          }
+          for bname in label.binds {
+            if bname.size > 0 {
+              arm_binds.push(bname)
+            }
+          }
+        }
+        amap = extend_hygiene_map(map, arm_binds, true)
+        for label in arm.labels {
+          if mapped = amap.get(label.bind) {
             label.bind = mapped
           }
           for j in 0..label.binds.size {
-            if mapped = map.get(label.binds[j]) {
+            if mapped = amap.get(label.binds[j]) {
               label.binds[j] = mapped
             }
           }
         }
-        arm.body = rename_stmt_list(arm.body, map)
+        arm.body = hygiene_block(arm.body, amap)
         i += 1
       }
-      out.else_body = rename_stmt_list(e.else_body, map)
+      if expr_is_else_guard(e) && e.ident.size > 0 {
+        emap = extend_hygiene_map(map, [e.ident], true)
+        if mapped0 = emap.get(e.ident) {
+          out.ident = mapped0
+        }
+        out.else_body = hygiene_block(e.else_body, emap)
+      } else {
+        out.else_body = hygiene_block(e.else_body, map)
+      }
       return out
     }
     if k == ex_lambda {
       out = clone_expr(e)
       if b = e.block {
         nb = clone_block(b)
+        bmap = extend_hygiene_map(map, nb.params, true)
         for i in 0..nb.params.size {
-          if mapped = map.get(nb.params[i]) {
+          if mapped = bmap.get(nb.params[i]) {
             nb.params[i] = mapped
           }
         }
-        nb.body = rename_stmt_list(b.body, map)
+        nb.body = hygiene_block(b.body, bmap)
         out.block = nb
       }
       return out

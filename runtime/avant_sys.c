@@ -1047,6 +1047,9 @@ avant_int avant_sys_remove_dir_all(const char *path) {
     return -1;
   }
   memcpy(cpath, p, n);
+  while (n > 1 && cpath[n - 1] == '/') {
+    n--;
+  }
   cpath[n] = '\0';
   avant_task_run_give();
   avant_gc_native_begin();

@@ -1,0 +1,154 @@
+// Regression tests covering cross-module generic instantiation symbols,
+// injective class constructor keys across colliding module names, generic
+// same-name re-export aliases, ambiguous imported alias diagnostics in struct
+// fields, symlink and parent-segment loader canonicalization, and sibling
+// qualified type references.
+
+import std.fs
+import std.process
+import std.testing
+
+fn mkdir_p(p: String) {
+  _ = process.output("/bin/mkdir", ["-p", p])
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  t.test("generic-cross-module-instantiation-symbols", () {
+    d_fn = "${dir}/gen_fn_2mods"
+    mkdir_p(d_fn)
+    _ = fs.write("${d_fn}/g.av", "pub fn id(x: T): T {\n  x\n}\npub fn from_g: Int {\n  id(1)\n}\n")
+    _ = fs.write("${d_fn}/main.av", "import g\nfn main {\n  puts(g.from_g() + g.id(2))\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", "${d_fn}/main.av"]) {
+      t.check_eq(res.status, 0, "cross-module generic fn instantiation compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout, "3\n", "cross-module generic fn prints 3")
+    } else _ {
+      t.fail("failed to run compiler on gen_fn_2mods")
+    }
+
+    d_m = "${dir}/gen_method_2mods"
+    mkdir_p(d_m)
+    _ = fs.write("${d_m}/g.av", "pub class Box {\n  pub fn wrap(x: T): T {\n    x\n  }\n  pub fn from_g: Int {\n    self.wrap(1)\n  }\n}\n")
+    _ = fs.write("${d_m}/main.av", "import g\nfn main {\n  b = g.Box.new()\n  puts(b.from_g() + b.wrap(2))\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", "${d_m}/main.av"]) {
+      t.check_eq(res.status, 0, "cross-module generic method instantiation compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout, "3\n", "cross-module generic method prints 3")
+    } else _ {
+      t.fail("failed to run compiler on gen_method_2mods")
+    }
+  })
+
+  t.test("class-constructor-owned-symbol-injectivity", () {
+    d_dot = "${dir}/ctor_dot_dunder"
+    mkdir_p("${d_dot}/a")
+    _ = fs.write("${d_dot}/a/b.av", "pub class Box {\n  pub x: Int = 111\n}\n")
+    _ = fs.write("${d_dot}/a__b.av", "pub class Box {\n  pub s: String = \"hello\"\n}\n")
+    _ = fs.write("${d_dot}/main.av", "import a.b\nimport a__b\nfn main {\n  x = b.Box.new()\n  y = a__b.Box.new()\n  puts(x.x)\n  puts(y.s)\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", "${d_dot}/main.av"]) {
+      t.check_eq(res.status, 0, "a.b::Box and a__b::Box constructors must not collide: ${res.stderr}")
+      t.check_eq(res.stdout, "111\nhello\n", "a.b::Box and a__b::Box print their own defaults")
+    } else _ {
+      t.fail("failed to run compiler on ctor_dot_dunder")
+    }
+
+    d_root = "${dir}/ctor_root_collision"
+    mkdir_p(d_root)
+    _ = fs.write("${d_root}/A.av", "pub class Box {\n  pub x: Int = 111\n}\n")
+    _ = fs.write("${d_root}/b.av", "pub class Box {\n  pub y: Int = 222\n}\n")
+    _ = fs.write("${d_root}/main.av", "import A\nimport b\nclass A__Box {\n  pub s: String = \"hello\"\n}\nfn main {\n  x = A.Box.new()\n  y = b.Box.new()\n  z = A__Box.new()\n  puts(\"\${x.x}:\${y.y}:\${z.s}\")\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", "${d_root}/main.av"]) {
+      t.check_eq(res.status, 0, "A::Box and root A__Box constructors must not collide: ${res.stderr}")
+      t.check_eq(res.stdout, "111:222:hello\n", "A::Box, b::Box, and A__Box print their own defaults")
+    } else _ {
+      t.fail("failed to run compiler on ctor_root_collision")
+    }
+  })
+
+  t.test("generic-same-name-reexport-alias", () {
+    d_re = "${dir}/generic_reexport"
+    mkdir_p(d_re)
+    _ = fs.write("${d_re}/a.av", "pub struct Box(T) {\n  pub val: T\n}\n")
+    _ = fs.write("${d_re}/b.av", "import a\npub type Box = a.Box\npub fn mk: Box(Int) {\n  Box(Int) { val: 7 }\n}\n")
+    _ = fs.write("${d_re}/main.av", "import b\nfn main {\n  puts(b.mk().val)\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", "${d_re}/main.av"]) {
+      t.check_eq(res.status, 0, "same-name generic re-export alias must not clash in its own module: ${res.stderr}")
+      t.check_eq(res.stdout, "7\n", "generic same-name re-export prints 7")
+    } else _ {
+      t.fail("failed to run compiler on generic_reexport")
+    }
+  })
+
+  t.test("ambiguous-bare-imported-alias-in-field", () {
+    d_amb = "${dir}/ambig_alias_field"
+    mkdir_p(d_amb)
+    _ = fs.write("${d_amb}/a.av", "pub type Num = Int\n")
+    _ = fs.write("${d_amb}/b.av", "pub type Num = String\n")
+    _ = fs.write("${d_amb}/main.av", "import a\nimport b\nstruct S {\n  x: Num\n}\nfn main {}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "check", "${d_amb}/main.av"]) {
+      t.check(res.status != 0, "ambiguous bare imported alias in struct field must fail")
+      t.check(res.stderr.contains("Num is a type of both a and b"), "ambiguous alias field must report clash, got: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run compiler on ambig_alias_field")
+    }
+  })
+
+  t.test("loader-symlink-cycle-and-deduplication", () {
+    d_cyc = "${dir}/sym_cycle"
+    mkdir_p("${d_cyc}/sub")
+    _ = process.output("/bin/ln", ["-s", ".", "${d_cyc}/sub/loop"])
+    _ = fs.write("${d_cyc}/main.av", "import sub.a\nfn main {}\n")
+    _ = fs.write("${d_cyc}/sub/a.av", "import loop.a\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "check", "${d_cyc}/main.av"]) {
+      t.check(res.status != 0, "directory symlink import cycle must fail")
+      t.check(res.stderr.contains("import cycle"), "directory symlink cycle must report import cycle, got: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run compiler on sym_cycle")
+    }
+
+    d_dup = "${dir}/sym_dup"
+    mkdir_p(d_dup)
+    _ = process.output("/bin/ln", ["-s", ".", "${d_dup}/link"])
+    _ = fs.write("${d_dup}/a.av", "pub struct Foo {\n  pub x: Int\n}\npub fn mk: Foo {\n  Foo { x: 1 }\n}\n")
+    _ = fs.write("${d_dup}/main.av", "import a\nimport link.a\nfn main {\n  f: a.Foo = a.mk()\n  puts(f.x)\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "check", "${d_dup}/main.av"]) {
+      t.check(res.status != 0, "duplicate import through directory symlink must fail")
+      t.check(res.stderr.contains("open the same file"), "duplicate symlink import must report same file, got: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run compiler on sym_dup")
+    }
+  })
+
+  t.test("loader-dotdot-path-normalization-dedup", () {
+    d_dd = "${dir}/dotdot_dup"
+    mkdir_p("${d_dd}/a/b")
+    mkdir_p("${d_dd}/a/c")
+    _ = fs.write("${d_dd}/avant.toml", "[package]\nname = \"dotdot\"\nversion = \"0.1.0\"\n")
+    _ = fs.write("${d_dd}/a/c/helper.av", "pub struct T {\n  pub x: Int\n}\n")
+    _ = fs.write("${d_dd}/a/c/main.av", "import helper\nimport a.c.helper\nfn main {}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "check", "${d_dd}/a/b/../c/main.av"]) {
+      t.check(res.status != 0, "duplicate import via parent-segment entry path must fail")
+      t.check(res.stderr.contains("open the same file"), "parent-segment duplicate import must report same file, got: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run compiler on dotdot_dup")
+    }
+  })
+
+  t.test("sibling-import-qualified-type-reference", () {
+    d_sib = "${dir}/sibling_qual_type"
+    mkdir_p("${d_sib}/sub")
+    _ = fs.write("${d_sib}/sub/b.av", "pub struct Foo {\n  pub x: Int\n}\n")
+    _ = fs.write("${d_sib}/sub/a.av", "import b\npub struct Wrap {\n  pub f: b.Foo\n}\npub fn mk(x: b.Foo): Int {\n  x.x\n}\n")
+    _ = fs.write("${d_sib}/main.av", "import sub.a\nimport sub.b\nfn main {\n  w = a.Wrap { f: b.Foo { x: 13 } }\n  puts(\"\${a.mk(b.Foo { x: 9 })}:\${w.f.x}\")\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "run", "${d_sib}/main.av"]) {
+      t.check_eq(res.status, 0, "sibling import qualified type in fn sig and struct field compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout, "9:13\n", "sibling import qualified type prints 9:13")
+    } else _ {
+      t.fail("failed to run compiler on sibling_qual_type")
+    }
+  })
+
+  t.finish()
+}
