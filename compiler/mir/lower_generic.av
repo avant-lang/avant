@@ -31,6 +31,8 @@ import mir.lower_union
 
 // The `[targs]` part of fnn's symbol when it is a generic instance (the
 // type arguments the checker substituted, Function.inst_args), else "".
+// Cross-module instantiations include `@<caller_mod>` to match fn_inst_cache
+// so two caller modules instantiating the same generic never collide in MIR.
 pub fn (lw: MirLower) instance_suffix(fnn: Function): String {
   if fnn.inst_args.size == 0 {
     return ""
@@ -44,6 +46,10 @@ pub fn (lw: MirLower) instance_suffix(fnn: Function): String {
     buf.push_str(mir_mty(inst_arg))
   }
   buf.push_str("]")
+  if fnn.inst_caller_mod.size > 0 && fnn.inst_caller_mod != fnn.mod_name {
+    buf.push_str("@")
+    buf.push_str(mir_module_part(fnn.inst_caller_mod))
+  }
   buf.to_s()
 }
 

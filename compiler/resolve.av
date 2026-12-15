@@ -278,7 +278,31 @@ pub class TypeResolver {
     if r = tn.ret {
       qualify_seen(r, mod_name)
     }
-    if tn.fn_type || tn.members.size > 0 || tn.mod_name.size > 0 || tn.pinned {
+    if tn.fn_type || tn.members.size > 0 || tn.pinned {
+      return
+    }
+    if tn.mod_name.size > 0 {
+      if mod_name.size > 0 && tn.mod_name != mod_name && !mod_imports(mod_name, tn.mod_name) {
+        if p = self.program {
+          found = ""
+          hits = 0
+          suffix = ".${tn.mod_name}"
+          for info in p.mods {
+            if info.name == mod_name {
+              for imp in info.imports {
+                if imp.ends_with(suffix) {
+                  found = imp
+                  hits += 1
+                }
+              }
+              break
+            }
+          }
+          if hits == 1 {
+            tn.mod_name = found
+          }
+        }
+      }
       return
     }
     if mod_name.size > 0 {
@@ -286,6 +310,15 @@ pub class TypeResolver {
         return
       }
       if !bare_alias_blocked(tn.name, mod_name) {
+        alias_owners = seen_alias_owners(tn.name, mod_name)
+        if alias_owners.size == 1 {
+          return
+        }
+        if alias_owners.size > 1 {
+          fail(tn.loc, owners_clash_text(tn.name, alias_owners))
+          tn.mod_name = alias_owners[0]
+          return
+        }
         saved_mod = self.scope_mod
         self.scope_mod = mod_name
         seen_alias = find_alias(tn)
@@ -1640,6 +1673,28 @@ pub class TypeResolver {
   // The alias a written type name names: in the module it qualifies, else
   // in the module it is resolved in, else a pub alias from prelude or an
   // imported module (or the sole declaration when unscoped).
+  pub fn seen_alias_owners(name: String, from_mod: String): Array(String) {
+    out: Array(String) = []
+    if p = self.program {
+      for info in p.mods {
+        if info.name == from_mod {
+          for imp in info.imports {
+            if imp != from_mod && (!imp.starts_with("std.") || selected_from(from_mod, imp, name)) {
+              if ia = self.alias_ix.get(type_key(imp, name)) {
+                al = self.aliases[ia]
+                if al.vis && !out.has(imp) {
+                  out.push(imp)
+                }
+              }
+            }
+          }
+          break
+        }
+      }
+    }
+    out
+  }
+
   pub fn find_alias(tn: TypeName): AliasDef? {
     if self.aliases.size == 0 || tn.fn_type || tn.members.size > 0 || tn.name.size == 0 {
       return nil

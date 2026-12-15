@@ -303,24 +303,48 @@ pub fn (checker_self: Checker) visible_type_mod(name: String, from_mod: String, 
 // module's own alias is then the name, and the import's is the same type
 // (`type Data = data.Data` beside data's `pub type Data`). Two different
 // types stay a clash that names both.
+pub fn (checker_self: Checker) generic_target_slot(name: String, in_mod: String): String {
+  probe = TypeName.new(Location.new("", 0, 0, 0), name)
+  probe.mod_name = in_mod
+  saved = checker_self.resolver.scope_mod
+  checker_self.resolver.scope_mod = in_mod
+  gt = checker_self.resolver.generic_alias_target(probe)
+  checker_self.resolver.scope_mod = saved
+  if g = gt {
+    return type_slot(g.mod_name, g.name)
+  }
+  if checker_self.resolver.template_in(in_mod, name) {
+    return type_slot(in_mod, name)
+  }
+  ""
+}
+
 pub fn (checker_self: Checker) own_alias_same(name: String, from_mod: String): Bool {
-  own = checker_self.t_int()
-  if a = checker_self.alias_tys.get(type_slot(from_mod, name)) {
-    own = a
-  } else {
+  if own = checker_self.alias_tys.get(type_slot(from_mod, name)) {
+    for m in checker_self.mods_of_type(name) {
+      if m != from_mod && checker_self.type_slot_visible(name, m, from_mod) {
+        other = checker_self.t_int()
+        if b = checker_self.alias_tys.get(type_slot(m, name)) {
+          other = b
+        } else if c = checker_self.resolver.get_named_in(m, name) {
+          other = c
+        } else {
+          return false
+        }
+        if !own.same_as(other) {
+          return false
+        }
+      }
+    }
+    return true
+  }
+  own_gen = checker_self.generic_target_slot(name, from_mod)
+  if own_gen.size == 0 {
     return false
   }
   for m in checker_self.mods_of_type(name) {
     if m != from_mod && checker_self.type_slot_visible(name, m, from_mod) {
-      other = checker_self.t_int()
-      if b = checker_self.alias_tys.get(type_slot(m, name)) {
-        other = b
-      } else if c = checker_self.resolver.get_named_in(m, name) {
-        other = c
-      } else {
-        return false
-      }
-      if !own.same_as(other) {
+      if checker_self.generic_target_slot(name, m) != own_gen {
         return false
       }
     }
@@ -1089,6 +1113,22 @@ pub fn (checker_self: Checker) type_parts_seen(tn: TypeName): Bool {
   true
 }
 
+pub fn (checker_self: Checker) resolve_type_qualifier(tn: TypeName): Bool {
+  if checker_self.qualifier_ok(tn.mod_name, checker_self.current_module) {
+    return true
+  }
+  mark = checker_self.err_count()
+  whole = checker_self.last_name_module(tn.mod_name, checker_self.current_module, tn.loc)
+  if whole.size > 0 {
+    tn.mod_name = whole
+    return true
+  }
+  if !checker_self.new_err_since(mark) {
+    checker_self.fail(tn.loc, "unknown module ${tn.mod_name}")
+  }
+  false
+}
+
 pub fn (checker_self: Checker) type_part_seen(tn: TypeName): Bool {
   if tn.pinned {
     return true
@@ -1096,8 +1136,7 @@ pub fn (checker_self: Checker) type_part_seen(tn: TypeName): Bool {
   if !tn.fn_type && tn.members.size == 0 {
     owners = checker_self.mods_of_type(tn.name)
     if tn.mod_name.size > 0 {
-      if !checker_self.qualifier_ok(tn.mod_name, checker_self.current_module) {
-        checker_self.fail(tn.loc, "unknown module ${tn.mod_name}")
+      if !checker_self.resolve_type_qualifier(tn) {
         return false
       }
       if owners.size > 0 && !checker_self.type_is_visible(tn.name, checker_self.current_module, tn.mod_name) {
@@ -1144,8 +1183,7 @@ pub fn (checker_self: Checker) resolve_in_module_core(tn: TypeName): Ty {
     return checker_self.t_int()
   }
   if tn.mod_name.size > 0 {
-    if !checker_self.qualifier_ok(tn.mod_name, checker_self.current_module) {
-      checker_self.fail(tn.loc, "unknown module ${tn.mod_name}")
+    if !checker_self.resolve_type_qualifier(tn) {
       return checker_self.t_int()
     }
     owners = checker_self.mods_of_type(tn.name)
@@ -1773,8 +1811,7 @@ pub fn (checker_self: Checker) type_part_seen_skip(tn: TypeName, skip: Set(Strin
   if !tn.fn_type && tn.members.size == 0 {
     owners = checker_self.mods_of_type(tn.name)
     if tn.mod_name.size > 0 {
-      if !checker_self.qualifier_ok(tn.mod_name, checker_self.current_module) {
-        checker_self.fail(tn.loc, "unknown module ${tn.mod_name}")
+      if !checker_self.resolve_type_qualifier(tn) {
         return
       }
       if owners.size > 0 && !checker_self.type_is_visible(tn.name, checker_self.current_module, tn.mod_name) {

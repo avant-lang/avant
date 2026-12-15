@@ -1174,14 +1174,15 @@ pub fn mod_emit_prefix(mod_name: String): String {
   buf.to_s()
 }
 
+// Injective internal lookup key for a type-owned symbol (such as a class
+// constructor `new`), keyed by module + type name so dotted and `__` modules
+// (`a.b::Box` vs `a__b::Box`, `A::Box` vs `main::A__Box`) never collide.
+pub fn owned_symbol_key(mod_name: String, name: String, suffix: String): String {
+  "${mod_name}::${name}__${suffix}"
+}
+
 pub fn ty_owned_symbol(ty: Ty, suffix: String): String {
-  base = ty.name
-  // An instance's name already carries its module and its arguments; its
-  // emit_base is the template's, shared by every instance.
-  if ty.emit_base.size > 0 && !(ty.origin.size > 0 && ty.ty_args.size > 0) {
-    base = ty.emit_base
-  }
-  "${base}__${suffix}"
+  owned_symbol_key(ty.mod_name, ty.name, suffix)
 }
 
 pub fn ty_module(name: String): Ty {
