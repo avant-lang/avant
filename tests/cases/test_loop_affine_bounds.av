@@ -1,0 +1,82 @@
+// Regression tests for affine loop-invariant expression bounds hoisting
+// and overflow-guarded check elision in loop versioning.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  t.test("valid-2d-stencil-hoisted-bounds", () {
+    p = "${dir}/stencil_ok.av"
+    _ = fs.write(p, "fn stencil(src: Array(Int), dst: Array(Int), n: Int): Int {\n  for y in 1..n - 1 {\n    for x in 1..n - 1 {\n      i = y * n + x\n      dst[i] = src[i - n] + src[i + n] + src[i - 1] + src[i + 1]\n    }\n  }\n  sum = 0\n  for v in dst {\n    sum += v\n  }\n  sum\n}\n\nfn main {\n  n = 6\n  src = Array(Int).new(n * n, 1)\n  dst = Array(Int).new(n * n, 0)\n  puts(stencil(src, dst, n))\n}\n")
+    bin = "${dir}/stencil_ok.bin"
+    if cres = process.output(compiler, ["compile", p, bin, "--release"]) {
+      t.check_eq(cres.status, 0, "compile stencil_ok --release succeeds: ${cres.stderr}")
+      if rres = process.output(bin, []) {
+        t.check_eq(rres.status, 0, "stencil_ok exits 0: ${rres.stderr}")
+        t.check_eq(rres.stdout.strip(), "64", "stencil_ok computes 4 * 4 * 4 = 64")
+      } else _ {
+        t.fail("failed to run stencil_ok")
+      }
+    } else _ {
+      t.fail("failed to compile stencil_ok")
+    }
+  })
+
+  t.test("oob-2d-stencil-still-traps", () {
+    p = "${dir}/stencil_oob.av"
+    _ = fs.write(p, "fn stencil(src: Array(Int), n: Int): Int {\n  sum = 0\n  for y in 1..n - 1 {\n    for x in 1..n - 1 {\n      i = y * n + x\n      sum += src[i + n]\n    }\n  }\n  sum\n}\n\nfn main {\n  src = Array(Int).new(10, 1)\n  puts(stencil(src, 6))\n}\n")
+    bin = "${dir}/stencil_oob.bin"
+    if cres = process.output(compiler, ["compile", p, bin, "--release"]) {
+      t.check_eq(cres.status, 0, "compile stencil_oob --release succeeds: ${cres.stderr}")
+      if rres = process.output(bin, []) {
+        t.check(rres.status != 0, "stencil_oob traps with non-zero exit status")
+        t.check(rres.stderr.contains("out of bounds"), "stencil_oob reports out of bounds: ${rres.stderr}")
+      } else _ {
+        t.fail("failed to run stencil_oob")
+      }
+    } else _ {
+      t.fail("failed to compile stencil_oob")
+    }
+  })
+
+  t.test("negative-2d-stencil-index-traps", () {
+    p = "${dir}/stencil_neg.av"
+    _ = fs.write(p, "fn stencil(src: Array(Int), n: Int): Int {\n  sum = 0\n  for y in 0..n - 1 {\n    for x in 0..n - 1 {\n      i = y * n + x\n      sum += src[i - n]\n    }\n  }\n  sum\n}\n\nfn main {\n  src = Array(Int).new(36, 1)\n  puts(stencil(src, 6))\n}\n")
+    bin = "${dir}/stencil_neg.bin"
+    if cres = process.output(compiler, ["compile", p, bin, "--release"]) {
+      t.check_eq(cres.status, 0, "compile stencil_neg --release succeeds: ${cres.stderr}")
+      if rres = process.output(bin, []) {
+        t.check(rres.status != 0, "stencil_neg traps with non-zero exit status")
+        t.check(rres.stderr.contains("out of bounds"), "stencil_neg reports out of bounds: ${rres.stderr}")
+      } else _ {
+        t.fail("failed to run stencil_neg")
+      }
+    } else _ {
+      t.fail("failed to compile stencil_neg")
+    }
+  })
+
+  t.test("large-leaf-overflow-falls-back-and-traps", () {
+    p = "${dir}/stencil_ovf.av"
+    _ = fs.write(p, "fn stencil(src: Array(Int), y: Int, n: Int): Int {\n  sum = 0\n  for x in 0..2 {\n    i = y * n + x\n    sum += src[i]\n  }\n  sum\n}\n\nfn main {\n  src = Array(Int).new(4, 1)\n  big = if src.size == 99 { 1 } else { 4000000000 }\n  puts(stencil(src, big, big))\n}\n")
+    bin = "${dir}/stencil_ovf.bin"
+    if cres = process.output(compiler, ["compile", p, bin, "--release"]) {
+      t.check_eq(cres.status, 0, "compile stencil_ovf --release succeeds: ${cres.stderr}")
+      if rres = process.output(bin, []) {
+        t.check(rres.status != 0, "stencil_ovf traps with non-zero exit status")
+        t.check(rres.stderr.contains("overflow"), "stencil_ovf reports overflow: ${rres.stderr}")
+      } else _ {
+        t.fail("failed to run stencil_ovf")
+      }
+    } else _ {
+      t.fail("failed to compile stencil_ovf")
+    }
+  })
+
+  t.finish()
+}
