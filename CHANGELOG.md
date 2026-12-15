@@ -14,6 +14,7 @@
 
 * Regression test organization (`tests/cases/`): shortened and organized 77 long regression test filenames (max path length reduced from 80 to 44 characters across 18 domain prefixes) via pure `git mv` renames with zero logic, assertion, or tooling changes.
 * Verification summary: verified across 263 Avant test suites (31,111 tests) and 12 ecosystem test suites (1,188 tests) — 275 suites and 32,299 combined tests — with byte-identical bootstrap fixed point (`C' = D'`), clean `AVANT_CHECK_VERDICTS=1`, ASan/UBSan/TSan, and GC verify/stress runs. Scheduled CI tooling/test-gap triage items (#337, #338, #339; 0 live compiler/runtime bugs) remain deferred for separate follow-up.
+* Full release benchmark baseline (`BENCHMARKS.md`, `README.md`): LangArena 50 tasks in 81.153 s (35/50 wins, 25.7 MB average peak RSS, 11.898 s total compile time; +0.26% runtime vs. v0.71.0); added the 52-task held-out second half (90.537 s Avant vs. 89.566 s C Clang, 89.639 s Rust, 91.268 s C GCC, 116.457 s Crystal, 121.751 s Go; 171.690 s combined across all 102 tasks, 1.32×–2.52× faster than the five references; 14.679 s compile time); HTTP/WebSocket at 350,040 req/s (A8), 4,133,970 req/s (16-pipelined, 4.2 MB RSS), and 77,124 msg/s WS; Valk GC 0.548 s (`--release`, 85.9 MB RSS); `std.sqlite` 348 ms; `std.tls` 1,089 ms (bulk 176 ms).
 * The compiler is built from v0.74.0.
 
 ## 0.74.0 - 2026-12-14
