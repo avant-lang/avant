@@ -1110,7 +1110,7 @@ static void gc_collect_finish(int full, int complete, GcWhy why, uint64_t t0, in
     if (!t0_trace) {
       t0_trace = t;
     }
-    f = fopen("/proc/self/statm", "r");
+    f = fopen("/proc/self/statm", "re");
     if (f) {
       if (fscanf(f, "%llu %llu", &vm, &rss) != 2) {
         rss = 0;

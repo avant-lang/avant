@@ -1,0 +1,44 @@
+// Regression tests verifying that runtime file descriptors (including the
+// persistent coverage hits descriptor) are opened with O_CLOEXEC so child
+// processes never inherit them, and that remove_dir_all does not traverse
+// symlinks (O_NOFOLLOW).
+
+import std.fs
+import std.process
+import std.testing
+
+fn mkdir_p(p: String) {
+  _ = process.output("/bin/mkdir", ["-p", p])
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  t.test("coverage-hits-fd-has-cloexec-not-inherited-by-child", () {
+    proj = "${dir}/cov_cloexec"
+    mkdir_p("${proj}/tests/cases")
+    child_test = "import std.process\nimport std.testing\nfn main: Int {\n  t = testing.Test.new()\n  t.test(\"no-hits-fd\", () {\n    if out = process.output(\"/bin/sh\", [\"-c\", \"ls -l /proc/self/fd 2>&1\"]) {\n      t.check(out.status == 0, \"ls /proc/self/fd succeeded\")\n      t.check(!out.stdout.contains(\".hits\"), \"child must not inherit coverage .hits fd: \${out.stdout}\")\n    } else {\n      t.check(false, \"process.output failed\")\n    }\n  })\n  t.finish()\n}\n"
+    _ = fs.write("${proj}/tests/cases/test_child_fd.av", child_test)
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "test", "--coverage", "${proj}/tests/cases/test_child_fd.av"]) {
+      t.check(res.status == 0, "coverage test child must not inherit .hits fd: ${res.stdout}${res.stderr}")
+      t.check(!res.stdout.contains("FAIL") && !res.stderr.contains("FAIL"), "no FAIL in coverage run")
+    } else {
+      t.check(false, "failed to launch compiler for coverage cloexec check")
+    }
+  })
+
+  t.test("remove-dir-all-does-not-follow-symlink", () {
+    sym_root = "${dir}/sym_nofollow"
+    mkdir_p("${sym_root}/target")
+    mkdir_p("${sym_root}/victim")
+    _ = fs.write("${sym_root}/victim/sentinel.txt", "ALIVE")
+    _ = process.output("/bin/ln", ["-s", "${sym_root}/victim", "${sym_root}/target/link"])
+    _ = fs.remove_dir_all("${sym_root}/target")
+    t.check(fs.exists("${sym_root}/victim/sentinel.txt"), "symlink target directory must remain intact")
+    t.check(!fs.exists("${sym_root}/target"), "removed directory must not exist")
+  })
+
+  t.finish()
+}
