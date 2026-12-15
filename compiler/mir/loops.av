@@ -340,6 +340,12 @@ pub class LvLoops {
   pub headers: Array(Int) = []
   pub bodies: Array(Array(Bool)) = []
   depth: Array(Int) = []
+  pre: Array(Int) = []
+  post: Array(Int) = []
+
+  pub fn dom(a: Int, b: Int): Bool {
+    a >= 0 && b >= 0 && a < self.pre.size && b < self.pre.size && self.pre[a] >= 0 && self.pre[b] >= 0 && self.pre[a] <= self.pre[b] && self.post[b] <= self.post[a]
+  }
 }
 
 fn lv_intersect(idom: Array(Int), num: Array(Int), a0: Int, b0: Int): Int {
@@ -496,6 +502,8 @@ pub fn mir_lv_loops(f: MFunc): LvLoops {
   lv_dom_order(idom, rpo, n, pre, post)
   lp = LvLoops.new()
   lp.depth = Array(Int).new(n)
+  lp.pre = pre
+  lp.post = post
   // A block is a header when one of its predecessors is a back edge (a
   // predecessor the header dominates).
   is_hdr = Array(Bool).new(n)
@@ -642,11 +650,12 @@ pub fn mir_lv_loops(f: MFunc): LvLoops {
 // ---- one loop's analysis
 
 // The abstract index of a check: kind 1 the induction variable plus off,
-// A pure loop-invariant integer expression tree (evaluated in the
-// preheader guard with every local leaf checked in [-2^28, 2^28] so
-// i64 overflow is impossible with at most one mul and <= 8 nodes).
+// A pure loop-invariant (or monotonic-induction) integer expression tree
+// (evaluated in the preheader guard with every local/ind leaf checked in
+// [-2^28, 2^28] so i64 overflow is impossible with at most one mul and
+// <= 8 nodes).
 // ek: 1 local (val = local id), 2 const (val = small int),
-//     3 add, 4 sub, 5 mul (left/right children).
+//     3 add, 4 sub, 5 mul (left/right children), 6 loop induction var.
 pub class LvExpr {
   ek: Int = 0
   val: Int = 0
@@ -657,6 +666,19 @@ pub class LvExpr {
 
   fn initialize(self.ek, self.val) {
   }
+}
+
+fn lv_expr_has_ind(a: LvExpr?): Bool {
+  if aa = a {
+    if aa.ek == 6 {
+      return true
+    }
+    if aa.ek <= 2 {
+      return false
+    }
+    return lv_expr_has_ind(aa.left) || lv_expr_has_ind(aa.right)
+  }
+  false
 }
 
 fn lv_expr_bin(ek: Int, a: LvExpr, b: LvExpr): LvExpr? {
@@ -679,7 +701,7 @@ fn lv_expr_eq(a: LvExpr?, b: LvExpr?): Bool {
       if aa.ek != bb.ek || aa.val != bb.val {
         return false
       }
-      if aa.ek <= 2 {
+      if aa.ek <= 2 || aa.ek == 6 {
         return true
       }
       return lv_expr_eq(aa.left, bb.left) && lv_expr_eq(aa.right, bb.right)
@@ -715,6 +737,37 @@ fn lv_val_as_expr(v: LvVal): LvExpr? {
   nil
 }
 
+fn lv_val_bound(v: LvVal, upper: Bool): LvExpr? {
+  if v.kind == 1 {
+    e = LvExpr.new(6, 0)
+    if v.off != 0 {
+      return lv_expr_bin(3, e, LvExpr.new(2, v.off))
+    }
+    return e
+  }
+  if v.kind == 4 {
+    return LvExpr.new(2, if upper { v.off } else { 0 })
+  }
+  if v.kind == 5 {
+    if e = v.expr {
+      e1 = lv_expr_bin(3, e, LvExpr.new(6, 0)) ?? return nil
+      if v.off != 0 {
+        return lv_expr_bin(3, e1, LvExpr.new(2, v.off))
+      }
+      return e1
+    }
+    return nil
+  }
+  if v.kind == 7 {
+    e = (if upper { v.hi_expr } else { v.expr }) ?? return nil
+    if v.off != 0 {
+      return lv_expr_bin(3, e, LvExpr.new(2, v.off))
+    }
+    return e
+  }
+  lv_val_as_expr(v)
+}
+
 fn lv_merge_chks(dst: LvVal, src: LvVal) {
   for i in 0..src.chk_b.size {
     dst.chk_b.push(src.chk_b[i])
@@ -724,12 +777,14 @@ fn lv_merge_chks(dst: LvVal, src: LvVal) {
 
 // 1 the induction variable plus off, 2 the invariant local base plus off,
 // 3 the constant off, 4 a value in [0, off], 5 invariant expr + ind + off,
-// 6 invariant expr + off; 0 unknown.
+// 6 invariant expr + off, 7 bounded interval [expr + off, hi_expr + off];
+// 0 unknown.
 pub class LvVal {
   kind: Int = 0
   base: Int = -1
   off: Int = 0
   expr: LvExpr? = nil
+  hi_expr: LvExpr? = nil
   chk_b: Array(Int) = []
   chk_j: Array(Int) = []
 
@@ -751,6 +806,13 @@ pub class LvLoop {
   step: Int = 1
   sizes_ok: Bool = false
   def_in: Array(Bool) = []
+  def_count: Array(Int) = []
+  def_blk: Array(Int) = []
+  def_pos: Array(Int) = []
+  inner_hi: Array(Int) = []
+  inner_hdr: Array(Int) = []
+  inner_body: Array(Array(Bool)) = []
+  inner_dirty: Array(Array(Bool)) = []
   addr_taken: Array(Bool) = []
   fresh: Array(Array(Bool)) = []
   removed: Array(Array(Bool)) = []
@@ -909,8 +971,8 @@ fn lv_size_at(lp: LvLoop, ts: MTypes, blk: MBlock, j: Int, o: MOperand, out: LvS
 }
 
 // The abstract value of operand o read just before statement j of block
-// b (depth bounds the chase through the block's own definitions).
-fn lv_val_at(lp: LvLoop, ts: MTypes, b: Int, j: Int, o: MOperand, depth: Int, out: LvVal) {
+// b (depth bounds the chase through definitions).
+fn lv_val_at(lp: LvLoop, lps: LvLoops, ts: MTypes, b: Int, j: Int, o: MOperand, depth: Int, out: LvVal) {
   out.kind = 0
   c: Array(Int) = [0]
   if o.kind == mok_int {
@@ -921,7 +983,7 @@ fn lv_val_at(lp: LvLoop, ts: MTypes, b: Int, j: Int, o: MOperand, depth: Int, ou
     return
   }
   v = lv_local(o)
-  if v < 0 || depth > 6 {
+  if v < 0 || depth > 8 {
     return
   }
   if v == lp.ind && lp.fresh[b][j] {
@@ -936,31 +998,83 @@ fn lv_val_at(lp: LvLoop, ts: MTypes, b: Int, j: Int, o: MOperand, depth: Int, ou
     out.off = 0
     return
   }
+  if v < lp.inner_hi.size && lp.inner_hi[v] >= 0 && b != lp.inner_hdr[v] && lp.inner_body[v][b] && !lp.inner_dirty[v][b] {
+    // Inner 0..K loop variable: bounded in [0, K-1] when no predecessor path
+    // from an increment inside the inner loop reaches b, and no earlier
+    // statement in b writes v.
+    blk0 = lp.f.blocks[b]
+    fresh_inner = true
+    k0 = j - 1
+    while k0 >= 0 {
+      if mir_stmt_def(blk0.stmts[k0]) == v {
+        fresh_inner = false
+        break
+      }
+      k0 -= 1
+    }
+    if fresh_inner {
+      out.kind = 4
+      out.off = lp.inner_hi[v]
+      return
+    }
+  }
   blk = lp.f.blocks[b]
   k = j - 1
   while k >= 0 {
     if mir_stmt_def(blk.stmts[k]) == v {
-      lv_val_def(lp, ts, b, k, depth, out)
+      lv_val_def(lp, lps, ts, b, k, depth, out)
       return
     }
     k -= 1
   }
+  // Single-def-in-loop local whose definition strictly dominates b.
+  if v < lp.def_count.size && lp.def_count[v] == 1 && !lp.addr_taken[v] {
+    db = lp.def_blk[v]
+    if db >= 0 && db != b && lps.dom(db, b) {
+      lv_val_def(lp, lps, ts, db, lp.def_pos[v], depth, out)
+    }
+  }
 }
 
-fn lv_val_def(lp: LvLoop, ts: MTypes, b: Int, k: Int, depth: Int, out: LvVal) {
+fn lv_val_def(lp: LvLoop, lps: LvLoops, ts: MTypes, b: Int, k: Int, depth: Int, out: LvVal) {
   st = lp.f.blocks[b].stmts[k]
+  // Int.clamp(x, lo, hi): traps if lo > hi, otherwise returns a value in [lo, hi].
+  if st.kind == msk_call && st.callee == "av.prelude_fmt/Int.clamp" && st.args.size == 3 {
+    dst_c = mir_stmt_def(st)
+    if dst_c >= 0 && lp.f.locals[dst_c].ty == mt_i64 {
+      llo = LvVal.new()
+      lhi = LvVal.new()
+      lv_val_at(lp, lps, ts, b, k, st.args[1], depth + 1, llo)
+      lv_val_at(lp, lps, ts, b, k, st.args[2], depth + 1, lhi)
+      if elo = lv_val_bound(llo, false), ehi = lv_val_bound(lhi, true) {
+        out.kind = 7
+        out.expr = elo
+        out.hi_expr = ehi
+        out.off = 0
+        // Do not merge checks from a kind == 7 child whose opposite half was
+        // discarded by lv_val_bound (its leaves will not be guarded).
+        if llo.kind != 7 {
+          lv_merge_chks(out, llo)
+        }
+        if lhi.kind != 7 {
+          lv_merge_chks(out, lhi)
+        }
+      }
+    }
+    return
+  }
   if st.kind != msk_assign {
     return
   }
   if w = lv_widened(lp.f, st) {
-    lv_val_at(lp, ts, b, k, w, depth + 1, out)
+    lv_val_at(lp, lps, ts, b, k, w, depth + 1, out)
     return
   }
   if r = st.rv {
     c: Array(Int) = [0]
     if r.kind == mrk_use {
       if a = r.a {
-        lv_val_at(lp, ts, b, k, a, depth + 1, out)
+        lv_val_at(lp, lps, ts, b, k, a, depth + 1, out)
       }
       return
     }
@@ -970,8 +1084,8 @@ fn lv_val_def(lp: LvLoop, ts: MTypes, b: Int, k: Int, depth: Int, out: LvVal) {
     is_i64 = dst >= 0 && lp.f.locals[dst].ty == mt_i64
     if (r.kind == mrk_checked || (r.kind == mrk_binary && is_i64)) && (r.op == mop_add || r.op == mop_sub) {
       if a = r.a, lv_small_const(r.b, c) {
-        lv_val_at(lp, ts, b, k, a, depth + 1, out)
-        if (out.kind >= 1 && out.kind <= 3) || out.kind == 5 || out.kind == 6 {
+        lv_val_at(lp, lps, ts, b, k, a, depth + 1, out)
+        if (out.kind >= 1 && out.kind <= 3) || (out.kind >= 5 && out.kind <= 7) {
           if r.op == mop_add {
             out.off += c[0]
           } else {
@@ -979,7 +1093,7 @@ fn lv_val_def(lp: LvLoop, ts: MTypes, b: Int, k: Int, depth: Int, out: LvVal) {
           }
           if out.off > 1000000 || out.off < -1000000 {
             out.kind = 0
-          } else if r.kind == mrk_checked && is_i64 && (out.kind == 5 || out.kind == 6) {
+          } else if r.kind == mrk_checked && is_i64 && out.kind >= 5 {
             out.chk_b.push(b)
             out.chk_j.push(k)
           }
@@ -990,12 +1104,12 @@ fn lv_val_def(lp: LvLoop, ts: MTypes, b: Int, k: Int, depth: Int, out: LvVal) {
       }
       if r.op == mop_add && lv_small_const(r.a, c) {
         if bo = r.b {
-          lv_val_at(lp, ts, b, k, bo, depth + 1, out)
-          if (out.kind >= 1 && out.kind <= 3) || out.kind == 5 || out.kind == 6 {
+          lv_val_at(lp, lps, ts, b, k, bo, depth + 1, out)
+          if (out.kind >= 1 && out.kind <= 3) || (out.kind >= 5 && out.kind <= 7) {
             out.off += c[0]
             if out.off > 1000000 || out.off < -1000000 {
               out.kind = 0
-            } else if r.kind == mrk_checked && is_i64 && (out.kind == 5 || out.kind == 6) {
+            } else if r.kind == mrk_checked && is_i64 && out.kind >= 5 {
               out.chk_b.push(b)
               out.chk_j.push(k)
             }
@@ -1006,12 +1120,12 @@ fn lv_val_def(lp: LvLoop, ts: MTypes, b: Int, k: Int, depth: Int, out: LvVal) {
         return
       }
       // General i64 affine combination: inv_expr +/- inv_expr, inv_expr + ind,
-      // or (inv_expr + ind) +/- inv_expr.
+      // (inv_expr + ind) +/- inv_expr, or interval + interval.
       if is_i64, a = r.a, bo = r.b {
         la = LvVal.new()
         lb = LvVal.new()
-        lv_val_at(lp, ts, b, k, a, depth + 1, la)
-        lv_val_at(lp, ts, b, k, bo, depth + 1, lb)
+        lv_val_at(lp, lps, ts, b, k, a, depth + 1, la)
+        lv_val_at(lp, lps, ts, b, k, bo, depth + 1, lb)
         if la.kind > 0 && lb.kind > 0 {
           ea = lv_val_as_expr(la)
           eb = lv_val_as_expr(lb)
@@ -1084,6 +1198,24 @@ fn lv_val_def(lp: LvLoop, ts: MTypes, b: Int, k: Int, depth: Int, out: LvVal) {
                 out.chk_j.push(k)
               }
             }
+            return
+          }
+          // General interval addition: [lo_a, hi_a] + [lo_b, hi_b]
+          if r.op == mop_add {
+            if lo1 = lv_val_bound(la, false), hi1 = lv_val_bound(la, true), lo2 = lv_val_bound(lb, false), hi2 = lv_val_bound(lb, true) {
+              if clo = lv_expr_bin(3, lo1, lo2), chi = lv_expr_bin(3, hi1, hi2) {
+                out.kind = 7
+                out.expr = clo
+                out.hi_expr = chi
+                out.off = 0
+                lv_merge_chks(out, la)
+                lv_merge_chks(out, lb)
+                if r.kind == mrk_checked {
+                  out.chk_b.push(b)
+                  out.chk_j.push(k)
+                }
+              }
+            }
           }
         }
       }
@@ -1093,8 +1225,8 @@ fn lv_val_def(lp: LvLoop, ts: MTypes, b: Int, k: Int, depth: Int, out: LvVal) {
       if a = r.a, bo = r.b {
         la = LvVal.new()
         lb = LvVal.new()
-        lv_val_at(lp, ts, b, k, a, depth + 1, la)
-        lv_val_at(lp, ts, b, k, bo, depth + 1, lb)
+        lv_val_at(lp, lps, ts, b, k, a, depth + 1, la)
+        lv_val_at(lp, lps, ts, b, k, bo, depth + 1, lb)
         if e1 = lv_val_as_expr(la), e2 = lv_val_as_expr(lb) {
           if ce = lv_expr_bin(5, e1, e2) {
             out.kind = 6
@@ -1105,6 +1237,41 @@ fn lv_val_def(lp: LvLoop, ts: MTypes, b: Int, k: Int, depth: Int, out: LvVal) {
             if r.kind == mrk_checked {
               out.chk_b.push(b)
               out.chk_j.push(k)
+            }
+          }
+          return
+        }
+        // Interval * positive small constant C (1..64)
+        if lb.kind == 3 && lb.off >= 1 && lb.off <= 64 {
+          if lo1 = lv_val_bound(la, false), hi1 = lv_val_bound(la, true) {
+            cv = LvExpr.new(2, lb.off)
+            if clo = lv_expr_bin(5, lo1, cv), chi = lv_expr_bin(5, hi1, LvExpr.new(2, lb.off)) {
+              out.kind = 7
+              out.expr = clo
+              out.hi_expr = chi
+              out.off = 0
+              lv_merge_chks(out, la)
+              if r.kind == mrk_checked {
+                out.chk_b.push(b)
+                out.chk_j.push(k)
+              }
+            }
+          }
+          return
+        }
+        if la.kind == 3 && la.off >= 1 && la.off <= 64 {
+          if lo1 = lv_val_bound(lb, false), hi1 = lv_val_bound(lb, true) {
+            cv = LvExpr.new(2, la.off)
+            if clo = lv_expr_bin(5, lo1, cv), chi = lv_expr_bin(5, hi1, LvExpr.new(2, la.off)) {
+              out.kind = 7
+              out.expr = clo
+              out.hi_expr = chi
+              out.off = 0
+              lv_merge_chks(out, lb)
+              if r.kind == mrk_checked {
+                out.chk_b.push(b)
+                out.chk_j.push(k)
+              }
             }
           }
         }
@@ -1195,13 +1362,27 @@ pub class LvTerms {
     self.lo_ex.push(ex)
   }
 
+  pub fn uses_expr_ind: Bool {
+    for i in 0..self.up_bk.size {
+      if self.up_bk[i] == 5 && lv_expr_has_ind(self.up_ex[i]) {
+        return true
+      }
+    }
+    for i in 0..self.lo_bk.size {
+      if self.lo_bk[i] == 5 && lv_expr_has_ind(self.lo_ex[i]) {
+        return true
+      }
+    }
+    false
+  }
+
   pub fn uses_bound: Bool {
     for i in 0..self.up_bk.size {
       if self.up_bk[i] == 1 || self.up_bk[i] == 4 {
         return true
       }
     }
-    false
+    self.uses_expr_ind()
   }
 }
 
@@ -1534,7 +1715,7 @@ fn lv_checks(m: MModule, lp: LvLoop, lps: LvLoops, terms: LvTerms, only: Array(B
           lv_size_at(lp, ts, blk, j, st.args[1], sz)
           iv = LvVal.new()
           if sz.h >= 0 {
-            lv_val_at(lp, ts, b, j, st.args[0], 0, iv)
+            lv_val_at(lp, lps, ts, b, j, st.args[0], 0, iv)
           }
           ok = iv.kind > 0
           if iv.kind == 3 && iv.off < 0 {
@@ -1560,11 +1741,17 @@ fn lv_checks(m: MModule, lp: LvLoop, lps: LvLoops, terms: LvTerms, only: Array(B
               for ci in 0..iv.chk_b.size {
                 uncheck[iv.chk_b[ci]][iv.chk_j[ci]] = true
               }
+            } else if iv.kind == 7 {
+              terms.upper(q, 5, -1, iv.off, iv.hi_expr)
+              terms.lower(5, -1, iv.off, iv.expr)
+              for ci in 0..iv.chk_b.size {
+                uncheck[iv.chk_b[ci]][iv.chk_j[ci]] = true
+              }
             } else {
               terms.upper(q, 3, -1, iv.off)
             }
             row[j] = true
-            if lps.depth[b] == hdepth {
+            if lps.depth[b] == hdepth || iv.kind == 7 {
               lp.any_own = true
             }
           }
@@ -1707,10 +1894,13 @@ fn lv_widen_small(f: MFunc, loc: MLoc, blk0: MBlock, v: Int, fail: Int, out: Arr
   lv_test(f, loc, blk, g2, fail)
 }
 
-fn lv_expr_emit(f: MFunc, loc: MLoc, blk0: MBlock, ex: LvExpr, fail: Int, out: Array(Int)): MBlock {
+fn lv_expr_emit(f: MFunc, loc: MLoc, blk0: MBlock, ex: LvExpr, ind_v: Int, fail: Int, out: Array(Int)): MBlock {
   blk = blk0
   if ex.ek == 1 {
     return lv_widen_small(f, loc, blk, ex.val, fail, out)
+  }
+  if ex.ek == 6 {
+    return lv_widen_small(f, loc, blk, ind_v, fail, out)
   }
   if ex.ek == 2 {
     c = lv_new_local(f, mt_i64)
@@ -1723,10 +1913,10 @@ fn lv_expr_emit(f: MFunc, loc: MLoc, blk0: MBlock, ex: LvExpr, fail: Int, out: A
   lo: Array(Int) = [0]
   ro: Array(Int) = [0]
   if l = ex.left {
-    blk = lv_expr_emit(f, loc, blk, l, fail, lo)
+    blk = lv_expr_emit(f, loc, blk, l, ind_v, fail, lo)
   }
   if r = ex.right {
-    blk = lv_expr_emit(f, loc, blk, r, fail, ro)
+    blk = lv_expr_emit(f, loc, blk, r, ind_v, fail, ro)
   }
   op = if ex.ek == 3 {
     mop_add
@@ -2069,6 +2259,14 @@ fn lv_version(m: MModule, lp: LvLoop, terms: LvTerms, c_locals: Array(Int), unch
       xp = xl
     }
   }
+  if terms.uses_expr_ind() {
+    // Guard both loop entry and upper bound in [-2^28, 2^28] whenever any
+    // interval term references ek == 6 (lp.ind), even asymmetrically.
+    eio: Array(Int) = [0]
+    blk = lv_widen_small(f, loc, blk, lp.ind, hdr, eio)
+    exo: Array(Int) = [0]
+    blk = lv_widen_small(f, loc, blk, xp, hdr, exo)
+  }
   for i2 in 0..terms.lo_bk.size {
     bo: Array(Int) = [0]
     bk = terms.lo_bk[i2]
@@ -2079,7 +2277,7 @@ fn lv_version(m: MModule, lp: LvLoop, terms: LvTerms, c_locals: Array(Int), unch
     } else if bk == 4 {
       eo: Array(Int) = [0]
       if ex = terms.lo_ex[i2] {
-        blk = lv_expr_emit(f, loc, blk, ex, hdr, eo)
+        blk = lv_expr_emit(f, loc, blk, ex, lp.ind, hdr, eo)
       }
       io: Array(Int) = [0]
       blk = lv_widen_in(f, loc, blk, lp.ind, hdr, io)
@@ -2088,7 +2286,7 @@ fn lv_version(m: MModule, lp: LvLoop, terms: LvTerms, c_locals: Array(Int), unch
       bo[0] = sum
     } else {
       if ex = terms.lo_ex[i2] {
-        blk = lv_expr_emit(f, loc, blk, ex, hdr, bo)
+        blk = lv_expr_emit(f, loc, blk, ex, lp.ind, hdr, bo)
       }
     }
     base = bo[0]
@@ -2110,7 +2308,7 @@ fn lv_version(m: MModule, lp: LvLoop, terms: LvTerms, c_locals: Array(Int), unch
       } else if bk == 4 {
         eo: Array(Int) = [0]
         if ex = terms.up_ex[ix] {
-          blk = lv_expr_emit(f, loc, blk, ex, hdr, eo)
+          blk = lv_expr_emit(f, loc, blk, ex, xp, hdr, eo)
         }
         sum = lv_new_local(f, mt_i64)
         blk.stmts.push(lv_assign(loc, sum, lv_rv2(mrk_binary, mop_add, lv_copy_local(eo[0]), lv_copy_local(xp))))
@@ -2118,7 +2316,7 @@ fn lv_version(m: MModule, lp: LvLoop, terms: LvTerms, c_locals: Array(Int), unch
       } else if bk == 5 {
         eo: Array(Int) = [0]
         if ex = terms.up_ex[ix] {
-          blk = lv_expr_emit(f, loc, blk, ex, hdr, eo)
+          blk = lv_expr_emit(f, loc, blk, ex, xp, hdr, eo)
         }
         base = eo[0]
       }
@@ -2300,15 +2498,21 @@ fn lv_try(m: MModule, f: MFunc, lps: LvLoops, li: Int, keep: Array(Bool), recs: 
     return -1
   }
   lp.def_in = mir_bools(f.locals.size, false)
+  lp.def_count = Array(Int).new(f.locals.size, 0)
+  lp.def_blk = Array(Int).new(f.locals.size, -1)
+  lp.def_pos = Array(Int).new(f.locals.size, -1)
   size = 0
   for b, block in f.blocks {
     if body[b] {
       blk = block
       size += blk.stmts.size
-      for stmt in blk.stmts {
+      for j, stmt in blk.stmts {
         d = mir_stmt_def(stmt)
         if d >= 0 {
           lp.def_in[d] = true
+          lp.def_count[d] = lp.def_count[d] + 1
+          lp.def_blk[d] = b
+          lp.def_pos[d] = j
         }
       }
     }
@@ -2319,6 +2523,116 @@ fn lv_try(m: MModule, f: MFunc, lps: LvLoops, li: Int, keep: Array(Bool), recs: 
   lp.sizes_ok = lv_loop_keeps(m, lp, keep)
   if !lv_header(m, lp, lps) {
     return -1
+  }
+  if lp.bkind == 1 && lp.bval <= 4 && lps.depth[hdr] > 1 {
+    return -1
+  }
+  // Detect simple 0..K (1 <= K <= 64) inner loops inside lp so outer loop
+  // bounds hoisting can treat their counter as [0, K-1].
+  lp.inner_hi = Array(Int).new(f.locals.size, -1)
+  lp.inner_hdr = Array(Int).new(f.locals.size, -1)
+  lp.inner_body = Array(Array(Bool)).new(f.locals.size, (i) { Array(Bool).new(0) })
+  lp.inner_dirty = Array(Array(Bool)).new(f.locals.size, (i) { Array(Bool).new(0) })
+  for ki in 0..lps.headers.size {
+    kh = lps.headers[ki]
+    if kh != hdr && body[kh] {
+      kb = lps.bodies[ki]
+      khb = f.blocks[kh]
+      if kt = khb.term, kt.kind == mtk_branch && kt.targets.size == 2 && khb.stmts.size > 0 && kb[kt.targets[0]] && !kb[kt.targets[1]] {
+        kcl = lv_opt_local(kt.cond)
+        kcmp = khb.stmts[khb.stmts.size - 1]
+        if kcl >= 0 && mir_stmt_def(kcmp) == kcl && kcmp.kind == msk_assign, kr = kcmp.rv, kr.kind == mrk_cmp && kr.op == mop_lt {
+          kv = lv_opt_local(kr.a)
+          if kv >= 0 && kv != lp.ind && lv_int_local(f, kv) && !addr[kv] {
+            kc: Array(Int) = [0]
+            has_k = false
+            if lv_small_const(kr.b, kc) {
+              has_k = true
+            } else {
+              ke = lv_opt_local(kr.b)
+              if ke >= 0 && lp.def_count[ke] == 1 && !addr[ke] {
+                keb = lp.def_blk[ke]
+                if keb >= 0 && lps.dom(keb, kh) {
+                  kst = f.blocks[keb].stmts[lp.def_pos[ke]]
+                  if kst.kind == msk_assign, ksr = kst.rv, ksr.kind == mrk_use && lv_small_const(ksr.a, kc) {
+                    has_k = true
+                  }
+                }
+              }
+            }
+            if has_k && kc[0] >= 1 && kc[0] <= 64 {
+              k_ok = true
+              init_dom = false
+              for bi, blk2 in f.blocks {
+                if body[bi] {
+                  for ji, st2 in blk2.stmts {
+                    if mir_stmt_def(st2) == kv {
+                      if kb[bi] {
+                        if lv_increment(blk2, ji, kv) <= 0 {
+                          k_ok = false
+                        }
+                      } else {
+                        ic: Array(Int) = [0]
+                        if st2.kind == msk_assign, ir = st2.rv, ir.kind == mrk_use && lv_small_const(ir.a, ic) && ic[0] >= 0 && ic[0] < kc[0] {
+                          if lps.dom(bi, kh) {
+                            init_dom = true
+                          }
+                        } else {
+                          k_ok = false
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+              if k_ok && init_dom {
+                // Predecessor-aware freshness for kv inside kb (matching
+                // lv_freshness): any block reachable from a write to kv inside
+                // kb without passing through kh is dirty.
+                k_dirty = mir_bools(f.blocks.size, false)
+                kq: Array(Int) = []
+                for bi2, blk3 in f.blocks {
+                  if kb[bi2] {
+                    wrote_kv = false
+                    for st3 in blk3.stmts {
+                      if mir_stmt_def(st3) == kv {
+                        wrote_kv = true
+                        break
+                      }
+                    }
+                    if wrote_kv, t3 = blk3.term {
+                      for sx in t3.targets {
+                        if sx < kb.size && kb[sx] && sx != kh && !k_dirty[sx] {
+                          k_dirty[sx] = true
+                          kq.push(sx)
+                        }
+                      }
+                    }
+                  }
+                }
+                kqi = 0
+                while kqi < kq.size {
+                  cur_k = kq[kqi]
+                  kqi += 1
+                  if t4 = f.blocks[cur_k].term {
+                    for sx in t4.targets {
+                      if sx < kb.size && kb[sx] && sx != kh && !k_dirty[sx] {
+                        k_dirty[sx] = true
+                        kq.push(sx)
+                      }
+                    }
+                  }
+                }
+                lp.inner_hi[kv] = kc[0] - 1
+                lp.inner_hdr[kv] = kh
+                lp.inner_body[kv] = kb
+                lp.inner_dirty[kv] = k_dirty
+              }
+            }
+          }
+        }
+      }
+    }
   }
   lv_freshness(lp)
   terms = LvTerms.new()
