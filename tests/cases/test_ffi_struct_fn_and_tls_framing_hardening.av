@@ -1,0 +1,125 @@
+// Regression tests verifying that:
+// 1. Avant structs containing fn(...) fields (directly or nested) are rejected
+//    at lib fun boundaries instead of crossing C ABI without NULL checks.
+// 2. std.tls.https_request decodes Transfer-Encoding: chunked with RFC 9112
+//    transfer-parameters (e.g. `chunked; q=1`).
+// 3. std.tls.https_request rejects non-RFC-9110 tchar punctuation in outbound
+//    HTTP method and header names before attempting a connection.
+
+import std.fs
+import std.process
+import std.sync
+import std.testing
+import std.tls
+
+fn mkdir_p(p: String) {
+  _ = process.output("/bin/mkdir", ["-p", p])
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  t.test("ffi-struct-with-fn-field-rejected-at-lib-fun-boundary", () {
+    d = "${dir}/ffi_fn"
+    mkdir_p(d)
+
+    // Direct fn field in return struct
+    _ = fs.write("${d}/ret_fn.av", "struct Wrap {\n  pub f: fn(Int): Int\n}\nlib B {\n  fun make_wrap: Wrap\n}\nfn main {\n  _ = B.make_wrap()\n}\n")
+    if r1 = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "check", "${d}/ret_fn.av"]) {
+      t.check(r1.status != 0, "lib fun returning struct with fn field must be rejected")
+    } else {
+      t.check(false, "failed to run check on ret_fn.av")
+    }
+
+    // Direct fn field in param struct
+    _ = fs.write("${d}/arg_fn.av", "struct Wrap {\n  pub f: fn(Int): Int\n}\nlib B {\n  fun take_wrap(w: Wrap)\n}\nfn id(x: Int): Int { x }\nfn main {\n  B.take_wrap(Wrap { f: id })\n}\n")
+    if r2 = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "check", "${d}/arg_fn.av"]) {
+      t.check(r2.status != 0, "lib fun taking struct with fn field must be rejected")
+    } else {
+      t.check(false, "failed to run check on arg_fn.av")
+    }
+
+    // Nested struct containing fn field
+    _ = fs.write("${d}/nested_fn.av", "struct Inner {\n  pub f: fn(Int): Int\n}\nstruct Outer {\n  pub inner: Inner\n}\nlib B {\n  fun make_outer: Outer\n}\nfn main {\n  _ = B.make_outer()\n}\n")
+    if r3 = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "check", "${d}/nested_fn.av"]) {
+      t.check(r3.status != 0, "lib fun using nested struct with fn field must be rejected")
+    } else {
+      t.check(false, "failed to run check on nested_fn.av")
+    }
+
+    // Positive control: plain struct without fn field
+    _ = fs.write("${d}/good_struct.av", "struct Good {\n  pub x: Int\n}\nlib B {\n  fun make_good: Good\n}\nfn main {\n  g = B.make_good()\n  puts(g.x)\n}\n")
+    if r4 = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "check", "${d}/good_struct.av"]) {
+      t.check(r4.status == 0, "lib fun with plain struct must be accepted: ${r4.stderr}")
+    } else {
+      t.check(false, "failed to run check on good_struct.av")
+    }
+  })
+
+  t.test("tls-https-request-decodes-chunked-with-transfer-parameters", () {
+    cert = "${dir}/cert.pem"
+    key = "${dir}/key.pem"
+    _ = process.output("/usr/bin/openssl", ["req", "-x509", "-newkey", "rsa:2048", "-keyout", key, "-out", cert, "-days", "1", "-nodes", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"])
+
+    ch = sync.Channel(Int).new(1)
+    srv = spawn {
+      if lst = tls.listen(0, cert, key) {
+        _ = ch.send(lst.port())
+        for i in 0..2 {
+          if c = lst.accept() {
+            _ = c.read(4096)
+            resp = if i == 0 {
+              "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked; q=1\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+            } else {
+              "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked; ext=1\r\nConnection: close\r\n\r\n5\r\nworld\r\n0\r\n\r\n"
+            }
+            _ = c.write_str(resp)
+            c.close()
+          }
+        }
+        lst.close()
+      } else {
+        _ = ch.send(-1)
+      }
+      1
+    }
+    port = ch.recv() ?? -1
+    t.check(port > 0, "tls listener started")
+
+    if r1 = tls.https_request("GET", "https://127.0.0.1:${port}/1", ca_file: cert) {
+      t.check(r1.body.to_s() == "hello", "chunked; q=1 decoded to hello, got: ${r1.body.to_s()}")
+    } else {
+      t.check(false, "https_request 1 failed")
+    }
+
+    if r2 = tls.https_request("GET", "https://127.0.0.1:${port}/2", ca_file: cert) {
+      t.check(r2.body.to_s() == "world", "gzip, chunked; ext=1 decoded to world, got: ${r2.body.to_s()}")
+    } else {
+      t.check(false, "https_request 2 failed")
+    }
+
+    joined = switch srv.join() {
+      case Int { true }
+      else { false }
+    }
+    t.check(joined, "tls server task completed")
+  })
+
+  t.test("tls-https-request-rejects-non-tchar-method-and-header-names", () {
+    m_err = switch tls.https_request("G/T", "https://127.0.0.1:1/") {
+      case e: tls.TlsError { e.message }
+      else { "OK" }
+    }
+    t.check(m_err == "invalid HTTP method", "non-tchar method rejected before connect, got: ${m_err}")
+
+    h_err = switch tls.https_request("GET", "https://127.0.0.1:1/", headers: ["Bad(Name)": "v"]) {
+      case e: tls.TlsError { e.message }
+      else { "OK" }
+    }
+    t.check(h_err.starts_with("invalid HTTP header"), "non-tchar header name rejected before connect, got: ${h_err}")
+  })
+
+  t.finish()
+}
