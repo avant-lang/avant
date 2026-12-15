@@ -294,7 +294,7 @@ void gc_rem_full_scrub(void) {
      * what defragmentation moved, so the next young collection scans it
      * whole and marks its cards again (CARD_ALL; gc_cards_settle). */
     if (!full_marked(h) || gc_heap.set.nursery_off || !rem_names_young(obj)) {
-      h->flags &= (uint16_t)~(AVANT_FLAG_REM | AVANT_FLAG_REMC);
+      h->flags &= (uint16_t)~(AVANT_FLAG_REM | AVANT_FLAG_REMC | AVANT_FLAG_CARD_ALL);
       continue;
     }
     if (h->flags & AVANT_FLAG_REMC) {
@@ -345,8 +345,8 @@ void avant_barrier(void *obj) {
         if (!(avant_hdr_flags(h) & AVANT_FLAG_REMC)) {
           gc_proof_store(obj, h);
         }
-        gc_hdr_or(h, AVANT_FLAG_CARD_ALL);
         rem_add_bit(obj, AVANT_FLAG_REMC);
+        gc_hdr_or(h, AVANT_FLAG_CARD_ALL);
         return;
       }
     }
@@ -391,7 +391,8 @@ static __attribute__((noinline)) void barrier_slot_span(void *obj, void *slot) {
     avant_barrier(obj);
     return;
   }
-  if ((uint8_t *)slot >= (uint8_t *)obj && (uint8_t *)slot < end) {
+  int in_span = (uint8_t *)slot >= (uint8_t *)obj && (uint8_t *)slot < end;
+  if (in_span) {
     uint8_t *last = (uint8_t *)slot + (size_t)(desc >> TYPE_REFS_SPAN_SHIFT) - 1;
     uint64_t c = gc_card_index(slot);
     uint64_t ce;
@@ -403,10 +404,11 @@ static __attribute__((noinline)) void barrier_slot_span(void *obj, void *slot) {
     while (c < ce) {
       gc_card_mark(++c);
     }
-  } else {
-    gc_hdr_or(h, AVANT_FLAG_CARD_ALL);
   }
   barrier_carded_rem(obj, h);
+  if (!in_span) {
+    gc_hdr_or(h, AVANT_FLAG_CARD_ALL);
+  }
 }
 
 /* The barrier with the slot (card marking): a
@@ -441,12 +443,14 @@ void avant_barrier_slot(void *obj, void *slot) {
       }
       /* A pointer buffer's slot is one word, in one card. */
       if (h->type_id == AVANT_TYPE_PTRS) {
-        if ((uint8_t *)slot >= (uint8_t *)obj && (uint8_t *)slot < (uint8_t *)obj + h->size) {
+        int in_span = (uint8_t *)slot >= (uint8_t *)obj && (uint8_t *)slot < (uint8_t *)obj + h->size;
+        if (in_span) {
           gc_card_mark(gc_card_index(slot));
-        } else {
-          gc_hdr_or(h, AVANT_FLAG_CARD_ALL);
         }
         barrier_carded_rem(obj, h);
+        if (!in_span) {
+          gc_hdr_or(h, AVANT_FLAG_CARD_ALL);
+        }
         return;
       }
       barrier_slot_span(obj, slot);

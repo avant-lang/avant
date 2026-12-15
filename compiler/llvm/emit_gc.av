@@ -598,9 +598,10 @@ pub fn ll_barrier(e: LlEmit, o: MOperand) {
   // clear bit makes the call, which tests it again); on x86-64 it is the
   // same 16-bit load.
   e.line("${fl} = load atomic i16, ptr ${fp} monotonic, align 2")
-  // 0x8030 and 0x8000 as i16.
+  // 0x8830 (HEAP | CARD_ALL | YOUNG | REM) and 0x8000 (HEAP) as i16.
+  // CARD_ALL is set only after REMC and remset insertion (avant_gc_remset.c).
   mk = e.tmp()
-  e.line("${mk} = and i16 ${fl}, -32720")
+  e.line("${mk} = and i16 ${fl}, -30672")
   skip = e.tmp()
   e.line("${skip} = icmp ugt i16 ${mk}, -32768")
   e.line("br i1 ${skip}, label %${cont}, label %${call}")
@@ -1275,7 +1276,7 @@ pub fn ll_array_push(e: LlEmit, name: String, args: Array(MOperand)): String {
     // Atomic, as ll_barrier's load of the flags (its comment).
     e.line("${fl} = load atomic i16, ptr ${fp} monotonic, align 2")
     yb = e.tmp()
-    e.line("${yb} = and i16 ${fl}, -32720")
+    e.line("${yb} = and i16 ${fl}, -30672")
     old = e.tmp()
     e.line("${old} = icmp ule i16 ${yb}, -32768")
     bar = e.part("arrbar")

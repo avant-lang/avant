@@ -533,6 +533,13 @@ pub fn (lw: MirLower) arr_sort_block(e: Expr, recv: Expr, bl: Block, do_copy: Bo
   // front, the right one down from the back.
   b.at(copy_in)
   lw.at(e.loc)
+  if rc {
+    // A merge rewrites arr[m_lo..m_hi]: mark a mature carded buffer once
+    // here (AVANT_FLAG_CARD_ALL) so per-element stores skip slot-card calls.
+    ab = b.temp(b.types.ref_to(lw.elems_of(aty)))
+    b.assign(b.pl(ab), b.rv_use(b.copy(b.field(b.deref(b.pl(arr)), 0))))
+    b.barrier(ab)
+  }
   b.assign(b.pl(m_len), b.rv_bin(mop_sub, b.copy_local(m_mid), b.copy_local(m_lo)))
   b.assign(b.pl(r_len), b.rv_bin(mop_sub, b.copy_local(m_hi), b.copy_local(m_mid)))
   b.assign(b.pl(mi), b.rv_use(b.c_i32(0)))

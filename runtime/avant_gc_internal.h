@@ -926,10 +926,6 @@ typedef struct BlockSet {
   } while (0)
 
 #define AVANT_FLAG_REM 16u
-/* The inline barrier tests read HEAP, YOUNG and REM as 0x8030 (the
- * generated code's) and YOUNG and REM as 0x30 (avant_gc.h's
- * avant_barrier_slot_young). */
-_Static_assert((AVANT_FLAG_HEAP | AVANT_FLAG_YOUNG | AVANT_FLAG_REM) == 0x8030u, "the inline barrier tests' mask");
 /* Card marking, runtime-internal like REM. A
  * carded object is a large buffer of references: a pointer buffer
  * (AVANT_TYPE_PTRS) or an element buffer of by-value structs or unions
@@ -942,16 +938,24 @@ _Static_assert((AVANT_FLAG_HEAP | AVANT_FLAG_YOUNG | AVANT_FLAG_REM) == 0x8030u,
  * String, filled under the full stress mode, had every element scanned
  * and fixed at each of its 300,000 young collections.)
  * REMC: a carded object is in the remembered set. It is not REM, so the
- * generated code's inline barrier test (HEAP and YOUNG or REM) never
- * skips a store into a mature carded object: every such
- * store reaches the runtime with its slot. CARD_ALL: every card counts
- * as marked (a barrier that named the holder only: avant_barrier,
- * avant_barrier_at); the next young collection scans the whole object
- * and then marks the cards exactly. CARD_SCAN: this young collection
- * scanned only its marked cards (cleared with MARKED, gc_clear_noted). */
+ * generated code's inline barrier test (HEAP and YOUNG or REM or CARD_ALL)
+ * never skips a store into a mature carded object unless CARD_ALL is set:
+ * every store while CARD_ALL is clear reaches the runtime with its slot.
+ * CARD_ALL: every card counts as marked (a barrier that named the holder
+ * only: avant_barrier, avant_barrier_at); set only after REMC and remset
+ * insertion, and cleared whenever REMC is cleared (gc_rem_full_scrub,
+ * rem_empty, gc_cards_settle). The next young collection scans the whole
+ * object and then marks the cards exactly. CARD_SCAN: this young
+ * collection scanned only its marked cards (cleared with MARKED,
+ * gc_clear_noted). */
 #define AVANT_FLAG_REMC 1024u
 #define AVANT_FLAG_CARD_ALL 2048u
 #define AVANT_FLAG_CARD_SCAN 4096u
+/* The inline barrier tests read HEAP, YOUNG, REM and CARD_ALL as 0x8830
+ * (the generated code's) and YOUNG and REM as 0x30 (avant_gc.h's
+ * avant_barrier_slot_young). */
+_Static_assert((AVANT_FLAG_HEAP | AVANT_FLAG_YOUNG | AVANT_FLAG_REM | AVANT_FLAG_CARD_ALL) == 0x8830u,
+               "the inline barrier tests' mask");
 /* (128, AVANT_FLAG_LOS_KEEP, the promotion at first survival of a young
  * large object a heap field reached, is retired:
  * an edge to a young large object is remembered like any young edge.) */
