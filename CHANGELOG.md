@@ -1,5 +1,21 @@
 # Avant Language changelog
 
+## 0.75.0 - 2026-12-15
+
+### Security
+
+* Filesystem, FFI, TLS, runtime, and ecosystem driver hardening (`runtime/avant_sys.c`, `runtime/avant_io.c`, `runtime/avant_cov.c`, `runtime/avant_gc_collect.c`, `runtime/avant_gc_safepoint.c`, `runtime/avant_task.c`, `compiler/checker/register.av`, `lib/std/tls.av`, and ecosystem drivers `avant-redis`, `avant-nats`, `avant-mongo`, `avant-alumna`): stripped trailing `/` before `lstat`/`unlink`/`open(..., O_NOFOLLOW)` in `fs.remove_dir_all` and `avant_fs_remove_tree` so `link/` cannot traverse symlinks to delete target directories; rejected Avant structs containing `fn(...)` fields at C `lib fun` boundaries (preventing null-callback `SIGSEGV`); tightened HTTPS `Transfer-Encoding` parameter parsing (`chunked; ...`) and RFC 9110 `tchar` HTTP method/header validation in `std.tls`; opened runtime coverage and diagnostic file descriptors with `O_CLOEXEC`; and hardened the ecosystem drivers against `SIGPIPE` on closed sockets (`MSG_NOSIGNAL`), RESP3 attribute-frame desync, `ClusterClient.pipeline` pre-validation, NATS connect URL CRLF/quote/control-byte injection, closed-client derived-handle bypasses in `avant-mongo`, oversized `Forwarded` proxy-header rate-limit bypasses, and SQLite 500 internal error leaks in `avant-alumna`.
+
+### Fixed
+
+* Compiler frontend, resolver, checker, stdlib, and CLI reliability (`compiler/lexer.av`, `compiler/parser.av`, `compiler/expand.av`, `compiler/type.av`, `compiler/resolve.av`, `compiler/loader.av`, `compiler/checker.av`, `compiler/checker/`, `compiler/mir/lower_generic.av`, `compiler/pipeline.av`, `compiler/test_cmd.av`, `lib/std/testing.av`, `runtime/avant_io.c`): completed a 53-cell reliability and security audit delivering 34 empirically reachable fixes (1 Critical, 11 High, 18 Medium, 4 Low; 30 clean cells, 1 disproved false positive) — including injective `owned_symbol_key` constructor keys preventing cross-module constructor type confusion (`a.b::Box` vs `a__b::Box`), UTF-8 char literal bounds, postfix struct-literal qualifier validation, `while ... else` jump validation, lexical `quote` hygiene, canonical symlink/parent-segment loader deduplication, atomic `ProbeState` generic-instantiation rollback, unified `arg_fits_param` overload ranking, `vis_mod_override` interface bound checks, `Void`-union bare tail returns, owner-module `InitStoreCtx` restriction, `std.testing` parallel-name `\r`/`\0` validation, leading-`-` C source path guarding, relative `TMPDIR` canonicalization, and JUnit XML control-byte escaping.
+
+### Changed
+
+* Regression test organization (`tests/cases/`): shortened and organized 77 long regression test filenames (max path length reduced from 80 to 44 characters across 18 domain prefixes) via pure `git mv` renames with zero logic, assertion, or tooling changes.
+* Verification summary: verified across 263 Avant test suites (31,111 tests) and 12 ecosystem test suites (1,188 tests) — 275 suites and 32,299 combined tests — with byte-identical bootstrap fixed point (`C' = D'`), clean `AVANT_CHECK_VERDICTS=1`, ASan/UBSan/TSan, and GC verify/stress runs. Scheduled CI tooling/test-gap triage items (#337, #338, #339; 0 live compiler/runtime bugs) remain deferred for separate follow-up.
+* The compiler is built from v0.74.0.
+
 ## 0.74.0 - 2026-12-14
 
 ### Fixed
