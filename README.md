@@ -282,6 +282,7 @@ Avant is pre-1.0: the language changes between releases ([CHANGELOG](CHANGELOG.m
 - [Not built yet](#not-built-yet)
 - [Benchmarks](#benchmarks):
   - [LangArena](#langarena)
+  - [the second half (52 additional tasks)](#the-second-half-52-additional-tasks)
   - [HTTP servers](#http-servers)
   - [WebSocket servers](#websocket-servers)
   - [garbage collector](#garbage-collector)
