@@ -204,6 +204,11 @@ pub class ProbeState {
   pub pending_mark: Int = 0
   pub instances_mark: Int = 0
   pub prog_fns_mark: Int = 0
+  pub prog_structs_mark: Int = 0
+  pub prog_classes_mark: Int = 0
+  pub inst_cache_keys: Set(String) = Set(String).new()
+  pub res_named_keys: Set(String) = Set(String).new()
+  pub inst_emit_keys: Set(String) = Set(String).new()
   pub fns_mark: Int = 0
   pub meths_mark: Int = 0
   pub fn_inst_keys: Set(String) = Set(String).new()
@@ -570,6 +575,17 @@ pub class Checker {
     ps.pending_mark = self.pending.size
     ps.instances_mark = self.instances.size
     ps.prog_fns_mark = self.program.functions.size
+    ps.prog_structs_mark = self.program.structs.size
+    ps.prog_classes_mark = self.program.classes.size
+    for k in self.resolver.inst_cache.keys() {
+      ps.inst_cache_keys.add(k)
+    }
+    for k in self.resolver.named.keys() {
+      ps.res_named_keys.add(k)
+    }
+    for k in self.resolver.inst_emit_used.values() {
+      ps.inst_emit_keys.add(k)
+    }
     ps.fns_mark = self.functions.size
     ps.meths_mark = self.methods.size
     ps.attached_mark = self.attached_methods.size
@@ -714,6 +730,9 @@ pub class Checker {
       }
     }
     self.resolver.rollback_bound_uses(ps.bu_mark, ps.buk_mark, ps.hku_mark)
+    if self.has_probe_err(ps) {
+      self.resolver.rollback_insts(ps.prog_structs_mark, ps.prog_classes_mark, ps.inst_cache_keys, ps.res_named_keys, ps.inst_emit_keys)
+    }
     self.bound_done = ps.bound_done
     self.hash_key_done = ps.hash_key_done
     self.errors.truncate(ps.err_mark)
@@ -12710,8 +12729,9 @@ pub class Checker {
           }
         }
         if stmt.kind == st_return && self.inline_what.size > 0 {
-          // A lambda's last statement may be its `return`.
-          if x = stmt.expr {
+          // A lambda's last statement may be its `return` (including bare
+          // `return` when the lambda returns Void or a union containing Void).
+          if stmt.expr.is_some() || ty_assignable(t_void(), self.return_type) {
             check_block_stmt(stmt, self.return_type, false)
             rescan_defers_exit(d0)
             self.pop_scope()

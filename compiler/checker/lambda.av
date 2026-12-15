@@ -646,6 +646,19 @@ fn (checker_self: Checker) collect_container_lambda_vars(arg: Expr, pat: Ty, bou
 }
 
 pub fn (checker_self: Checker) deferred_unifies(sig: FuncSig, deferred: Array(Int), ctypes: Array(Ty), args: Array(Expr), expected: Ty?, check_cover: Bool): Bool {
+  ps = checker_self.save_probe_state()
+  ok = checker_self.deferred_unifies_body(sig, deferred, ctypes, args, expected, check_cover)
+  if ok {
+    checker_self.check_bound_uses()
+    if checker_self.has_probe_err(ps) {
+      ok = false
+    }
+  }
+  checker_self.restore_probe_state(ps)
+  ok
+}
+
+pub fn (checker_self: Checker) deferred_unifies_body(sig: FuncSig, deferred: Array(Int), ctypes: Array(Ty), args: Array(Expr), expected: Ty?, check_cover: Bool): Bool {
   keys: Array(String) = []
   vals: Array(Ty) = []
   if sig.node.generic {
@@ -2561,8 +2574,12 @@ pub fn (checker_self: Checker) fact_visible_from(fact: ImplFact, from_mod: Strin
   // Builtin owners have no module of their own, so their opt-ins are
   // module-scoped (matching visibility.av:method_is_visible): visible in
   // their declaring module and, when pub, only in modules that import it.
+  eff_override = if checker_self.vis_mod_override.size > 0 && from_mod == checker_self.current_module { checker_self.vis_mod_override } else { "" }
   if builtin_owner_name(fact.type_key) {
     if fact.mod_name == from_mod || fact.mod_name.size == 0 || from_mod.size == 0 {
+      return true
+    }
+    if eff_override.size > 0 && (fact.mod_name == eff_override || (fact.vis && checker_self.imported_by(eff_override, fact.mod_name))) {
       return true
     }
     return fact.vis && checker_self.imported_by(from_mod, fact.mod_name)
@@ -2575,7 +2592,7 @@ pub fn (checker_self: Checker) fact_visible_from(fact: ImplFact, from_mod: Strin
   if fact.vis {
     return true
   }
-  if fact.mod_name == from_mod {
+  if fact.mod_name == from_mod || (eff_override.size > 0 && fact.mod_name == eff_override) {
     return true
   }
   if fact.mod_name.size == 0 {

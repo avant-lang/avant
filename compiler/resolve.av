@@ -2311,6 +2311,54 @@ pub class TypeResolver {
     }
     self.hash_key_uses.truncate(hku_mark)
   }
+
+  pub fn rollback_insts(ps_mark: Int, pc_mark: Int, inst_cache_keys: Set(String), named_keys: Set(String), emit_used_keys: Set(String)) {
+    if p = self.program {
+      p.structs.truncate(ps_mark)
+      p.classes.truncate(pc_mark)
+    }
+    if self.inst_cache.size > inst_cache_keys.size {
+      ic_del: Array(String) = []
+      for k in self.inst_cache.keys() {
+        if !inst_cache_keys.has(k) {
+          ic_del.push(k)
+        }
+      }
+      for k in ic_del {
+        self.inst_cache.delete(k)
+        self.inst_trans_bounds.delete(k)
+        self.inst_trans_hash_keys.delete(k)
+        if chs = self.inst_children.get(k) {
+          for ch in chs {
+            self.inst_child_seen.delete("${k}@${ch}")
+          }
+          self.inst_children.delete(k)
+        }
+      }
+    }
+    if self.named.size > named_keys.size {
+      n_del: Array(String) = []
+      for k in self.named.keys() {
+        if !named_keys.has(k) {
+          n_del.push(k)
+        }
+      }
+      for k in n_del {
+        self.named.delete(k)
+      }
+    }
+    if self.inst_emit_used.size > emit_used_keys.size {
+      e_del: Array(String) = []
+      for k in self.inst_emit_used.values() {
+        if !emit_used_keys.has(k) {
+          e_del.push(k)
+        }
+      }
+      for k in e_del {
+        self.inst_emit_used.delete(k)
+      }
+    }
+  }
 }
 
 // The opaque C types a type name of module mod_name writes
