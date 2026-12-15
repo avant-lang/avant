@@ -1,0 +1,65 @@
+// Regression tests verifying that cross-module external `initialize` methods
+// do not receive owner-module constructor field-write privilege on const
+// classes, handle classes, or startup const classes, while same-module
+// out-of-body `initialize` constructors continue to work.
+
+import std.fs
+import std.process
+import std.testing
+
+fn mkdir_p(p: String) {
+  _ = process.output("/bin/mkdir", ["-p", p])
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  t.test("cross-module-initialize-rejected-on-const-handle-startup-classes", () {
+    d_const = "${dir}/const_xmod_init"
+    mkdir_p(d_const)
+    _ = fs.write("${d_const}/m.av", "pub const class Config {\n  pub n: Int = 1\n}\n")
+    _ = fs.write("${d_const}/main.av", "import m\nfn (me: m.Config) initialize(v: Int) {\n  me.n = v\n}\nfn main {\n  c = m.Config.new()\n  puts(c.n)\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", "AVANT_CHECK_VERDICTS=1", compiler, "check", "${d_const}/main.av"]) {
+      t.check(res.status != 0, "cross-module initialize writing const class field must be rejected")
+      t.check(res.stderr.contains("const class"), "expected const class field-write diagnostic, got: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run compiler on const_xmod_init")
+    }
+
+    d_handle = "${dir}/handle_xmod_init"
+    mkdir_p(d_handle)
+    _ = fs.write("${d_handle}/m.av", "import std.sync\npub class Handle {\n  pub m: sync.Mutex(Int) = sync.Mutex(Int).new(0)\n}\n")
+    _ = fs.write("${d_handle}/main.av", "import m\nimport std.sync\nfn (me: m.Handle) initialize(v: sync.Mutex(Int)) {\n  me.m = v\n}\nfn main {\n  h = m.Handle.new()\n  tk = spawn { h.m.with((x) { x }) }\n  _ = tk.join()\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", "AVANT_CHECK_VERDICTS=1", compiler, "check", "${d_handle}/main.av"]) {
+      t.check(res.status != 0, "cross-module initialize writing handle class field must be rejected")
+      t.check(res.stderr.contains("initialize"), "expected handle class initialize-only diagnostic, got: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run compiler on handle_xmod_init")
+    }
+
+    d_startup = "${dir}/startup_const_xmod_init"
+    mkdir_p(d_startup)
+    _ = fs.write("${d_startup}/m.av", "pub class Box {\n  pub n: Int = 1\n}\n")
+    _ = fs.write("${d_startup}/main.av", "import m\nconst k = m.Box.new()\nfn (me: m.Box) initialize(v: Int) {\n  me.n = v\n}\nfn main {\n  puts(k.n)\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", "AVANT_CHECK_VERDICTS=1", compiler, "check", "${d_startup}/main.av"]) {
+      t.check(res.status != 0, "cross-module initialize writing startup const class field must be rejected")
+      t.check(res.stderr.contains("const"), "expected startup const field-write diagnostic, got: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run compiler on startup_const_xmod_init")
+    }
+
+    d_same = "${dir}/const_same_mod_init"
+    mkdir_p(d_same)
+    _ = fs.write("${d_same}/main.av", "const class Config {\n  pub n: Int = 1\n}\nfn (me: Config) initialize(v: Int) {\n  me.n = v\n}\nfn main {\n  c = Config.new(42)\n  puts(c.n)\n}\n")
+    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", "AVANT_CHECK_VERDICTS=1", compiler, "run", "${d_same}/main.av"]) {
+      t.check_eq(res.status, 0, "same-module out-of-body initialize on const class still compiles and runs: ${res.stderr}")
+      t.check_eq(res.stdout, "42\n", "same-module out-of-body initialize sets field to 42")
+    } else _ {
+      t.fail("failed to run compiler on const_same_mod_init")
+    }
+  })
+
+  t.finish()
+}
