@@ -1,0 +1,76 @@
+// Regression tests for inline string equality and ordering fast paths,
+// including minimal modules with no other TBAA metadata users, empty strings,
+// embedded NUL bytes, high bytes, and sliced string views.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  t.test("minimal-module-str-eq-and-cmp-emit-metadata", () {
+    p_eq = "${dir}/min_eq.av"
+    _ = fs.write(p_eq, "fn main {\n  if \"a\" == \"b\" {\n    return\n  }\n}\n")
+    bin_eq = "${dir}/min_eq.bin"
+    if cres = process.output(compiler, ["compile", p_eq, bin_eq, "--release"]) {
+      t.check_eq(cres.status, 0, "compile minimal str == succeeds: ${cres.stderr}")
+    } else _ {
+      t.fail("failed to compile min_eq")
+    }
+
+    p_lt = "${dir}/min_lt.av"
+    _ = fs.write(p_lt, "fn main {\n  if \"a\" < \"b\" {\n    return\n  }\n}\n")
+    bin_lt = "${dir}/min_lt.bin"
+    if cres = process.output(compiler, ["compile", p_lt, bin_lt, "--release"]) {
+      t.check_eq(cres.status, 0, "compile minimal str < succeeds: ${cres.stderr}")
+    } else _ {
+      t.fail("failed to compile min_lt")
+    }
+  })
+
+  t.test("str-eq-and-cmp-edge-cases", () {
+    // Same pointer, different length, different first byte, equal prefix.
+    s1 = "alpha"
+    t.check(s1 == s1, "same pointer eq")
+    t.check(!(s1 < s1), "same pointer not lt")
+    t.check("a" != "ab", "different length neq")
+    t.check("a" < "b", "first byte lt")
+    t.check("b" > "a", "first byte gt")
+    t.check("" < "a", "empty lt non-empty")
+    t.check(!("a" < ""), "non-empty not lt empty")
+    t.check("" == "", "empty eq empty")
+
+    // Embedded NUL bytes and high bytes (0x80..0xFF).
+    b1 = Buf.new(2)
+    b1.push_byte(0)
+    b1.push_byte(97)
+    b2 = Buf.new(2)
+    b2.push_byte(0)
+    b2.push_byte(98)
+    z1 = b1.to_s()
+    z2 = b2.to_s()
+    t.check(z1 != "", "nul-prefixed neq empty")
+    t.check("" < z1, "empty lt nul-prefixed")
+    t.check(z1 < z2, "nul-prefixed ordering")
+    t.check(z1 < "a", "nul-prefixed lt ascii")
+
+    hb1 = Buf.new(1)
+    hb1.push_byte(127)
+    hb2 = Buf.new(1)
+    hb2.push_byte(128)
+    t.check(hb1.to_s() < hb2.to_s(), "unsigned high-byte ordering")
+
+    // Sliced views (AvantStrView) vs flat strings.
+    base = "xxalphayy"
+    view = base[2..7]
+    t.check(view == "alpha", "view eq flat")
+    t.check("alpha" == view, "flat eq view")
+    t.check(view < "alphb", "view lt flat")
+    t.check("alpg" < view, "flat lt view")
+  })
+
+  t.finish()
+}

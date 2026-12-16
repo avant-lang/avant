@@ -1017,6 +1017,134 @@ pub fn ll_str_size(e: LlEmit, args: Array(MOperand)): String {
   r
 }
 
+// Branches to `flat_ok` if both strings are non-null flat strings (neither
+// is null nor an AvantStrView, type_id == 1020), else branches to `slow`.
+fn ll_str_both_flat(e: LlEmit, a: String, b: String, slow: String, flat_ok: String) {
+  e.used_tbaa = true
+  chk = e.part("strpair_chk")
+  an = e.tmp()
+  e.line("${an} = icmp ne ptr ${a}, null")
+  bn = e.tmp()
+  e.line("${bn} = icmp ne ptr ${b}, null")
+  nn = e.tmp()
+  e.line("${nn} = and i1 ${an}, ${bn}")
+  e.line("br i1 ${nn}, label %${chk}, label %${slow}")
+  e.block(chk)
+  ta = e.tmp()
+  e.line("${ta} = getelementptr inbounds i8, ptr ${a}, i64 -4")
+  tva = e.tmp()
+  e.line("${tva} = load i16, ptr ${ta}, align 4, !invariant.load !13")
+  tb = e.tmp()
+  e.line("${tb} = getelementptr inbounds i8, ptr ${b}, i64 -4")
+  tvb = e.tmp()
+  e.line("${tvb} = load i16, ptr ${tb}, align 4, !invariant.load !13")
+  fa = e.tmp()
+  e.line("${fa} = icmp ne i16 ${tva}, 1020")
+  fb = e.tmp()
+  e.line("${fb} = icmp ne i16 ${tvb}, 1020")
+  bf = e.tmp()
+  e.line("${bf} = and i1 ${fa}, ${fb}")
+  e.line("br i1 ${bf}, label %${flat_ok}, label %${slow}")
+}
+
+// _d = call avant_str_eq(_a, _b): inline fast path for pointer equality
+// and flat-string length / first-byte mismatch; equal-length matching
+// first-byte strings, views, and null mismatches fall through to
+// avant_str_eq (runtime/avant_str.c).
+pub fn ll_str_eq(e: LlEmit, args: Array(MOperand)): String {
+  e.need("avant_str_eq")
+  a = e.value(args[0])
+  b = e.value(args[1])
+  same = e.part("streq_same")
+  diff = e.part("streq_diff")
+  chk = e.part("streq_chk")
+  b0 = e.part("streq_b0")
+  slow = e.part("streq_slow")
+  done = e.part("streq_done")
+  eqp = e.tmp()
+  e.line("${eqp} = icmp eq ptr ${a}, ${b}")
+  e.line("br i1 ${eqp}, label %${same}, label %${chk}")
+  e.block(chk)
+  ll_str_both_flat(e, a, b, slow, b0)
+  e.block(b0)
+  ha = e.tmp()
+  e.line("${ha} = getelementptr inbounds i8, ptr ${a}, i64 -8")
+  sa = e.tmp()
+  e.line("${sa} = load i32, ptr ${ha}, align 8, !invariant.load !13, !range !14")
+  hb = e.tmp()
+  e.line("${hb} = getelementptr inbounds i8, ptr ${b}, i64 -8")
+  sb = e.tmp()
+  e.line("${sb} = load i32, ptr ${hb}, align 8, !invariant.load !13, !range !14")
+  eqs = e.tmp()
+  e.line("${eqs} = icmp eq i32 ${sa}, ${sb}")
+  ca = e.tmp()
+  e.line("${ca} = load i8, ptr ${a}, align 1, !invariant.load !13")
+  cb = e.tmp()
+  e.line("${cb} = load i8, ptr ${b}, align 1, !invariant.load !13")
+  eqc = e.tmp()
+  e.line("${eqc} = icmp eq i8 ${ca}, ${cb}")
+  maybe = e.tmp()
+  e.line("${maybe} = and i1 ${eqs}, ${eqc}")
+  e.line("br i1 ${maybe}, label %${slow}, label %${diff}")
+  e.block(same)
+  e.line("br label %${done}")
+  e.block(diff)
+  e.line("br label %${done}")
+  e.block(slow)
+  sr = e.tmp()
+  e.line("${sr} = call i32 @avant_str_eq(ptr ${a}, ptr ${b})")
+  e.line("br label %${done}")
+  e.block(done)
+  r = e.tmp()
+  e.line("${r} = phi i32 [ 1, %${same} ], [ 0, %${diff} ], [ ${sr}, %${slow} ]")
+  r
+}
+
+// _d = call avant_str_cmp(_a, _b): inline fast path for pointer equality
+// and flat-string first-byte difference (every flat string is NUL-terminated,
+// so a[0] != b[0] decides unsigned order even when one string is empty;
+// equal first bytes, views, and null mismatches fall through to avant_str_cmp).
+pub fn ll_str_cmp(e: LlEmit, args: Array(MOperand)): String {
+  e.need("avant_str_cmp")
+  a = e.value(args[0])
+  b = e.value(args[1])
+  same = e.part("strcmp_same")
+  diff = e.part("strcmp_diff")
+  chk = e.part("strcmp_chk")
+  b0 = e.part("strcmp_b0")
+  slow = e.part("strcmp_slow")
+  done = e.part("strcmp_done")
+  eqp = e.tmp()
+  e.line("${eqp} = icmp eq ptr ${a}, ${b}")
+  e.line("br i1 ${eqp}, label %${same}, label %${chk}")
+  e.block(chk)
+  ll_str_both_flat(e, a, b, slow, b0)
+  e.block(b0)
+  ca = e.tmp()
+  e.line("${ca} = load i8, ptr ${a}, align 1, !invariant.load !13")
+  cb = e.tmp()
+  e.line("${cb} = load i8, ptr ${b}, align 1, !invariant.load !13")
+  eqc = e.tmp()
+  e.line("${eqc} = icmp eq i8 ${ca}, ${cb}")
+  e.line("br i1 ${eqc}, label %${slow}, label %${diff}")
+  e.block(same)
+  e.line("br label %${done}")
+  e.block(diff)
+  lt = e.tmp()
+  e.line("${lt} = icmp ult i8 ${ca}, ${cb}")
+  dr = e.tmp()
+  e.line("${dr} = select i1 ${lt}, i32 -1, i32 1")
+  e.line("br label %${done}")
+  e.block(slow)
+  sr = e.tmp()
+  e.line("${sr} = call i32 @avant_str_cmp(ptr ${a}, ptr ${b})")
+  e.line("br label %${done}")
+  e.block(done)
+  r = e.tmp()
+  e.line("${r} = phi i32 [ 0, %${same} ], [ ${dr}, %${diff} ], [ ${sr}, %${slow} ]")
+  r
+}
+
 // Inline fast path for Bytes.read_{u16,u32,i32,u64,i64}_{le,be}: on a flat
 // Bytes object (the common case), check bounds with one unsigned range test
 // and emit a single unaligned load (plus llvm.bswap for big-endian); sliced
