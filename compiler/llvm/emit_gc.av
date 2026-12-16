@@ -598,9 +598,10 @@ pub fn ll_barrier(e: LlEmit, o: MOperand) {
   // clear bit makes the call, which tests it again); on x86-64 it is the
   // same 16-bit load.
   e.line("${fl} = load atomic i16, ptr ${fp} monotonic, align 2")
-  // 0x8030 and 0x8000 as i16.
+  // 0x8830 (HEAP | CARD_ALL | YOUNG | REM) and 0x8000 (HEAP) as i16.
+  // CARD_ALL is set only after REMC and remset insertion (avant_gc_remset.c).
   mk = e.tmp()
-  e.line("${mk} = and i16 ${fl}, -32720")
+  e.line("${mk} = and i16 ${fl}, -30672")
   skip = e.tmp()
   e.line("${skip} = icmp ugt i16 ${mk}, -32768")
   e.line("br i1 ${skip}, label %${cont}, label %${call}")
@@ -1016,6 +1017,134 @@ pub fn ll_str_size(e: LlEmit, args: Array(MOperand)): String {
   r
 }
 
+// Branches to `flat_ok` if both strings are non-null flat strings (neither
+// is null nor an AvantStrView, type_id == 1020), else branches to `slow`.
+fn ll_str_both_flat(e: LlEmit, a: String, b: String, slow: String, flat_ok: String) {
+  e.used_tbaa = true
+  chk = e.part("strpair_chk")
+  an = e.tmp()
+  e.line("${an} = icmp ne ptr ${a}, null")
+  bn = e.tmp()
+  e.line("${bn} = icmp ne ptr ${b}, null")
+  nn = e.tmp()
+  e.line("${nn} = and i1 ${an}, ${bn}")
+  e.line("br i1 ${nn}, label %${chk}, label %${slow}")
+  e.block(chk)
+  ta = e.tmp()
+  e.line("${ta} = getelementptr inbounds i8, ptr ${a}, i64 -4")
+  tva = e.tmp()
+  e.line("${tva} = load i16, ptr ${ta}, align 4, !invariant.load !13")
+  tb = e.tmp()
+  e.line("${tb} = getelementptr inbounds i8, ptr ${b}, i64 -4")
+  tvb = e.tmp()
+  e.line("${tvb} = load i16, ptr ${tb}, align 4, !invariant.load !13")
+  fa = e.tmp()
+  e.line("${fa} = icmp ne i16 ${tva}, 1020")
+  fb = e.tmp()
+  e.line("${fb} = icmp ne i16 ${tvb}, 1020")
+  bf = e.tmp()
+  e.line("${bf} = and i1 ${fa}, ${fb}")
+  e.line("br i1 ${bf}, label %${flat_ok}, label %${slow}")
+}
+
+// _d = call avant_str_eq(_a, _b): inline fast path for pointer equality
+// and flat-string length / first-byte mismatch; equal-length matching
+// first-byte strings, views, and null mismatches fall through to
+// avant_str_eq (runtime/avant_str.c).
+pub fn ll_str_eq(e: LlEmit, args: Array(MOperand)): String {
+  e.need("avant_str_eq")
+  a = e.value(args[0])
+  b = e.value(args[1])
+  same = e.part("streq_same")
+  diff = e.part("streq_diff")
+  chk = e.part("streq_chk")
+  b0 = e.part("streq_b0")
+  slow = e.part("streq_slow")
+  done = e.part("streq_done")
+  eqp = e.tmp()
+  e.line("${eqp} = icmp eq ptr ${a}, ${b}")
+  e.line("br i1 ${eqp}, label %${same}, label %${chk}")
+  e.block(chk)
+  ll_str_both_flat(e, a, b, slow, b0)
+  e.block(b0)
+  ha = e.tmp()
+  e.line("${ha} = getelementptr inbounds i8, ptr ${a}, i64 -8")
+  sa = e.tmp()
+  e.line("${sa} = load i32, ptr ${ha}, align 8, !invariant.load !13, !range !14")
+  hb = e.tmp()
+  e.line("${hb} = getelementptr inbounds i8, ptr ${b}, i64 -8")
+  sb = e.tmp()
+  e.line("${sb} = load i32, ptr ${hb}, align 8, !invariant.load !13, !range !14")
+  eqs = e.tmp()
+  e.line("${eqs} = icmp eq i32 ${sa}, ${sb}")
+  ca = e.tmp()
+  e.line("${ca} = load i8, ptr ${a}, align 1, !invariant.load !13")
+  cb = e.tmp()
+  e.line("${cb} = load i8, ptr ${b}, align 1, !invariant.load !13")
+  eqc = e.tmp()
+  e.line("${eqc} = icmp eq i8 ${ca}, ${cb}")
+  maybe = e.tmp()
+  e.line("${maybe} = and i1 ${eqs}, ${eqc}")
+  e.line("br i1 ${maybe}, label %${slow}, label %${diff}")
+  e.block(same)
+  e.line("br label %${done}")
+  e.block(diff)
+  e.line("br label %${done}")
+  e.block(slow)
+  sr = e.tmp()
+  e.line("${sr} = call i32 @avant_str_eq(ptr ${a}, ptr ${b})")
+  e.line("br label %${done}")
+  e.block(done)
+  r = e.tmp()
+  e.line("${r} = phi i32 [ 1, %${same} ], [ 0, %${diff} ], [ ${sr}, %${slow} ]")
+  r
+}
+
+// _d = call avant_str_cmp(_a, _b): inline fast path for pointer equality
+// and flat-string first-byte difference (every flat string is NUL-terminated,
+// so a[0] != b[0] decides unsigned order even when one string is empty;
+// equal first bytes, views, and null mismatches fall through to avant_str_cmp).
+pub fn ll_str_cmp(e: LlEmit, args: Array(MOperand)): String {
+  e.need("avant_str_cmp")
+  a = e.value(args[0])
+  b = e.value(args[1])
+  same = e.part("strcmp_same")
+  diff = e.part("strcmp_diff")
+  chk = e.part("strcmp_chk")
+  b0 = e.part("strcmp_b0")
+  slow = e.part("strcmp_slow")
+  done = e.part("strcmp_done")
+  eqp = e.tmp()
+  e.line("${eqp} = icmp eq ptr ${a}, ${b}")
+  e.line("br i1 ${eqp}, label %${same}, label %${chk}")
+  e.block(chk)
+  ll_str_both_flat(e, a, b, slow, b0)
+  e.block(b0)
+  ca = e.tmp()
+  e.line("${ca} = load i8, ptr ${a}, align 1, !invariant.load !13")
+  cb = e.tmp()
+  e.line("${cb} = load i8, ptr ${b}, align 1, !invariant.load !13")
+  eqc = e.tmp()
+  e.line("${eqc} = icmp eq i8 ${ca}, ${cb}")
+  e.line("br i1 ${eqc}, label %${slow}, label %${diff}")
+  e.block(same)
+  e.line("br label %${done}")
+  e.block(diff)
+  lt = e.tmp()
+  e.line("${lt} = icmp ult i8 ${ca}, ${cb}")
+  dr = e.tmp()
+  e.line("${dr} = select i1 ${lt}, i32 -1, i32 1")
+  e.line("br label %${done}")
+  e.block(slow)
+  sr = e.tmp()
+  e.line("${sr} = call i32 @avant_str_cmp(ptr ${a}, ptr ${b})")
+  e.line("br label %${done}")
+  e.block(done)
+  r = e.tmp()
+  e.line("${r} = phi i32 [ 0, %${same} ], [ ${dr}, %${diff} ], [ ${sr}, %${slow} ]")
+  r
+}
+
 // Inline fast path for Bytes.read_{u16,u32,i32,u64,i64}_{le,be}: on a flat
 // Bytes object (the common case), check bounds with one unsigned range test
 // and emit a single unaligned load (plus llvm.bswap for big-endian); sliced
@@ -1145,28 +1274,22 @@ pub fn ll_buf_size(e: LlEmit, args: Array(MOperand)): String {
 
 // call avant_buf_push_byte(_b, _c): the runtime's fast path in place
 // (runtime/avant_buf.c): a Buf (AvantBuf: its data, its size, its
-// capacity) with room stores the byte at its size and counts it; one
-// that is full, has no storage yet or is null calls the runtime, which
-// grows it (and may collect: the MIR's call is a collecting one, so what
-// is live across it is in a slot either way). The byte is in 0..255
-// already (the lowering checks one that is not a literal). The call form
-// when inline fast paths are off.
+// capacity) with room (size < cap, which implies cap > 0 and non-null
+// data since runtime/avant_buf.c sets cap > 0 only when data != NULL)
+// stores the byte at its size and counts it; one that is full or has no
+// storage yet calls the runtime, which grows it (and may collect: the
+// MIR's call is a collecting one, so what is live across it is in a slot
+// either way). The byte is in 0..255 already (the lowering checks one
+// that is not a literal). The call form when inline fast paths are off.
 pub fn ll_buf_push_byte(e: LlEmit, args: Array(MOperand)): String {
   e.used_tbaa = true
   e.need("avant_buf_push_byte")
   e.need_intrinsic("declare i1 @llvm.expect.i1(i1, i1)")
   b = e.value(args[0])
   v = e.value(args[1])
-  isn = e.tmp()
-  e.line("${isn} = icmp eq ptr ${b}, null")
-  test = e.part("bufroom")
   fast = e.part("bufput")
   slow = e.part("bufgrow")
   done = e.part("bufpushed")
-  e.line("br i1 ${isn}, label %${slow}, label %${test}")
-  e.block(test)
-  dp = e.tmp()
-  e.line("${dp} = load ptr, ptr ${b}, align 8, !tbaa !5")
   sp = e.tmp()
   e.line("${sp} = getelementptr inbounds i8, ptr ${b}, i64 8")
   sz = e.tmp()
@@ -1175,16 +1298,14 @@ pub fn ll_buf_push_byte(e: LlEmit, args: Array(MOperand)): String {
   e.line("${cp} = getelementptr inbounds i8, ptr ${b}, i64 12")
   cap = e.tmp()
   e.line("${cap} = load i32, ptr ${cp}, align 4, !tbaa !7")
-  hasd = e.tmp()
-  e.line("${hasd} = icmp ne ptr ${dp}, null")
   room = e.tmp()
   e.line("${room} = icmp slt i32 ${sz}, ${cap}")
-  both = e.tmp()
-  e.line("${both} = and i1 ${hasd}, ${room}")
   x = e.tmp()
-  e.line("${x} = call i1 @llvm.expect.i1(i1 ${both}, i1 true)")
+  e.line("${x} = call i1 @llvm.expect.i1(i1 ${room}, i1 true)")
   e.line("br i1 ${x}, label %${fast}, label %${slow}")
   e.block(fast)
+  dp = e.tmp()
+  e.line("${dp} = load ptr, ptr ${b}, align 8, !tbaa !5")
   w = e.tmp()
   e.line("${w} = zext i32 ${sz} to i64")
   ep = e.tmp()
@@ -1208,17 +1329,19 @@ pub fn ll_buf_push_byte(e: LlEmit, args: Array(MOperand)): String {
 // call avant_array_push_i32 / _i64 / _ptr (_a, _v[, _t]) and
 // _s = call avant_array_push_slot(_a, size, _t): the runtime's fast path in
 // place (runtime/avant_array.c), as a Buf's push_byte: an array (its
-// buffer, its size, its capacity word) with room puts the element at its
-// size and counts it; one that is full, has no buffer yet or is null calls
-// the runtime, which grows it (and may collect: the MIR's call is a
+// buffer, its size, its capacity word) with room (size < cap, which implies
+// cap > 0, not frozen, and non-null buffer) puts the element at its size
+// and counts it; one that is full, frozen, or has no buffer yet calls the
+// runtime, which grows it or traps (and may collect: the MIR's call is a
 // collecting one, so what is live across it is in a slot either way). A
 // frozen array's capacity word is negative, so its push always takes the
 // call, which traps. The word is read as the runtime reads it, a relaxed
-// atomic load (a task's end may swap it from its thread). A store of a
-// reference, and a slot that may hold one, first passes the buffer's
-// barrier, before the store, as an element store's (ll_barrier): nothing
-// while the buffer is young or remembered, else avant_barrier_slot with
-// the slot (the runtime's own push skips only a young buffer). push_slot returns the slot, which the MIR then stores through.
+// atomic load in shared programs (a task's end may swap it from its thread).
+// A store of a reference, and a slot that may hold one, first passes the
+// buffer's barrier, before the store, as an element store's (ll_barrier):
+// nothing while the buffer is young or remembered, else avant_barrier_slot
+// with the slot (the runtime's own push skips only a young buffer).
+// push_slot returns the slot, which the MIR then stores through.
 // The call form when inline fast paths are off.
 pub fn ll_array_push(e: LlEmit, name: String, args: Array(MOperand)): String {
   e.used_tbaa = true
@@ -1241,16 +1364,9 @@ pub fn ll_array_push(e: LlEmit, name: String, args: Array(MOperand)): String {
     }
   }
   slot_form = name == "avant_array_push_slot"
-  isn = e.tmp()
-  e.line("${isn} = icmp eq ptr ${a}, null")
-  test = e.part("arrroom")
   fast = e.part("arrput")
   slow = e.part("arrgrow")
   done = e.part("arrpushed")
-  e.line("br i1 ${isn}, label %${slow}, label %${test}")
-  e.block(test)
-  dp = e.tmp()
-  e.line("${dp} = load ptr, ptr ${a}, align 8, !tbaa !5")
   sp = e.tmp()
   e.line("${sp} = getelementptr inbounds i8, ptr ${a}, i64 8")
   sz = e.tmp()
@@ -1263,16 +1379,14 @@ pub fn ll_array_push(e: LlEmit, name: String, args: Array(MOperand)): String {
   } else {
     e.line("${cap} = load i32, ptr ${cp}, align 4")
   }
-  hasd = e.tmp()
-  e.line("${hasd} = icmp ne ptr ${dp}, null")
   room = e.tmp()
   e.line("${room} = icmp slt i32 ${sz}, ${cap}")
-  both = e.tmp()
-  e.line("${both} = and i1 ${hasd}, ${room}")
   x = e.tmp()
-  e.line("${x} = call i1 @llvm.expect.i1(i1 ${both}, i1 true)")
+  e.line("${x} = call i1 @llvm.expect.i1(i1 ${room}, i1 true)")
   e.line("br i1 ${x}, label %${fast}, label %${slow}")
   e.block(fast)
+  dp = e.tmp()
+  e.line("${dp} = load ptr, ptr ${a}, align 8, !tbaa !5")
   w = e.tmp()
   e.line("${w} = zext i32 ${sz} to i64")
   off = e.tmp()
@@ -1290,7 +1404,7 @@ pub fn ll_array_push(e: LlEmit, name: String, args: Array(MOperand)): String {
     // Atomic, as ll_barrier's load of the flags (its comment).
     e.line("${fl} = load atomic i16, ptr ${fp} monotonic, align 2")
     yb = e.tmp()
-    e.line("${yb} = and i16 ${fl}, -32720")
+    e.line("${yb} = and i16 ${fl}, -30672")
     old = e.tmp()
     e.line("${old} = icmp ule i16 ${yb}, -32768")
     bar = e.part("arrbar")
@@ -1358,16 +1472,9 @@ pub fn ll_array_pop(e: LlEmit, name: String, args: Array(MOperand)): String {
   a = e.value(args[0])
   ptr_form = name == "avant_array_pop_ptr"
   esz = if !ptr_form { e.value(args[1]) } else { "8" }
-  isn = e.tmp()
-  e.line("${isn} = icmp eq ptr ${a}, null")
-  test = e.part("arrhas")
   fast = e.part("arrtake")
   slow = e.part("arrpopcall")
   done = e.part("arrpopped")
-  e.line("br i1 ${isn}, label %${slow}, label %${test}")
-  e.block(test)
-  dp = e.tmp()
-  e.line("${dp} = load ptr, ptr ${a}, align 8, !tbaa !5")
   sp = e.tmp()
   e.line("${sp} = getelementptr inbounds i8, ptr ${a}, i64 8")
   sz = e.tmp()
@@ -1380,18 +1487,15 @@ pub fn ll_array_pop(e: LlEmit, name: String, args: Array(MOperand)): String {
   } else {
     e.line("${cap} = load i32, ptr ${cp}, align 4")
   }
-  hasd = e.tmp()
-  e.line("${hasd} = icmp ne ptr ${dp}, null")
   some = e.tmp()
   e.line("${some} = icmp sgt i32 ${sz}, 0")
   open = e.tmp()
   e.line("${open} = icmp sge i32 ${cap}, 0")
-  b1 = e.tmp()
-  e.line("${b1} = and i1 ${hasd}, ${some}")
-  b2 = e.tmp()
-  e.line("${b2} = and i1 ${b1}, ${open}")
+  both = e.tmp()
+  e.line("${both} = and i1 ${some}, ${open}")
   x = e.tmp()
-  e.line("${x} = call i1 @llvm.expect.i1(i1 ${b2}, i1 true)")
+  e.line("${x} = call i1 @llvm.expect.i1(i1 ${both}, i1 true)")
+  dp = ""
   if ptr_form {
     // The store log: off (its byte zero), or, in the buffer's header
     // flags (the 16 bits at its payload - 2), the buffer young (32),
@@ -1400,6 +1504,8 @@ pub fn ll_array_pop(e: LlEmit, name: String, args: Array(MOperand)): String {
     chk = e.part("arrlog")
     e.line("br i1 ${x}, label %${chk}, label %${slow}")
     e.block(chk)
+    dp = e.tmp()
+    e.line("${dp} = load ptr, ptr ${a}, align 8, !tbaa !5")
     e.used_proof_global = true
     lg = e.tmp()
     e.line("${lg} = load i8, ptr @avant_gc_proof_logging, align 1")
@@ -1423,6 +1529,10 @@ pub fn ll_array_pop(e: LlEmit, name: String, args: Array(MOperand)): String {
     e.line("br i1 ${x}, label %${fast}, label %${slow}")
   }
   e.block(fast)
+  if !ptr_form {
+    dp = e.tmp()
+    e.line("${dp} = load ptr, ptr ${a}, align 8, !tbaa !5")
+  }
   n = e.tmp()
   e.line("${n} = add nsw i32 ${sz}, -1")
   e.line("store i32 ${n}, ptr ${sp}, align 8, !tbaa !7")

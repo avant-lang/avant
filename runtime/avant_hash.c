@@ -48,8 +48,8 @@
  * byte per entry (0 deleted, 1 live; 0x80 below) and, for String keys, a
  * uint32 hash per entry, in meta after the index. A deletion slides the
  * index's cluster back and marks its entry deleted; a growth copies the
- * live entries in order. In both, a growth when a quarter or more of the entries
- * made since the last one are deleted compacts the table at its size.
+ * live entries in order. In both, a growth when an eighth or more of the entries
+ * made since the last one are deleted (for cap >= 16) compacts the table at its size.
  *
  * The seed. Every hash function takes the hash's seed (h->seed), set at
  * creation from the process's seed (hash_seed), drawn from the system's
@@ -1213,20 +1213,34 @@ static int open_compact_in_place(AvantHash *h) {
 
 static void grow_to(AvantHash *h, int64_t want);
 
+/* Whether a full table can be compacted in place at the same size instead
+ * of doubling. Open tables (sparse keys/vals of size cap) compact at 1/8
+ * deleted (for cap >= 16, so fill_max(cap) / 8 >= 1) to avoid doubling
+ * large sparse tables prematurely; compact tables (dense entry arrays)
+ * compact at 1/4 deleted to keep LRU churn compaction overhead low.
+ * Shared by grow() and put_ceiling() so the two thresholds cannot drift. */
+static inline int can_compact_in_place(const AvantHash *h) {
+  int32_t fmax = fill_max(h->cap);
+  if (!is_compact(h)) {
+    return h->cap >= 16 && h->size <= fmax - fmax / 8;
+  }
+  return h->cap && h->size <= fmax - fmax / 4;
+}
+
 /* gc-lint: holds nothing (the growth is its last statement; grow_to roots the hash). */
 static void grow(AvantHash *h) {
   /* Doubled in 64 bits: past the ceiling it is a number grow_to refuses,
    * never a wrapped one. */
   int64_t ncap = h->cap ? (int64_t)h->cap * 2 : 8;
-  /* A table whose live entries are at most three quarters of the entries
-   * it takes (a quarter or more deleted): the live ones are compacted at
+  /* A table whose live entries are at most seven eighths of the entries
+   * it takes (an eighth or more deleted): the live ones are compacted at
    * the same size, a compact table's where it is. A table that deletes
    * as much as it inserts so stays at its size (a deleted position is
    * not taken again before a growth, so the threshold decides its
-   * memory), and each compaction is followed by at least a quarter of
+   * memory), and each compaction is followed by at least an eighth of
    * the table's entries made anew, so its cost stays a constant per
    * insertion. */
-  if (h->cap && h->size <= fill_max(h->cap) - fill_max(h->cap) / 4) {
+  if (can_compact_in_place(h)) {
     if (is_compact(h)) {
       compact_in_place(h);
       return;
@@ -1641,8 +1655,7 @@ static int needs_grow(const AvantHash *h) {
  * first: the table can take no other entry (a store into a key already
  * there is refused with it at that one size, two to the thirtieth). */
 static inline void put_ceiling(const AvantHash *h) {
-  if (__builtin_expect(h->cap >= AVANT_HASH_SLOTS_MAX, 0) && needs_grow(h) &&
-      h->size > fill_max(h->cap) - fill_max(h->cap) / 4) {
+  if (__builtin_expect(h->cap >= AVANT_HASH_SLOTS_MAX, 0) && needs_grow(h) && !can_compact_in_place(h)) {
     avant_trap_size(AVANT_SIZE_HASH);
   }
 }

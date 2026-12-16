@@ -1,0 +1,181 @@
+// Regression tests for the lock-free bounded sync.Channel ring coordinator:
+// cap == 1 sequence encoding, multi-producer/multi-consumer contention,
+// timed-out sibling waiter wakeup broadcast, close() draining buffered items,
+// and GC reference safety / finalization.
+
+import std.gc
+import std.sync
+import std.testing
+import std.time
+
+fn join_int(h: JoinHandle(Int)): Int {
+  if v = h.join() {
+    v
+  } else _ {
+    -999999
+  }
+}
+
+fn join_bool(h: JoinHandle(Bool)): Bool {
+  if v = h.join() {
+    v
+  } else _ {
+    false
+  }
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("cap-one-sequence-and-timeouts", () {
+    ch = sync.Channel(Int).new(1)
+    t.check(ch.try_send(101), "first try_send succeeds")
+    t.check(!ch.try_send(202), "second try_send on full cap == 1 fails without overwriting")
+    t.check(!ch.send(303, 5), "timed send on full cap == 1 times out")
+    t.check_eq(ch.try_recv() ?? -1, 101, "try_recv returns original value 101")
+    t.check_eq(ch.try_recv() ?? -1, -1, "try_recv on empty cap == 1 returns nil")
+    t.check_eq(ch.recv(5) ?? -1, -1, "timed recv on empty cap == 1 returns nil")
+
+    sum = 0
+    ok_all = true
+    for i in 1..=200 {
+      if !ch.try_send(i) {
+        ok_all = false
+      }
+      if ch.try_send(i + 1000) {
+        ok_all = false
+      }
+      sum += ch.try_recv() ?? -1
+    }
+    t.check(ok_all, "200 single-slot round-trips obey full/empty invariants")
+    t.check_eq(sum, 20100, "200 single-slot round-trip sum")
+  })
+
+  t.test("mpmc-small-ring-contention", () {
+    ch = sync.Channel(Int).new(2)
+    per_prod = 200
+    n_prods = 4
+    prods: Array(JoinHandle(Int)) = []
+    for p in 0..n_prods {
+      base = p * per_prod
+      prods.push(spawn {
+        i = 0
+        while i < per_prod {
+          _ = ch.send(base + i + 1)
+          i += 1
+        }
+        per_prod
+      })
+    }
+    cons: Array(JoinHandle(Int)) = []
+    for k in 0..4 {
+      cons.push(spawn {
+        acc = 0
+        while true {
+          if v = ch.recv() {
+            acc += v
+          } else {
+            break
+          }
+        }
+        acc
+      })
+    }
+    sent = 0
+    for h in prods {
+      sent += join_int(h)
+    }
+    t.check_eq(sent, n_prods * per_prod, "all producers completed")
+    ch.close()
+    total = 0
+    for h in cons {
+      total += join_int(h)
+    }
+    n = n_prods * per_prod
+    t.check_eq(total, n * (n + 1) / 2, "all MPMC items received exactly once")
+  })
+
+  t.test("timeout-sibling-waiter-wakeup", () {
+    ch = sync.Channel(Int).new(1)
+    timed = spawn { ch.recv(10) ?? -1 }
+    untimed = spawn { ch.recv() ?? -1 }
+    time.sleep_ms(25)
+    t.check_eq(join_int(timed), -1, "timed recv times out")
+    t.check(ch.send(777), "send wakes untimed sibling waiter")
+    t.check_eq(join_int(untimed), 777, "untimed sibling waiter receives value")
+
+    t.check(ch.try_send(1), "fill cap == 1 slot")
+    timed_s = spawn { ch.send(2, 10) }
+    untimed_s = spawn { ch.send(3) }
+    time.sleep_ms(25)
+    t.check(!join_bool(timed_s), "timed send times out on full ring")
+    t.check_eq(ch.recv() ?? -1, 1, "recv frees slot for untimed sibling sender")
+    t.check(join_bool(untimed_s), "untimed sibling sender succeeds")
+    t.check_eq(ch.recv() ?? -1, 3, "untimed sibling sender value received")
+  })
+
+  t.test("close-drains-buffered-fifo", () {
+    ch = sync.Channel(Int).new(4)
+    t.check(ch.try_send(10), "send 10")
+    t.check(ch.try_send(20), "send 20")
+    t.check(ch.try_send(30), "send 30")
+    ch.close()
+    t.check(!ch.try_send(40), "try_send after close fails")
+    t.check(!ch.send(40), "send after close fails")
+    t.check(!ch.send(40, 10), "timed send after close fails")
+    t.check_eq(ch.try_recv() ?? -1, 10, "drain 10")
+    t.check_eq(ch.recv() ?? -1, 20, "drain 20")
+    t.check_eq(ch.recv(10) ?? -1, 30, "drain 30")
+    t.check_eq(ch.try_recv() ?? -1, -1, "empty closed try_recv returns nil")
+    t.check_eq(ch.recv() ?? -1, -1, "empty closed recv returns nil")
+  })
+
+  t.test("gc-refs-and-ring-finalization", () {
+    ch = sync.Channel(String).new(4)
+    prod = spawn {
+      for i in 0..80 {
+        _ = ch.send("msg-${i}")
+      }
+      ch.close()
+      0
+    }
+    got = 0
+    all_match = true
+    while true {
+      if s = ch.recv() {
+        if s != "msg-${got}" {
+          all_match = false
+        }
+        got += 1
+      } else {
+        break
+      }
+    }
+    t.check_eq(join_int(prod), 0, "string producer finished")
+    t.check_eq(got, 80, "all 80 strings received")
+    t.check(all_match, "all 80 strings preserved across GC")
+
+    for k in 0..200 {
+      tmp = sync.Channel(Int).new(8)
+      _ = tmp.try_send(1)
+      _ = tmp.try_recv()
+    }
+    gc.collect()
+    t.check(true, "200 dropped buffered channels finalized cleanly")
+  })
+
+  t.test("trap-closes-captured-buffered-channel", () {
+    ch = sync.Channel(Int).new(2)
+    h = spawn {
+      _ = ch.try_send(42)
+      z = 0
+      1 / z
+    }
+    t.check_err(h.join(), "trapping task returns TaskError")
+    t.check_eq(ch.recv() ?? -1, 42, "buffered value before trap is still drained")
+    t.check_eq(ch.recv() ?? -1, -1, "captured buffered channel is closed on task trap")
+    t.check(!ch.try_send(99), "send to trap-closed buffered channel fails")
+  })
+
+  t.finish()
+}

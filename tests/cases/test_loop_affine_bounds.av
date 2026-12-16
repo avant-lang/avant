@@ -1,0 +1,163 @@
+// Regression tests for affine loop-invariant expression bounds hoisting
+// and overflow-guarded check elision in loop versioning.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  t.test("valid-2d-stencil-hoisted-bounds", () {
+    p = "${dir}/stencil_ok.av"
+    _ = fs.write(p, "fn stencil(src: Array(Int), dst: Array(Int), n: Int): Int {\n  for y in 1..n - 1 {\n    for x in 1..n - 1 {\n      i = y * n + x\n      dst[i] = src[i - n] + src[i + n] + src[i - 1] + src[i + 1]\n    }\n  }\n  sum = 0\n  for v in dst {\n    sum += v\n  }\n  sum\n}\n\nfn main {\n  n = 6\n  src = Array(Int).new(n * n, 1)\n  dst = Array(Int).new(n * n, 0)\n  puts(stencil(src, dst, n))\n}\n")
+    bin = "${dir}/stencil_ok.bin"
+    if cres = process.output(compiler, ["compile", p, bin, "--release"]) {
+      t.check_eq(cres.status, 0, "compile stencil_ok --release succeeds: ${cres.stderr}")
+      if rres = process.output(bin, []) {
+        t.check_eq(rres.status, 0, "stencil_ok exits 0: ${rres.stderr}")
+        t.check_eq(rres.stdout.strip(), "64", "stencil_ok computes 4 * 4 * 4 = 64")
+      } else _ {
+        t.fail("failed to run stencil_ok")
+      }
+    } else _ {
+      t.fail("failed to compile stencil_ok")
+    }
+  })
+
+  t.test("oob-2d-stencil-still-traps", () {
+    p = "${dir}/stencil_oob.av"
+    _ = fs.write(p, "fn stencil(src: Array(Int), n: Int): Int {\n  sum = 0\n  for y in 1..n - 1 {\n    for x in 1..n - 1 {\n      i = y * n + x\n      sum += src[i + n]\n    }\n  }\n  sum\n}\n\nfn main {\n  src = Array(Int).new(10, 1)\n  puts(stencil(src, 6))\n}\n")
+    bin = "${dir}/stencil_oob.bin"
+    if cres = process.output(compiler, ["compile", p, bin, "--release"]) {
+      t.check_eq(cres.status, 0, "compile stencil_oob --release succeeds: ${cres.stderr}")
+      if rres = process.output(bin, []) {
+        t.check(rres.status != 0, "stencil_oob traps with non-zero exit status")
+        t.check(rres.stderr.contains("out of bounds"), "stencil_oob reports out of bounds: ${rres.stderr}")
+      } else _ {
+        t.fail("failed to run stencil_oob")
+      }
+    } else _ {
+      t.fail("failed to compile stencil_oob")
+    }
+  })
+
+  t.test("negative-2d-stencil-index-traps", () {
+    p = "${dir}/stencil_neg.av"
+    _ = fs.write(p, "fn stencil(src: Array(Int), n: Int): Int {\n  sum = 0\n  for y in 0..n - 1 {\n    for x in 0..n - 1 {\n      i = y * n + x\n      sum += src[i - n]\n    }\n  }\n  sum\n}\n\nfn main {\n  src = Array(Int).new(36, 1)\n  puts(stencil(src, 6))\n}\n")
+    bin = "${dir}/stencil_neg.bin"
+    if cres = process.output(compiler, ["compile", p, bin, "--release"]) {
+      t.check_eq(cres.status, 0, "compile stencil_neg --release succeeds: ${cres.stderr}")
+      if rres = process.output(bin, []) {
+        t.check(rres.status != 0, "stencil_neg traps with non-zero exit status")
+        t.check(rres.stderr.contains("out of bounds"), "stencil_neg reports out of bounds: ${rres.stderr}")
+      } else _ {
+        t.fail("failed to run stencil_neg")
+      }
+    } else _ {
+      t.fail("failed to compile stencil_neg")
+    }
+  })
+
+  t.test("large-leaf-overflow-falls-back-and-traps", () {
+    p = "${dir}/stencil_ovf.av"
+    _ = fs.write(p, "fn stencil(src: Array(Int), y: Int, n: Int): Int {\n  sum = 0\n  for x in 0..2 {\n    i = y * n + x\n    sum += src[i]\n  }\n  sum\n}\n\nfn main {\n  src = Array(Int).new(4, 1)\n  big = if src.size == 99 { 1 } else { 4000000000 }\n  puts(stencil(src, big, big))\n}\n")
+    bin = "${dir}/stencil_ovf.bin"
+    if cres = process.output(compiler, ["compile", p, bin, "--release"]) {
+      t.check_eq(cres.status, 0, "compile stencil_ovf --release succeeds: ${cres.stderr}")
+      if rres = process.output(bin, []) {
+        t.check(rres.status != 0, "stencil_ovf traps with non-zero exit status")
+        t.check(rres.stderr.contains("overflow"), "stencil_ovf reports overflow: ${rres.stderr}")
+      } else _ {
+        t.fail("failed to run stencil_ovf")
+      }
+    } else _ {
+      t.fail("failed to compile stencil_ovf")
+    }
+  })
+
+  t.test("clamp-rgb-interval-hoisting-ok-and-oob", () {
+    p = "${dir}/rgb_clamp.av"
+    _ = fs.write(p, "fn blur(img: Buf, out: Buf, w: Int, h: Int): Int {\n  for y in 0..h {\n    r = y * w\n    for x in 0..w {\n      x0 = (x - 1).clamp(0, w - 1)\n      x1 = (x + 1).clamp(0, w - 1)\n      for c in 0..3 {\n        out[(r + x) * 3 + c] = (img[(r + x0) * 3 + c] + img[(r + x1) * 3 + c]) / 2\n      }\n    }\n  }\n  s = 0\n  for i in 0..out.size {\n    s += out[i]\n  }\n  s\n}\n\nfn main {\n  w = 4\n  h = 3\n  img = Buf.new(w * h * 3, 10)\n  out = Buf.new(w * h * 3, 0)\n  puts(blur(img, out, w, h))\n}\n")
+    bin = "${dir}/rgb_clamp.bin"
+    if cres = process.output(compiler, ["compile", p, bin, "--release"]) {
+      t.check_eq(cres.status, 0, "compile rgb_clamp --release succeeds: ${cres.stderr}")
+      if rres = process.output(bin, []) {
+        t.check_eq(rres.status, 0, "rgb_clamp exits 0: ${rres.stderr}")
+        t.check_eq(rres.stdout.strip(), "360", "rgb_clamp computes 4 * 3 * 3 * 10 = 360")
+      } else _ {
+        t.fail("failed to run rgb_clamp")
+      }
+    } else _ {
+      t.fail("failed to compile rgb_clamp")
+    }
+
+    p_oob = "${dir}/rgb_clamp_oob.av"
+    _ = fs.write(p_oob, "fn blur(img: Buf, w: Int, h: Int): Int {\n  s = 0\n  for y in 0..h {\n    r = y * w\n    for x in 0..w {\n      x0 = (x + 1).clamp(0, w - 1)\n      for c in 0..3 {\n        s += img[(r + x0) * 3 + c]\n      }\n    }\n  }\n  s\n}\n\nfn main {\n  img = Buf.new(10, 1)\n  puts(blur(img, 4, 3))\n}\n")
+    bin_oob = "${dir}/rgb_clamp_oob.bin"
+    if cres = process.output(compiler, ["compile", p_oob, bin_oob, "--release"]) {
+      t.check_eq(cres.status, 0, "compile rgb_clamp_oob --release succeeds: ${cres.stderr}")
+      if rres = process.output(bin_oob, []) {
+        t.check(rres.status != 0, "rgb_clamp_oob traps with non-zero exit status")
+        t.check(rres.stderr.contains("out of bounds"), "rgb_clamp_oob reports out of bounds: ${rres.stderr}")
+      } else _ {
+        t.fail("failed to run rgb_clamp_oob")
+      }
+    } else _ {
+      t.fail("failed to compile rgb_clamp_oob")
+    }
+  })
+
+  t.test("inner-counter-predecessor-increment-still-traps", () {
+    p = "${dir}/inner_pred_oob.av"
+    _ = fs.write(p, "fn oob_inner_counter(a: Array(Int), n: Int, flag: Bool): Int {\n  s = 0\n  for i in 0..n {\n    s += a[i]\n    k = 0\n    while k < 4 {\n      k += 1\n      if flag {\n        s += a[k]\n      }\n    }\n  }\n  s\n}\n\nfn main {\n  puts(oob_inner_counter(Array(Int).new(4, 1), 1, true))\n}\n")
+    bin = "${dir}/inner_pred_oob.bin"
+    if cres = process.output(compiler, ["compile", p, bin, "--release"]) {
+      t.check_eq(cres.status, 0, "compile inner_pred_oob --release succeeds: ${cres.stderr}")
+      if rres = process.output(bin, []) {
+        t.check(rres.status != 0, "inner_pred_oob traps with non-zero exit status")
+        t.check(rres.stderr.contains("out of bounds"), "inner_pred_oob reports out of bounds: ${rres.stderr}")
+      } else _ {
+        t.fail("failed to run inner_pred_oob")
+      }
+    } else _ {
+      t.fail("failed to compile inner_pred_oob")
+    }
+  })
+
+  t.test("asymmetric-clamp-ind-entry-and-nested-clamp-overflow-trap", () {
+    p1 = "${dir}/clamp_wrap_oob.av"
+    _ = fs.write(p1, "fn oob_clamp_wrap(a: Array(Int)): Int {\n  s = 0\n  i = -9223372036854775807 - 1\n  while i < 10 {\n    hi = i &- 1\n    x = (999999).clamp(0, hi)\n    s += a[x]\n    i += 1\n  }\n  s\n}\n\nfn main {\n  puts(oob_clamp_wrap(Array(Int).new(10, 1)))\n}\n")
+    bin1 = "${dir}/clamp_wrap_oob.bin"
+    if cres = process.output(compiler, ["compile", p1, bin1, "--release"]) {
+      t.check_eq(cres.status, 0, "compile clamp_wrap_oob --release succeeds: ${cres.stderr}")
+      if rres = process.output(bin1, []) {
+        t.check(rres.status != 0, "clamp_wrap_oob traps with non-zero exit status")
+        t.check(rres.stderr.contains("out of bounds"), "clamp_wrap_oob reports out of bounds: ${rres.stderr}")
+      } else _ {
+        t.fail("failed to run clamp_wrap_oob")
+      }
+    } else _ {
+      t.fail("failed to compile clamp_wrap_oob")
+    }
+
+    p2 = "${dir}/nested_clamp_ovf.av"
+    _ = fs.write(p2, "fn nested_clamp_ovf(a: Array(Int), n: Int, x: Int, y: Int): Int {\n  s = 0\n  for i in 0..n {\n    lo = (0).clamp(0, x + y)\n    idx = i.clamp(lo, 5)\n    s += a[idx]\n  }\n  s\n}\n\nfn main {\n  big = if Array(Int).new(1, 0).size == 99 { 1 } else { -9000000000000000000 }\n  puts(nested_clamp_ovf(Array(Int).new(10, 1), 1, big, big))\n}\n")
+    bin2 = "${dir}/nested_clamp_ovf.bin"
+    if cres = process.output(compiler, ["compile", p2, bin2, "--release"]) {
+      t.check_eq(cres.status, 0, "compile nested_clamp_ovf --release succeeds: ${cres.stderr}")
+      if rres = process.output(bin2, []) {
+        t.check(rres.status != 0, "nested_clamp_ovf traps with non-zero exit status")
+        t.check(rres.stderr.contains("overflow"), "nested_clamp_ovf reports overflow: ${rres.stderr}")
+      } else _ {
+        t.fail("failed to run nested_clamp_ovf")
+      }
+    } else _ {
+      t.fail("failed to compile nested_clamp_ovf")
+    }
+  })
+
+  t.finish()
+}

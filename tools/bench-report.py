@@ -400,11 +400,13 @@ def compute_headline_tables(entries, stats, ref_exact_dir, bm_text):
     av_exact_mb = None
     for line in bm_text.splitlines():
         if not line.startswith("| "):
+            if av_exact_mb is not None and len(ref_meta) == 5:
+                break
             continue
         cols = [c.strip() for c in line.strip().strip("|").split("|")]
-        if len(cols) == 8 and cols[0] == "Avant":
+        if len(cols) == 8 and cols[0] == "Avant" and av_exact_mb is None:
             av_exact_mb = float(cols[3].replace("**", "").replace("MB", "").strip())
-        elif len(cols) == 8 and cols[0] in ("C (Clang)", "C (GCC)", "Rust", "Crystal", "Go"):
+        elif len(cols) == 8 and cols[0] in ("C (Clang)", "C (GCC)", "Rust", "Crystal", "Go") and cols[0] not in ref_meta:
             ref_meta[cols[0]] = {
                 "total_s": float(cols[1].replace("**", "").strip()),
                 "rss_mb": float(cols[2].replace("**", "").replace("MB", "").strip()),
@@ -723,9 +725,9 @@ def check_consistency(summary, ref_rows, entries, stats, http_res, vgc_res, sqli
     ]:
         if marker not in bm:
             errors.append(f"BENCHMARKS.md missing worst-case table section '{marker}'")
-    # Verify worst memory multiplier top task matches summary_5r.json
+    # Verify worst memory multiplier top task matches summary_5r.json (when ref_rss is available)
     top_mem = max(entries, key=lambda e: e["mem_mult"])
-    if f"| `{top_mem['name']}` | {top_mem['m_av']:.1f} |" not in bm:
+    if top_mem["mem_mult"] > 0 and f"| `{top_mem['name']}` | {top_mem['m_av']:.1f} |" not in bm:
         errors.append(f"BENCHMARKS.md worst-memory table does not match top task `{top_mem['name']}` ({top_mem['m_av']:.1f} MB)")
 
     # 2. HTTP & WebSocket consistency (when present in results)

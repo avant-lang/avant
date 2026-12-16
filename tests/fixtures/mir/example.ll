@@ -39,7 +39,7 @@ bb0:
 bb0.s0.test:
   %t1 = getelementptr inbounds i8, ptr %t0, i64 -2
   %t2 = load atomic i16, ptr %t1 monotonic, align 2
-  %t3 = and i16 %t2, -32720
+  %t3 = and i16 %t2, -30672
   %t4 = icmp ugt i16 %t3, -32768
   br i1 %t4, label %bb0.s0.cont, label %bb0.s0.call
 
@@ -147,7 +147,7 @@ bb1:
 bb1.s1.test:
   %t15 = getelementptr inbounds i8, ptr %t14, i64 -2
   %t16 = load atomic i16, ptr %t15 monotonic, align 2
-  %t17 = and i16 %t16, -32720
+  %t17 = and i16 %t16, -30672
   %t18 = icmp ugt i16 %t17, -32768
   br i1 %t18, label %bb1.s1.cont, label %bb1.s1.call
 

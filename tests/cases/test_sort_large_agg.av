@@ -1,0 +1,99 @@
+// Regression tests for Array.sort / Array.sorted on large (>16-byte) value
+// structs, both pure and reference-carrying, exercising ascending and descending
+// merge paths, tie stability, and GC barrier/rooting safety.
+
+import std.gc
+import std.testing
+
+struct BigPure {
+  k: Int
+  seq: Int
+  p0: Int
+  p1: Int
+}
+
+struct BigRef {
+  k: Int
+  seq: Int
+  label: String
+  tag: String
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("sort-large-pure-struct-up-and-down-merge", () {
+    // Mix ascending, descending, and equal-key runs so both merge directions
+    // (shorter left run merged up, shorter right run merged down) execute.
+    xs: Array(BigPure) = []
+    for i in 0..80 {
+      key = if i < 20 { i % 7 } else if i < 55 { (55 - i) % 9 } else { (i * 5) % 11 }
+      xs.push(BigPure { k: key, seq: i, p0: i * 3, p1: i * 7 })
+    }
+    sorted_copy = xs.sorted (a, b) { a.k < b.k }
+    xs.sort (a, b) { a.k < b.k }
+
+    ordered = true
+    stable = true
+    payload_ok = true
+    same_copy = true
+    for i in 0..xs.size {
+      if xs[i].p0 != xs[i].seq * 3 || xs[i].p1 != xs[i].seq * 7 {
+        payload_ok = false
+      }
+      if sorted_copy[i].k != xs[i].k || sorted_copy[i].seq != xs[i].seq {
+        same_copy = false
+      }
+      if i > 0 {
+        if xs[i - 1].k > xs[i].k {
+          ordered = false
+        }
+        if xs[i - 1].k == xs[i].k && xs[i - 1].seq >= xs[i].seq {
+          stable = false
+        }
+      }
+    }
+    t.check(ordered, "large pure struct sort is ordered")
+    t.check(stable, "large pure struct sort preserves tie stability")
+    t.check(payload_ok, "large pure struct payload fields preserved")
+    t.check(same_copy, "sorted() matches in-place sort() on large pure struct")
+  })
+
+  t.test("sort-large-ref-carrying-struct-under-gc", () {
+    xs: Array(BigRef) = []
+    for i in 0..90 {
+      key = if i < 30 { (i * 7) % 13 } else if i < 65 { (65 - i) % 13 } else { i % 13 }
+      xs.push(BigRef { k: key, seq: i, label: "lbl-${i}", tag: "tag-${key}" })
+    }
+    // Promote array to mature space before sorting to exercise write barriers.
+    gc.collect()
+    gc.collect()
+    xs.sort (a, b) {
+      if a.k != b.k {
+        a.k < b.k
+      } else {
+        a.label < b.label
+      }
+    }
+    gc.collect()
+
+    ordered = true
+    strings_ok = true
+    for i in 0..xs.size {
+      if xs[i].label != "lbl-${xs[i].seq}" || xs[i].tag != "tag-${xs[i].k}" {
+        strings_ok = false
+      }
+      if i > 0 {
+        prev = xs[i - 1]
+        cur = xs[i]
+        if prev.k > cur.k || (prev.k == cur.k && prev.label > cur.label) {
+          ordered = false
+        }
+      }
+    }
+    t.check(ordered, "large ref-carrying struct sort is ordered")
+    t.check(strings_ok, "large ref-carrying struct String fields intact after GC")
+  })
+
+  t.finish()
+}

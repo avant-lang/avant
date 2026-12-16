@@ -3085,3 +3085,335 @@ void *avant_callback_from_ptr(void *p) {
   }
   return p;
 }
+
+/* ---- Lock-free bounded MPMC ring coordinator for buffered Channel(T) ----
+ * Vyukov 2-phase per-slot sequence protocol with cache-line-separated head and
+ * tail counters and global wait-buckets (not_full / not_empty condvars). Ring
+ * metadata lives inside a GC-managed Buf (zero C-heap allocation, zero
+ * finalizer) and elements live in the Avant-side GC-traced Array(T?). */
+#define RING_CLOSED_BIT ((uint64_t)1 << 63)
+#define RING_POS_MASK   (RING_CLOSED_BIT - 1)
+#define RING_SPIN_ITERS 4096
+#define RING_BUCKETS    256
+
+typedef struct {
+  uint8_t *data;
+  int32_t size;
+  int32_t cap;
+} AvantRingBuf;
+
+typedef struct {
+  uint64_t id;
+  int64_t cap;
+  uint32_t send_waiters;
+  uint32_t recv_waiters;
+  uint64_t pad0[5];
+  uint64_t tail;
+  uint64_t pad1[7];
+  uint64_t head;
+  uint64_t pad2[7];
+  uint64_t seq[];
+} AvantRing;
+
+_Static_assert(sizeof(AvantRing) == 192, "AvantRing header size must be 192");
+
+typedef struct {
+  pthread_mutex_t mu;
+  pthread_cond_t not_full;
+  pthread_cond_t not_empty;
+} RingBucket;
+
+static RingBucket ring_buckets[RING_BUCKETS];
+static pthread_once_t ring_buckets_once = PTHREAD_ONCE_INIT;
+static uint64_t ring_next_id = 1;
+
+static void ring_buckets_init(void) {
+  for (int i = 0; i < RING_BUCKETS; i++) {
+    pthread_mutex_init(&ring_buckets[i].mu, NULL);
+    cond_init_monotonic(&ring_buckets[i].not_full);
+    cond_init_monotonic(&ring_buckets[i].not_empty);
+  }
+}
+
+static inline AvantRing *ring_ptr(void *buf_obj) {
+  return (AvantRing *)(((AvantRingBuf *)buf_obj)->data);
+}
+
+static inline RingBucket *ring_bucket(uint64_t id) {
+  return &ring_buckets[id & (RING_BUCKETS - 1)];
+}
+
+static void ring_deadline(int64_t ms, struct timespec *ts) {
+  if (ms > 3153600000000LL) {
+    ms = 3153600000000LL;
+  }
+  clock_gettime(CLOCK_MONOTONIC, ts);
+  ts->tv_sec += (time_t)(ms / 1000);
+  ts->tv_nsec += (long)((ms % 1000) * 1000000L);
+  if (ts->tv_nsec >= 1000000000L) {
+    ts->tv_sec += 1;
+    ts->tv_nsec -= 1000000000L;
+  }
+}
+
+static inline void ring_pause(void) {
+#if defined(__x86_64__) || defined(__i386__)
+  __asm__ volatile("pause" ::: "memory");
+#endif
+}
+
+void avant_ring_init(void *buf_obj, int64_t cap) {
+  if (cap <= 0 || cap > 134217700LL) {
+    die_task("invalid buffered channel capacity");
+  }
+  pthread_once(&ring_buckets_once, ring_buckets_init);
+  AvantRingBuf *b = (AvantRingBuf *)buf_obj;
+  size_t bytes = sizeof(AvantRing) + (size_t)cap * sizeof(uint64_t);
+  if ((size_t)b->cap < bytes) {
+    die_task("channel ring buffer too small");
+  }
+  b->size = (int32_t)bytes;
+  AvantRing *r = (AvantRing *)b->data;
+  r->id = __atomic_fetch_add(&ring_next_id, 1, __ATOMIC_RELAXED);
+  r->cap = cap;
+  r->send_waiters = 0;
+  r->recv_waiters = 0;
+  r->tail = 0;
+  r->head = 0;
+  for (int64_t i = 0; i < cap; i++) {
+    r->seq[i] = (uint64_t)i * 2u;
+  }
+}
+
+static __attribute__((noinline)) int64_t ring_send_slow(void *buf_obj, int64_t timeout_ms) {
+  AVANT_GC_SCOPE(1);
+  AVANT_GC_ROOT(0, &buf_obj);
+  int has_deadline = 0;
+  struct timespec deadline;
+  int spins = 0;
+  for (;;) {
+    AvantRing *r = ring_ptr(buf_obj);
+    uint64_t cap = (uint64_t)r->cap;
+    uint64_t t = __atomic_load_n(&r->tail, __ATOMIC_RELAXED);
+    if (t & RING_CLOSED_BIT) {
+      return -1;
+    }
+    uint64_t idx = t % cap;
+    uint64_t s = __atomic_load_n(&r->seq[idx], __ATOMIC_ACQUIRE);
+    int64_t diff = (int64_t)s - (int64_t)(t * 2u);
+    if (diff == 0) {
+      if (__atomic_compare_exchange_n(&r->tail, &t, t + 1, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        return (int64_t)t;
+      }
+      continue;
+    }
+    if (diff < 0) {
+      if (timeout_ms == 0) {
+        return -1;
+      }
+      if (spins < RING_SPIN_ITERS && gate_may_spin()) {
+        spins++;
+        ring_pause();
+        continue;
+      }
+      if (timeout_ms > 0 && !has_deadline) {
+        ring_deadline(timeout_ms, &deadline);
+        has_deadline = 1;
+      }
+      RingBucket *bk = ring_bucket(r->id);
+      pthread_mutex_lock(&bk->mu);
+      __atomic_fetch_add(&r->send_waiters, 1, __ATOMIC_SEQ_CST);
+      uint64_t t2 = __atomic_load_n(&r->tail, __ATOMIC_SEQ_CST);
+      if (t2 & RING_CLOSED_BIT) {
+        __atomic_fetch_sub(&r->send_waiters, 1, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&bk->mu);
+        return -1;
+      }
+      uint64_t s2 = __atomic_load_n(&r->seq[t2 % cap], __ATOMIC_ACQUIRE);
+      if ((int64_t)s2 - (int64_t)(t2 * 2u) >= 0) {
+        __atomic_fetch_sub(&r->send_waiters, 1, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&bk->mu);
+        spins = 0;
+        continue;
+      }
+      int timed_out = 0;
+      if (timeout_ms < 0) {
+        pool_block();
+        pool_cond_wait(&bk->not_full, &bk->mu);
+      } else {
+        pool_block_as(1);
+        int rc = avant_gc_cond_timedwait(&bk->not_full, &bk->mu, &deadline);
+        if (rc == ETIMEDOUT) {
+          timed_out = 1;
+        }
+      }
+      /* Reload r after native wait: GC may have moved buf_obj/buf_obj->data. */
+      r = ring_ptr(buf_obj);
+      __atomic_fetch_sub(&r->send_waiters, 1, __ATOMIC_RELAXED);
+      pthread_mutex_unlock(&bk->mu);
+      pool_resume();
+      if (timed_out) {
+        return -1;
+      }
+      spins = 0;
+    }
+  }
+}
+
+/* gc-lint: fast path holds nothing across ring_send_slow (tail return). */
+int64_t avant_ring_send_acquire(void *buf_obj, int64_t timeout_ms) {
+  AvantRing *r = ring_ptr(buf_obj);
+  uint64_t cap = (uint64_t)r->cap;
+  uint64_t t = __atomic_load_n(&r->tail, __ATOMIC_RELAXED);
+  if (t & RING_CLOSED_BIT) {
+    return -1;
+  }
+  uint64_t s = __atomic_load_n(&r->seq[t % cap], __ATOMIC_ACQUIRE);
+  int64_t diff = (int64_t)s - (int64_t)(t * 2u);
+  if (diff == 0) {
+    if (__atomic_compare_exchange_n(&r->tail, &t, t + 1, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+      return (int64_t)t;
+    }
+  } else if (diff < 0 && timeout_ms == 0) {
+    return -1;
+  }
+  return ring_send_slow(buf_obj, timeout_ms);
+}
+
+void avant_ring_send_commit(void *buf_obj, int64_t pos) {
+  AvantRing *r = ring_ptr(buf_obj);
+  uint64_t idx = (uint64_t)pos % (uint64_t)r->cap;
+  __atomic_store_n(&r->seq[idx], (uint64_t)pos * 2u + 1u, __ATOMIC_RELEASE);
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  if (__builtin_expect(__atomic_load_n(&r->recv_waiters, __ATOMIC_RELAXED) > 0, 0)) {
+    RingBucket *bk = ring_bucket(r->id);
+    pthread_mutex_lock(&bk->mu);
+    pthread_cond_broadcast(&bk->not_empty);
+    pthread_mutex_unlock(&bk->mu);
+  }
+}
+
+static __attribute__((noinline)) int64_t ring_recv_slow(void *buf_obj, int64_t timeout_ms) {
+  AVANT_GC_SCOPE(1);
+  AVANT_GC_ROOT(0, &buf_obj);
+  int has_deadline = 0;
+  struct timespec deadline;
+  int spins = 0;
+  for (;;) {
+    AvantRing *r = ring_ptr(buf_obj);
+    uint64_t cap = (uint64_t)r->cap;
+    uint64_t h = __atomic_load_n(&r->head, __ATOMIC_RELAXED);
+    uint64_t idx = h % cap;
+    uint64_t s = __atomic_load_n(&r->seq[idx], __ATOMIC_ACQUIRE);
+    int64_t diff = (int64_t)s - (int64_t)(h * 2u + 1u);
+    if (diff == 0) {
+      if (__atomic_compare_exchange_n(&r->head, &h, h + 1, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        return (int64_t)h;
+      }
+      continue;
+    }
+    if (diff < 0) {
+      uint64_t t = __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE);
+      uint64_t tpos = t & RING_POS_MASK;
+      if (h >= tpos) {
+        if ((t & RING_CLOSED_BIT) || timeout_ms == 0) {
+          return -1;
+        }
+      }
+      if (spins < RING_SPIN_ITERS && gate_may_spin()) {
+        spins++;
+        ring_pause();
+        continue;
+      }
+      if (timeout_ms == 0) {
+        sched_yield();
+        continue;
+      }
+      if (timeout_ms > 0 && !has_deadline) {
+        ring_deadline(timeout_ms, &deadline);
+        has_deadline = 1;
+      }
+      RingBucket *bk = ring_bucket(r->id);
+      pthread_mutex_lock(&bk->mu);
+      __atomic_fetch_add(&r->recv_waiters, 1, __ATOMIC_SEQ_CST);
+      uint64_t h2 = __atomic_load_n(&r->head, __ATOMIC_SEQ_CST);
+      uint64_t s2 = __atomic_load_n(&r->seq[h2 % cap], __ATOMIC_ACQUIRE);
+      if ((int64_t)s2 - (int64_t)(h2 * 2u + 1u) >= 0) {
+        __atomic_fetch_sub(&r->recv_waiters, 1, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&bk->mu);
+        spins = 0;
+        continue;
+      }
+      uint64_t t2 = __atomic_load_n(&r->tail, __ATOMIC_SEQ_CST);
+      if ((t2 & RING_CLOSED_BIT) && h2 >= (t2 & RING_POS_MASK)) {
+        __atomic_fetch_sub(&r->recv_waiters, 1, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&bk->mu);
+        return -1;
+      }
+      int timed_out = 0;
+      if (timeout_ms < 0) {
+        pool_block();
+        pool_cond_wait(&bk->not_empty, &bk->mu);
+      } else {
+        pool_block_as(1);
+        int rc = avant_gc_cond_timedwait(&bk->not_empty, &bk->mu, &deadline);
+        if (rc == ETIMEDOUT) {
+          timed_out = 1;
+        }
+      }
+      /* Reload r after native wait: GC may have moved buf_obj/buf_obj->data. */
+      r = ring_ptr(buf_obj);
+      __atomic_fetch_sub(&r->recv_waiters, 1, __ATOMIC_RELAXED);
+      pthread_mutex_unlock(&bk->mu);
+      pool_resume();
+      if (timed_out) {
+        return -1;
+      }
+      spins = 0;
+    }
+  }
+}
+
+/* gc-lint: fast path holds nothing across ring_recv_slow (tail return). */
+int64_t avant_ring_recv_acquire(void *buf_obj, int64_t timeout_ms) {
+  AvantRing *r = ring_ptr(buf_obj);
+  uint64_t cap = (uint64_t)r->cap;
+  uint64_t h = __atomic_load_n(&r->head, __ATOMIC_RELAXED);
+  uint64_t s = __atomic_load_n(&r->seq[h % cap], __ATOMIC_ACQUIRE);
+  int64_t diff = (int64_t)s - (int64_t)(h * 2u + 1u);
+  if (diff == 0) {
+    if (__atomic_compare_exchange_n(&r->head, &h, h + 1, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+      return (int64_t)h;
+    }
+  } else if (diff < 0) {
+    uint64_t t = __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE);
+    if (h >= (t & RING_POS_MASK) && ((t & RING_CLOSED_BIT) || timeout_ms == 0)) {
+      return -1;
+    }
+  }
+  return ring_recv_slow(buf_obj, timeout_ms);
+}
+
+void avant_ring_recv_commit(void *buf_obj, int64_t pos) {
+  AvantRing *r = ring_ptr(buf_obj);
+  uint64_t cap = (uint64_t)r->cap;
+  uint64_t idx = (uint64_t)pos % cap;
+  __atomic_store_n(&r->seq[idx], ((uint64_t)pos + cap) * 2u, __ATOMIC_RELEASE);
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  if (__builtin_expect(__atomic_load_n(&r->send_waiters, __ATOMIC_RELAXED) > 0, 0)) {
+    RingBucket *bk = ring_bucket(r->id);
+    pthread_mutex_lock(&bk->mu);
+    pthread_cond_broadcast(&bk->not_full);
+    pthread_mutex_unlock(&bk->mu);
+  }
+}
+
+void avant_ring_close(void *buf_obj) {
+  AvantRing *r = ring_ptr(buf_obj);
+  RingBucket *bk = ring_bucket(r->id);
+  pthread_mutex_lock(&bk->mu);
+  __atomic_fetch_or(&r->tail, RING_CLOSED_BIT, __ATOMIC_ACQ_REL);
+  pthread_cond_broadcast(&bk->not_full);
+  pthread_cond_broadcast(&bk->not_empty);
+  pthread_mutex_unlock(&bk->mu);
+}

@@ -1,0 +1,33 @@
+// Regression test ensuring a mature carded buffer that had CARD_ALL set
+// (e.g. via comparator sort merge) has CARD_ALL cleared on full GC and
+// young retirement so subsequent stores of young references still trigger
+// the write barrier and survive young collections.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  t.test("card-all-cleared-after-full-gc-preserves-young-store", () {
+    p = "${dir}/card_all_uaf.av"
+    _ = fs.write(p, "import std.gc\n\nclass Box {\n  v: Int\n  tag: String\n  fn initialize(self.v, self.tag) {}\n}\n\nfn main {\n  xs: Array(Box) = []\n  xs.reserve(2048)\n  for i in 0..2048 {\n    xs.push(Box.new(2048 - i, \"init\"))\n  }\n  gc.collect()\n  // Sort mature carded buffer (sets CARD_ALL via merge-entry barrier).\n  xs.sort (a, b) { a.v < b.v }\n  // Full GC drops xs.buf from remset and must clear CARD_ALL with REMC.\n  gc.collect()\n  // Store a newly allocated young object into the mature carded buffer.\n  xs[0] = Box.new(999999, \"young-\" + \"alive\")\n  xs.push(Box.new(888888, \"pushed-\" + \"alive\"))\n  // Churn nursery to force multiple young collections.\n  acc = 0\n  for j in 0..200000 {\n    b = Box.new(j, \"junk\")\n    acc += b.v & 1\n  }\n  puts(\"\${xs[0].v}:\${xs[0].tag}:\${xs[xs.size - 1].v}:\${xs[xs.size - 1].tag}:\${acc > 0}\")\n}\n")
+    bin = "${dir}/card_all_uaf.bin"
+    if cres = process.output(compiler, ["compile", p, bin, "--release"]) {
+      t.check_eq(cres.status, 0, "compile card_all_uaf --release succeeds: ${cres.stderr}")
+      if rres = process.output("env", ["AVANT_GC_VERIFY=1", bin]) {
+        t.check_eq(rres.status, 0, "card_all_uaf under AVANT_GC_VERIFY=1 exits 0: ${rres.stderr}")
+        t.check_eq(rres.stdout.strip(), "999999:young-alive:888888:pushed-alive:true", "young references stored after full GC survive young collections")
+      } else _ {
+        t.fail("failed to run card_all_uaf")
+      }
+    } else _ {
+      t.fail("failed to compile card_all_uaf")
+    }
+  })
+
+  t.finish()
+}

@@ -722,7 +722,7 @@ static void rem_empty(void) {
     if (gc_heap.set.verify) {
       rem_entry_check(obj);
     }
-    avant_header(obj)->flags &= (uint16_t)~(AVANT_FLAG_REM | AVANT_FLAG_REMC);
+    avant_header(obj)->flags &= (uint16_t)~(AVANT_FLAG_REM | AVANT_FLAG_REMC | AVANT_FLAG_CARD_ALL);
   }
   gc_heap.ctr.rem.cleared += gc_heap.rem_n;
   gc_side_use(GC_SIDE_REM, (uint64_t)gc_heap.rem_n * sizeof(void *));

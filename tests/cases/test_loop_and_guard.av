@@ -1,0 +1,119 @@
+// Regression tests for loop-versioning bounds-check hoisting when loop headers
+// use branchless `and` conjunctions (`while i <= mid && j <= right` and
+// `while i < n && cond`), verifying both hoisted execution and OOB trap safety.
+
+import std.testing
+
+fn merge_two(temp: Array(Int), arr: Array(Int), left: Int, mid: Int, right: Int) {
+  i = left
+  j = mid + 1
+  k = left
+  while i <= mid && j <= right {
+    if temp[i] <= temp[j] {
+      arr[k] = temp[i]
+      i += 1
+    } else {
+      arr[k] = temp[j]
+      j += 1
+    }
+    k += 1
+  }
+  while i <= mid {
+    arr[k] = temp[i]
+    i += 1
+    k += 1
+  }
+  while j <= right {
+    arr[k] = temp[j]
+    j += 1
+    k += 1
+  }
+}
+
+fn sum_until_stop(xs: Array(Int), n: Int, limit: Int): Int {
+  i = 0
+  acc = 0
+  while i < n && acc < limit {
+    acc += xs[i]
+    i += 1
+  }
+  acc
+}
+
+fn hdr_inc_overflow(b: Array(Int), i0: Int, n: Int, j0: Int, m: Int): Int {
+  i = i0
+  j = j0
+  s = 0
+  while (if true {
+    tt = i < n
+    i += 1
+    tt
+  } else {
+    false
+  }) && j < m {
+    s += b[j]
+    j += 1
+  }
+  i + s
+}
+
+fn unguarded_le_overflow(b: Array(Int), i0: Int, n: Int, j0: Int, m: Int): Int {
+  i = i0
+  j = j0
+  s = 0
+  while i <= n && j < m {
+    s += b[j]
+    i += 1
+    j += 1
+  }
+  i + s
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("two-ptr-and-header-hoists-and-merges", () {
+    temp = [1, 4, 7, 10, 2, 3, 8, 9]
+    arr = Array(Int).new(8)
+    merge_two(temp, arr, 0, 3, 7)
+    want = [1, 2, 3, 4, 7, 8, 9, 10]
+    ok = true
+    for i in 0..8 {
+      if arr[i] != want[i] {
+        ok = false
+      }
+    }
+    t.check(ok, "two-pointer branchless-and merge produces sorted output")
+
+    // Guard must fall back to checked loop and trap on OOB right bound.
+    h = spawn {
+      bad_temp = [1, 2, 3]
+      bad_arr = Array(Int).new(3)
+      merge_two(bad_temp, bad_arr, 0, 1, 5)
+      0
+    }
+    t.check_err(h.join(), "two-pointer branchless-and loop traps on OOB right bound")
+  })
+
+  t.test("single-ind-and-header-hoists-and-traps", () {
+    xs = [10, 20, 30, 40, 50]
+    t.check_eq(sum_until_stop(xs, 5, 1000), 150, "full scan sum matches")
+    t.check_eq(sum_until_stop(xs, 5, 55), 60, "early exit on second conjunct works")
+
+    h = spawn {
+      small = [1, 2]
+      sum_until_stop(small, 10, 1000)
+    }
+    t.check_err(h.join(), "single-induction branchless-and loop traps on OOB bound")
+  })
+
+  t.test("two-ptr-overflow-checks-preserved-without-guard", () {
+    max_i = 9223372036854775807
+    h1 = spawn { hdr_inc_overflow([42], max_i, 0, 0, 1) }
+    t.check_err(h1.join(), "header increment overflow traps instead of wrapping")
+    h2 = spawn { unguarded_le_overflow([42], max_i, max_i, 0, 1) }
+    t.check_err(h2.join(), "unguarded <= induction overflow traps instead of wrapping")
+  })
+
+  t.finish()
+}
