@@ -3435,9 +3435,12 @@ fn lv_func(m: MModule, f: MFunc, keep: Array(Bool), recs: Array(TlRec)) {
           only = lv_check_only(f)
         }
         if count < budget {
-          copy = lv_try(m, f, lps, li, keep, recs, addr, only)
+          // Try the more specific two-pointer conjunction matcher before the
+          // single-induction matcher so `while i <= mid && j <= right` hoists
+          // both induction variables and any co-evolving output cursor.
+          copy = lv_try_two_ptr(m, f, lps, li, keep, recs, addr, only)
           if copy < 0 {
-            copy = lv_try_two_ptr(m, f, lps, li, keep, recs, addr, only)
+            copy = lv_try(m, f, lps, li, keep, recs, addr, only)
           }
           if copy >= 0 {
             while done.size < f.blocks.size {
