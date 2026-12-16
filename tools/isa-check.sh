@@ -132,15 +132,10 @@ fn main {
   if c = lz4.compress("lz4".bytes), d = lz4.decompress(c) {
     puts(d.size)
   }
-  if pk = msgpack.packer() {
-    pk.write_int(7)
-    if mp = pk.finish(), doc = msgpack.parse(mp) {
-      if r = doc.root() {
-        puts(r.as_int() ?? 0)
-      }
-      doc.close()
-    }
-    pk.close()
+  pk = msgpack.packer()
+  pk.write_int(7)
+  if root = msgpack.parse(pk.finish()) {
+    puts(root.as_int() ?? 0)
   }
   puts("a".bytes.to_base64())
   puts(digest.sha256_hex("abc".bytes))

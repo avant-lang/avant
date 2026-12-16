@@ -4800,7 +4800,7 @@ Each module is imported on its own and links only its own C library: a program t
 | [`std.ws`](#websocket-client) | the WebSocket client, `ws.connect(url)` | `std.http` |
 | [`std.tls`](#stdtls) | TLS client and server (`tls.connect`, `tls.listen`), TCP + STARTTLS, HTTPS, and WSS | system OpenSSL (`-lssl -lcrypto`), linked on demand |
 | [`std.sqlite`](#stdsqlite) | embedded SQLite database (`sqlite.open`, prepared statements, transactions) | vendored SQLite 3.54.1 amalgamation, linked on demand |
-| [`std.msgpack`](#stdmsgpack) | MessagePack streaming `Packer`/`Unpacker` and bounded DOM `parse` | vendored MPack amalgamation, linked on demand |
+| [`std.msgpack`](#stdmsgpack) | pure-Avant MessagePack streaming `Packer`/`Unpacker` and bounded DOM `parse` | pure Avant (zero C dependencies) |
 | [`std.zlib`](#stdzlib) | `Bytes.compress`, `Bytes.uncompress` | zlib |
 | [`std.lz4`](#stdlz4) | LZ4 frame and raw block `compress`/`decompress` | vendored LZ4 v1.11.1 (`lib/` only), linked on demand |
 | [`std.base64`](#stdbase64) | `Bytes.to_base64`, `Bytes.from_base64`, and the URL-safe `to_base64_url`, `from_base64_url` | the aklomp Base64 codec |
@@ -5510,7 +5510,7 @@ fn main {
 
 ### std.msgpack
 
-`std.msgpack` provides streaming MessagePack encoding (`msgpack.packer`), streaming decoding (`msgpack.unpacker`), and bounded DOM tree decoding (`msgpack.parse`), backed by the vendored `ludocode/mpack` amalgamation and linked on demand.
+`std.msgpack` provides pure-Avant streaming MessagePack encoding (`msgpack.packer` / `msgpack.packer_into`), zero-copy streaming decoding (`msgpack.unpacker`), and bounded GC-managed DOM decoding (`msgpack.parse`), with zero C dependencies and no manual `close()` lifecycle.
 
 #### Packing and DOM parsing
 
@@ -5518,30 +5518,24 @@ fn main {
 import std.msgpack
 
 fn main {
-  if p = msgpack.packer() {
-    defer p.close()
-    p.start_map(1)
-    p.write_str("n")
-    p.write_int(42)
-    if raw = p.finish(), doc = msgpack.parse(raw) {
-      defer doc.close()
-      if root = doc.root(), v = root.get("n") {
-        puts(v.as_int() ?? 0)    // => 42
-      }
-    }
+  p = msgpack.packer()
+  _ = p.start_map(1)
+  p.write_str("n")
+  p.write_int(42)
+  if root = msgpack.parse(p.finish()), v = root.get("n") {
+    puts(v.as_int() ?? 0)    // => 42
   }
 }
 ```
 
 | Call | Parameters | Result | Errors | Note |
 | --- | --- | --- | --- | --- |
-| `msgpack.packer()` | — | `Packer \| MsgPackError` | `MsgPackError` | growable streaming encoder; call `close()` when done |
+| `msgpack.packer()`, `msgpack.packer_into(buf)` | optional `buf: Buf` | `Packer` | — | streaming encoder writing directly into an Avant `Buf` |
 | `p.write_nil()`, `write_bool(v)`, `write_int(v)`, `write_u64(v)` | value | `Void` | — | picks shortest MessagePack encoding automatically |
-| `p.write_f64(v)`, `write_f32(v)`, `write_str(s)`, `write_bin(b)` | value | `Void` | — | |
-| `p.start_array(n)`, `p.start_map(n)` | `n: Int` | `Void` | — | followed by `n` values (array) or `n` key/value pairs (map) |
-| `p.finish()`, `p.finish_into(dst)` | `dst: Buf` | `Bytes \| MsgPackError` / `Void \| MsgPackError` | `MsgPackError` | finalizes encoded bytes; call `p.reset()` before reusing `p` |
-| `msgpack.parse(data, max_bytes, max_nodes, max_depth)` | `data: Bytes`, defaults `64 MiB`, `1M`, `128` | `Doc \| MsgPackError` | `MsgPackError` | bounded DOM tree; call `doc.close()` when done |
-| `doc.root()` | — | `Node?` | — | root value; `Node` accessors safely return `nil` / `0` after `doc.close()` |
+| `p.write_f64(v)`, `write_str(s)`, `write_bin(b)` | value | `Void` | — | |
+| `p.start_array(n)`, `p.start_map(n)` | `n: Int` | `Void \| MsgPackError` | `MsgPackError` | validates `0 <= n <= 2^32 - 1`; followed by `n` values (array) or `n` key/value pairs (map) |
+| `p.finish()`, `p.to_bytes()`, `p.reset()` | — | `Bytes` / `Void` | — | snapshot encoded bytes or clear `Buf` for reuse |
+| `msgpack.parse(data, max_bytes, max_nodes, max_depth)` | `data: Bytes`, defaults `64 MiB`, `1M`, `128` | `Node \| MsgPackError` | `MsgPackError` | bounded GC-managed DOM tree; rejects trailing bytes and invalid UTF-8 |
 | `node.kind()`, `is_nil()`, `as_bool()`, `as_int()`, `as_u64()`, `as_f64()`, `as_str()`, `as_bin()` | — | typed optional | — | inspect DOM node value |
 | `node.size()`, `at(i)`, `get(key)`, `key_at(i)`, `val_at(i)` | index or `String` key | `Int` / `Node?` | — | inspect arrays and maps |
 
@@ -5551,30 +5545,26 @@ fn main {
 import std.msgpack
 
 fn main {
-  if p = msgpack.packer() {
-    defer p.close()
-    p.start_array(2)
-    p.write_str("ok")
-    p.write_int(7)
-    if raw = p.finish(), u = msgpack.unpacker(raw) {
-      defer u.close()
-      if n = u.read_array_len(), s = u.read_str(), v = u.read_int() {
-        puts("${n} ${s} ${v}")   // => 2 ok 7
-      }
-    }
+  p = msgpack.packer()
+  _ = p.start_array(2)
+  p.write_str("ok")
+  p.write_int(7)
+  u = msgpack.unpacker(p.finish())
+  if n = u.read_array_len(), s = u.read_str(), v = u.read_int() {
+    puts("${n} ${s} ${v}")   // => 2 ok 7
   }
 }
 ```
 
 | Call | Parameters | Result | Errors | Note |
 | --- | --- | --- | --- | --- |
-| `msgpack.unpacker(data)` | `data: Bytes` | `Unpacker \| MsgPackError` | `MsgPackError` | streaming decoder over `data`; call `close()` when done |
+| `msgpack.unpacker(data)` | `data: Bytes` | `Unpacker` | — | zero-copy streaming decoder over `data` |
 | `u.peek_kind()`, `u.remaining()` | — | `MsgPackKind \| MsgPackError` / `Int` | `MsgPackError` | inspect next tag or unread byte count |
-| `u.read_nil()`, `read_bool()`, `read_int()`, `read_u64()`, `read_f64()` | — | `T \| MsgPackError` | `MsgPackError` | typed scalar reads |
-| `u.read_str(max_len)`, `u.read_bin(max_len)` | default `16 MiB` / `64 MiB` | `String \| MsgPackError` / `Bytes \| MsgPackError` | `MsgPackError` | bounded string/binary reads |
+| `u.read_nil()`, `read_bool()`, `read_int()`, `read_u64()`, `read_f64()` | — | `T \| MsgPackError` | `MsgPackError` | typed scalar reads (`read_f64` decodes both `float32` and `float64`) |
+| `u.read_str(max_len)`, `u.read_bin(max_len)` | default `16 MiB` / `64 MiB` | `String \| MsgPackError` / `Bytes \| MsgPackError` | `MsgPackError` | bounded UTF-8 string and binary reads |
 | `u.read_array_len()`, `u.read_map_len()`, `u.skip(max_depth)` | default `max_depth = 128` | `Int \| MsgPackError` / `Void \| MsgPackError` | `MsgPackError` | container headers and iterative depth-bounded skip |
 
-`MsgPackError` is `invalid_data`, `eof`, `too_deep`, `too_large`, `type_mismatch`, `oom`, or `closed`.
+`MsgPackError` is `invalid_data`, `eof`, `too_deep`, `too_large`, or `type_mismatch`.
 
 ### std.zlib
 

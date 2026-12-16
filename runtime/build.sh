@@ -316,17 +316,6 @@ ld -r -o "$out/avant_sqlite.o" "$out/avant_sqlite_own.o" "$sq_obj"
 objcopy -w --keep-global-symbol='avant_*' "$out/avant_sqlite.o"
 rm -f "$out/avant_sqlite_own.o"
 
-# MPack amalgamation, vendored at the pin in third_party/mpack/PIN:
-# folded into avant_msgpack.o with only avant_* symbols global.
-mp="$root/third_party/mpack"
-"$cc" -c -O3 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix \
-  -DMPACK_NO_CONFIG=1 -DMPACK_STDIO=0 -DMPACK_WRITE_TRACKING=0 -DMPACK_READ_TRACKING=0 \
-  -I"$mp" -o "$out/mpack_amalg.o" "$mp/mpack.c"
-"$cc" -c $cflags -I"$mp" -o "$out/avant_msgpack_own.o" "$root/avant_msgpack.c"
-ld -r -o "$out/avant_msgpack.o" "$out/avant_msgpack_own.o" "$out/mpack_amalg.o"
-objcopy -w --keep-global-symbol='avant_*' "$out/avant_msgpack.o"
-rm -f "$out/avant_msgpack_own.o" "$out/mpack_amalg.o"
-
 # LZ4 (lib/ only), vendored at the pin in third_party/lz4/PIN:
 # folded into avant_lz4.o with only avant_* symbols global.
 lz4="$root/third_party/lz4"
