@@ -1,0 +1,113 @@
+// Regression tests for function-level Buf.push_byte register promotion:
+// - repeated growth from empty Buf.new() across GC collections (moving-GC reload)
+// - multiple return paths flushing cached size back to Buf header
+// - anti-aliasing guard when two Buf parameters alias the same Buf
+// - non-push_byte observation (b.size) between push_byte calls
+
+import std.testing
+
+fn push_varint(buf: Buf, v: UInt64) {
+  x = v
+  while x >= 128u64 {
+    buf.push_byte((x & 127u64).to_i() | 128)
+    x = x >> 7
+  }
+  buf.push_byte(x.to_i())
+}
+
+fn push_early_return(buf: Buf, mode: Int): Int {
+  buf.push_byte(65)
+  if mode == 0 {
+    return 1
+  }
+  buf.push_byte(66)
+  if mode == 1 {
+    return 2
+  }
+  i = 0
+  while i < 4 {
+    buf.push_byte(67 + i)
+    i += 1
+  }
+  6
+}
+
+fn push_aliased(a: Buf, b: Buf) {
+  a.push_byte(49)
+  b.push_byte(50)
+  a.push_byte(51)
+  b.push_byte(52)
+}
+
+fn push_with_size_read(b: Buf): Int {
+  b.push_byte(97)
+  n1 = b.size
+  b.push_byte(98)
+  n2 = b.size
+  n1 * 10 + n2
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("varint-growth-from-empty-buf", () {
+    buf = Buf.new()
+    i = 0
+    while i < 4000 {
+      push_varint(buf, (i * 131 + 17).to_u64())
+      i += 1
+    }
+    // Decode back and verify every single value
+    pos = 0
+    i = 0
+    ok = true
+    while i < 4000 {
+      val = 0u64
+      sh = 0
+      while true {
+        b = buf[pos]
+        pos += 1
+        val = val | ((b & 127).to_u64() << sh)
+        if b < 128 {
+          break
+        }
+        sh += 7
+      }
+      if val != (i * 131 + 17).to_u64() {
+        ok = false
+        break
+      }
+      i += 1
+    }
+    t.check(ok, "4000 varints round-trip identically across multiple Buf growths")
+    t.check_eq(pos, buf.size, "decoded byte count matches exact Buf.size")
+  })
+
+  t.test("multiple-return-paths-flush-size", () {
+    b0 = Buf.new()
+    t.check_eq(push_early_return(b0, 0), 1, "mode 0 return value")
+    t.check_eq(b0.to_s(), "A", "mode 0 flushed size 1")
+
+    b1 = Buf.new()
+    t.check_eq(push_early_return(b1, 1), 2, "mode 1 return value")
+    t.check_eq(b1.to_s(), "AB", "mode 1 flushed size 2")
+
+    b2 = Buf.new()
+    t.check_eq(push_early_return(b2, 2), 6, "mode 2 return value")
+    t.check_eq(b2.to_s(), "ABCDEF", "mode 2 flushed size 6")
+  })
+
+  t.test("aliased-two-buf-params-not-promoted", () {
+    b = Buf.new()
+    push_aliased(b, b)
+    t.check_eq(b.to_s(), "1234", "aliased Buf parameters preserve interleaved pushes")
+  })
+
+  t.test("size-read-between-pushes", () {
+    b = Buf.new()
+    t.check_eq(push_with_size_read(b), 12, "b.size observes immediate update between pushes")
+    t.check_eq(b.to_s(), "ab", "buffer contents intact")
+  })
+
+  t.finish()
+}
