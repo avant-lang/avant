@@ -1,0 +1,74 @@
+// Regression tests for branchless lowering of pure, non-trapping && / ||
+// expressions, verifying exact boolean semantics alongside strict short-circuit
+// preservation for trapping or side-effecting right-hand operands.
+
+import std.testing
+
+struct Pt {
+  x: Int
+  y: Int
+}
+
+fn lt_pt(a: Pt, b: Pt): Bool {
+  a.x < b.x || (a.x == b.x && a.y < b.y)
+}
+
+class Counter {
+  n: Int = 0
+
+  fn bump: Bool {
+    self.n += 1
+    true
+  }
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("pure-branchless-logical-semantics", () {
+    p1 = Pt { x: 1, y: 2 }
+    p2 = Pt { x: 1, y: 3 }
+    p3 = Pt { x: 2, y: 0 }
+    t.check(lt_pt(p1, p2), "same x, smaller y")
+    t.check(!lt_pt(p2, p1), "same x, larger y")
+    t.check(!lt_pt(p1, p1), "equal points")
+    t.check(lt_pt(p2, p3), "smaller x wins regardless of y")
+    t.check(!lt_pt(p3, p2), "larger x loses regardless of y")
+
+    a = 5
+    b = 10
+    c = 3
+    t.check(a < b && (b & 2) != 0 && !(c == 0), "nested pure && with bitwise and !")
+    t.check(a > b || (a &+ c) == 8 || (b &- a) == 0, "nested pure || with wrapping arithmetic")
+
+    nan = 0.0 / 0.0
+    t.check(!(nan == nan && a < b), "NaN equality false in pure &&")
+    t.check(a < b || nan == nan, "NaN equality in pure ||")
+  })
+
+  t.test("trapping-and-side-effecting-rhs-still-short-circuits", () {
+    // Division by zero on RHS must still short-circuit.
+    z = 0
+    t.check(!(z != 0 && (10 / z) > 1), "&& short-circuits div-by-zero RHS")
+    t.check(z == 0 || (10 / z) > 1, "|| short-circuits div-by-zero RHS")
+
+    // Out-of-bounds index on RHS must still short-circuit.
+    xs = [10, 20]
+    i = 5
+    t.check(!(i < xs.size && xs[i] == 10), "&& short-circuits OOB index RHS")
+    t.check(i >= xs.size || xs[i] == 10, "|| short-circuits OOB index RHS")
+
+    // Side-effecting method call on RHS must not execute when short-circuited.
+    ctr = Counter.new()
+    t.check(!(false && ctr.bump()), "false && side-effect does not run RHS")
+    t.check_eq(ctr.n, 0, "counter untouched after false &&")
+    t.check(true || ctr.bump(), "true || side-effect does not run RHS")
+    t.check_eq(ctr.n, 0, "counter untouched after true ||")
+    t.check(true && ctr.bump(), "true && side-effect runs RHS")
+    t.check_eq(ctr.n, 1, "counter incremented after true &&")
+    t.check(false || ctr.bump(), "false || side-effect runs RHS")
+    t.check_eq(ctr.n, 2, "counter incremented after false ||")
+  })
+
+  t.finish()
+}

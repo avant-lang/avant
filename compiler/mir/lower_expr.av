@@ -407,12 +407,75 @@ pub fn (lw: MirLower) lower_binary(e: Expr): MOperand {
 
 // && and ||: the left into a bool temporary, which already holds the
 // short-circuit result; the right is evaluated only on the other side.
+// Conservative check that `e` is side-effect-free, non-trapping, and
+// non-allocating so `&&`/`||` can evaluate it branchlessly with `and`/`or`.
+fn (lw: MirLower) is_pure_branchless_expr(e: Expr, depth: Int): Bool {
+  if depth > 8 {
+    return false
+  }
+  k = e.kind
+  if k == ex_bool || k == ex_int || k == ex_float {
+    return true
+  }
+  if k == ex_name {
+    return !e.fn_ref && !e.implicit_field && lw.mutex_index(e.ident) < 0 && !lw.name_in_box(e.ident)
+  }
+  if k == ex_field {
+    if e.type_call || e.method_call {
+      return false
+    }
+    if obj = e.object, ot = obj.ty {
+      return ot.is_struct() && !ot.is_union() && lw.is_pure_branchless_expr(obj, depth + 1)
+    }
+    return false
+  }
+  if k == ex_unary {
+    if e.op == tk_bang || e.op == tk_tilde {
+      if inner = e.inner {
+        return lw.is_pure_branchless_expr(inner, depth + 1)
+      }
+    }
+    return false
+  }
+  if k == ex_binary {
+    if l = e.left, r = e.right {
+      if e.op == tk_amp_amp || e.op == tk_pipe_pipe {
+        return lw.is_pure_branchless_expr(l, depth + 1) && lw.is_pure_branchless_expr(r, depth + 1)
+      }
+      if lt = l.ty {
+        is_prim = lt.is_integer() || lt.is_float() || lt.is_bool()
+        if !is_prim {
+          return false
+        }
+        if mir_cmp_op(e.op) > 0 {
+          return lw.is_pure_branchless_expr(l, depth + 1) && lw.is_pure_branchless_expr(r, depth + 1)
+        }
+        if lt.is_integer() && (e.op == tk_amp || e.op == tk_pipe || e.op == tk_caret || e.op == tk_amp_plus || e.op == tk_amp_minus || e.op == tk_amp_star) {
+          return lw.is_pure_branchless_expr(l, depth + 1) && lw.is_pure_branchless_expr(r, depth + 1)
+        }
+      }
+    }
+    return false
+  }
+  false
+}
+
 pub fn (lw: MirLower) lower_logical(e: Expr): MOperand {
   b = lw.lw_b
   if l = e.left, r = e.right {
     a = lw.lower_expr(l)
     if lw.failed() || !lw.open_now() {
       return b.c_bool(false)
+    }
+    if !lw.lw_cov.on && lw.is_pure_branchless_expr(r, 0) {
+      a = lw.snap(a, r)
+      c = lw.lower_expr(r)
+      if lw.failed() || !lw.open_now() {
+        return b.c_bool(false)
+      }
+      lw.at(e.loc)
+      op = if e.op == tk_amp_amp { mop_and } else { mop_or }
+      return lw.tmp(mt_bool, b.rv_bin(op, a, c))
     }
     lw.at(e.loc)
     d = b.temp(mt_bool)
