@@ -121,7 +121,7 @@ prefix="-ffile-prefix-map=$root=runtime"
 # An instrumented build (--sanitize) adds its instrumentation here, so the
 # vendored libraries take it too.
 harden="-fstack-protector-strong -fstack-clash-protection -fcf-protection=full -D_FORTIFY_SOURCE=3 -Wformat -Wformat-security${san_cflags:+ $san_cflags}"
-cflags="-O3 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix -I$root -I$root/third_party/yyjson -I$root/third_party/base64/include -I$root/third_party/uSockets/src -I$root/third_party/picohttpparser -DLIBUS_NO_SSL"
+cflags="-O3 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix -I$root -I$root/third_party/yyjson -I$root/third_party/zmij -I$root/third_party/base64/include -I$root/third_party/uSockets/src -I$root/third_party/picohttpparser -DLIBUS_NO_SSL"
 
 # The translation units compile at once: par starts a command in the
 # background, par_wait waits for every one started and stops the build when
@@ -208,10 +208,16 @@ build_core() {
   # object left here (they were 28 KB of dead weight in the release).
   rm -f "$@"
   mv "$out/avant_rt_merged.o" "$out/avant_rt.o"
-  for name in avant_str avant_buf avant_hash avant_array avant_task avant_wide avant_codec avant_io avant_cov; do
+  for name in avant_buf avant_hash avant_array avant_task avant_wide avant_codec avant_io avant_cov; do
     # shellcheck disable=SC2086
     par "$cc" -c $cflags -o "$out/$name.o" "$root/$name.c"
   done
+  # avant_str.o folds in third_party/zmij/zmij.c (pure-C11 shortest and fixed
+  # float-to-string), keeping only avant_* symbols global.
+  # shellcheck disable=SC2086
+  par "$cc" -c $cflags -o "$out/avant_str.unit.o" "$root/avant_str.c"
+  # shellcheck disable=SC2086
+  par "$cc" -c $cflags -Wno-unused-function -o "$out/zmij.unit.o" "$root/third_party/zmij/zmij.c"
   # The stack overflow's unit (avant_stack.c) joins the last object every
   # program links, so its code and its main-thread signal stack (.bss)
   # come after everything else: placed first, or among the core units, it
@@ -221,6 +227,9 @@ build_core() {
   # shellcheck disable=SC2086
   par "$cc" -c $cflags -o "$out/avant_stack.unit.o" "$root/avant_stack.c"
   par_wait
+  ld -r -o "$out/avant_str.o" "$out/avant_str.unit.o" "$out/zmij.unit.o"
+  objcopy -w --keep-global-symbol='avant_*' "$out/avant_str.o"
+  rm -f "$out/avant_str.unit.o" "$out/zmij.unit.o"
   mv "$out/avant_cov.o" "$out/avant_cov.unit.o"
   ld -r -o "$out/avant_cov.o" "$out/avant_cov.unit.o" "$out/avant_stack.unit.o"
   rm -f "$out/avant_cov.unit.o" "$out/avant_stack.unit.o"

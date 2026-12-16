@@ -22,6 +22,43 @@ fn main: Int {
     t.check_eq("${-1.7976931348623157e308}", "-1.7976931348623157e308", "-DBL_MAX")
   })
 
+  t.test("float-fixed-band-and-specials", () {
+    // Whole numbers keep trailing .0; fixed band covers (-6, 21]
+    t.check_eq("${0.0}", "0.0", "0.0")
+    t.check_eq("${-0.0}", "-0.0", "-0.0")
+    t.check_eq("${1.0}", "1.0", "1.0")
+    t.check_eq("${-42.0}", "-42.0", "-42.0")
+    t.check_eq("${0.000001}", "0.000001", "1e-6 stays fixed")
+    t.check_eq("${0.00001}", "0.00001", "1e-5 stays fixed")
+    t.check_eq("${0.0001}", "0.0001", "1e-4 stays fixed")
+    t.check_eq("${1e15}", "1000000000000000.0", "1e15 stays fixed with .0")
+    t.check_eq("${1e16}", "10000000000000000.0", "1e16 stays fixed with .0")
+    t.check_eq("${1e20}", "100000000000000000000.0", "1e20 stays fixed with .0")
+    // Specials: NaN (positive and negative) -> nan; inf / -inf
+    nan_pos = 0.0 / 0.0
+    nan_neg = -nan_pos
+    inf_pos = 1.0 / 0.0
+    inf_neg = -1.0 / 0.0
+    t.check_eq("${nan_pos}", "nan", "NaN")
+    t.check_eq("${nan_neg}", "nan", "-NaN normalizes to nan")
+    t.check_eq("${inf_pos}", "inf", "Inf")
+    t.check_eq("${inf_neg}", "-inf", "-Inf")
+    // Fixed precision formatting (including zmij_write_fixed fallback for prec > 16 and large values)
+    t.check_eq(fmt_float(1.5, 0), "2", "1.5 prec 0 ties to even")
+    t.check_eq(fmt_float(2.5, 0), "2", "2.5 prec 0 ties to even")
+    t.check_eq(fmt_float(3.14159265, 4), "3.1416", "pi prec 4")
+    t.check_eq(fmt_float(1.5, 20), "1.50000000000000000000", "1.5 prec 20 via zmij_write_fixed")
+    t.check_eq(fmt_float(1e25, 2), "10000000000000000905969664.00", "1e25 prec 2 via zmij_write_fixed")
+    t.check_eq(fmt_float(inf_pos, 2), "inf", "Inf prec 2")
+    t.check_eq(fmt_float(inf_neg, 2), "-inf", "-Inf prec 2")
+    t.check_eq(fmt_float(nan_pos, 2), "nan", "NaN prec 2")
+    t.check_eq(fmt_float(nan_neg, 2), "nan", "-NaN prec 2 normalizes to nan")
+    t.check_eq(fmt_float(nan_neg, 20), "nan", "-NaN prec 20 normalizes to nan")
+    b = Buf.new()
+    b.push_fmt_f(nan_neg, 2)
+    t.check_eq(b.to_s(), "nan", "Buf.push_fmt_f -NaN normalizes to nan")
+  })
+
   t.test("int-to-s-power-of-2-bases", () {
     t.check_eq((0).to_s(2), "0", "0 base 2")
     t.check_eq((0).to_s(8), "0", "0 base 8")

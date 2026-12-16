@@ -4,7 +4,8 @@ Avant wraps these; it does not reimplement JSON or HTTP.
 
 | Tree | Role | License | Pin |
 | --- | --- | --- | --- |
-| `yyjson/` | JSON; and every program's float text (`yyjson/f64_to_dec.h`: an excerpt of `yyjson.c` with its copyright notice, the 128-bit multiply helpers, the table of powers of ten and the Schubfach conversion `f64_bin_to_dec`, byte for byte, which `runtime/avant_str.c` includes) | MIT, copyright YaoYuan | v0.10.0 (`yyjson.h` / `yyjson.c`), with the local patch listed under "yyjson: local patches"; the excerpt follows the same pin |
+| `yyjson/` | JSON (`std.json`) | MIT, copyright YaoYuan | v0.10.0 (`yyjson.h` / `yyjson.c`), with the local patch listed under "yyjson: local patches" |
+| `zmij/` | Shortest and fixed float-to-string (`runtime/avant_str.c`, vitaut/zmij pure-C11 port `zmij.c` / `zmij-c.h` unmodified) | MIT (dual-licensed MIT / Boost-1.0; the MIT side is taken), copyright Victor Zverovich (see `zmij/LICENSE`) | `160a798d8f129692a1a1156d6878fe47d1fab1d6` (`zmij/PIN`: file sha256s recorded) |
 | `uSockets/` | HTTP evented sockets (the C library only) | Apache-2.0 | `7a7c820` (`src/` only), with the local patches listed under "uSockets: local patches" |
 | `base64/` | Base64 codec (aklomp/base64) | BSD-style, copyright Nick Galbreath, Wojciech Muła, Matthieu Darbois, and Alfred Klomp (see `base64/LICENSE`) | `e4cc438b7a8f2780b15f88aed24a89927f6bd6c6` (`base64/PIN`) |
 | `pcre2/` | Regular expressions for `std.regex` computed patterns; literal patterns take re2c | BSD-3-Clause with the PCRE2 exception, copyright University of Cambridge and the PCRE2 authors (see `pcre2/LICENCE.md`, `pcre2/AUTHORS.md`); the bundled sljit JIT compiler is BSD-2-Clause, copyright Zoltan Herczeg (`pcre2/deps/sljit/LICENSE`) | 10.49 (`pcre2/PIN`: tarball sha256 and the release signature checked) |
@@ -20,7 +21,7 @@ Do not tidy these trees except to update the pin.
 
 ## CVE and update policy
 
-Each vendored tree has exactly one pin of record: the table above for `yyjson/` and `uSockets/`, `crc32-chromium/PIN` for `crc32-chromium/`, `sha-intrinsics/PIN` for `sha-intrinsics/`, `base64/PIN` for `base64/`, `pcre2/PIN` for `pcre2/`, and `zlib/PIN` for `zlib/`. A security fix or a needed upstream fix updates the work the same way every time: replace the tree with the fixed upstream revision, update the pin in this file (and the tree's `PIN` file where it has one) in the same change, and record the reason in the commit message. There is no floating "latest" anywhere: a build always names the revision it vendored. If upstream has no fixed revision yet, the pin stays and the exposure is recorded here rather than patched silently in-tree, so the vendored tree never diverges from its named pin without this file saying so.
+Each vendored tree has exactly one pin of record: the table above for `yyjson/` and `uSockets/`, `zmij/PIN` for `zmij/`, `crc32-chromium/PIN` for `crc32-chromium/`, `sha-intrinsics/PIN` for `sha-intrinsics/`, `base64/PIN` for `base64/`, `pcre2/PIN` for `pcre2/`, and `zlib/PIN` for `zlib/`. A security fix or a needed upstream fix updates the work the same way every time: replace the tree with the fixed upstream revision, update the pin in this file (and the tree's `PIN` file where it has one) in the same change, and record the reason in the commit message. There is no floating "latest" anywhere: a build always names the revision it vendored. If upstream has no fixed revision yet, the pin stays and the exposure is recorded here rather than patched silently in-tree, so the vendored tree never diverges from its named pin without this file saying so.
 
 ## yyjson: local patches
 

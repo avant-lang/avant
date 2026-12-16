@@ -261,6 +261,10 @@ void avant_buf_push_fmt_f(void *buf, double v, avant_int prec) {
   if (prec < 0 || prec > 64) {
     avant_trap_precision(prec);
   }
+  if (v != v) {
+    avant_buf_append(buf, "nan", 3);
+    return;
+  }
   k = avant_fmt_fixed(tmp, v, (int)prec);
   if (k < 0) {
     k = snprintf(tmp, sizeof(tmp), "%.*f", (int)prec, v);
