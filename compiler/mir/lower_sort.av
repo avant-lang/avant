@@ -236,6 +236,8 @@ pub fn (lw: MirLower) arr_sort_block(e: Expr, recv: Expr, bl: Block, do_copy: Bo
   b.assign(b.pl(v), b.rv_zero())
   t = b.temp(et)
   b.assign(b.pl(t), b.rv_zero())
+  agg_elem = b.types.kind(et) == mk_agg && b.types.size_of(et) > 16
+  srcp = if agg_elem { b.temp(b.types.ptr_to(et)) } else { -1 }
   has_s = b.temp(mt_bool)
   b.assign(b.pl(has_s), b.rv_use(b.c_bool(false)))
   s = b.temp(sty)
@@ -569,17 +571,29 @@ pub fn (lw: MirLower) arr_sort_block(e: Expr, recv: Expr, bl: Block, do_copy: Bo
   }
   b.branch(b.copy_local(rm), take_right, take_left)
   b.at(take_right)
-  b.assign(b.pl(t), b.rv_use(b.copy_local(x)))
+  if agg_elem {
+    b.assign(b.pl(srcp), b.rv_addr_raw(b.pl(x)))
+  } else {
+    b.assign(b.pl(t), b.rv_use(b.copy_local(x)))
+  }
   b.assign(b.pl(dmj), b.rv_use(b.c_i32(1)))
   b.assign(b.pl(dmi), b.rv_use(b.c_i32(0)))
   b.goto(mjoin)
   b.at(take_left)
-  b.assign(b.pl(t), b.rv_use(b.copy_local(y)))
+  if agg_elem {
+    b.assign(b.pl(srcp), b.rv_addr_raw(b.pl(y)))
+  } else {
+    b.assign(b.pl(t), b.rv_use(b.copy_local(y)))
+  }
   b.assign(b.pl(dmj), b.rv_use(b.c_i32(0)))
   b.assign(b.pl(dmi), b.rv_use(b.c_i32(1)))
   b.goto(mjoin)
   b.at(mjoin)
-  lw.block_store(arr, aty, mk, b.copy_local(t))
+  if agg_elem {
+    lw.block_store(arr, aty, mk, b.copy(b.deref(b.pl(srcp))))
+  } else {
+    lw.block_store(arr, aty, mk, b.copy_local(t))
+  }
   lw.sort_bump(mk, 1)
   b.assign(b.pl(mj), b.rv_bin(mop_add, b.copy_local(mj), b.copy_local(dmj)))
   b.assign(b.pl(mi), b.rv_bin(mop_add, b.copy_local(mi), b.copy_local(dmi)))
@@ -618,17 +632,29 @@ pub fn (lw: MirLower) arr_sort_block(e: Expr, recv: Expr, bl: Block, do_copy: Bo
   }
   b.branch(b.copy_local(rn), dn_left, dn_right)
   b.at(dn_left)
-  b.assign(b.pl(t), b.rv_use(b.copy_local(x)))
+  if agg_elem {
+    b.assign(b.pl(srcp), b.rv_addr_raw(b.pl(x)))
+  } else {
+    b.assign(b.pl(t), b.rv_use(b.copy_local(x)))
+  }
   b.assign(b.pl(dmj), b.rv_use(b.c_i32(1)))
   b.assign(b.pl(dmi), b.rv_use(b.c_i32(0)))
   b.goto(dn_join)
   b.at(dn_right)
-  b.assign(b.pl(t), b.rv_use(b.copy_local(y)))
+  if agg_elem {
+    b.assign(b.pl(srcp), b.rv_addr_raw(b.pl(y)))
+  } else {
+    b.assign(b.pl(t), b.rv_use(b.copy_local(y)))
+  }
   b.assign(b.pl(dmj), b.rv_use(b.c_i32(0)))
   b.assign(b.pl(dmi), b.rv_use(b.c_i32(1)))
   b.goto(dn_join)
   b.at(dn_join)
-  lw.block_store(arr, aty, mk, b.copy_local(t))
+  if agg_elem {
+    lw.block_store(arr, aty, mk, b.copy(b.deref(b.pl(srcp))))
+  } else {
+    lw.block_store(arr, aty, mk, b.copy_local(t))
+  }
   lw.sort_bump(mk, -1)
   b.assign(b.pl(mj), b.rv_bin(mop_sub, b.copy_local(mj), b.copy_local(dmj)))
   b.assign(b.pl(mi), b.rv_bin(mop_sub, b.copy_local(mi), b.copy_local(dmi)))
