@@ -232,6 +232,60 @@ Avant is the fastest of the six on the 52-task total (84.550 s vs. 89.566 s C (C
 | `Conc::MapReduce` | 1.228 | 1.726 | 1.814 | **1.147** | 2.324 | 1.529 |
 | `Conc::SharedMap` | 1.934 | 3.748 | 3.556 | 2.544 | **0.650** | 2.333 |
 
+### Where Avant loses (second half)
+
+Avant is the fastest of the six on 12 of 52 held-out tasks (median task 1.17× the best non-Avant, worst 2.98× behind). The worst by time multiplier (`Avant ÷ Best non-Avant`):
+
+| Task | Avant (s) | Best Ref (s) | Multiplier | Delta (s) |
+| --- | ---: | ---: | ---: | ---: |
+| `Conc::SharedMap` | 1.934 | 0.650 (Crystal) | 2.98× | +1.284 |
+| `Service::LargeHeap` | 4.945 | 1.998 (C (Clang)) | 2.47× | +2.947 |
+| `Conc::Pipeline` | 2.296 | 0.974 (Crystal) | 2.36× | +1.322 |
+| `Serialize::Varint` | 2.559 | 1.177 (C (Clang)) | 2.17× | +1.382 |
+| `Struct::SkipList` | 2.047 | 1.183 (C (Clang)) | 1.73× | +0.864 |
+| `Geom::ConvexHull` | 1.656 | 0.966 (Rust) | 1.71× | +0.690 |
+| `Interp::Lisp` | 3.159 | 1.878 (C (Clang)) | 1.68× | +1.281 |
+| `Graph::MST` | 1.715 | 1.038 (Rust) | 1.65× | +0.677 |
+
+The worst by absolute time delta (`Avant − Best non-Avant`):
+
+| Task | Avant (s) | Best Ref (s) | Delta (s) | Multiplier |
+| --- | ---: | ---: | ---: | ---: |
+| `Service::LargeHeap` | 4.945 | 1.998 (C (Clang)) | +2.947 | 2.47× |
+| `Serialize::Varint` | 2.559 | 1.177 (C (Clang)) | +1.382 | 2.17× |
+| `Conc::Pipeline` | 2.296 | 0.974 (Crystal) | +1.322 | 2.36× |
+| `Conc::SharedMap` | 1.934 | 0.650 (Crystal) | +1.284 | 2.98× |
+| `Interp::Lisp` | 3.159 | 1.878 (C (Clang)) | +1.281 | 1.68× |
+| `Sort::Radix` | 2.870 | 1.979 (C (GCC)) | +0.891 | 1.45× |
+| `Struct::SkipList` | 2.047 | 1.183 (C (Clang)) | +0.864 | 1.73× |
+| `Sim::ECS` | 2.928 | 2.131 (C (Clang)) | +0.797 | 1.37× |
+
+By peak memory (`ru_maxrss`): at or below the best on 2 of 52 tasks, the median task at 1.23×, 19 tasks more than 1.5× above. The worst by memory multiplier (`Avant RSS ÷ Best Ref RSS`):
+
+| Task | Avant (MB, `ru_maxrss`) | Best Ref (MB) | Multiplier | Delta (MB) |
+| --- | ---: | ---: | ---: | ---: |
+| `Struct::SkipList` | 34.5 | 10.5 (C (GCC)) | 3.30× | +24.0 |
+| `Interp::Lisp` | 11.9 | 4.2 (Rust) | 2.82× | +7.7 |
+| `Text::AhoCorasick` | 60.7 | 23.8 (C (GCC)) | 2.55× | +36.9 |
+| `Text::Levenshtein` | 6.7 | 3.0 (C (Clang)) | 2.24× | +3.7 |
+| `Sim::EventQueue` | 9.2 | 4.2 (C (Clang)) | 2.18× | +5.0 |
+| `Struct::PersistentMap` | 17.3 | 8.1 (C (Clang)) | 2.13× | +9.2 |
+| `Text::Markdown` | 25.1 | 12.1 (C (Clang)) | 2.07× | +12.9 |
+| `Serialize::MsgPack` | 67.9 | 35.6 (C (Clang)) | 1.90× | +32.2 |
+
+The worst by absolute memory delta (`Avant RSS − Best Ref RSS`):
+
+| Task | Avant (MB, `ru_maxrss`) | Best Ref (MB) | Delta (MB) | Multiplier |
+| --- | ---: | ---: | ---: | ---: |
+| `Store::Sessions` | 125.6 | 74.9 (C (Clang)) | +50.7 | 1.68× |
+| `Service::LargeHeap` | 230.3 | 191.5 (C (Clang)) | +38.9 | 1.20× |
+| `Text::AhoCorasick` | 60.7 | 23.8 (C (GCC)) | +36.9 | 2.55× |
+| `Serialize::MsgPack` | 67.9 | 35.6 (C (Clang)) | +32.2 | 1.90× |
+| `Text::Diff` | 58.9 | 32.9 (Rust) | +26.0 | 1.79× |
+| `Struct::SkipList` | 34.5 | 10.5 (C (GCC)) | +24.0 | 3.30× |
+| `Db::Query` | 61.5 | 38.2 (Rust) | +23.3 | 1.61× |
+| `Graph::MST` | 50.5 | 27.4 (Rust) | +23.1 | 1.84× |
+
 ## Compilation times
 
 Measured on 2026-12-16 with Avant release 0.76.0 on the same server (AMD EPYC 7351P, boost off at 2.4 GHz, `mold` linker).

@@ -83,6 +83,7 @@ readonly PACKAGES=(
   libllvm20=1:20.1.8-2ubuntu8
   libclang-20-dev=1:20.1.8-2ubuntu8
   libzstd-dev=1.5.7+dfsg-3
+  libzstd1=1.5.7+dfsg-3
   make=4.4.1-3
   libc6-dev
   zlib1g-dev
