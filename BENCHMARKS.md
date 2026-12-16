@@ -7,6 +7,7 @@ The full measurements behind the four tables of the README's [Benchmarks](README
 - [LangArena](#langarena)
 - [Where Avant loses](#where-avant-loses)
 - [The second half (52 additional tasks)](#the-second-half-52-additional-tasks)
+  - [Where Avant loses (second half)](#where-avant-loses-second-half)
 - [Compilation times](#compilation-times)
 - [HTTP and WebSocket servers](#http-and-websocket-servers)
 - [Reading these numbers](#reading-these-numbers)
