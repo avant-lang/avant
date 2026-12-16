@@ -1,5 +1,19 @@
 # Avant Language changelog
 
+## 0.76.0 - 2026-12-16
+
+### Performance
+
+* Lock-free buffered `Channel(T)` ring coordinator (`runtime/avant_task.c`, `lib/std/sync.av`): replaced the mutex-locked ring path on buffered `Channel(T)` with a GC-managed lock-free atomic ring buffer (`AvantRing`) backed by a 256-entry wait-bucket table, removing 89 net lines from `lib/std/sync.av` while cutting `Conc::WorkerPool` by 39.1% (2.040 s → 1.243 s, fastest of all 6 languages) and `Conc::Pipeline` by 27.9% (3.186 s → 2.296 s).
+* MIR loop versioning, bounds hoisting, and branchless logical lowering (`compiler/mir/loops.av`, `compiler/mir/lower_expr.av`, `compiler/mir/lower_arr.av`, `compiler/mir/lower_sort.av`): hoisted affine loop-invariant index expressions (up to 11 `LvExpr` nodes) and bounded `Int.clamp` intervals out of hot loops (`Sim::Heat` 2.497 s → 1.432 s, −42.7%; `Image::Convolve` 3.114 s → 1.648 s, −47.1%); added pointer-selected merge steps for `>16 B` aggregate `Array.sort` (`Sort::Records` 3.064 s → 1.974 s, −35.6%); lowered pure non-trapping `&&`/`||` chains to branchless `and`/`or` (`Geom::ConvexHull` branch misses −73.6%, wall time 1.877 s → 1.656 s, −11.8%); and unpacked branchless `mop_and` loop headers in `loops.av` with two-pointer loop versioning prioritized first (`Sort::Merge` 2.476 s → 2.203 s, now fastest of all 5 languages).
+* LLVM codegen and runtime fast paths (`compiler/llvm/emit.av`, `compiler/llvm/emit_gc.av`, `runtime/avant_gc_internal.h`, `runtime/avant_gc_remset.c`, `runtime/avant_gc_sticky.c`, `runtime/avant_hash.c`): inlined `Buf.push_byte`, `Array.push`/`pop`, `avant_str_eq`/`avant_str_cmp` fast paths, and `AVANT_FLAG_CARD_ALL` write-barrier skips with a single merge-entry barrier, and split `Hash` in-place compaction (`can_compact_in_place`) by entry layout (`Map::IntChurn` peak RSS −30.7%).
+
+### Changed
+
+* Full release benchmark results (`BENCHMARKS.md`, `README.md`): LangArena 50 tasks in 80.599 s (36/50 wins, up from 35/50 in v0.75.0; 25.7 MB average peak RSS; 11.989 s total compile time; 1.71×–3.86× faster than C, Rust, Crystal, and Go); 52-task held-out second half in 84.550 s (down from 90.537 s in v0.75.0, −6.6%, 44.9 MB average peak RSS, 12/52 wins, now #1 overall ahead of C Clang 89.566 s and Rust 89.639 s; 165.149 s combined across all 102 tasks, 1.38×–2.62× faster than the five references; 14.68 s compile time); HTTP/WebSocket at 352,018 req/s (A8), 4,167,597 req/s (16-pipelined, 4.2 MB RSS), and 79,909 msg/s WS; Valk GC 0.548 s (`--release`, 85.9 MB RSS); `std.sqlite` 353 ms; `std.tls` 1,085 ms.
+* Verification summary: added dedicated regression suites for inline string comparison, lock-free buffered channels, large-aggregate sort, branchless logical lowering, and `mop_and` loop-header versioning (270 Avant test suites, 31,231 tests; plus 12 ecosystem suites, 1,188 tests), verified with byte-identical bootstrap fixed point (`C' = D'`), `AVANT_CHECK_VERDICTS=1`, ASan/UBSan/TSan, and GC verify/stress runs.
+* The compiler is built from v0.75.0.
+
 ## 0.75.0 - 2026-12-15
 
 ### Security
