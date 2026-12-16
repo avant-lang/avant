@@ -247,7 +247,9 @@ Avant is pre-1.0: the language changes between releases ([CHANGELOG](CHANGELOG.m
   - [std.http](#stdhttp)
   - [std.tls](#stdtls)
   - [std.sqlite](#stdsqlite)
+  - [std.msgpack](#stdmsgpack)
   - [std.zlib](#stdzlib)
+  - [std.lz4](#stdlz4)
   - [std.base64](#stdbase64)
   - [std.net](#stdnet)
   - [std.path](#stdpath)
@@ -4798,7 +4800,9 @@ Each module is imported on its own and links only its own C library: a program t
 | [`std.ws`](#websocket-client) | the WebSocket client, `ws.connect(url)` | `std.http` |
 | [`std.tls`](#stdtls) | TLS client and server (`tls.connect`, `tls.listen`), TCP + STARTTLS, HTTPS, and WSS | system OpenSSL (`-lssl -lcrypto`), linked on demand |
 | [`std.sqlite`](#stdsqlite) | embedded SQLite database (`sqlite.open`, prepared statements, transactions) | vendored SQLite 3.54.1 amalgamation, linked on demand |
+| [`std.msgpack`](#stdmsgpack) | MessagePack streaming `Packer`/`Unpacker` and bounded DOM `parse` | vendored MPack amalgamation, linked on demand |
 | [`std.zlib`](#stdzlib) | `Bytes.compress`, `Bytes.uncompress` | zlib |
+| [`std.lz4`](#stdlz4) | LZ4 frame and raw block `compress`/`decompress` | vendored LZ4 v1.11.1 (`lib/` only), linked on demand |
 | [`std.base64`](#stdbase64) | `Bytes.to_base64`, `Bytes.from_base64`, and the URL-safe `to_base64_url`, `from_base64_url` | the aklomp Base64 codec |
 | `std.hex` | `hex.encode(b)`, `hex.encode_upper(b)`, `hex.decode(s)` (`Bytes \| HexError`) | pure Avant hexadecimal codec |
 | `std.io` | `io.flush_stdout()`, `io.flush_stderr()` | standard stream flushing (for piped/line-delimited IPC) |
@@ -4806,7 +4810,7 @@ Each module is imported on its own and links only its own C library: a program t
 | [`std.net`](#stdnet) | `TcpConn`, `TcpListener`, `UnixConn`, `UnixListener` | blocking TCP and Unix sockets, zero OpenSSL |
 | [`std.path`](#stdpath) | `join`, `join_all`, `dirname`, `basename`, `ext`, `clean`, `is_abs` | pure Avant POSIX path helpers |
 | [`std.log`](#stdlog) | `Level`, `Logger` | structured text and JSON-lines logging with UTC timestamps |
-| [`std.digest`](#stddigest) | `digest.crc32(b)`, `digest.sha256(b)`, `digest.sha256_hex(b)` | Chromium's carry-less-multiply CRC-32 and the SHA-Intrinsics SHA-256, chosen by the CPU, with portable C beside them |
+| [`std.digest`](#stddigest) | `crc32`, `sha256`, `xxh3_64`, `xxh3_128`, `blake3`, `blake3_keyed`, `blake3_derive_key` | hardware-accelerated CRC-32 and SHA-256, vendored xxHash3 and BLAKE3 |
 | [`std.crypto`](#stdcrypto) | `crypto.hmac_sha256(key, data)`, `crypto.hmac_sha256_hex`, `crypto.constant_time_eq` | `std.digest`'s hardware-accelerated SHA-256 |
 | [`std.bits`](#stdbits) | `bits.mul`, `bits.add`, `bits.sub`, `bits.div` on 128 bits in two words, `bits.rotate_left`, `bits.reverse`, `bits.reverse_bytes`, `bits.len` | the CPU's instructions, through LLVM's |
 | [`std.time`](#stdtime) | `time.now()`, `t.iso()`, `time.Time.parse_iso(s)`, `time.sleep_ms(ms)` | the system clock |
@@ -5504,6 +5508,74 @@ fn main {
 }
 ```
 
+### std.msgpack
+
+`std.msgpack` provides streaming MessagePack encoding (`msgpack.packer`), streaming decoding (`msgpack.unpacker`), and bounded DOM tree decoding (`msgpack.parse`), backed by the vendored `ludocode/mpack` amalgamation and linked on demand.
+
+#### Packing and DOM parsing
+
+```avant
+import std.msgpack
+
+fn main {
+  if p = msgpack.packer() {
+    defer p.close()
+    p.start_map(1)
+    p.write_str("n")
+    p.write_int(42)
+    if raw = p.finish(), doc = msgpack.parse(raw) {
+      defer doc.close()
+      if root = doc.root(), v = root.get("n") {
+        puts(v.as_int() ?? 0)    // => 42
+      }
+    }
+  }
+}
+```
+
+| Call | Parameters | Result | Errors | Note |
+| --- | --- | --- | --- | --- |
+| `msgpack.packer()` | — | `Packer \| MsgPackError` | `MsgPackError` | growable streaming encoder; call `close()` when done |
+| `p.write_nil()`, `write_bool(v)`, `write_int(v)`, `write_u64(v)` | value | `Void` | — | picks shortest MessagePack encoding automatically |
+| `p.write_f64(v)`, `write_f32(v)`, `write_str(s)`, `write_bin(b)` | value | `Void` | — | |
+| `p.start_array(n)`, `p.start_map(n)` | `n: Int` | `Void` | — | followed by `n` values (array) or `n` key/value pairs (map) |
+| `p.finish()`, `p.finish_into(dst)` | `dst: Buf` | `Bytes \| MsgPackError` / `Void \| MsgPackError` | `MsgPackError` | finalizes encoded bytes; call `p.reset()` before reusing `p` |
+| `msgpack.parse(data, max_bytes, max_nodes, max_depth)` | `data: Bytes`, defaults `64 MiB`, `1M`, `128` | `Doc \| MsgPackError` | `MsgPackError` | bounded DOM tree; call `doc.close()` when done |
+| `doc.root()` | — | `Node?` | — | root value; `Node` accessors safely return `nil` / `0` after `doc.close()` |
+| `node.kind()`, `is_nil()`, `as_bool()`, `as_int()`, `as_u64()`, `as_f64()`, `as_str()`, `as_bin()` | — | typed optional | — | inspect DOM node value |
+| `node.size()`, `at(i)`, `get(key)`, `key_at(i)`, `val_at(i)` | index or `String` key | `Int` / `Node?` | — | inspect arrays and maps |
+
+#### Streaming decoding (`Unpacker`)
+
+```avant
+import std.msgpack
+
+fn main {
+  if p = msgpack.packer() {
+    defer p.close()
+    p.start_array(2)
+    p.write_str("ok")
+    p.write_int(7)
+    if raw = p.finish(), u = msgpack.unpacker(raw) {
+      defer u.close()
+      if n = u.read_array_len(), s = u.read_str(), v = u.read_int() {
+        puts("${n} ${s} ${v}")   // => 2 ok 7
+      }
+    }
+  }
+}
+```
+
+| Call | Parameters | Result | Errors | Note |
+| --- | --- | --- | --- | --- |
+| `msgpack.unpacker(data)` | `data: Bytes` | `Unpacker \| MsgPackError` | `MsgPackError` | streaming decoder over `data`; call `close()` when done |
+| `u.peek_kind()`, `u.remaining()` | — | `MsgPackKind \| MsgPackError` / `Int` | `MsgPackError` | inspect next tag or unread byte count |
+| `u.read_nil()`, `read_bool()`, `read_int()`, `read_u64()`, `read_f64()` | — | `T \| MsgPackError` | `MsgPackError` | typed scalar reads |
+| `u.read_str(max_len)`, `u.read_bin(max_len)` | default `16 MiB` / `64 MiB` | `String \| MsgPackError` / `Bytes \| MsgPackError` | `MsgPackError` | bounded string/binary reads |
+| `u.read_array_len()`, `u.read_map_len()`, `u.skip(max_depth)` | default `max_depth = 128` | `Int \| MsgPackError` / `Void \| MsgPackError` | `MsgPackError` | container headers and iterative depth-bounded skip |
+
+`MsgPackError` is `invalid_data`, `eof`, `too_deep`, `too_large`, `type_mismatch`, `oom`, or `closed`.
+
 ### std.zlib
 
 ```avant
@@ -5525,6 +5597,32 @@ fn main {
 | `compress_into(buf)`, `uncompress_into(buf)` | `buf: Buf` | `Void \| ZlibError` | a `ZlibError` | write into a `Buf` |
 
 `ZlibError` is `invalid_data` (not zlib's format, or a length that does not match) or `too_large` (the result would pass a `Buf`'s size limit). Memory running out inside zlib is no `ZlibError`: it stops the program, as any allocation does.
+
+### std.lz4
+
+`std.lz4` provides standard LZ4 frame compression (`lz4.compress` / `lz4.decompress`, interoperable with the `lz4` CLI, Kafka, and ClickHouse) and raw LZ4 block compression (`lz4.compress_block`, `lz4.compress_block_hc`, `lz4.decompress_block`), backed by vendored `lz4/lz4` v1.11.1 (`lib/` only) and linked on demand.
+
+#### LZ4 frames and raw blocks
+
+```avant
+import std.lz4
+
+fn main {
+  if packed = lz4.compress("avant avant avant avant".bytes), back = lz4.decompress(packed), text = String.from_utf8(back) {
+    puts(text)       // => avant avant avant avant
+  }
+}
+```
+
+| Call | Parameters | Result | Errors | Note |
+| --- | --- | --- | --- | --- |
+| `lz4.compress(data, level)` | `data: Bytes`, `level: Int = 0` | `Bytes \| Lz4Error` | `Lz4Error` | standard LZ4 frame with content checksum; `0` = fast, `1..12` = HC |
+| `lz4.decompress(data, max_size)` | `data: Bytes`, `max_size: Int = 67108864` | `Bytes \| Lz4Error` | `Lz4Error` | rejects outputs exceeding `max_size`, truncated frames, and trailing bytes |
+| `lz4.compress_block(data)` | `data: Bytes` | `Bytes \| Lz4Error` | `Lz4Error` | raw LZ4 block with no frame header |
+| `lz4.compress_block_hc(data, level)` | `data: Bytes`, `level: Int = 9` | `Bytes \| Lz4Error` | `Lz4Error` | raw LZ4-HC block (`level` `1..12`) |
+| `lz4.decompress_block(data, max_size)` | `data: Bytes`, `max_size: Int` | `Bytes \| Lz4Error` | `Lz4Error` | raw block decompression bounded to `max_size` bytes |
+
+`Lz4Error` is `invalid_data`, `too_large`, or `oom`.
 
 ### std.base64
 
@@ -5619,6 +5717,12 @@ fn main {
 | `digest.crc32_update(crc, data)` | `crc: UInt32`, `data: Bytes` | `UInt32` | — | the CRC of the bytes `crc` covered followed by `data`: a stream's CRC a piece at a time |
 | `digest.sha256(data)` | `data: Bytes` | `Bytes`, 32 of them | — | FIPS 180-4's SHA-256 |
 | `digest.sha256_hex(data)` | `data: Bytes` | `String`, 64 lower-case hex digits | — | |
+| `digest.xxh3_64(data)` | `data: Bytes` | `UInt64` | — | non-cryptographic 64-bit XXH3 (seed 0) |
+| `digest.xxh3_64_seeded(data, seed)` | `data: Bytes`, `seed: UInt64` | `UInt64` | — | non-cryptographic 64-bit XXH3 with explicit seed |
+| `digest.xxh3_128(data)`, `xxh3_128_hex(data)` | `data: Bytes` | `Bytes` (16B) / `String` (32 hex) | — | canonical big-endian 128-bit XXH3 |
+| `digest.blake3(data)`, `blake3_hex(data)` | `data: Bytes` | `Bytes` (32B) / `String` (64 hex) | — | cryptographic BLAKE3 digest |
+| `digest.blake3_keyed(key, data)` | `key: Bytes`, `data: Bytes` | `Bytes?` (32B) | — | keyed BLAKE3 MAC (`nil` if `key.size != 32`) |
+| `digest.blake3_derive_key(context, material)` | `context: String`, `material: Bytes` | `Bytes` (32B) | — | BLAKE3 domain-separated key derivation |
 
 A `String`'s bytes are `s.bytes`, no copy. Each call takes the fastest code the CPU runs, chosen once: CRC-32 folds 64 bytes at a time with carry-less multiplies (PCLMULQDQ; about 0.25 cycles a byte), with eight-table slicing for the rest and on a CPU without it (about 2 cycles a byte); SHA-256 uses the SHA instructions (about 2 cycles a byte) or C (about 14). The vendored code and its licences are in `runtime/third_party/NOTICE.md`.
 
