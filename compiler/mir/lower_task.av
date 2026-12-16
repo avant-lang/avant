@@ -384,15 +384,31 @@ pub fn (lw: MirLower) lower_fail_thunk(e: Expr, sym: String, l: Int) {
       ft = ts.layouts[ts.layout_of(b.func.locals[c].ty)].fields[i]
       h = b.temp(ft)
       b.assign(b.pl(h), b.rv_use(b.copy(b.field(b.deref(b.pl(c)), i))))
+      ri = lw.field_of(t, "ring", e.loc)
       gi = lw.field_of(t, "gate", e.loc)
       ci = lw.field_of(t, "closed", e.loc)
       if lw.failed() {
         return
       }
+      rft = ts.layouts[ts.layout_of(ft)].fields[ri]
+      rv = b.temp(rft)
+      b.assign(b.pl(rv), b.rv_use(b.copy(b.field(b.deref(b.pl(h)), ri))))
+      has_ring = b.temp(mt_bool)
+      b.assign(b.pl(has_ring), b.rv_cmp(mop_ne, b.copy_local(rv), b.c_null(rft)))
+      b_ring = b.block()
+      b_gate = b.block()
+      b_done = b.block()
+      b.branch(b.copy_local(has_ring), b_ring, b_gate)
+      b.at(b_ring)
+      b.call(-1, "avant_ring_close", [b.copy_local(rv)])
+      b.goto(b_done)
+      b.at(b_gate)
       b.call(-1, "avant_gate_lock", lw.gate_args(h, gi))
       b.assign(b.field(b.deref(b.pl(h)), ci), b.rv_use(b.c_bool(true)))
       b.call(-1, "avant_gate_broadcast", lw.gate_args(h, gi))
       b.call(-1, "avant_gate_unlock", lw.gate_args(h, gi))
+      b.goto(b_done)
+      b.at(b_done)
     }
     i += 1
   }
