@@ -1,0 +1,546 @@
+// std.msgpack: MessagePack encoder and decoder backed by vendored ludocode/mpack.
+//
+// Provides:
+// - Packer: streaming MessagePack encoder (write_nil, write_bool, write_int,
+//   write_u64, write_f64, write_f32, write_str, write_bin, start_array,
+//   start_map, finish, finish_into, reset, close).
+// - Unpacker: streaming MessagePack decoder over Bytes with bounded string/bin
+//   lengths and iterative depth-bounded skip.
+// - parse(data, max_bytes, max_nodes, max_depth): DOM tree decoder (Doc / Node)
+//   enforcing strict byte, node-count, and nesting-depth limits.
+
+lib mpack_rt {
+  fun avant_msgpack_take_status: Int
+
+  fun avant_msgpack_writer_new: Ptr(Void)?
+  fun avant_msgpack_writer_close(w: Ptr(Void))
+  fun avant_msgpack_writer_reset(w: Ptr(Void))
+  fun avant_msgpack_write_nil(w: Ptr(Void))
+  fun avant_msgpack_write_bool(w: Ptr(Void), v: Int32)
+  fun avant_msgpack_write_int(w: Ptr(Void), v: Int)
+  fun avant_msgpack_write_u64(w: Ptr(Void), v: UInt64)
+  fun avant_msgpack_write_f64(w: Ptr(Void), v: Float64)
+  fun avant_msgpack_write_f32(w: Ptr(Void), v: Float64)
+  fun avant_msgpack_write_str(w: Ptr(Void), s: String)
+  fun avant_msgpack_write_bin(w: Ptr(Void), b: Bytes)
+  fun avant_msgpack_start_array(w: Ptr(Void), count: Int)
+  fun avant_msgpack_start_map(w: Ptr(Void), count: Int)
+  fun avant_msgpack_writer_finish(w: Ptr(Void)): Bytes
+  fun avant_msgpack_writer_finish_into(w: Ptr(Void), dst: Buf): Int
+
+  fun avant_msgpack_reader_new(data: Bytes): Ptr(Void)?
+  fun avant_msgpack_reader_close(r: Ptr(Void))
+  fun avant_msgpack_reader_remaining(r: Ptr(Void)): Int
+  fun avant_msgpack_reader_peek_kind(r: Ptr(Void)): Int
+  fun avant_msgpack_read_nil(r: Ptr(Void)): Int
+  fun avant_msgpack_read_bool(r: Ptr(Void)): Int32
+  fun avant_msgpack_read_int(r: Ptr(Void)): Int
+  fun avant_msgpack_read_u64(r: Ptr(Void)): UInt64
+  fun avant_msgpack_read_f64(r: Ptr(Void)): Float64
+  fun avant_msgpack_read_str(r: Ptr(Void), max_len: Int): String
+  fun avant_msgpack_read_bin(r: Ptr(Void), max_len: Int): Bytes
+  fun avant_msgpack_read_array_len(r: Ptr(Void)): Int
+  fun avant_msgpack_read_map_len(r: Ptr(Void)): Int
+  fun avant_msgpack_reader_skip(r: Ptr(Void), max_depth: Int): Int
+
+  fun avant_msgpack_parse(data: Bytes, max_bytes: Int, max_nodes: Int, max_depth: Int): Ptr(Void)?
+  fun avant_msgpack_doc_close(doc: Ptr(Void))
+  fun avant_msgpack_doc_root(doc: Ptr(Void)): Ptr(Void)?
+  fun avant_msgpack_node_kind(doc: Ptr(Void), node: Ptr(Void)): Int
+  fun avant_msgpack_node_bool(doc: Ptr(Void), node: Ptr(Void)): Int32
+  fun avant_msgpack_node_int(doc: Ptr(Void), node: Ptr(Void)): Int
+  fun avant_msgpack_node_u64(doc: Ptr(Void), node: Ptr(Void)): UInt64
+  fun avant_msgpack_node_f64(doc: Ptr(Void), node: Ptr(Void)): Float64
+  fun avant_msgpack_node_str(doc: Ptr(Void), node: Ptr(Void)): String
+  fun avant_msgpack_node_bin(doc: Ptr(Void), node: Ptr(Void)): Bytes
+  fun avant_msgpack_node_size(doc: Ptr(Void), node: Ptr(Void)): Int
+  fun avant_msgpack_node_at(doc: Ptr(Void), node: Ptr(Void), idx: Int): Ptr(Void)?
+  fun avant_msgpack_node_key_at(doc: Ptr(Void), node: Ptr(Void), idx: Int): Ptr(Void)?
+  fun avant_msgpack_node_val_at(doc: Ptr(Void), node: Ptr(Void), idx: Int): Ptr(Void)?
+  fun avant_msgpack_node_get(doc: Ptr(Void), node: Ptr(Void), key: String): Ptr(Void)?
+}
+
+pub enum MsgPackError: Error {
+  invalid_data
+  eof
+  too_deep
+  too_large
+  type_mismatch
+  oom
+  closed
+
+  pub fn message: String {
+    switch self {
+      case invalid_data { "invalid MessagePack data" }
+      case eof { "unexpected end of MessagePack input" }
+      case too_deep { "MessagePack nesting depth limit exceeded" }
+      case too_large { "MessagePack size or node limit exceeded" }
+      case type_mismatch { "MessagePack value type mismatch" }
+      case oom { "MessagePack out of memory" }
+      case closed { "MessagePack handle is closed" }
+    }
+  }
+}
+
+pub enum MsgPackKind {
+  nil_val = 1
+  bool
+  int
+  uint
+  float
+  str
+  bin
+  array
+  map
+}
+
+fn mp_error(code: Int): MsgPackError {
+  switch code {
+    case 2 { MsgPackError.eof }
+    case 3 { MsgPackError.too_deep }
+    case 4 { MsgPackError.too_large }
+    case 5 { MsgPackError.type_mismatch }
+    case 6 { MsgPackError.oom }
+    else { MsgPackError.invalid_data }
+  }
+}
+
+fn mp_kind(code: Int): MsgPackKind? {
+  switch code {
+    case 1 { MsgPackKind.nil_val }
+    case 2 { MsgPackKind.bool }
+    case 3 { MsgPackKind.int }
+    case 4 { MsgPackKind.uint }
+    case 5 { MsgPackKind.float }
+    case 6 { MsgPackKind.str }
+    case 7 { MsgPackKind.bin }
+    case 8 { MsgPackKind.array }
+    case 9 { MsgPackKind.map }
+    else { nil }
+  }
+}
+
+pub class Packer {
+  raw: Ptr(Void)?
+
+  fn initialize(raw: Ptr(Void)) {
+    self.raw = raw
+  }
+
+  pub fn write_nil {
+    if p = self.raw {
+      mpack_rt.avant_msgpack_write_nil(p)
+    }
+  }
+
+  pub fn write_bool(v: Bool) {
+    if p = self.raw {
+      mpack_rt.avant_msgpack_write_bool(p, if v { 1.to_i32() } else { 0.to_i32() })
+    }
+  }
+
+  pub fn write_int(v: Int) {
+    if p = self.raw {
+      mpack_rt.avant_msgpack_write_int(p, v)
+    }
+  }
+
+  pub fn write_u64(v: UInt64) {
+    if p = self.raw {
+      mpack_rt.avant_msgpack_write_u64(p, v)
+    }
+  }
+
+  pub fn write_f64(v: Float64) {
+    if p = self.raw {
+      mpack_rt.avant_msgpack_write_f64(p, v)
+    }
+  }
+
+  pub fn write_f32(v: Float64) {
+    if p = self.raw {
+      mpack_rt.avant_msgpack_write_f32(p, v)
+    }
+  }
+
+  pub fn write_str(s: String) {
+    if p = self.raw {
+      mpack_rt.avant_msgpack_write_str(p, s)
+    }
+  }
+
+  pub fn write_bin(b: Bytes) {
+    if p = self.raw {
+      mpack_rt.avant_msgpack_write_bin(p, b)
+    }
+  }
+
+  pub fn start_array(count: Int) {
+    if p = self.raw {
+      mpack_rt.avant_msgpack_start_array(p, count)
+    }
+  }
+
+  pub fn start_map(count: Int) {
+    if p = self.raw {
+      mpack_rt.avant_msgpack_start_map(p, count)
+    }
+  }
+
+  pub fn reset {
+    if p = self.raw {
+      mpack_rt.avant_msgpack_writer_reset(p)
+    }
+  }
+
+  pub fn finish: Bytes | MsgPackError {
+    if p = self.raw {
+      out = mpack_rt.avant_msgpack_writer_finish(p)
+      code = mpack_rt.avant_msgpack_take_status()
+      if code != 0 {
+        return mp_error(code)
+      }
+      return out
+    }
+    MsgPackError.closed
+  }
+
+  pub fn finish_into(dst: Buf): Void | MsgPackError {
+    if p = self.raw {
+      code = mpack_rt.avant_msgpack_writer_finish_into(p, dst)
+      if code != 0 {
+        return mp_error(code)
+      }
+      return
+    }
+    MsgPackError.closed
+  }
+
+  pub fn close {
+    if p = self.raw {
+      self.raw = nil
+      mpack_rt.avant_msgpack_writer_close(p)
+    }
+  }
+}
+
+pub class Unpacker {
+  raw: Ptr(Void)?
+
+  fn initialize(raw: Ptr(Void)) {
+    self.raw = raw
+  }
+
+  pub fn remaining: Int {
+    if p = self.raw {
+      return mpack_rt.avant_msgpack_reader_remaining(p)
+    }
+    0
+  }
+
+  pub fn peek_kind: MsgPackKind | MsgPackError {
+    if p = self.raw {
+      k = mpack_rt.avant_msgpack_reader_peek_kind(p)
+      code = mpack_rt.avant_msgpack_take_status()
+      if code != 0 {
+        return mp_error(code)
+      }
+      if kind = mp_kind(k) {
+        return kind
+      }
+      return MsgPackError.invalid_data
+    }
+    MsgPackError.closed
+  }
+
+  pub fn read_nil: Void | MsgPackError {
+    if p = self.raw {
+      code = mpack_rt.avant_msgpack_read_nil(p)
+      if code != 0 {
+        return mp_error(code)
+      }
+      return
+    }
+    MsgPackError.closed
+  }
+
+  pub fn read_bool: Bool | MsgPackError {
+    if p = self.raw {
+      v = mpack_rt.avant_msgpack_read_bool(p)
+      code = mpack_rt.avant_msgpack_take_status()
+      if code != 0 {
+        return mp_error(code)
+      }
+      return v.to_i() != 0
+    }
+    MsgPackError.closed
+  }
+
+  pub fn read_int: Int | MsgPackError {
+    if p = self.raw {
+      v = mpack_rt.avant_msgpack_read_int(p)
+      code = mpack_rt.avant_msgpack_take_status()
+      if code != 0 {
+        return mp_error(code)
+      }
+      return v
+    }
+    MsgPackError.closed
+  }
+
+  pub fn read_u64: UInt64 | MsgPackError {
+    if p = self.raw {
+      v = mpack_rt.avant_msgpack_read_u64(p)
+      code = mpack_rt.avant_msgpack_take_status()
+      if code != 0 {
+        return mp_error(code)
+      }
+      return v
+    }
+    MsgPackError.closed
+  }
+
+  pub fn read_f64: Float64 | MsgPackError {
+    if p = self.raw {
+      v = mpack_rt.avant_msgpack_read_f64(p)
+      code = mpack_rt.avant_msgpack_take_status()
+      if code != 0 {
+        return mp_error(code)
+      }
+      return v
+    }
+    MsgPackError.closed
+  }
+
+  pub fn read_str(max_len: Int = 16777216): String | MsgPackError {
+    if p = self.raw {
+      s = mpack_rt.avant_msgpack_read_str(p, max_len)
+      code = mpack_rt.avant_msgpack_take_status()
+      if code != 0 {
+        return mp_error(code)
+      }
+      return s
+    }
+    MsgPackError.closed
+  }
+
+  pub fn read_bin(max_len: Int = 67108864): Bytes | MsgPackError {
+    if p = self.raw {
+      b = mpack_rt.avant_msgpack_read_bin(p, max_len)
+      code = mpack_rt.avant_msgpack_take_status()
+      if code != 0 {
+        return mp_error(code)
+      }
+      return b
+    }
+    MsgPackError.closed
+  }
+
+  pub fn read_array_len: Int | MsgPackError {
+    if p = self.raw {
+      n = mpack_rt.avant_msgpack_read_array_len(p)
+      code = mpack_rt.avant_msgpack_take_status()
+      if code != 0 {
+        return mp_error(code)
+      }
+      return n
+    }
+    MsgPackError.closed
+  }
+
+  pub fn read_map_len: Int | MsgPackError {
+    if p = self.raw {
+      n = mpack_rt.avant_msgpack_read_map_len(p)
+      code = mpack_rt.avant_msgpack_take_status()
+      if code != 0 {
+        return mp_error(code)
+      }
+      return n
+    }
+    MsgPackError.closed
+  }
+
+  pub fn skip(max_depth: Int = 128): Void | MsgPackError {
+    if p = self.raw {
+      code = mpack_rt.avant_msgpack_reader_skip(p, max_depth)
+      if code != 0 {
+        return mp_error(code)
+      }
+      return
+    }
+    MsgPackError.closed
+  }
+
+  pub fn close {
+    if p = self.raw {
+      self.raw = nil
+      mpack_rt.avant_msgpack_reader_close(p)
+    }
+  }
+}
+
+pub class Doc {
+  raw: Ptr(Void)?
+
+  fn initialize(raw: Ptr(Void)) {
+    self.raw = raw
+  }
+
+  pub fn root: Node? {
+    if dp = self.raw {
+      if np = mpack_rt.avant_msgpack_doc_root(dp) {
+        return Node { doc: self, raw: np }
+      }
+    }
+    nil
+  }
+
+  pub fn close {
+    if dp = self.raw {
+      self.raw = nil
+      mpack_rt.avant_msgpack_doc_close(dp)
+    }
+  }
+}
+
+pub struct Node {
+  doc: Doc
+  raw: Ptr(Void)
+
+  pub fn kind: MsgPackKind? {
+    if dp = self.doc.raw {
+      return mp_kind(mpack_rt.avant_msgpack_node_kind(dp, self.raw))
+    }
+    nil
+  }
+
+  pub fn is_nil: Bool {
+    if dp = self.doc.raw {
+      return mpack_rt.avant_msgpack_node_kind(dp, self.raw) == 1
+    }
+    false
+  }
+
+  pub fn as_bool: Bool? {
+    if dp = self.doc.raw {
+      if mpack_rt.avant_msgpack_node_kind(dp, self.raw) == 2 {
+        return mpack_rt.avant_msgpack_node_bool(dp, self.raw).to_i() != 0
+      }
+    }
+    nil
+  }
+
+  pub fn as_int: Int? {
+    if dp = self.doc.raw {
+      v = mpack_rt.avant_msgpack_node_int(dp, self.raw)
+      if mpack_rt.avant_msgpack_take_status() == 0 {
+        return v
+      }
+    }
+    nil
+  }
+
+  pub fn as_u64: UInt64? {
+    if dp = self.doc.raw {
+      v = mpack_rt.avant_msgpack_node_u64(dp, self.raw)
+      if mpack_rt.avant_msgpack_take_status() == 0 {
+        return v
+      }
+    }
+    nil
+  }
+
+  pub fn as_f64: Float64? {
+    if dp = self.doc.raw {
+      v = mpack_rt.avant_msgpack_node_f64(dp, self.raw)
+      if mpack_rt.avant_msgpack_take_status() == 0 {
+        return v
+      }
+    }
+    nil
+  }
+
+  pub fn as_str: String? {
+    if dp = self.doc.raw {
+      s = mpack_rt.avant_msgpack_node_str(dp, self.raw)
+      if mpack_rt.avant_msgpack_take_status() == 0 {
+        return s
+      }
+    }
+    nil
+  }
+
+  pub fn as_bin: Bytes? {
+    if dp = self.doc.raw {
+      b = mpack_rt.avant_msgpack_node_bin(dp, self.raw)
+      if mpack_rt.avant_msgpack_take_status() == 0 {
+        return b
+      }
+    }
+    nil
+  }
+
+  pub fn size: Int {
+    if dp = self.doc.raw {
+      return mpack_rt.avant_msgpack_node_size(dp, self.raw)
+    }
+    0
+  }
+
+  pub fn at(idx: Int): Node? {
+    if dp = self.doc.raw {
+      if np = mpack_rt.avant_msgpack_node_at(dp, self.raw, idx) {
+        return Node { doc: self.doc, raw: np }
+      }
+    }
+    nil
+  }
+
+  pub fn key_at(idx: Int): Node? {
+    if dp = self.doc.raw {
+      if np = mpack_rt.avant_msgpack_node_key_at(dp, self.raw, idx) {
+        return Node { doc: self.doc, raw: np }
+      }
+    }
+    nil
+  }
+
+  pub fn val_at(idx: Int): Node? {
+    if dp = self.doc.raw {
+      if np = mpack_rt.avant_msgpack_node_val_at(dp, self.raw, idx) {
+        return Node { doc: self.doc, raw: np }
+      }
+    }
+    nil
+  }
+
+  pub fn get(key: String): Node? {
+    if dp = self.doc.raw {
+      if np = mpack_rt.avant_msgpack_node_get(dp, self.raw, key) {
+        return Node { doc: self.doc, raw: np }
+      }
+    }
+    nil
+  }
+}
+
+pub fn packer: Packer | MsgPackError {
+  if p = mpack_rt.avant_msgpack_writer_new() {
+    return Packer.new(p)
+  }
+  mp_error(mpack_rt.avant_msgpack_take_status())
+}
+
+pub fn unpacker(data: Bytes): Unpacker | MsgPackError {
+  if p = mpack_rt.avant_msgpack_reader_new(data) {
+    return Unpacker.new(p)
+  }
+  mp_error(mpack_rt.avant_msgpack_take_status())
+}
+
+pub fn parse(data: Bytes, max_bytes: Int = 67108864, max_nodes: Int = 1048576, max_depth: Int = 128): Doc | MsgPackError {
+  if dp = mpack_rt.avant_msgpack_parse(data, max_bytes, max_nodes, max_depth) {
+    return Doc.new(dp)
+  }
+  mp_error(mpack_rt.avant_msgpack_take_status())
+}
