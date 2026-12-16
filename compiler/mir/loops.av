@@ -653,7 +653,7 @@ pub fn mir_lv_loops(f: MFunc): LvLoops {
 // A pure loop-invariant (or monotonic-induction) integer expression tree
 // (evaluated in the preheader guard with every local/ind leaf checked in
 // [-2^28, 2^28] so i64 overflow is impossible with at most one mul and
-// <= 8 nodes).
+// <= 11 nodes: at most 6 leaves, max magnitude <= (3 * 2^28)^2 < 2^60).
 // ek: 1 local (val = local id), 2 const (val = small int),
 //     3 add, 4 sub, 5 mul (left/right children), 6 loop induction var.
 pub class LvExpr {
@@ -684,7 +684,7 @@ fn lv_expr_has_ind(a: LvExpr?): Bool {
 fn lv_expr_bin(ek: Int, a: LvExpr, b: LvExpr): LvExpr? {
   m = a.muls + b.muls + (if ek == 5 { 1 } else { 0 })
   n = a.nodes + b.nodes + 1
-  if m > 1 || n > 8 {
+  if m > 1 || n > 11 {
     return nil
   }
   e = LvExpr.new(ek, 0)
