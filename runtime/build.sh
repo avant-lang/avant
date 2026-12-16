@@ -247,9 +247,34 @@ build_core "$out"
 # The seed-ABI copy an older build made (a 32-bit avant_int for the
 # v0.40.0 seed's B) is gone; a checkout built before keeps none.
 rm -rf "$root/build/seed-abi"
-for name in avant_json.c avant_http.c avant_base64.c avant_sys.c avant_os.c avant_digest.c avant_net.c; do
+for name in avant_json.c avant_http.c avant_base64.c avant_sys.c avant_os.c avant_net.c; do
   compile "$root/$name" "$out/${name%.c}.o"
 done
+
+# Digest runtime (CRC-32, SHA-256, HMAC/PBKDF2, xxHash3, BLAKE3):
+# xxHash v0.8.3 and BLAKE3 1.8.9 (SSE2 + portable, baseline x86-64 clean)
+# folded into avant_digest.o with only avant_* symbols global.
+xxh="$root/third_party/xxhash"
+b3="$root/third_party/blake3"
+dig_out="$out/digest"
+rm -rf "$dig_out"
+mkdir -p "$dig_out"
+# shellcheck disable=SC2086
+par "$cc" -c -O3 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix \
+  -DXXH_NAMESPACE=AVANT_DIGEST_ -I"$xxh" -o "$dig_out/xxhash.o" "$xxh/xxhash.c"
+for f in blake3 blake3_dispatch blake3_portable blake3_sse2; do
+  # shellcheck disable=SC2086
+  par "$cc" -c -O3 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix \
+    -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512 \
+    -I"$b3" -o "$dig_out/$f.o" "$b3/$f.c"
+done
+# shellcheck disable=SC2086
+par "$cc" -c $cflags -DXXH_NAMESPACE=AVANT_DIGEST_ -I"$xxh" -I"$b3" -o "$dig_out/avant_digest_own.o" "$root/avant_digest.c"
+par_wait
+ld -r -o "$out/avant_digest.o" "$dig_out/avant_digest_own.o" "$dig_out/xxhash.o" \
+  "$dig_out/blake3.o" "$dig_out/blake3_dispatch.o" "$dig_out/blake3_portable.o" "$dig_out/blake3_sse2.o"
+objcopy -w --keep-global-symbol='avant_*' "$out/avant_digest.o"
+rm -rf "$dig_out"
 
 # zlib, vendored at the pin in third_party/zlib/PIN: the library
 # files compress and uncompress need, built as zlib's own configure builds

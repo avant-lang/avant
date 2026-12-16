@@ -7,6 +7,14 @@ lib digestc {
   fun avant_digest_crc32(crc: UInt32, data: Bytes): UInt32
   fun avant_digest_sha256(data: Bytes): Bytes
   fun avant_digest_sha256_hex(data: Bytes): String
+  fun avant_digest_xxh3_64(data: Bytes): UInt64
+  fun avant_digest_xxh3_64_seeded(data: Bytes, seed: UInt64): UInt64
+  fun avant_digest_xxh3_128(data: Bytes): Bytes
+  fun avant_digest_xxh3_128_hex(data: Bytes): String
+  fun avant_digest_blake3(data: Bytes): Bytes
+  fun avant_digest_blake3_hex(data: Bytes): String
+  fun avant_digest_blake3_keyed(key: Bytes, data: Bytes): Bytes?
+  fun avant_digest_blake3_derive_key(context: String, material: Bytes): Bytes
 }
 
 // The CRC-32 of data (zlib's, gzip's and PNG's: the reflected
@@ -29,4 +37,45 @@ pub fn sha256(data: Bytes): Bytes {
 // The SHA-256 digest of data as 64 lower-case hexadecimal digits.
 pub fn sha256_hex(data: Bytes): String {
   digestc.avant_digest_sha256_hex(data)
+}
+
+// Non-cryptographic 64-bit XXH3 hash of data (seed 0).
+pub fn xxh3_64(data: Bytes): UInt64 {
+  digestc.avant_digest_xxh3_64(data)
+}
+
+// Non-cryptographic 64-bit XXH3 hash of data with an explicit 64-bit seed.
+pub fn xxh3_64_seeded(data: Bytes, seed: UInt64): UInt64 {
+  digestc.avant_digest_xxh3_64_seeded(data, seed)
+}
+
+// Non-cryptographic 128-bit XXH3 hash of data, 16 canonical big-endian bytes.
+pub fn xxh3_128(data: Bytes): Bytes {
+  digestc.avant_digest_xxh3_128(data)
+}
+
+// Non-cryptographic 128-bit XXH3 hash of data as 32 lower-case hex digits.
+pub fn xxh3_128_hex(data: Bytes): String {
+  digestc.avant_digest_xxh3_128_hex(data)
+}
+
+// Cryptographic BLAKE3 digest of data, 32 bytes.
+pub fn blake3(data: Bytes): Bytes {
+  digestc.avant_digest_blake3(data)
+}
+
+// Cryptographic BLAKE3 digest of data as 64 lower-case hexadecimal digits.
+pub fn blake3_hex(data: Bytes): String {
+  digestc.avant_digest_blake3_hex(data)
+}
+
+// Cryptographic BLAKE3 keyed MAC (32 bytes); returns nil if key.size != 32.
+pub fn blake3_keyed(key: Bytes, data: Bytes): Bytes? {
+  digestc.avant_digest_blake3_keyed(key, data)
+}
+
+// Cryptographic BLAKE3 key derivation (32 bytes) from a domain-separation
+// context string and input key material.
+pub fn blake3_derive_key(context: String, material: Bytes): Bytes {
+  digestc.avant_digest_blake3_derive_key(context, material)
 }
