@@ -1213,12 +1213,18 @@ static int open_compact_in_place(AvantHash *h) {
 
 static void grow_to(AvantHash *h, int64_t want);
 
-/* Whether a full table (cap >= 16, so fill_max(cap) / 8 >= 1) can be
- * compacted in place at the same size instead of doubling. Shared by
- * grow() and put_ceiling() so the two thresholds cannot drift. */
+/* Whether a full table can be compacted in place at the same size instead
+ * of doubling. Open tables (sparse keys/vals of size cap) compact at 1/8
+ * deleted (for cap >= 16, so fill_max(cap) / 8 >= 1) to avoid doubling
+ * large sparse tables prematurely; compact tables (dense entry arrays)
+ * compact at 1/4 deleted to keep LRU churn compaction overhead low.
+ * Shared by grow() and put_ceiling() so the two thresholds cannot drift. */
 static inline int can_compact_in_place(const AvantHash *h) {
   int32_t fmax = fill_max(h->cap);
-  return h->cap >= 16 && h->size <= fmax - fmax / 8;
+  if (!is_compact(h)) {
+    return h->cap >= 16 && h->size <= fmax - fmax / 8;
+  }
+  return h->cap && h->size <= fmax - fmax / 4;
 }
 
 /* gc-lint: holds nothing (the growth is its last statement; grow_to roots the hash). */
