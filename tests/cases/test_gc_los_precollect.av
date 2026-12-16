@@ -1,0 +1,121 @@
+// Regression tests for prospective pre-LOS collection (gc_maybe_collect_large)
+// and small-heap young_cap scaling.
+
+import std.sync
+import std.testing
+
+class Node {
+  val: Int
+  next: Node?
+
+  fn initialize(v: Int, n: Node?) {
+    self.val = v
+    self.next = n
+  }
+}
+
+fn make_large_buf(n: Int, seed: Int): Array(Int) {
+  a = Array(Int).new(n)
+  i = 0
+  while i < n {
+    a[i] = (i + seed) & 255
+    i += 1
+  }
+  a
+}
+
+fn join_int(h: JoinHandle(Int)): Int {
+  if v = h.join() {
+    v
+  } else _ {
+    -999999
+  }
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("prospective-los-reuse", () {
+    // Repeatedly allocate ~6 MiB Array(Int) buffers (exceeding the 4 MiB default
+    // young budget) one per iteration, dropping the previous buffer before the
+    // next allocation. Prospective pre-LOS collection sweeps dead LOS buffers
+    // before committing the next one while keeping live values intact.
+    total = 0
+    iter = 0
+    while iter < 6 {
+      buf = make_large_buf(786432, iter)
+      total += buf[0] + buf[buf.size - 1]
+      iter += 1
+    }
+    t.check_eq(total, 0 + 255 + 1 + 0 + 2 + 1 + 3 + 2 + 4 + 3 + 5 + 4, "repeated 6 MiB LOS buffers preserve exact checksum")
+  })
+
+  t.test("live-sibling-los-buffers", () {
+    // Keeping two >4 MiB buffers live simultaneously exercises the
+    // already_collected guard in gc_maybe_collect_large (no redundant double
+    // GC_YOUNG and both buffers stay intact).
+    a = make_large_buf(655360, 11)
+    b = make_large_buf(655360, 29)
+    t.check_eq(a[0], 11, "first live 5 MiB buffer head intact")
+    t.check_eq(a[a.size - 1], (655359 + 11) & 255, "first live 5 MiB buffer tail intact")
+    t.check_eq(b[0], 29, "second live 5 MiB buffer head intact")
+    t.check_eq(b[b.size - 1], (655359 + 29) & 255, "second live 5 MiB buffer tail intact")
+  })
+
+  t.test("plain-large-with-small-churn", () {
+    // Hold a 12 MiB plain scalar Array(Int) while churning small objects;
+    // young_cap() scales by mature small objects rather than inflating on plain
+    // scalar large_bytes.
+    held = make_large_buf(1572864, 7)
+    acc = 0
+    round = 0
+    while round < 4 {
+      head: Node? = nil
+      i = 0
+      while i < 8000 {
+        head = Node.new(i + round, head)
+        i += 1
+      }
+      if cur = head {
+        acc += cur.val
+      }
+      round += 1
+    }
+    t.check_eq(held[0], 7, "held 12 MiB scalar buffer survives small-object churn")
+    t.check_eq(held[held.size - 1], (1572863 + 7) & 255, "held 12 MiB scalar buffer tail intact")
+    t.check_eq(acc, 7999 + 8000 + 8001 + 8002, "small-object churn checksum matches")
+  })
+
+  t.test("concurrent-los-precollect", () {
+    // Concurrent threads allocating >4 MiB buffers simultaneously exercise
+    // g_avant_shared reload and world-lock handoff around gc_maybe_collect_large.
+    h1 = spawn {
+      s = 0
+      i = 0
+      while i < 3 {
+        buf = make_large_buf(655360, 3 + i)
+        s += buf[0] + buf[buf.size - 1]
+        i += 1
+      }
+      s
+    }
+    h2 = spawn {
+      s = 0
+      i = 0
+      while i < 3 {
+        buf = make_large_buf(655360, 17 + i)
+        s += buf[0] + buf[buf.size - 1]
+        i += 1
+      }
+      s
+    }
+    r1 = join_int(h1)
+    r2 = join_int(h2)
+    want1 = (3 + 2) + (4 + 3) + (5 + 4)
+    want2 = (17 + 16) + (18 + 17) + (19 + 18)
+    t.check_eq(r1, want1, "worker 1 concurrent LOS checksum")
+    t.check_eq(r2, want2, "worker 2 concurrent LOS checksum")
+  })
+
+  t.finish()
+}

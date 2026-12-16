@@ -2735,6 +2735,7 @@ void gc_collect(GcKind kind, int allow_move, GcWhy why);
 void gc_limit_collect_pending(void);
 void gc_region_limit_check(uint64_t bytes);
 void gc_maybe_collect(void);
+void gc_maybe_collect_large(uint64_t need, int already_collected);
 int gc_finalizers_has_pending(void);
 void gc_finalizers_run_pending(void);
 void gc_stress_point(void);
