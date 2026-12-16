@@ -302,6 +302,23 @@ ld -r -o "$out/avant_msgpack.o" "$out/avant_msgpack_own.o" "$out/mpack_amalg.o"
 objcopy -w --keep-global-symbol='avant_*' "$out/avant_msgpack.o"
 rm -f "$out/avant_msgpack_own.o" "$out/mpack_amalg.o"
 
+# LZ4 (lib/ only), vendored at the pin in third_party/lz4/PIN:
+# folded into avant_lz4.o with only avant_* symbols global.
+lz4="$root/third_party/lz4"
+lz4_out="$out/lz4"
+rm -rf "$lz4_out"
+mkdir -p "$lz4_out"
+for f in lz4 lz4hc lz4frame xxhash; do
+  # shellcheck disable=SC2086
+  par "$cc" -c -O3 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix \
+    -DXXH_NAMESPACE=AVANT_LZ4_ -I"$lz4" -o "$lz4_out/$f.o" "$lz4/$f.c"
+done
+par "$cc" -c $cflags -I"$lz4" -o "$out/avant_lz4_own.o" "$root/avant_lz4.c"
+par_wait
+ld -r -o "$out/avant_lz4.o" "$out/avant_lz4_own.o" "$lz4_out"/*.o
+objcopy -w --keep-global-symbol='avant_*' "$out/avant_lz4.o"
+rm -rf "$lz4_out" "$out/avant_lz4_own.o"
+
 # OpenSSL TLS runtime for std.tls: linked on demand with -lssl -lcrypto only
 # when a program imports std.tls.
 if [ -f /usr/include/openssl/ssl.h ]; then

@@ -1,0 +1,119 @@
+// Regression and contract tests for std.lz4 (LZ4 frame, HC, raw block, and limits).
+
+import std.lz4
+import std.testing
+
+fn run_frame_tests(t: testing.Test): Void | lz4.Lz4Error {
+  // Empty roundtrip
+  c0 = lz4.compress("".bytes)?
+  d0 = lz4.decompress(c0)?
+  t.check_eq(d0.size, 0, "empty frame roundtrip")
+
+  // Repetitive text compresses well and roundtrips exactly (fast + HC)
+  src = "Avant LZ4 compression test payload with repeated structure! ".repeat(500).bytes
+  cf = lz4.compress(src)?
+  chc = lz4.compress(src, 9)?
+  t.check(cf.size < src.size / 10, "fast LZ4 frame compresses repetitive data >10x")
+  t.check(chc.size <= cf.size, "HC level 9 <= fast size")
+
+  df = lz4.decompress(cf)?
+  dhc = lz4.decompress(chc)?
+  t.check(df == src, "fast frame roundtrip exact")
+  t.check(dhc == src, "HC frame roundtrip exact")
+
+  // Strict max_size cap rejects decompression bombs
+  switch lz4.decompress(cf, 100) {
+    case e: lz4.Lz4Error {
+      t.check(e == lz4.Lz4Error.too_large, "decompress rejects > max_size with too_large")
+    }
+    case Bytes { t.fail("decompress should reject > max_size") }
+  }
+
+  // Exact max_size boundary succeeds
+  dex = lz4.decompress(cf, src.size)?
+  t.check(dex == src, "decompress accepts exact max_size")
+
+  // max_size == 0 accepts empty frame, rejects non-empty frame; negative max_size rejects
+  d0z = lz4.decompress(c0, 0)?
+  t.check_eq(d0z.size, 0, "decompress max_size 0 accepts empty frame")
+  switch lz4.decompress(cf, 0) {
+    case e: lz4.Lz4Error {
+      t.check(e == lz4.Lz4Error.too_large, "decompress max_size 0 rejects non-empty frame")
+    }
+    case Bytes { t.fail("decompress max_size 0 should reject non-empty frame") }
+  }
+  switch lz4.decompress(cf, -1) {
+    case e: lz4.Lz4Error {
+      t.check(e == lz4.Lz4Error.too_large, "decompress negative max_size rejects")
+    }
+    case Bytes { t.fail("decompress negative max_size should reject") }
+  }
+
+  // Trailing garbage after valid frame is rejected
+  b = Buf.new()
+  b.push_bytes(cf)
+  b.push_byte(0)
+  switch lz4.decompress(b.to_bytes()) {
+    case e: lz4.Lz4Error {
+      t.check(e == lz4.Lz4Error.invalid_data, "trailing garbage rejected")
+    }
+    case Bytes { t.fail("trailing garbage should fail") }
+  }
+
+  // Truncated frame and invalid data are rejected
+  trunc = cf[0..cf.size - 4]
+  switch lz4.decompress(trunc) {
+    case lz4.Lz4Error { t.check(true, "truncated frame rejected") }
+    case Bytes { t.fail("truncated frame should fail") }
+  }
+  switch lz4.decompress("not-lz4-data".bytes) {
+    case lz4.Lz4Error { t.check(true, "garbage rejected") }
+    case Bytes { t.fail("garbage should fail") }
+  }
+  switch lz4.decompress("".bytes) {
+    case lz4.Lz4Error { t.check(true, "empty input rejected") }
+    case Bytes { t.fail("empty input should fail") }
+  }
+  return
+}
+
+fn run_block_tests(t: testing.Test): Void | lz4.Lz4Error {
+  src = "raw-block-payload-0123456789-".repeat(200).bytes
+  cb = lz4.compress_block(src)?
+  chc = lz4.compress_block_hc(src, 9)?
+  t.check(cb.size < src.size / 5, "raw block compresses")
+  t.check(chc.size <= cb.size, "raw block HC <= fast")
+  db = lz4.decompress_block(cb, src.size)?
+  dhc = lz4.decompress_block(chc, src.size)?
+  t.check(db == src, "raw block roundtrip exact")
+  t.check(dhc == src, "raw block HC roundtrip exact")
+
+  // Empty raw block
+  c0 = lz4.compress_block("".bytes)?
+  d0 = lz4.decompress_block(c0, 0)?
+  t.check_eq(d0.size, 0, "empty raw block roundtrip")
+
+  // Too-small max_size rejects raw block
+  switch lz4.decompress_block(cb, 16) {
+    case lz4.Lz4Error { t.check(true, "raw block rejects too-small max_size") }
+    case Bytes { t.fail("raw block should reject too-small max_size") }
+  }
+  return
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  t.test("lz4-frame", () {
+    switch run_frame_tests(t) {
+      case e: lz4.Lz4Error { t.fail(e.message()) }
+      else { t.check(true, "lz4 frame ok") }
+    }
+  })
+  t.test("lz4-raw-block", () {
+    switch run_block_tests(t) {
+      case e: lz4.Lz4Error { t.fail(e.message()) }
+      else { t.check(true, "lz4 block ok") }
+    }
+  })
+  t.finish()
+}
