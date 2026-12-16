@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "avant_rt.h"
 #include "avant_gc.h"
+#include "avant_fmt.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -665,12 +666,8 @@ void avant_out_str(const char *s, int32_t how) {
 
 void avant_out_i64(int64_t v, int32_t how) {
   char buf[24];
-  char *o = buf + sizeof(buf);
   uint64_t u = v < 0 ? 0u - (uint64_t)v : (uint64_t)v;
-  do {
-    *--o = (char)('0' + (int)(u % 10u));
-    u /= 10u;
-  } while (u);
+  char *o = avant_fmt_u64(buf + sizeof(buf), u);
   if (v < 0) {
     *--o = '-';
   }
@@ -679,11 +676,7 @@ void avant_out_i64(int64_t v, int32_t how) {
 
 void avant_out_u64(uint64_t v, int32_t how) {
   char buf[24];
-  char *o = buf + sizeof(buf);
-  do {
-    *--o = (char)('0' + (int)(v % 10u));
-    v /= 10u;
-  } while (v);
+  char *o = avant_fmt_u64(buf + sizeof(buf), v);
   out_bytes(o, (size_t)(buf + sizeof(buf) - o), how);
 }
 

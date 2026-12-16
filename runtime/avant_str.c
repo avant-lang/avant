@@ -630,7 +630,25 @@ int avant_fmt_float_text(char *out, double v) {
       memcpy(o, dig + 1, (size_t)(n - 1));
       o += n - 1;
     }
-    o += sprintf(o, "e%d", dot - 1);
+    int exp = dot - 1;
+    *o++ = 'e';
+    if (exp < 0) {
+      *o++ = '-';
+      exp = -exp;
+    }
+    if (exp >= 100) {
+      *o++ = (char)('0' + exp / 100);
+      int r = exp % 100;
+      o[0] = avant_fmt_d2[2 * r];
+      o[1] = avant_fmt_d2[2 * r + 1];
+      o += 2;
+    } else if (exp >= 10) {
+      o[0] = avant_fmt_d2[2 * exp];
+      o[1] = avant_fmt_d2[2 * exp + 1];
+      o += 2;
+    } else {
+      *o++ = (char)('0' + exp);
+    }
   }
   *o = 0;
   return (int)(o - out);

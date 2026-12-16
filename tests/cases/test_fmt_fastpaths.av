@@ -1,0 +1,69 @@
+// Regression tests for integer/float formatting fast paths:
+// - avant_out_i64 / avant_out_u64 (print / eprint via avant_fmt_u64)
+// - avant_fmt_float_text scientific-notation exponent formatting (inline avant_fmt_d2)
+// - Int/Int32/UInt32/UInt64.to_s(base) power-of-2 shift/mask fast path (bases 2, 8, 16)
+
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("float-scientific-exponents", () {
+    // 1-digit, 2-digit, and 3-digit positive and negative exponents
+    t.check_eq("${1e-7}", "1e-7", "1e-7")
+    t.check_eq("${-1e-7}", "-1e-7", "-1e-7")
+    t.check_eq("${1.5e-10}", "1.5e-10", "1.5e-10")
+    t.check_eq("${1.25e-100}", "1.25e-100", "1.25e-100")
+    t.check_eq("${5e-324}", "5e-324", "smallest subnormal 5e-324")
+    t.check_eq("${1e21}", "1e21", "1e21")
+    t.check_eq("${-2.5e25}", "-2.5e25", "-2.5e25")
+    t.check_eq("${1.25e100}", "1.25e100", "1.25e100")
+    t.check_eq("${1.7976931348623157e308}", "1.7976931348623157e308", "DBL_MAX")
+    t.check_eq("${-1.7976931348623157e308}", "-1.7976931348623157e308", "-DBL_MAX")
+  })
+
+  t.test("int-to-s-power-of-2-bases", () {
+    t.check_eq((0).to_s(2), "0", "0 base 2")
+    t.check_eq((0).to_s(8), "0", "0 base 8")
+    t.check_eq((0).to_s(16), "0", "0 base 16")
+    t.check_eq((0u64).to_s(2), "0", "0u64 base 2")
+    t.check_eq((0u64).to_s(8), "0", "0u64 base 8")
+    t.check_eq((0u64).to_s(16), "0", "0u64 base 16")
+
+    t.check_eq((1).to_s(2), "1", "1 base 2")
+    t.check_eq((255).to_s(2), "11111111", "255 base 2")
+    t.check_eq((255).to_s(8), "377", "255 base 8")
+    t.check_eq((255).to_s(16), "ff", "255 base 16")
+    t.check_eq((0xdeadbeef).to_s(16), "deadbeef", "0xdeadbeef base 16")
+    t.check_eq((-1).to_s(16), "-1", "-1 base 16")
+    t.check_eq((-255).to_s(2), "-11111111", "-255 base 2")
+    t.check_eq((-255).to_s(8), "-377", "-255 base 8")
+
+    // Boundary values: INT64_MAX, INT64_MIN, UINT64_MAX
+    i64_max = 9223372036854775807
+    i64_min = -9223372036854775807 - 1
+    u64_max = 18446744073709551615u64
+    t.check_eq(i64_max.to_s(16), "7fffffffffffffff", "INT64_MAX base 16")
+    t.check_eq(i64_min.to_s(16), "-8000000000000000", "INT64_MIN base 16")
+    t.check_eq(u64_max.to_s(16), "ffffffffffffffff", "UINT64_MAX base 16")
+    t.check_eq(u64_max.to_s(8), "1777777777777777777777", "UINT64_MAX base 8")
+    t.check_eq(u64_max.to_s(2), "1111111111111111111111111111111111111111111111111111111111111111", "UINT64_MAX base 2")
+
+    // Non-power-of-2 bases still work identically
+    t.check_eq((0).to_s(10), "0", "0 base 10")
+    t.check_eq((35).to_s(36), "z", "35 base 36")
+    t.check_eq((-1295).to_s(36), "-zz", "-1295 base 36")
+  })
+
+  t.test("int-uint-out-formatting", () {
+    // Exercise avant_fmt_u64 paths for 0, small, negative, INT64_MIN, UINT64_MAX
+    i64_min = -9223372036854775807 - 1
+    u64_max = 18446744073709551615u64
+    t.check_eq("${0}", "0", "0")
+    t.check_eq("${-1}", "-1", "-1")
+    t.check_eq("${i64_min}", "-9223372036854775808", "INT64_MIN")
+    t.check_eq("${u64_max}", "18446744073709551615", "UINT64_MAX")
+  })
+
+  t.finish()
+}
