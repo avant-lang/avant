@@ -3,17 +3,16 @@
 # release workflow and local proofs, so the shipped layout can be tested
 # before a tag.
 #
-#   sh tools/package.sh OUT_DIR COMPILER RE2C [VERSIONS_FILE]
+#   sh tools/package.sh OUT_DIR COMPILER [VERSIONS_FILE]
 #
 # COMPILER is the avant binary to ship (C', the compiler B
-# builds on the new back end, built --release by the release job), RE2C
-# the static re2c to bundle (tools/build-re2c.sh). There is no
+# builds on the new back end, built --release by the release job). There is no
 # myc-llvm in the release: the compiler's one back end is the in-process
 # LLVM linked into it (the old back end is retired). The
 # bind helper and the runtime objects come from runtime/build/ (run `sh
 # runtime/build.sh` first), except avant_llvm.o, which only the
 # compiler's own link uses; runtime/avant_rt.h ships too, for the
-# scanners re2c generates. The compiler finds this runtime beside its
+# in-compiler regex scanner C code. The compiler finds this runtime beside its
 # executable. examples/, LICENSE and third_party/ (the notices)
 # ship too. VERSIONS_FILE, when given, becomes versions.txt;
 # otherwise a short local one is written.
@@ -25,8 +24,8 @@
 # rebuilt release can be checked against the published sha256.
 set -eu
 
-if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
-  echo "usage: sh tools/package.sh OUT_DIR COMPILER RE2C [VERSIONS_FILE]" >&2
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+  echo "usage: sh tools/package.sh OUT_DIR COMPILER [VERSIONS_FILE]" >&2
   exit 2
 fi
 # Absolute paths: the glibc-floor step below runs the packaged compiler
@@ -34,8 +33,7 @@ fi
 # `dist`) would not resolve there.
 out=$(realpath -m "$1")
 compiler=$(realpath -m "$2")
-re2c=$(realpath -m "$3")
-versions=${4:-}
+versions=${3:-}
 [ -z "$versions" ] || versions=$(realpath -m "$versions")
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 name=avant-linux-x86_64
@@ -47,7 +45,6 @@ fail() {
 }
 
 [ -x "$compiler" ] || fail "compiler is not an executable file: $compiler"
-[ -x "$re2c" ] || fail "re2c is not an executable file: $re2c (build it with sh tools/build-re2c.sh)"
 [ -f "$root/runtime/build/avant_rt.o" ] || fail "runtime/build/avant_rt.o is missing (run sh runtime/build.sh)"
 [ -x "$root/runtime/build/avant-bind" ] || fail "runtime/build/avant-bind is missing (run sh runtime/build.sh with llvm-config and libclang)"
 [ -z "$versions" ] || [ -f "$versions" ] || fail "versions file is missing: $versions"
@@ -73,7 +70,6 @@ rm -rf "$dir" "$out/$name.tar" "$out/$name.tar.gz" "$out/$name.tar.gz.sha256"
 mkdir -p "$dir/lib/std" "$dir/runtime/build"
 
 install -m 755 "$compiler" "$dir/avant"
-install -m 755 "$re2c" "$dir/re2c"
 install -m 755 "$root/runtime/build/avant-bind" "$dir/avant-bind"
 for f in "$root"/lib/std/*.av; do
   install -m 644 "$f" "$dir/lib/std/"

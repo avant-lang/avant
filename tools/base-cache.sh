@@ -224,7 +224,6 @@ build_entry() {
   case "$seed" in /*) src=$seed ;; *) src=$root/$seed ;; esac
   [ -x "$src/avant" ] || { echo "no seed at $src (this checkout's copy of the tree's seed $seed)" > "$log"; fail "$log" "this checkout has no seed $seed"; }
   case "$seed" in /*) ;; *) mkdir -p "$e/avant/$(dirname "$seed")"; ln -s "$(realpath "$src")" "$e/avant/$seed" ;; esac
-  [ -f "$root/bin/re2c" ] && cp "$root/bin/re2c" "$e/avant/bin/re2c"
   echo "seed: $seed -> $(realpath "$src")" >> "$e/MANIFEST"
   (cd "$e/avant" && timeout -k 10 1500 sh tools/letters.sh runtime b c-llvm < /dev/null > "$log" 2>&1) || fail "$log" "the letters of $tree did not build"
   t1=$(now); echo "letters: $(secs "$t0" "$t1") s" >> "$e/MANIFEST"

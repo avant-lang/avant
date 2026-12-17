@@ -29,7 +29,6 @@ root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
 w=$(realpath -m "$1")
 fake=$w/fake
 mkdir -p "$fake/tools" "$fake/compiler" "$fake/runtime" "$fake/bin" "$fake/tests/cases" "$w/seed" "$w/snap"
-: > "$fake/bin/re2c"; chmod +x "$fake/bin/re2c"
 : > "$fake/compiler/main.av"
 : > "$fake/runtime/build.sh"
 : > "$fake/tests/cases/test_a.av"

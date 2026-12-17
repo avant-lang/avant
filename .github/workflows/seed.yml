@@ -127,13 +127,8 @@ jobs:
       - name: Build runtime objects
         run: sh runtime/build.sh
 
-      - name: Build the bundled re2c
-        # The static re2c a release ships (tools/build-re2c.sh), beside
-        # bin/avant-b so the suite uses it.
-        # It is also the runner's speed reference: .github/runner-speed.sh
-        # prints the CPU model and count and the re2c make's seconds, by
-        # which tools/ci-steps.py reads every step's time.
-        run: sh .github/runner-speed.sh bin/re2c
+      - name: Runner environment
+        run: sh .github/runner-env.sh
 
       - name: Download ${{ env.AVANT_SEED_VERSION }} compiler
         run: |
@@ -178,7 +173,7 @@ jobs:
       - name: Package the release layout
         run: |
           set -euo pipefail
-          sh tools/package.sh dist bin/avant-c-llvm bin/re2c
+          sh tools/package.sh dist bin/avant-c-llvm
           # The glibc floor: every symbol the shipped binaries need exists
           # in glibc 2.38 (tools/package.sh measures it).
           grep -qx 'glibc-floor: 2.38' dist/avant-linux-x86_64/versions.txt || { echo "glibc floor is not 2.38: $(grep glibc-floor dist/avant-linux-x86_64/versions.txt)" >&2; exit 1; }
@@ -250,13 +245,7 @@ jobs:
           path: /opt/llvm-22.1.8
           key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
 
-      - name: Cache bundled re2c
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: bin/re2c
-          key: re2c-linux-x64-${{ hashFiles('tools/build-re2c.sh') }}
-
-      - name: The runtime, re2c, the seed, B and C'
+      - name: The runtime, the seed, B and C'
         run: bash .github/ci-build.sh
 
       - name: AddressSanitizer and LeakSanitizer, the per-final steps
@@ -318,13 +307,7 @@ jobs:
           path: /opt/llvm-22.1.8
           key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
 
-      - name: Cache bundled re2c
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: bin/re2c
-          key: re2c-linux-x64-${{ hashFiles('tools/build-re2c.sh') }}
-
-      - name: The runtime, re2c, the seed, B and C'
+      - name: The runtime, the seed, B and C'
         run: bash .github/ci-build.sh
 
       - name: UndefinedBehaviorSanitizer, the per-final steps
@@ -388,13 +371,7 @@ jobs:
           path: /opt/llvm-22.1.8
           key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
 
-      - name: Cache bundled re2c
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: bin/re2c
-          key: re2c-linux-x64-${{ hashFiles('tools/build-re2c.sh') }}
-
-      - name: The runtime, re2c, the seed, B and C'
+      - name: The runtime, the seed, B and C'
         run: bash .github/ci-build.sh
 
       - name: Lower the mmap randomization for ThreadSanitizer
@@ -461,13 +438,7 @@ jobs:
           path: /opt/llvm-22.1.8
           key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
 
-      - name: Cache bundled re2c
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: bin/re2c
-          key: re2c-linux-x64-${{ hashFiles('tools/build-re2c.sh') }}
-
-      - name: The runtime, re2c, the seed, B and C'
+      - name: The runtime, the seed, B and C'
         run: bash .github/ci-build.sh
 
       - name: The suite with the verdicts checked
@@ -532,13 +503,7 @@ jobs:
           path: /opt/llvm-22.1.8
           key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
 
-      - name: Cache bundled re2c
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: bin/re2c
-          key: re2c-linux-x64-${{ hashFiles('tools/build-re2c.sh') }}
-
-      - name: The runtime, re2c, the seed, B and C'
+      - name: The runtime, the seed, B and C'
         run: bash .github/ci-build.sh
 
       - name: The young-keeping stress pass, slice 1 of 3 and the files that run alone
@@ -597,13 +562,7 @@ jobs:
           path: /opt/llvm-22.1.8
           key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
 
-      - name: Cache bundled re2c
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: bin/re2c
-          key: re2c-linux-x64-${{ hashFiles('tools/build-re2c.sh') }}
-
-      - name: The runtime, re2c, the seed, B and C'
+      - name: The runtime, the seed, B and C'
         run: bash .github/ci-build.sh
 
       - name: The young-keeping stress pass, slice 2 of 3
@@ -662,13 +621,7 @@ jobs:
           path: /opt/llvm-22.1.8
           key: llvm-22.1.8-linux-x64-${{ hashFiles('tools/install-llvm.sh') }}
 
-      - name: Cache bundled re2c
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: bin/re2c
-          key: re2c-linux-x64-${{ hashFiles('tools/build-re2c.sh') }}
-
-      - name: The runtime, re2c, the seed, B and C'
+      - name: The runtime, the seed, B and C'
         run: bash .github/ci-build.sh
 
       - name: The young-keeping stress pass, slice 3 of 3
@@ -743,13 +696,7 @@ jobs:
           sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/intel-sde-10.13.1
           bash .github/install-sde.sh /opt/intel-sde-10.13.1
 
-      - name: Cache bundled re2c
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: bin/re2c
-          key: re2c-linux-x64-${{ hashFiles('tools/build-re2c.sh') }}
-
-      - name: The runtime, re2c, the seed, B and C'
+      - name: The runtime, the seed, B and C'
         run: bash .github/ci-build.sh
 
       - name: The v4 code under Intel SDE

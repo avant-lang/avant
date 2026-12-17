@@ -54,7 +54,6 @@ git worktree add -q --detach "$work" HEAD > /dev/null 2> "$out/worktree.log" < /
 cleanup() { git -C "$root" worktree remove --force "$work" > /dev/null 2>&1; rm -rf "$out/work"; }
 trap 'cleanup; exit 130' INT TERM HUP
 mkdir -p "$work/bin"
-[ -f bin/re2c ] && cp bin/re2c "$work/bin/re2c"
 # The seed as the letters find it in a checkout: unpacked (here linked) under
 # bin/ and named by a path relative to the checkout. A seed named by its own
 # absolute path takes the runtime of the tree around it, not the work tree's,

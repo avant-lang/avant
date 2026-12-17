@@ -208,8 +208,8 @@ HTTP_SERVER = ["runtime/avant_http.c", "runtime/http/", "runtime/third_party/pic
 FUZZ_C = {
     "json": ["lib/std/json.av"],
     "json_decode": ["lib/std/json.av", "compiler/checker/json_codec.av"],
-    "regex": ["runtime/avant_re.c", "runtime/third_party/pcre2", "compiler/re2c_pat.av"],
-    "regex_diff": ["runtime/avant_re.c", "runtime/third_party/pcre2", "compiler/re2c_pat.av"],
+    "regex": ["runtime/avant_re.c", "runtime/third_party/pcre2", "compiler/re2c_pat.av", "compiler/regex_dfa.av"],
+    "regex_diff": ["runtime/avant_re.c", "runtime/third_party/pcre2", "compiler/re2c_pat.av", "compiler/regex_dfa.av"],
     "zlib": ["lib/std/zlib.av"],
     "utf8": ["runtime/avant_str.c"],
 }

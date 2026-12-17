@@ -636,7 +636,7 @@ say sixth-off $? "$r1 $r2 $(line sixth: "$s"); $(line d-stress: "$s"); $(line si
 # check would read red.
 beside_fake() { # NAME LETTERS_BODY
   f=$(fake "$1")
-  mkdir -p "$f/bin"; : > "$f/bin/re2c"
+  mkdir -p "$f/bin"
   printf '#!/bin/sh\nsh tools/letters.sh runtime b c-llvm d-llvm\necho "GATE PASS (stub)"\n' > "$f/tools/gate.sh"
   printf '#!/bin/sh\nmkdir -p bin runtime/build\n%s\n' "$2" > "$f/tools/letters.sh"
   printf '#!/bin/sh\nmkdir -p "$2"; echo stub > "$2/a.out"; echo stub > "$2/a.err"\n' > "$f/tools/gcstats.sh"

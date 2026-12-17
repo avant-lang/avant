@@ -1116,25 +1116,6 @@ pub fn run_cc(args: Array(String)): Int {
   tool_run("/usr/bin/env", wrapped)
 }
 
-// re2c, in this order: AVANT_RE2C, the re2c beside the compiler's own
-// executable (a release ships one), then the system's.
-pub fn re2c_bin: String {
-  if v = process.env("AVANT_RE2C"), fs.exists(v) {
-    return v
-  }
-  exe = self_exe_path()
-  if exe.contains("/") {
-    beside = "${path_dirname(exe)}/re2c"
-    if fs.exists(beside) {
-      return beside
-    }
-  }
-  if fs.exists("/usr/bin/re2c") {
-    return "/usr/bin/re2c"
-  }
-  "re2c"
-}
-
 // What compile_re2c made: the scanners' object ("" when there is none),
 // and the scanners re2c warned about, by id, with its first message.
 pub class Re2cBuild {
@@ -1200,8 +1181,8 @@ pub fn re2c_read_warnings(text: String, re_path: String, owners: Array(Int), bui
 pub fn compile_re2c(plan: Re2cPlan): Re2cBuild {
   build = Re2cBuild.new()
   src = plan.src
-  base = "${tmp_new_dir()}/re2c"
-  re_path = "${base}.re"
+  base = "${tmp_new_dir()}/regex_scan"
+  re_path = "${base}.in"
   c_path = "${base}.c"
   _ = fs.write(re_path, src) else e {
     diag_puts("re2c: ${e.message()}")

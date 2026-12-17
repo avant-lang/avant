@@ -38,4 +38,4 @@ Merit: matching speed on a computed pattern is PCRE2's and its JIT's, reached th
 
 ## Bundled tools
 
-The release archive also ships `re2c` beside `avant`: re2c **4.6**, public domain (`re2c-4.6/LICENSE` upstream: "re2c is in the public domain"), built fully static by `tools/build-re2c.sh` from `https://github.com/skvadrik/re2c/releases/download/4.6/re2c-4.6.tar.xz`, sha256 `75bf2696445e831d0d44e0d9f2909eeffc18c09757f222b2fb025f7e59fe130b` (upstream publishes no signature, so the pin is the hash, checked on every build). It is a build-time generator: it runs on the developer's machine when a literal pattern is compiled and is not linked into programs; the scanners it writes are. The same pin and update policy applies: `tools/build-re2c.sh` holds the one version and hash of record.
+Literal regular expressions are compiled in-process by the compiler's built-in DFA/PikeVM scanner generator (`compiler/regex_dfa.av`); no external `re2c` binary is shipped.

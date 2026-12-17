@@ -654,7 +654,7 @@ if [ "${WAVE_BESIDE:-1}" = 1 ] && want gate && { want goldens || want stats || w
   bo=""; for b_x in goldens stats smoke neutral dstress instruments; do if want "$b_x"; then bo="$bo${bo:+,}$b_x"; fi; done
   beside_tree=$out/beside-tree
   if mkdir -p "$beside_tree" && git worktree add -q --detach "$beside_tree/avant" HEAD < /dev/null > "$out/beside-setup.log" 2>&1 \
-     && mkdir -p "$beside_tree/avant/bin" && cp -a bin/re2c "$beside_tree/avant/bin/re2c" && { for b_s in bin/v*; do [ -e "$b_s" ] && cp -a "$b_s" "$beside_tree/avant/bin/"; done; true; } \
+     && mkdir -p "$beside_tree/avant/bin" && { for b_s in bin/v*; do [ -e "$b_s" ] && cp -a "$b_s" "$beside_tree/avant/bin/"; done; true; } \
      && { [ ! -d langarena ] || cp -a langarena "$beside_tree/avant/langarena"; } \
      && ln -s "$(realpath "$root/../LangArena" 2>/dev/null || echo /nonexistent)" "$beside_tree/LangArena"; then
     rm -rf "$beside_tree/avant/langarena/tmp"
@@ -811,7 +811,7 @@ else skipped stats gcstats; fi
 if want smoke; then
 curname=smoke
 # shellcheck disable=SC2016
-lk shared/1 smoke sh -c 'sh tools/package.sh "$1/smoke" bin/avant-c-llvm bin/re2c < /dev/null > "$1/package.log" 2>&1 || exit 3
+lk shared/1 smoke sh -c 'sh tools/package.sh "$1/smoke" bin/avant-c-llvm < /dev/null > "$1/package.log" 2>&1 || exit 3
   t=$(sed -n "s/^package: \(.*\.tar\.gz\)\$/\1/p" "$1/package.log" | tail -n 1)
   [ -n "$t" ] || exit 4
   timeout -k 10 1200 sh tools/smoke.sh "$t" < /dev/null > "$1/smoke.log" 2>&1; r=$?

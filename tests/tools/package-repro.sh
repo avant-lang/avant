@@ -2,20 +2,20 @@
 # tools/package.sh gives the same archive for the same
 # files. Run by tests/cases/test_tools.av; by hand:
 #
-#   sh tests/tools/package-repro.sh COMPILER RE2C WORK
+#   sh tests/tools/package-repro.sh COMPILER WORK
 #
 # WORK is a new scratch directory. Prints one line per check, `ok: NAME`
 # or `FAIL: NAME: why`; test_tools.av expects each NAME.
 set -u
-[ $# -eq 3 ] || { echo "usage: sh tests/tools/package-repro.sh COMPILER RE2C WORK" >&2; exit 2; }
+[ $# -eq 2 ] || { echo "usage: sh tests/tools/package-repro.sh COMPILER WORK" >&2; exit 2; }
 root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
-compiler=$1; re2c=$2; w=$3
+compiler=$1; w=$2
 mkdir -p "$w"
 tgz=avant-linux-x86_64.tar.gz
 say() { if [ "$2" = 0 ]; then echo "ok: $1"; else echo "FAIL: $1: $3"; fi; }
 pkg() { # DIR [VAR=VALUE...]: package into DIR, the log beside it
   d=$1; shift
-  env "$@" TMPDIR="$w" sh "$root/tools/package.sh" "$d" "$compiler" "$re2c" < /dev/null > "$d.log" 2>&1
+  env "$@" TMPDIR="$w" sh "$root/tools/package.sh" "$d" "$compiler" < /dev/null > "$d.log" 2>&1
 }
 sum() { cut -d' ' -f1 "$1/$tgz.sha256" 2>/dev/null; }
 # Every entry's mtime (UTC) and owner, one line each, deduplicated.
