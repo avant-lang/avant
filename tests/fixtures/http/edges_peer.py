@@ -451,6 +451,84 @@ def head():
     print(f"head={said.replace(str(port), 'PORT')}")
 
 
+def cork_chunk():
+    # Two coalesced frames whose corked replies (2 * 3004 B = 6008 B) exceed
+    # AVANT_HTTP_WS_WRITE_CHUNK=4096: both frames must arrive without stalling.
+    env["AVANT_HTTP_WS_WRITE_CHUNK"] = "4096"
+    srv, port = start_server()
+    try:
+        s, buf = ws_connect(port)
+        s.settimeout(5)
+        s.sendall(frame(1, b"a") + frame(1, b"b"))
+        want = 2 * (4 + 3000)
+        while len(buf) < want:
+            d = s.recv(65536)
+            if not d:
+                break
+            buf += d
+        s.close()
+        print(f"cork_chunk=frames {frames_of(buf)}")
+    finally:
+        stop_server(srv)
+
+
+def cork_trap():
+    # Two coalesced frames where the first sends "ok" (corked) and traps:
+    # the server must still send the 1011 close frame promptly instead of hanging.
+    srv, port = start_server()
+    try:
+        s, buf = ws_connect(port)
+        s.settimeout(5)
+        s.sendall(frame(1, b"boom") + frame(1, b"after"))
+        try:
+            while len(buf) < 8:
+                d = s.recv(4096)
+                if not d:
+                    break
+                buf += d
+        except socket.timeout:
+            print("cork_trap=timeout")
+            return
+        finally:
+            s.close()
+        # Locate close frame (opcode 8) and extract its 16-bit status code.
+        code = None
+        i = 0
+        while i + 2 <= len(buf):
+            op = buf[i] & 15
+            ln = buf[i + 1] & 127
+            if op == 8 and ln >= 2 and i + 4 <= len(buf):
+                code = int.from_bytes(buf[i + 2:i + 4], "big")
+            i += 2 + ln
+        print(f"cork_trap=close {code}")
+    finally:
+        stop_server(srv)
+
+
+def utf8_failfast():
+    # Non-final text fragment starting with an invalid 2-byte sequence (\xe0\x80):
+    # incremental UTF-8 validation must close with 1007 before FIN is sent.
+    srv, port = start_server()
+    try:
+        s, buf = ws_connect(port)
+        s.settimeout(5)
+        m = b"\x11\x22\x33\x44"
+        raw = b"\xe0\x80"
+        frag = bytes([0x01, 0x80 | len(raw)]) + m + bytes(b ^ m[i & 3] for i, b in enumerate(raw))
+        s.sendall(frag)
+        while len(buf) < 4:
+            d = s.recv(4096)
+            if not d:
+                break
+            buf += d
+        s.close()
+        code = int.from_bytes(buf[2:4], "big") if len(buf) >= 4 and (buf[0] & 15) == 8 else None
+        print(f"utf8_failfast=close {code}")
+    finally:
+        stop_server(srv)
+
+
 {"flood": flood, "order": order, "close_id": close_id, "close_full": close_full,
  "reset": reset, "evict": evict, "loops": loops, "after_close": after_close,
- "head": head}[mode]()
+ "head": head, "cork_chunk": cork_chunk, "cork_trap": cork_trap,
+ "utf8_failfast": utf8_failfast}[mode]()

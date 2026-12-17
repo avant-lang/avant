@@ -3,11 +3,7 @@
 #define _DEFAULT_SOURCE
 #include "avant_rt.h"
 #include "avant_gc.h"
-#include "libusockets.h"
-/* For LIBUS_SOCKET_READABLE and LIBUS_SOCKET_WRITABLE, the events
- * us_poll_change takes: libusockets.h declares the function and keeps
- * the constants in its internal headers. */
-#include "internal/internal.h"
+#include "http_transport.c"
 #include "picohttpparser.h"
 
 #include <arpa/inet.h>
@@ -34,6 +30,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 /* The address conversion is called through its plain symbol. With
    _FORTIFY_SOURCE, glibc 2.42's headers route inet_ntop to

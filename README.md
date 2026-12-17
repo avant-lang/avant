@@ -4035,7 +4035,7 @@ The useful two: `AVANT_HEAP_MAX_MB` to cap a service, `AVANT_GC_STATS` to see wh
 
 ## C interop
 
-Declare C functions in a `lib` block and call them through its name; the standard library uses this for PCRE2, SQLite, OpenSSL, and uSockets.
+Declare C functions in a `lib` block and call them through its name; the standard library uses this for PCRE2, SQLite, OpenSSL, and the built-in runtime helpers.
 
 ```avant
 lib c {
@@ -4442,7 +4442,7 @@ avant run app.av --lib z
 
 A project's own C, and the C a package wraps, can be named once in `avant.toml` instead ([C in a package](#c-in-a-package)).
 
-The C and math libraries need no flag; the standard library's C libraries (PCRE2, uSockets, picohttpparser) are compiled into the runtime shipped with `avant`, while SQLite (vendored) and OpenSSL (`std.tls`) are linked on demand.
+The C and math libraries need no flag; the standard library's C libraries (PCRE2, picohttpparser) are compiled into the runtime shipped with `avant`, while SQLite (vendored) and OpenSSL (`std.tls`) are linked on demand.
 
 ### avant bind
 
@@ -4800,7 +4800,7 @@ Each module is imported on its own and links only its own C library: a program t
 | --- | --- | --- |
 | [`std.json`](#stdjson) | `json.Json.parse`, a document to walk, `JsonBuilder` | pure Avant |
 | [`std.regex`](#stdregex) | `regex.Regex.compile`, `Match` values, replace and split | PCRE2, and built-in DFA/PikeVM scanners for literal patterns |
-| [`std.http`](#stdhttp) | HTTP server and client (`http.listen`, `http.listen_unix`, `http.get`, `http.serve_workers`), WebSocket server | uSockets and picohttpparser |
+| [`std.http`](#stdhttp) | HTTP server and client (`http.listen`, `http.listen_unix`, `http.get`, `http.serve_workers`), WebSocket server | built-in epoll transport and picohttpparser |
 | [`std.ws`](#websocket-client) | the WebSocket client, `ws.connect(url)` | `std.http` |
 | [`std.tls`](#stdtls) | TLS client and server (`tls.connect`, `tls.listen`), TCP + STARTTLS, HTTPS, and WSS | system OpenSSL (`-lssl -lcrypto`), linked on demand |
 | [`std.sqlite`](#stdsqlite) | embedded SQLite database (`sqlite.open`, prepared statements, transactions) | vendored SQLite 3.54.1 amalgamation, linked on demand |
@@ -5093,7 +5093,7 @@ fn main {
 | `max_connections(n)`: the open connections | 10000, at most the file-descriptor limit less 64 and 8 a loop | the loop's longest idle connection is closed; with none idle, the new one |
 | `shutdown_timeout(ms)`: how long `close` waits for what it left to finish (an answer being sent, a WebSocket's closing handshake) | 30000 ms | those connections are closed and `serve` returns |
 | `websocket_idle_timeout(ms)`: how long a WebSocket connection may receive nothing before it is pinged, counted as `idle_timeout` (at most 14280000) | 30000 ms | a ping; a pong or anything else starts it again; when it passes again with nothing received, the connection is closed (1006 to its close handler) |
-| `idle_timeout(ms)`: how long an HTTP connection may stay idle, no request bytes in and no answer bytes out (at most 14280000) | 30000 ms | the connection is closed, no earlier than `ms` and less than 8 s after it (uSockets counts in 4-second ticks; past 952000 ms in minutes, less than 2 minutes after) |
+| `idle_timeout(ms)`: how long an HTTP connection may stay idle, no request bytes in and no answer bytes out (at most 14280000) | 30000 ms | the connection is closed, no earlier than `ms` and less than 8 s after it (the event loop counts in 4-second ticks; past 952000 ms in minutes, less than 2 minutes after) |
 
 <!-- check: compile -->
 ```avant

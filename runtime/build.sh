@@ -121,7 +121,7 @@ prefix="-ffile-prefix-map=$root=runtime"
 # An instrumented build (--sanitize) adds its instrumentation here, so the
 # vendored libraries take it too.
 harden="-fstack-protector-strong -fstack-clash-protection -fcf-protection=full -D_FORTIFY_SOURCE=3 -Wformat -Wformat-security${san_cflags:+ $san_cflags}"
-cflags="-O3 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix -I$root -I$root/third_party/zmij -I$root/third_party/uSockets/src -I$root/third_party/picohttpparser -DLIBUS_NO_SSL"
+cflags="-O3 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix -I$root -I$root/third_party/zmij -I$root/third_party/picohttpparser"
 
 # The translation units compile at once: par starts a command in the
 # background, par_wait waits for every one started and stops the build when
@@ -344,14 +344,9 @@ ld -r -o "$out/avant_http_merged.o" "$out/avant_http.o" "$out/picohttpparser.o"
 mv "$out/avant_http_merged.o" "$out/avant_http.o"
 rm -f "$out/picohttpparser.o" "$out/libbase64.o"
 
-us="$root/third_party/uSockets/src"
-compile "$us/bsd.c" "$out/us_bsd.o"
-compile "$us/context.c" "$out/us_context.o"
-compile "$us/loop.c" "$out/us_loop.o"
-compile "$us/socket.c" "$out/us_socket.o"
-compile "$us/udp.c" "$out/us_udp.o"
-compile "$us/eventing/epoll_kqueue.c" "$out/us_epoll_kqueue.o"
-par_wait
+# The HTTP/WebSocket transport lives in runtime/http/http_transport.c (folded
+# into avant_http.o); remove any stale uSockets objects.
+rm -f "$out"/us_*.o
 
 # The hot functions' own place. A function of runtime/hot.txt (the
 # runtime's functions that take a large share of some benchmark program's

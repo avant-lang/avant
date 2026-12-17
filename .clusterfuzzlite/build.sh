@@ -12,7 +12,7 @@ rt=runtime
 src=tests/fuzz/http
 w=$WORK/avant
 mkdir -p "$w"
-inc="-I$rt -I$rt/third_party/uSockets/src -I$rt/third_party/picohttpparser -DLIBUS_NO_SSL"
+inc="-I$rt -I$rt/third_party/picohttpparser"
 # shellcheck disable=SC2046 # one object a word
 ar rcs "$w/rt.a" $(ls "$rt"/build/*.o | grep -v -e '/avant_http\.o$' -e '/avant_llvm\.o$')
 # shellcheck disable=SC2086 # the flags' words

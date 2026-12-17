@@ -204,7 +204,7 @@ def lines_of(path):
 # confirmation run on the release's code. The instruments of a final (the
 # sanitizer passes, coverage, the checked mode, the suite's rounds, ...)
 # are not carried: they run on the release's code.
-HTTP_SERVER = ["runtime/avant_http.c", "runtime/http/", "runtime/third_party/picohttpparser", "runtime/third_party/uSockets"]
+HTTP_SERVER = ["runtime/avant_http.c", "runtime/http/", "runtime/third_party/picohttpparser"]
 FUZZ_C = {
     "json": ["lib/std/json.av"],
     "json_decode": ["lib/std/json.av", "compiler/checker/json_codec.av"],

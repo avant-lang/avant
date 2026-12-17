@@ -158,11 +158,7 @@ static void ws_client_flush(WsClient *c) {
   pthread_mutex_unlock(&c->mu);
 }
 
-/* The masks and the key from getrandom(2): one system call, no
- * descriptor (each frame opened, read and closed /dev/urandom: three
- * calls and a FILE). /dev/urandom stays the fallback where the call is
- * missing, rand() the last. */
-static void ws_client_random(unsigned char *out, size_t n) {
+static void ws_client_random_fill(unsigned char *out, size_t n) {
   size_t got = 0;
   while (got < n) {
     ssize_t r = getrandom(out + got, n - got, 0);
@@ -185,6 +181,27 @@ static void ws_client_random(unsigned char *out, size_t n) {
     fprintf(stderr, "avant runtime: CSPRNG failure in ws_client_random\n");
     abort();
   }
+}
+
+/* Buffered fork-safe CSPRNG from getrandom(2): refills 1024 bytes per syscall
+ * (256 four-byte client masks) and wipes consumed bytes for forward secrecy. */
+static void ws_client_random(unsigned char *out, size_t n) {
+  static __thread unsigned char t_rng_buf[1024];
+  static __thread size_t t_rng_off = 1024;
+  static __thread pid_t t_rng_pid = 0;
+  if (n > 256) {
+    ws_client_random_fill(out, n);
+    return;
+  }
+  pid_t pid = getpid();
+  if (pid != t_rng_pid || t_rng_off + n > sizeof(t_rng_buf)) {
+    ws_client_random_fill(t_rng_buf, sizeof(t_rng_buf));
+    t_rng_off = 0;
+    t_rng_pid = pid;
+  }
+  memcpy(out, t_rng_buf + t_rng_off, n);
+  memset(t_rng_buf + t_rng_off, 0, n);
+  t_rng_off += n;
 }
 
 /* Queue one masked client frame. Loop thread flushes. */
@@ -231,8 +248,10 @@ static int ws_client_send_frame(WsClient *c, int opcode, const char *payload,
   framed = (char *)malloc(framed_len ? framed_len : 1);
   if (!framed) { return 2; }
   memcpy(framed, header, header_len);
-  for (i = 0; i < len; i++) {
-    framed[header_len + i] = (char)(payload[i] ^ mask[i & 3]);
+  if (len > 0) {
+    uint32_t m32;
+    memcpy(&m32, mask, 4);
+    ws_copy_mask((unsigned char *)framed + header_len, (const unsigned char *)payload, len, m32);
   }
   node = (WsOut *)calloc(1, sizeof(WsOut));
   if (!node) { free(framed); return 2; }

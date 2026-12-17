@@ -119,6 +119,9 @@ fn test_http_edges(c: Checks) {
   thread_fail = spawn { client(work, cl, "thread_fail", "1", fault_so, "AVANT_FAULT=thread:EAGAIN") }
   mark = "${work}/lookup.mark"
   lookup = spawn { client(work, cl, "lookup", mark, slow_so, "AVANT_TEST_LOOKUP_MARK=${mark}") }
+  cork_chunk = spawn { peer(root, work, "cork_chunk", server, 0, "", "") }
+  cork_trap = spawn { peer(root, work, "cork_trap", server, 0, "", "") }
+  utf8_failfast = spawn { peer(root, work, "utf8_failfast", server, 0, "", "") }
 
   // A frame past max_message fails the connection with 1009; the 64 MiB
   // the peer then sends were all kept by the server.
@@ -140,6 +143,9 @@ fn test_http_edges(c: Checks) {
   c.eq_str(head.join() ?? "trapped", "head=the response head from 127.0.0.1:PORT is larger than 16384 bytes", "the client stops at a response head past 16384 bytes")
   c.eq_str(thread_fail.join() ?? "trapped", "failed 20, descriptors lost 0 (status 0)", "ws.connect whose thread cannot start closes its socket")
   c.eq_str(lookup.join() ?? "trapped", "collected at once; then could not connect to slow.invalid:80 (status 0)", "a task's host lookup does not hold another thread's collection")
+  c.eq_str(cork_chunk.join() ?? "trapped", "cork_chunk=frames [(2, 3000), (2, 3000)]", "corked WebSocket replies larger than ws_write_chunk flush without stalling")
+  c.eq_str(cork_trap.join() ?? "trapped", "cork_trap=close 1011", "a trapped WebSocket handler with corked replies still sends close 1011")
+  c.eq_str(utf8_failfast.join() ?? "trapped", "utf8_failfast=close 1007", "fragmented WebSocket text frames fail fast with 1007 on invalid UTF-8 before FIN")
 }
 
 fn main: Int {

@@ -96,7 +96,7 @@ done
 install -m 644 "$root/LICENSE" "$dir/LICENSE"
 tp="$root/runtime/third_party"
 install -D -m 644 "$tp/NOTICE.md" "$dir/third_party/NOTICE.md"
-for f in pcre2/LICENCE.md pcre2/AUTHORS.md pcre2/deps/sljit/LICENSE uSockets/LICENSE; do
+for f in pcre2/LICENCE.md pcre2/AUTHORS.md pcre2/deps/sljit/LICENSE; do
   [ -f "$tp/$f" ] || fail "third-party license is missing: runtime/third_party/$f"
   install -D -m 644 "$tp/$f" "$dir/third_party/$f"
 done
