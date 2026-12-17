@@ -1154,6 +1154,7 @@ int32_t avant_str_view_test(const char *s);
  * (the base's terminator ends them, and the call keeps the base where it
  * is); any other view, a fresh terminated copy (a collecting call then). */
 char *avant_str_c_arg(const char *s);
+int64_t avant_cpu_features(void);
 
 static inline void avant_str_tag(void *payload) {
   if (payload) {

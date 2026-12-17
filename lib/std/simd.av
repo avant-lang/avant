@@ -9,8 +9,20 @@
 // compiles to a single AVX2 instruction under --cpu=v3 (or two SSE2
 // instructions on the baseline target, keeping shipped binaries portable).
 lib simdc {
+  fun avant_cpu_features: Int
   fun avant_simd_load_u8x16(data: Bytes, off: Int): U8x16
   fun avant_simd_load_u8x32(data: Bytes, off: Int): U8x32
+  fun avant_simd_u8x16_swizzle(a0: UInt64, a1: UInt64, i0: UInt64, i1: UInt64): U8x16
+  fun avant_simd_u8x32_swizzle(a0: UInt64, a1: UInt64, a2: UInt64, a3: UInt64, i0: UInt64, i1: UInt64, i2: UInt64, i3: UInt64): U8x32
+  fun avant_simd_clmul_00(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64): U8x16
+  fun avant_simd_clmul_01(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64): U8x16
+  fun avant_simd_clmul_10(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64): U8x16
+  fun avant_simd_clmul_11(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64): U8x16
+  fun avant_simd_sha256_rnds2(c0: UInt64, c1: UInt64, a0: UInt64, a1: UInt64, k0: UInt64, k1: UInt64): U8x16
+  fun avant_simd_sha256_msg1(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64): U8x16
+  fun avant_simd_sha256_msg2(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64): U8x16
+  fun avant_simd_u32x4_add(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64): U8x16
+  fun avant_simd_u32x4_bswap(a0: UInt64, a1: UInt64): U8x16
   fun avant_simd_u8x16_eq(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64): UInt64
   fun avant_simd_u8x16_lt(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64): UInt64
   fun avant_simd_u8x16_le(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64): UInt64
@@ -175,4 +187,85 @@ pub fn (me: U8x32) low16: U8x16 {
 
 pub fn (me: U8x32) high16: U8x16 {
   U8x16 { lo: me.w2, hi: me.w3 }
+}
+
+// Runtime-detected CPU SIMD/crypto feature bitmask (cached once via CPUID).
+// Returns 0 on unsupported architectures or when AVANT_CPU_PORTABLE=1.
+pub fn cpu_features: Int {
+  simdc.avant_cpu_features()
+}
+
+pub fn cpu_has_ssse3: Bool { (simdc.avant_cpu_features() & 1) != 0 }
+pub fn cpu_has_sse41: Bool { (simdc.avant_cpu_features() & 2) != 0 }
+pub fn cpu_has_sse42: Bool { (simdc.avant_cpu_features() & 4) != 0 }
+pub fn cpu_has_pclmul: Bool { (simdc.avant_cpu_features() & 8) != 0 }
+pub fn cpu_has_avx: Bool { (simdc.avant_cpu_features() & 16) != 0 }
+pub fn cpu_has_avx2: Bool { (simdc.avant_cpu_features() & 32) != 0 }
+pub fn cpu_has_bmi1: Bool { (simdc.avant_cpu_features() & 64) != 0 }
+pub fn cpu_has_bmi2: Bool { (simdc.avant_cpu_features() & 128) != 0 }
+pub fn cpu_has_sha: Bool { (simdc.avant_cpu_features() & 256) != 0 }
+pub fn cpu_has_aes: Bool { (simdc.avant_cpu_features() & 512) != 0 }
+
+// Byte-table shuffle (x86 PSHUFB semantics: high bit of idx lane yields 0).
+// Call only inside a @target_feature("ssse3") function guarded by cpu_has_ssse3().
+@target_feature("ssse3")
+pub fn (me: U8x16) swizzle(idx: U8x16): U8x16 {
+  simdc.avant_simd_u8x16_swizzle(me.lo, me.hi, idx.lo, idx.hi)
+}
+
+// In-lane 2x16 byte-table shuffle (x86 VPSHUFB semantics).
+// Call only inside a @target_feature("avx2") function guarded by cpu_has_avx2().
+@target_feature("avx2")
+pub fn (me: U8x32) swizzle(idx: U8x32): U8x32 {
+  simdc.avant_simd_u8x32_swizzle(me.w0, me.w1, me.w2, me.w3, idx.w0, idx.w1, idx.w2, idx.w3)
+}
+
+// Carry-less 64x64 -> 128-bit multiply (x86 PCLMULQDQ).
+// Call only inside a @target_feature("pclmul") function guarded by cpu_has_pclmul().
+@target_feature("pclmul")
+pub fn clmul_00(a: U8x16, b: U8x16): U8x16 {
+  simdc.avant_simd_clmul_00(a.lo, a.hi, b.lo, b.hi)
+}
+
+@target_feature("pclmul")
+pub fn clmul_01(a: U8x16, b: U8x16): U8x16 {
+  simdc.avant_simd_clmul_01(a.lo, a.hi, b.lo, b.hi)
+}
+
+@target_feature("pclmul")
+pub fn clmul_10(a: U8x16, b: U8x16): U8x16 {
+  simdc.avant_simd_clmul_10(a.lo, a.hi, b.lo, b.hi)
+}
+
+@target_feature("pclmul")
+pub fn clmul_11(a: U8x16, b: U8x16): U8x16 {
+  simdc.avant_simd_clmul_11(a.lo, a.hi, b.lo, b.hi)
+}
+
+// SHA-256 hardware instructions (x86 SHA-NI) operating on 4x32-bit lanes packed
+// in little-endian order inside U8x16. Call only inside @target_feature("sha")
+// guarded by cpu_has_sha().
+@target_feature("sha")
+pub fn sha256_rnds2(cdgh: U8x16, abef: U8x16, wk: U8x16): U8x16 {
+  simdc.avant_simd_sha256_rnds2(cdgh.lo, cdgh.hi, abef.lo, abef.hi, wk.lo, wk.hi)
+}
+
+@target_feature("sha")
+pub fn sha256_msg1(v0: U8x16, v1: U8x16): U8x16 {
+  simdc.avant_simd_sha256_msg1(v0.lo, v0.hi, v1.lo, v1.hi)
+}
+
+@target_feature("sha")
+pub fn sha256_msg2(v0: U8x16, v1: U8x16): U8x16 {
+  simdc.avant_simd_sha256_msg2(v0.lo, v0.hi, v1.lo, v1.hi)
+}
+
+// Wrapping 4x32-bit lane addition inside U8x16 (portable, lowers to PADDD/VPADDD).
+pub fn (me: U8x16) add_u32(other: U8x16): U8x16 {
+  simdc.avant_simd_u32x4_add(me.lo, me.hi, other.lo, other.hi)
+}
+
+// Byte-swap each 32-bit lane inside U8x16 (portable).
+pub fn (me: U8x16) bswap_u32: U8x16 {
+  simdc.avant_simd_u32x4_bswap(me.lo, me.hi)
 }

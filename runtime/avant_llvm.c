@@ -421,6 +421,32 @@ static int32_t finish_module(LLVMModuleRef mod, const char *passes, int32_t leve
       char *host = LLVMGetHostCPUName();
       char *features = LLVMGetHostCPUFeatures();
       tm = LLVMCreateTargetMachine(target, triple, host, features, codegen_level(level), LLVMRelocPIC, LLVMCodeModelDefault);
+      if (features && features[0]) {
+        /* A function-level target-features attribute replaces TargetFS in LLVM
+         * rather than appending to it; prepend host TargetFS so masked-off
+         * features (e.g. -avx512f) stay preserved under --cpu=native. */
+        size_t flen = strlen(features);
+        LLVMContextRef ctx = LLVMGetModuleContext(mod);
+        for (LLVMValueRef fn = LLVMGetFirstFunction(mod); fn; fn = LLVMGetNextFunction(fn)) {
+          LLVMAttributeRef attr = LLVMGetStringAttributeAtIndex(fn, LLVMAttributeFunctionIndex, "target-features", 15);
+          if (attr) {
+            unsigned vlen = 0;
+            const char *val = LLVMGetStringAttributeValue(attr, &vlen);
+            if (val && vlen > 0) {
+              char *merged = (char *)malloc(flen + 1 + vlen + 1);
+              if (merged) {
+                memcpy(merged, features, flen);
+                merged[flen] = ',';
+                memcpy(merged + flen + 1, val, vlen);
+                merged[flen + 1 + vlen] = '\0';
+                LLVMRemoveStringAttributeAtIndex(fn, LLVMAttributeFunctionIndex, "target-features", 15);
+                LLVMAddAttributeAtIndex(fn, LLVMAttributeFunctionIndex, LLVMCreateStringAttribute(ctx, "target-features", 15, merged, (unsigned)(flen + 1 + vlen)));
+                free(merged);
+              }
+            }
+          }
+        }
+      }
       LLVMDisposeMessage(host);
       LLVMDisposeMessage(features);
     } else {

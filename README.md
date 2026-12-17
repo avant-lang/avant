@@ -5819,6 +5819,13 @@ fn main {
 | `v.bit_and(w)`, `v.bit_or(w)`, `v.bit_xor(w)`, `v.bit_not()` | `U8x16` / `U8x32` | bitwise lane operations |
 | `v.lane(i)` | `Int` | extracts unsigned byte `0..255` at lane `i`; traps if out of range |
 | `v32.low16()`, `v32.high16()` | `U8x16` | splits a `U8x32` into its lower and upper 16 bytes |
+| `v.add_u32(w)`, `v.bswap_u32()` | `U8x16` | portable wrapping 4×32-bit lane add and per-lane byte swap |
+| `simd.cpu_features()`, `simd.cpu_has_*()` | `Int` / `Bool` | cached runtime CPUID feature bitmask and checks (`ssse3`, `sse41`, `sse42`, `pclmul`, `avx`, `avx2`, `bmi1`, `bmi2`, `sha`, `aes`); checks OSXSAVE/XGETBV for AVX/AVX2 and returns `0` when `AVANT_CPU_PORTABLE=1` |
+| `v16.swizzle(idx)`, `v32.swizzle(idx)` | `U8x16` / `U8x32` | byte-table shuffle (`PSHUFB` / in-lane `VPSHUFB`); guard with `cpu_has_ssse3()` / `cpu_has_avx2()` |
+| `simd.clmul_{00,01,10,11}(a, b)` | `U8x16` | 64×64→128 carry-less multiply (`PCLMULQDQ`); guard with `cpu_has_pclmul()` |
+| `simd.sha256_{rnds2,msg1,msg2}(...)` | `U8x16` | SHA-256 hardware round and message-schedule ops (`SHA-NI`); guard with `cpu_has_sha()` |
+
+Functions may be annotated with `@target_feature("ssse3")`, `@target_feature("avx2")`, or comma-separated feature names from `ssse3`, `sse4.1`, `sse4.2`, `pclmul`, `avx`, `avx2`, `bmi1`, `bmi2`, `sha`, `aes` (disallowed on `main` and non-functions). LLVM emits per-function `target-features` without raising the binary's configured ELF ISA requirement, and refuses to inline a higher-feature callee into a lower-feature caller; always guard calls with the matching `simd.cpu_has_*()` check.
 
 ### std.time
 

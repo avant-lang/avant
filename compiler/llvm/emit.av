@@ -148,6 +148,9 @@ pub fn ll_emit_module(m: MModule, inline_fast: Bool, shadows: Bool): String {
     out.push_str("attributes #1 = { cold noinline noreturn nounwind \"frame-pointer\"=\"all\" \"probe-stack\"=\"inline-asm\" }\n")
   }
   out.push_str("attributes #2 = { cold }\n")
+  for fi, feats in e.feat_attrs {
+    out.push_str("attributes #${3 + fi} = { nounwind \"frame-pointer\"=\"all\" \"probe-stack\"=\"inline-asm\" \"target-features\"=\"${feats}\" }\n")
+  }
   ll_loop_md(e, out)
   out.to_s()
 }
@@ -655,12 +658,22 @@ fn ll_function(e: LlEmit, f: MFunc) {
     }
     e.out.push_str("i32 %caller.site")
   }
+  attr_num = 0
+  if f.target_features.size > 0 {
+    if existing = e.feat_attr_idx.get(f.target_features) {
+      attr_num = existing
+    } else {
+      attr_num = 3 + e.feat_attrs.size
+      e.feat_attrs.push(f.target_features)
+      e.feat_attr_idx[f.target_features] = attr_num
+    }
+  }
   if e.m.globals.size > 0 && f.symbol.ends_with("/__consts") {
     // The start-up stays a call of its own: the slots it writes are
     // read as never changing (ll_const_facts) only outside it.
-    e.out.push_str(") noinline #0 {\nalloca:\n")
+    e.out.push_str(") noinline #${attr_num} {\nalloca:\n")
   } else {
-    e.out.push_str(") #0 {\nalloca:\n")
+    e.out.push_str(") #${attr_num} {\nalloca:\n")
   }
   e.label = "alloca"
   // The frame record first: a slot local's address is in it.
@@ -1038,6 +1051,9 @@ fn ll_call(e: LlEmit, st: MStmt) {
       ll_simd_load(e, st, if x.name == "avant_simd_load_u8x16" { 2 } else { 4 })
       return
     }
+    if x.name.starts_with("avant_simd_") && ll_simd_vec_op(e, st, x.name) {
+      return
+    }
     if ll_cabi_needed(e.ts, sig) || ll_cabi_needed(e.ts, x.sig) {
       // An aggregate at the C boundary (emit_cabi.av); the
       // destination is written there.
@@ -1368,23 +1384,26 @@ fn ll_simd_load(e: LlEmit, st: MStmt, words: Int) {
     e.line("${ep} = getelementptr inbounds i8, ptr ${base}, i64 ${off}")
     vec = e.tmp()
     e.line("${vec} = load <${words} x i64>, ptr ${ep}, align 1, !invariant.load !13")
-    rty = ll_type_text(e.ts, e.f.locals[st.dest].ty)
-    cur = "poison"
-    i = 0
-    while i < words {
-      wi = e.tmp()
-      e.line("${wi} = extractelement <${words} x i64> ${vec}, i32 ${i}")
-      nxt = e.tmp()
-      e.line("${nxt} = insertvalue ${rty} ${cur}, i64 ${wi}, ${i}")
-      cur = nxt
-      i = i + 1
-    }
-    e.store_local(st.dest, cur)
+    ll_store_u64_vec(e, st.dest, vec, words)
   }
 }
 
-fn ll_pack_u8_vec(e: LlEmit, xs: Array(String), start: Int, words: Int): String {
-  lanes = words * 8
+fn ll_store_u64_vec(e: LlEmit, dest: Int, vec: String, words: Int) {
+  rty = ll_type_text(e.ts, e.f.locals[dest].ty)
+  cur = "poison"
+  i = 0
+  while i < words {
+    wi = e.tmp()
+    e.line("${wi} = extractelement <${words} x i64> ${vec}, i32 ${i}")
+    nxt = e.tmp()
+    e.line("${nxt} = insertvalue ${rty} ${cur}, i64 ${wi}, ${i}")
+    cur = nxt
+    i = i + 1
+  }
+  e.store_local(dest, cur)
+}
+
+fn ll_pack_u64_vec(e: LlEmit, xs: Array(String), start: Int, words: Int): String {
   cur = "poison"
   i = 0
   while i < words {
@@ -1393,9 +1412,123 @@ fn ll_pack_u8_vec(e: LlEmit, xs: Array(String), start: Int, words: Int): String 
     cur = nxt
     i = i + 1
   }
+  cur
+}
+
+fn ll_pack_u8_vec(e: LlEmit, xs: Array(String), start: Int, words: Int): String {
+  lanes = words * 8
+  cur = ll_pack_u64_vec(e, xs, start, words)
   v = e.tmp()
   e.line("${v} = bitcast <${words} x i64> ${cur} to <${lanes} x i8>")
   v
+}
+
+fn ll_pack_u32_vec(e: LlEmit, xs: Array(String), start: Int): String {
+  cur = ll_pack_u64_vec(e, xs, start, 2)
+  v = e.tmp()
+  e.line("${v} = bitcast <2 x i64> ${cur} to <4 x i32>")
+  v
+}
+
+fn ll_simd_vec_op(e: LlEmit, st: MStmt, name: String): Bool {
+  if name == "avant_simd_u8x16_swizzle" && st.args.size == 4 {
+    xs: Array(String) = []
+    for a in st.args { xs.push(e.value(a)) }
+    if st.dest < 0 { return true }
+    va = ll_pack_u8_vec(e, xs, 0, 2)
+    vb = ll_pack_u8_vec(e, xs, 2, 2)
+    e.need_intrinsic("declare <16 x i8> @llvm.x86.ssse3.pshuf.b.128(<16 x i8>, <16 x i8>)")
+    r = e.tmp()
+    e.line("${r} = call <16 x i8> @llvm.x86.ssse3.pshuf.b.128(<16 x i8> ${va}, <16 x i8> ${vb})")
+    rb = e.tmp()
+    e.line("${rb} = bitcast <16 x i8> ${r} to <2 x i64>")
+    ll_store_u64_vec(e, st.dest, rb, 2)
+    return true
+  }
+  if name == "avant_simd_u8x32_swizzle" && st.args.size == 8 {
+    xs: Array(String) = []
+    for a in st.args { xs.push(e.value(a)) }
+    if st.dest < 0 { return true }
+    va = ll_pack_u8_vec(e, xs, 0, 4)
+    vb = ll_pack_u8_vec(e, xs, 4, 4)
+    e.need_intrinsic("declare <32 x i8> @llvm.x86.avx2.pshuf.b(<32 x i8>, <32 x i8>)")
+    r = e.tmp()
+    e.line("${r} = call <32 x i8> @llvm.x86.avx2.pshuf.b(<32 x i8> ${va}, <32 x i8> ${vb})")
+    rb = e.tmp()
+    e.line("${rb} = bitcast <32 x i8> ${r} to <4 x i64>")
+    ll_store_u64_vec(e, st.dest, rb, 4)
+    return true
+  }
+  if (name == "avant_simd_clmul_00" || name == "avant_simd_clmul_01" || name == "avant_simd_clmul_10" || name == "avant_simd_clmul_11") && st.args.size == 4 {
+    xs: Array(String) = []
+    for a in st.args { xs.push(e.value(a)) }
+    if st.dest < 0 { return true }
+    imm = if name == "avant_simd_clmul_00" { 0 } else if name == "avant_simd_clmul_01" { 1 } else if name == "avant_simd_clmul_10" { 16 } else { 17 }
+    va = ll_pack_u64_vec(e, xs, 0, 2)
+    vb = ll_pack_u64_vec(e, xs, 2, 2)
+    e.need_intrinsic("declare <2 x i64> @llvm.x86.pclmulqdq(<2 x i64>, <2 x i64>, i8)")
+    r = e.tmp()
+    e.line("${r} = call <2 x i64> @llvm.x86.pclmulqdq(<2 x i64> ${va}, <2 x i64> ${vb}, i8 ${imm})")
+    ll_store_u64_vec(e, st.dest, r, 2)
+    return true
+  }
+  if name == "avant_simd_sha256_rnds2" && st.args.size == 6 {
+    xs: Array(String) = []
+    for a in st.args { xs.push(e.value(a)) }
+    if st.dest < 0 { return true }
+    vc = ll_pack_u32_vec(e, xs, 0)
+    va = ll_pack_u32_vec(e, xs, 2)
+    vk = ll_pack_u32_vec(e, xs, 4)
+    e.need_intrinsic("declare <4 x i32> @llvm.x86.sha256rnds2(<4 x i32>, <4 x i32>, <4 x i32>)")
+    r = e.tmp()
+    e.line("${r} = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> ${vc}, <4 x i32> ${va}, <4 x i32> ${vk})")
+    rb = e.tmp()
+    e.line("${rb} = bitcast <4 x i32> ${r} to <2 x i64>")
+    ll_store_u64_vec(e, st.dest, rb, 2)
+    return true
+  }
+  if (name == "avant_simd_sha256_msg1" || name == "avant_simd_sha256_msg2") && st.args.size == 4 {
+    xs: Array(String) = []
+    for a in st.args { xs.push(e.value(a)) }
+    if st.dest < 0 { return true }
+    va = ll_pack_u32_vec(e, xs, 0)
+    vb = ll_pack_u32_vec(e, xs, 2)
+    intr = if name == "avant_simd_sha256_msg1" { "llvm.x86.sha256msg1" } else { "llvm.x86.sha256msg2" }
+    e.need_intrinsic("declare <4 x i32> @${intr}(<4 x i32>, <4 x i32>)")
+    r = e.tmp()
+    e.line("${r} = call <4 x i32> @${intr}(<4 x i32> ${va}, <4 x i32> ${vb})")
+    rb = e.tmp()
+    e.line("${rb} = bitcast <4 x i32> ${r} to <2 x i64>")
+    ll_store_u64_vec(e, st.dest, rb, 2)
+    return true
+  }
+  if name == "avant_simd_u32x4_add" && st.args.size == 4 {
+    xs: Array(String) = []
+    for a in st.args { xs.push(e.value(a)) }
+    if st.dest < 0 { return true }
+    va = ll_pack_u32_vec(e, xs, 0)
+    vb = ll_pack_u32_vec(e, xs, 2)
+    r = e.tmp()
+    e.line("${r} = add <4 x i32> ${va}, ${vb}")
+    rb = e.tmp()
+    e.line("${rb} = bitcast <4 x i32> ${r} to <2 x i64>")
+    ll_store_u64_vec(e, st.dest, rb, 2)
+    return true
+  }
+  if name == "avant_simd_u32x4_bswap" && st.args.size == 2 {
+    xs: Array(String) = []
+    for a in st.args { xs.push(e.value(a)) }
+    if st.dest < 0 { return true }
+    va = ll_pack_u32_vec(e, xs, 0)
+    e.need_intrinsic("declare <4 x i32> @llvm.bswap.v4i32(<4 x i32>)")
+    r = e.tmp()
+    e.line("${r} = call <4 x i32> @llvm.bswap.v4i32(<4 x i32> ${va})")
+    rb = e.tmp()
+    e.line("${rb} = bitcast <4 x i32> ${r} to <2 x i64>")
+    ll_store_u64_vec(e, st.dest, rb, 2)
+    return true
+  }
+  false
 }
 
 fn ll_simd_op(e: LlEmit, name: String, args: Array(MOperand)): String {

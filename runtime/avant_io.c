@@ -2997,3 +2997,65 @@ void avant_io_wait_child(int32_t pid) {
     wait_end();
   }
 }
+
+#if defined(__x86_64__)
+#include <cpuid.h>
+#endif
+
+static uint64_t g_avant_cpu_features = 0;
+static pthread_once_t g_avant_cpu_once = PTHREAD_ONCE_INIT;
+
+static void avant_cpu_features_init(void) {
+  uint64_t mask = 1ULL << 62;
+#if defined(__x86_64__)
+  int force_portable = 0;
+  /* Use pthread_mutex_lock (not avant_gc_lock): avant_cpu_features is declared
+   * non-collecting (mcc_never) and runs inside pthread_once, so entering a GC
+   * safepoint here would leave caller roots untraced and could deadlock STW. */
+  pthread_mutex_lock(&avant_env_mu);
+  {
+    const char *env = getenv("AVANT_CPU_PORTABLE");
+    force_portable = env && strcmp(env, "1") == 0;
+  }
+  pthread_mutex_unlock(&avant_env_mu);
+  if (!force_portable) {
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    unsigned max = __get_cpuid_max(0, 0);
+    int os_avx = 0;
+    if (max >= 1 && __get_cpuid(1, &a, &b, &c, &d)) {
+      if (c & (1u << 9)) mask |= 1ULL << 0;   /* ssse3 */
+      if (c & (1u << 19)) mask |= 1ULL << 1;  /* sse4.1 */
+      if (c & (1u << 20)) mask |= 1ULL << 2;  /* sse4.2 */
+      if (c & (1u << 1)) mask |= 1ULL << 3;   /* pclmul */
+      if (c & (1u << 25)) mask |= 1ULL << 9;  /* aes */
+      if (c & (1u << 27)) {
+        unsigned lo = 0, hi = 0;
+        __asm__ __volatile__("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+        (void)hi;
+        if ((lo & 6u) == 6u && (c & (1u << 28))) {
+          os_avx = 1;
+          mask |= 1ULL << 4; /* avx */
+        }
+      }
+    }
+    if (max >= 7 && __get_cpuid_count(7, 0, &a, &b, &c, &d)) {
+      if (os_avx && (b & (1u << 5))) mask |= 1ULL << 5; /* avx2 */
+      if (b & (1u << 3)) mask |= 1ULL << 6;             /* bmi1 */
+      if (b & (1u << 8)) mask |= 1ULL << 7;             /* bmi2 */
+      if (b & (1u << 29)) mask |= 1ULL << 8;            /* sha */
+    }
+  }
+#endif
+  __atomic_store_n(&g_avant_cpu_features, mask, __ATOMIC_RELEASE);
+}
+
+/* Cached bitmask of runtime-verified CPU SIMD/crypto features (0 on
+ * unsupported architectures or when AVANT_CPU_PORTABLE=1). */
+int64_t avant_cpu_features(void) {
+  uint64_t m = __atomic_load_n(&g_avant_cpu_features, __ATOMIC_ACQUIRE);
+  if (m == 0) {
+    pthread_once(&g_avant_cpu_once, avant_cpu_features_init);
+    m = __atomic_load_n(&g_avant_cpu_features, __ATOMIC_ACQUIRE);
+  }
+  return (int64_t)(m & ~(1ULL << 62));
+}
