@@ -206,8 +206,8 @@ def lines_of(path):
 # are not carried: they run on the release's code.
 HTTP_SERVER = ["runtime/avant_http.c", "runtime/http/", "runtime/third_party/picohttpparser", "runtime/third_party/uSockets"]
 FUZZ_C = {
-    "json": ["runtime/avant_json.c", "runtime/third_party/yyjson"],
-    "json_decode": ["runtime/avant_json.c", "runtime/third_party/yyjson", "compiler/checker/json_codec.av"],
+    "json": ["lib/std/json.av"],
+    "json_decode": ["lib/std/json.av", "compiler/checker/json_codec.av"],
     "regex": ["runtime/avant_re.c", "runtime/third_party/pcre2", "compiler/re2c_pat.av"],
     "regex_diff": ["runtime/avant_re.c", "runtime/third_party/pcre2", "compiler/re2c_pat.av"],
     "zlib": ["lib/std/zlib.av"],

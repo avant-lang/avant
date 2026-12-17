@@ -4035,7 +4035,7 @@ The useful two: `AVANT_HEAP_MAX_MB` to cap a service, `AVANT_GC_STATS` to see wh
 
 ## C interop
 
-Declare C functions in a `lib` block and call them through its name; the standard library is built this way, on yyjson, PCRE2, zlib, SQLite, OpenSSL, and uSockets.
+Declare C functions in a `lib` block and call them through its name; the standard library uses this for PCRE2, SQLite, OpenSSL, and uSockets.
 
 ```avant
 lib c {
@@ -4442,7 +4442,7 @@ avant run app.av --lib z
 
 A project's own C, and the C a package wraps, can be named once in `avant.toml` instead ([C in a package](#c-in-a-package)).
 
-The C and math libraries need no flag; the standard library's C libraries (yyjson, PCRE2, zlib, a Base64 codec, uSockets, picohttpparser) are compiled into the runtime shipped with `avant`, while SQLite (vendored) and OpenSSL (`std.tls`) are linked on demand.
+The C and math libraries need no flag; the standard library's C libraries (PCRE2, uSockets, picohttpparser) are compiled into the runtime shipped with `avant`, while SQLite (vendored) and OpenSSL (`std.tls`) are linked on demand.
 
 ### avant bind
 
@@ -4798,7 +4798,7 @@ Each module is imported on its own and links only its own C library: a program t
 
 | Module | Gives you | Stands on |
 | --- | --- | --- |
-| [`std.json`](#stdjson) | `json.Json.parse`, a document to walk, `JsonBuilder` | yyjson |
+| [`std.json`](#stdjson) | `json.Json.parse`, a document to walk, `JsonBuilder` | pure Avant |
 | [`std.regex`](#stdregex) | `regex.Regex.compile`, `Match` values, replace and split | PCRE2, and re2c scanners for literal patterns |
 | [`std.http`](#stdhttp) | HTTP server and client (`http.listen`, `http.listen_unix`, `http.get`, `http.serve_workers`), WebSocket server | uSockets and picohttpparser |
 | [`std.ws`](#websocket-client) | the WebSocket client, `ws.connect(url)` | `std.http` |
@@ -4923,7 +4923,7 @@ fn main {
 
 | Call | Parameters | Result | Errors | Note |
 | --- | --- | --- | --- | --- |
-| `json.Json.parse(text, max_depth = 256, max_bytes: Int? = nil, max_entries: Int? = nil)` | `text: String`; the limits (below) | `Json \| JsonError` | a `JsonError` says what yyjson found and where: `invalid JSON at byte 7: trailing comma is not allowed`, with the byte offset in `e.offset`, an `Int?` (`nil` when there is none); a limit passed is a `JsonError` naming it; a limit below 1 traps | |
+| `json.Json.parse(text, max_depth = 256, max_bytes: Int? = nil, max_entries: Int? = nil)` | `text: String`; the limits (below) | `Json \| JsonError` | a `JsonError` says what the parser found and where: `invalid JSON at byte 7: trailing comma is not allowed`, with the byte offset in `e.offset`, an `Int?` (`nil` when there is none); a limit passed is a `JsonError` naming it; a limit below 1 traps | |
 | `get(key)`, `at(index)`, `first` | `key: String`, `index: Int` | `Json?`: a member by name; an array's element or an object's member value by position | `nil` when there is none, and on a value that is neither an array nor an object | on an object `at(i)` is member `i`'s value in the document's order, a repeated name too, and `key_at(i)` its name |
 | `len` | — | `Int`: the number of members or elements | — | |
 | `key_at(index)` | `index: Int` | `String?`: a member's key | `nil` when there is none | it walks from the first member: to read every member, `members` |
@@ -4941,7 +4941,7 @@ fn main {
 
 | Limit | Default | Refuses |
 | --- | --- | --- |
-| `max_depth` | `256` | arrays and objects nested deeper (the root's depth is 1): `JSON nested deeper than max_depth 256 at byte 4100`, `e.offset` the bracket's; checked by the reader as it goes, an increment and a compare per array or object (yyjson has no limit of its own; a document a million brackets deep used to parse, and any walk by recursion ran out of stack on it) |
+| `max_depth` | `256` | arrays and objects nested deeper (the root's depth is 1): `JSON nested deeper than max_depth 256 at byte 4100`, `e.offset` the bracket's; checked by the reader as it goes, an increment and a compare per array or object, so a document a million brackets deep is refused before recursive walks can exhaust the stack |
 | `max_bytes` | none | a longer text, before anything is allocated: `JSON text of 70000 bytes is over max_bytes 65536` |
 | `max_entries` | none | a document of more values, each array, object, member's name and scalar counted once: `JSON document of 1200 values is over max_entries 1000` |
 

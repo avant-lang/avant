@@ -1371,7 +1371,7 @@ def det_env(root, compiler, tmp):
 
 
 # Units no matrix program reaches: a plant there skips the quick matrix.
-MATRIX_SKIP = {"avant_http.c", "avant_json.c", "avant_os.c"}
+MATRIX_SKIP = {"avant_http.c", "avant_os.c"}
 QUICK_ONLY = ["*__old__young", "*__large__young", "*__pinned__young", "*__tenured__young", "*__survivor__old", "*__mature*", "calls_*", "xcalls_*", "handles_*", "tasks_*", "bufx_*", "big_*", "huge_*", "views_*", "*method*"]
 
 
@@ -1554,7 +1554,7 @@ OWN = {
     "avant_http.c": "test_std_http test_std_http_safety test_http_seam",
     "zlib.av": "test_std_zlib",
     "avant_base64.c": "test_std_base64 test_base64_paths",
-    "avant_json.c": "test_std_json test_json_decode test_heap_waits",
+    "json.av": "test_std_json test_json_decode test_heap_waits",
     "avant_str.c": "test_strings test_stdlib test_types_and_text",
     "avant_buf.c": "test_stdlib test_strings test_heap_waits",
     "avant_io.c": "test_io test_system",

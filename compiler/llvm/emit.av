@@ -672,6 +672,12 @@ fn ll_function(e: LlEmit, f: MFunc) {
     // The start-up stays a call of its own: the slots it writes are
     // read as never changing (ll_const_facts) only outside it.
     e.out.push_str(") noinline #${attr_num} {\nalloca:\n")
+  } else if f.target_features.size > 0 && f.blocks.size >= 64 {
+    // Large @target_feature kernels are dispatched by CPU feature checks;
+    // keeping them out-of-line prevents merging their frame with the
+    // caller's scalar fallback and error paths when compiled at matching
+    // --cpu levels (which otherwise spikes register spills).
+    e.out.push_str(") noinline #${attr_num} {\nalloca:\n")
   } else {
     e.out.push_str(") #${attr_num} {\nalloca:\n")
   }
@@ -710,6 +716,7 @@ fn ll_function(e: LlEmit, f: MFunc) {
   ll_buf_promo_plan(e, f)
   ll_str_promo_plan(e, f)
   ll_arr_sz_promo_plan(e, f)
+  ll_arr_promo_plan(e, f)
   i = 1
   while i <= f.nparams {
     e.store_local(i, "%a${i}")
@@ -723,6 +730,9 @@ fn ll_function(e: LlEmit, f: MFunc) {
   }
   if e.arr_sz_promo > 0 {
     ll_arr_sz_promo_load(e, "%a${e.arr_sz_promo}")
+  }
+  if e.arr_promo > 0 {
+    ll_arr_promo_load(e, "%a${e.arr_promo}")
   }
   e.line("br label %bb0")
   for b, blk in f.blocks {
@@ -769,6 +779,10 @@ fn ll_stmt(e: LlEmit, st: MStmt) {
       }
     }
     case msk_call {
+      sync_arr = e.arr_promo > 0 && ll_arr_promo_call_sync(e, st)
+      if sync_arr {
+        ll_arr_promo_flush(e)
+      }
       e.resync_pending = true
       e.sh_inner = true
       ll_call(e, st)
@@ -781,6 +795,9 @@ fn ll_stmt(e: LlEmit, st: MStmt) {
         e.resync_pending = true
       }
       e.resync()
+      if sync_arr {
+        ll_arr_promo_reload(e)
+      }
     }
     case msk_barrier {
       ll_barrier(e, st.args[0])
@@ -2262,6 +2279,7 @@ fn ll_term(e: LlEmit, t: MTerm) {
     }
     case mtk_return {
       ll_buf_promo_flush(e)
+      ll_arr_promo_flush(e)
       if e.f.has_ret() {
         ty = e.f.locals[0].ty
         x = e.load(ty, e.read_addr(0), e.slot_vol(0))

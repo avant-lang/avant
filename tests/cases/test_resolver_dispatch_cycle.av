@@ -110,10 +110,10 @@ fn main: Int {
     nil
   })
 
-  // 6b. json.decode named arguments cannot access std.json's private jsonc binding.
-  t.test("json-decode-named-arg-private-jsonc-rejected", () {
-    p = "${dir}/json_decode_named_arg_private_jsonc.av"
-    _ = fs.write(p, "import std.json\n\nstruct Box {\n  pub x: Int\n}\n\nfn main {\n  _ = json.decode(\"{\\\"x\\\": 42}\", Box, max_depth: jsonc.avant_json_take_status())\n}\n")
+  // 6b. json.decode named arguments cannot access std.json's private bindings.
+  t.test("json-decode-named-arg-private-binding-rejected", () {
+    p = "${dir}/json_decode_named_arg_private_binding.av"
+    _ = fs.write(p, "import std.json\n\nstruct Box {\n  pub x: Int\n}\n\nfn main {\n  _ = json.decode(\"{\\\"x\\\": 42}\", Box, max_depth: parse_limit(\"x\", 1))\n}\n")
     out_p = "${dir}/json_decode_named_arg_private_jsonc.bin"
     if res = process.output(compiler, ["compile", p, out_p]) {
       t.check(res.status > 0 && res.status < 128, "json.decode named arg referencing private jsonc must be rejected cleanly (status=${res.status}): ${res.stderr}")

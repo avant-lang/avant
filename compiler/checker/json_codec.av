@@ -617,7 +617,7 @@ pub fn (checker_self: Checker) json_decode_root(ty: Ty, loc: Location): FuncSig?
   top_inner = ty
   if ty.includes_nil() {
     top_inner = ty_without_nil(ty)
-    b.push_str("  if jsonc.avant_json_kind(doc.node) == 1 {\n")
+    b.push_str("  if j_kind(doc.tape, doc.idx) == 1 {\n")
     b.push_str("    return nil\n")
     b.push_str("  }\n")
   }
@@ -661,68 +661,6 @@ pub fn json_dec_call(ty: Ty, j: String, deps: Array(Ty)): String {
   "__avant_json_dec__${json_key(ty)}(${j}, ignore_unknown)"
 }
 
-// Whether reading a value of ty may begin an object's read of its own
-// (a struct or a class, or an Array or a Hash holding one), which moves
-// the cursor.
-pub fn json_nests(ty: Ty): Bool {
-  seen: Array(String) = []
-  json_nests_seen(ty, seen)
-}
-
-pub fn json_nests_seen(ty: Ty, seen: Array(String)): Bool {
-  key = canon_ty_key(ty)
-  if seen.has(key) {
-    return true
-  }
-  seen.push(key)
-  t = if ty.is_nilable() && ty.members.size == 2 { ty_without_nil(ty) } else { ty }
-  if t.is_int() || t.is_float() || t.is_string() || t.is_bool() || t.is_enum() || json_std_type(t, "Json") || json_std_type(t, "JsonValue") {
-    return false
-  }
-  if t.is_array() {
-    if e = t.inner {
-      return json_nests_seen(e, seen)
-    }
-  }
-  if t.is_hash() {
-    if v = t.val {
-      return json_nests_seen(v, seen)
-    }
-  }
-  true
-}
-
-// The runtime call that reads a member of a scalar type by its name
-// ("" for any other type), and what a message says it expected.
-pub fn json_scalar_reader(ty: Ty): String {
-  if ty.is_int() {
-    return "avant_json_ord_int"
-  }
-  if ty.is_float() {
-    return "avant_json_ord_f64"
-  }
-  if ty.is_string() {
-    return "avant_json_ord_str"
-  }
-  if ty.is_bool() {
-    return "avant_json_ord_bool"
-  }
-  ""
-}
-
-pub fn json_scalar_want(ty: Ty): String {
-  if ty.is_int() {
-    return "an integer"
-  }
-  if ty.is_float() {
-    return "a number"
-  }
-  if ty.is_string() {
-    return "a string"
-  }
-  "true or false"
-}
-
 // The reader of a struct, class, Array, Hash or enum:
 // `fn (j: Json, ignore_unknown: Bool): T | JsonError`.
 pub fn (checker_self: Checker) json_dec_fn(ty: Ty, loc: Location): String {
@@ -746,61 +684,58 @@ pub fn (checker_self: Checker) json_dec_fn(ty: Ty, loc: Location): String {
   } else if ty.is_array() {
     et = ty.inner ?? ty
     ind = "    "
-    b.push_str("  len = jsonc.avant_json_arr_size(j.node)\n")
+    b.push_str("  len = j_arr_size(j.tape, j.idx)\n")
     b.push_str("  if len < 0 {\n")
-    b.push_str("    return codec_wrong(j.node, \"an array\")\n")
+    b.push_str("    return codec_wrong(j.src, j.tape, j.idx, \"an array\")\n")
     b.push_str("  }\n")
     b.push_str("  out: ${t0} = []\n")
     b.push_str("  out.reserve(len)\n")
-    b.push_str("  cur = jsonc.avant_json_first(j.node)\n")
+    b.push_str("  cur = j.idx &+ 2\n")
     b.push_str("  i = 0\n")
-    b.push_str("  while node = cur {\n")
+    b.push_str("  while i < len {\n")
     inner = et
     if et.includes_nil() {
       inner = ty_without_nil(et)
-      b.push_str("    if jsonc.avant_json_kind(node) == 1 {\n")
+      b.push_str("    if j_kind(j.tape, cur) == 1 {\n")
       b.push_str("      out.push(nil)\n")
       b.push_str("    } else {\n")
       ind = "      "
     }
-    b.push_str("${ind}v = ${json_dec_call(inner, "Json { node: node, pool: j.pool }", deps)} else e {\n")
+    b.push_str("${ind}v = ${json_dec_call(inner, "Json { idx: cur, tape: j.tape, src: j.src }", deps)} else e {\n")
     b.push_str("${ind}  return codec_at_index(e, i)\n")
     b.push_str("${ind}}\n")
     b.push_str("${ind}out.push(v)\n")
     if et.includes_nil() {
       b.push_str("    }\n")
     }
+    b.push_str("    cur = j_next(j.tape, cur)\n")
     b.push_str("    i += 1\n")
-    b.push_str("    cur = nil\n")
-    b.push_str("    if i < len {\n")
-    b.push_str("      cur = jsonc.avant_json_next(node)\n")
-    b.push_str("    }\n")
     b.push_str("  }\n")
     b.push_str("  out\n")
   } else if ty.is_hash() {
     vt = ty.val ?? ty
     tv = gen.ph(vt)
     ind = "      "
-    b.push_str("  len = jsonc.avant_json_obj_size(j.node)\n")
+    b.push_str("  len = j_obj_size(j.tape, j.idx)\n")
     b.push_str("  if len < 0 {\n")
-    b.push_str("    return codec_wrong(j.node, \"an object\")\n")
+    b.push_str("    return codec_wrong(j.src, j.tape, j.idx, \"an object\")\n")
     b.push_str("  }\n")
     b.push_str("  out = Hash(String, ${tv}).new()\n")
-    b.push_str("  key = jsonc.avant_json_first_key(j.node)\n")
+    b.push_str("  kn = j.idx &+ 2\n")
     b.push_str("  i = 0\n")
-    b.push_str("  while kn = key {\n")
-    b.push_str("    k = jsonc.avant_json_name(kn)\n")
-    b.push_str("    vn = jsonc.avant_json_next(kn) ?? return codec_wrong(j.node, \"an object\")\n")
+    b.push_str("  while i < len {\n")
+    b.push_str("    k = j_read_str(j.src, j.tape, kn)\n")
+    b.push_str("    vn = j_next(j.tape, kn)\n")
     b.push_str("    if !out.has(k) {\n")
     inner = vt
     if vt.includes_nil() {
       inner = ty_without_nil(vt)
-      b.push_str("      if jsonc.avant_json_kind(vn) == 1 {\n")
+      b.push_str("      if j_kind(j.tape, vn) == 1 {\n")
       b.push_str("        out[k] = nil\n")
       b.push_str("      } else {\n")
       ind = "        "
     }
-    b.push_str("${ind}v = ${json_dec_call(inner, "Json { node: vn, pool: j.pool }", deps)} else e {\n")
+    b.push_str("${ind}v = ${json_dec_call(inner, "Json { idx: vn, tape: j.tape, src: j.src }", deps)} else e {\n")
     b.push_str("${ind}  return codec_at_key(e, k)\n")
     b.push_str("${ind}}\n")
     b.push_str("${ind}out[k] = v\n")
@@ -808,11 +743,8 @@ pub fn (checker_self: Checker) json_dec_fn(ty: Ty, loc: Location): String {
       b.push_str("      }\n")
     }
     b.push_str("    }\n")
+    b.push_str("    kn = j_next(j.tape, vn)\n")
     b.push_str("    i += 1\n")
-    b.push_str("    key = nil\n")
-    b.push_str("    if i < len {\n")
-    b.push_str("      key = jsonc.avant_json_next(vn)\n")
-    b.push_str("    }\n")
     b.push_str("  }\n")
     b.push_str("  out\n")
   } else if ty.is_union() {
@@ -825,7 +757,7 @@ pub fn (checker_self: Checker) json_dec_fn(ty: Ty, loc: Location): String {
         has_float = true
       }
     }
-    b.push_str("  k = jsonc.avant_json_kind(j.node)\n")
+    b.push_str("  k = j_kind(j.tape, j.idx)\n")
     b.push_str("  switch k {\n")
     for m in ty.members {
       mk = json_union_kind(m)
@@ -837,7 +769,7 @@ pub fn (checker_self: Checker) json_dec_fn(ty: Ty, loc: Location): String {
         b.push_str("    case ${mk} {\n      return ${json_dec_call(m, "j", deps)}?\n    }\n")
       }
     }
-    b.push_str("    else {\n      return codec_wrong(j.node, ${json_quote(ty.show())})\n    }\n")
+    b.push_str("    else {\n      return codec_wrong(j.src, j.tape, j.idx, ${json_quote(ty.show())})\n    }\n")
     b.push_str("  }\n")
   } else {
     json_dec_object(b, ty, t0, gen, deps)
@@ -855,17 +787,16 @@ pub fn (checker_self: Checker) json_dec_fn(ty: Ty, loc: Location): String {
 // has one, else an error), the members counted, so a name no field has
 // is looked for only when there is one; then the literal. The fields
 // are read in their declared order, each first from the member after
-// the one the last read took (the runtime's cursor, one name compared),
+// the one the last read took (a local JsonOrd cursor, one name compared),
 // the object searched only when that member has another name: a text
-// written from the type has its members in that order. A field read by
-// a reader of its own (a struct, an Array, a Hash) moves the cursor to
-// the objects inside it, so the cursor is taken before and put back
-// after when a field follows.
+// written from the type has its members in that order. Because each
+// reader keeps its own local cursor, nested reads do not disturb it.
 pub fn json_dec_object(b: Buf, ty: Ty, t0: String, gen: JsonGen, deps: Array(Ty)) {
-  b.push_str("  size = jsonc.avant_json_ord_begin(j.node)\n")
+  b.push_str("  size = j_obj_size(j.tape, j.idx)\n")
   b.push_str("  if size < 0 {\n")
-  b.push_str("    return codec_wrong(j.node, \"an object\")\n")
+  b.push_str("    return codec_wrong(j.src, j.tape, j.idx, \"an object\")\n")
   b.push_str("  }\n")
+  b.push_str("  ord = j_ord_new(j.tape, j.idx)\n")
   b.push_str("  found = 0\n")
   names: Array(String) = []
   for i, f in ty.fields {
@@ -882,77 +813,51 @@ pub fn json_dec_object(b: Buf, ty: Ty, t0: String, gen: JsonGen, deps: Array(Ty)
       b.push_str("  s${i} = false\n")
     }
     inner = if opt { ty_without_nil(f.ty) } else { f.ty }
-    reader = json_scalar_reader(inner)
-    if reader.size > 0 {
-      // A scalar is read by name in one runtime call, as `doc.f64(name)`
-      // reads it, the answer in the call's result: a string or nil, a
-      // Bool's 1 or 0 or -1, a number or NaN, an integer or Int.min (the
-      // status read only then, to tell a real Int.min); only a miss looks
-      // again, to tell a member that is absent from one of another kind.
-      if inner.is_string() {
-        b.push_str("  if r${i} = jsonc.${reader}(j.node, ${key}) {\n")
-      } else {
-        b.push_str("  r${i} = jsonc.${reader}(j.node, ${key})\n")
-        if inner.is_float() {
-          b.push_str("  if r${i} == r${i} {\n")
-        } else if inner.is_bool() {
-          b.push_str("  if r${i} >= 0 {\n")
-        } else {
-          b.push_str("  if r${i} != Int.min || jsonc.avant_json_take_status() == 0 {\n")
-        }
-      }
-      b.push_str("    found += 1\n")
-      if inner.is_bool() {
-        b.push_str("    f${i} = r${i} != 0\n")
-      } else {
-        b.push_str("    f${i} = r${i}\n")
-      }
-      if opt && f.defaulted {
+    b.push_str("  c${i} = j_ord_get(j.src, j.tape, ord, ${key})\n")
+    b.push_str("  if c${i} >= 0 {\n")
+    b.push_str("    found += 1\n")
+    ind = "    "
+    if opt {
+      if f.defaulted {
         b.push_str("    s${i} = true\n")
       }
-      b.push_str("  } else if c${i} = jsonc.avant_json_get(j.node, ${key}) {\n")
-      b.push_str("    found += 1\n")
-      ind = "    "
-      if opt {
-        if f.defaulted {
-          b.push_str("    s${i} = true\n")
-        }
-        b.push_str("    if jsonc.avant_json_kind(c${i}) != 1 {\n")
-        ind = "      "
-      }
-      b.push_str("${ind}return codec_at_key(codec_wrong(c${i}, ${json_quote(json_scalar_want(inner))}), ${key})\n")
-      if opt {
-        b.push_str("    }\n")
-      }
-      b.push_str("  }\n")
+      b.push_str("    if j_kind(j.tape, c${i}) != 1 {\n")
+      ind = "      "
+    }
+    if inner.is_int() {
+      b.push_str("${ind}if r${i} = j_as_int(j.tape, c${i}) {\n")
+      b.push_str("${ind}  f${i} = r${i}\n")
+      b.push_str("${ind}} else {\n")
+      b.push_str("${ind}  return codec_at_key(codec_wrong(j.src, j.tape, c${i}, \"an integer\"), ${key})\n")
+      b.push_str("${ind}}\n")
+    } else if inner.is_float() {
+      b.push_str("${ind}if r${i} = j_as_f64(j.tape, c${i}) {\n")
+      b.push_str("${ind}  f${i} = r${i}\n")
+      b.push_str("${ind}} else {\n")
+      b.push_str("${ind}  return codec_at_key(codec_wrong(j.src, j.tape, c${i}, \"a number\"), ${key})\n")
+      b.push_str("${ind}}\n")
+    } else if inner.is_string() {
+      b.push_str("${ind}if r${i} = j_as_str(j.src, j.tape, c${i}) {\n")
+      b.push_str("${ind}  f${i} = r${i}\n")
+      b.push_str("${ind}} else {\n")
+      b.push_str("${ind}  return codec_at_key(codec_wrong(j.src, j.tape, c${i}, \"a string\"), ${key})\n")
+      b.push_str("${ind}}\n")
+    } else if inner.is_bool() {
+      b.push_str("${ind}if r${i} = j_as_bool(j.tape, c${i}) {\n")
+      b.push_str("${ind}  f${i} = r${i}\n")
+      b.push_str("${ind}} else {\n")
+      b.push_str("${ind}  return codec_at_key(codec_wrong(j.src, j.tape, c${i}, \"true or false\"), ${key})\n")
+      b.push_str("${ind}}\n")
     } else {
-      b.push_str("  if c${i} = jsonc.avant_json_ord_get(j.node, ${key}) {\n")
-      // A reader of its own (not an enum's) may begin objects of its own.
-      keep = i + 1 < ty.fields.size && json_nests(inner)
-      if keep {
-        b.push_str("    m${i} = jsonc.avant_json_ord_mark(j.node)\n")
-      }
-      b.push_str("    found += 1\n")
-      ind = "    "
-      if opt {
-        if f.defaulted {
-          b.push_str("    s${i} = true\n")
-        }
-        b.push_str("    if jsonc.avant_json_kind(c${i}) != 1 {\n")
-        ind = "      "
-      }
-      b.push_str("${ind}v${i} = ${json_dec_call(inner, "Json { node: c${i}, pool: j.pool }", deps)} else e${i} {\n")
+      b.push_str("${ind}v${i} = ${json_dec_call(inner, "Json { idx: c${i}, tape: j.tape, src: j.src }", deps)} else e${i} {\n")
       b.push_str("${ind}  return codec_at_key(e${i}, ${key})\n")
       b.push_str("${ind}}\n")
-      if keep {
-        b.push_str("${ind}jsonc.avant_json_ord_resume(j.node, m${i})\n")
-      }
       b.push_str("${ind}f${i} = v${i}\n")
-      if opt {
-        b.push_str("    }\n")
-      }
-      b.push_str("  }\n")
     }
+    if opt {
+      b.push_str("    }\n")
+    }
+    b.push_str("  }\n")
   }
   b.push_str("  if !ignore_unknown && found != size {\n")
   b.push_str("    if u = codec_unknown(j, [${names.join(", ")}]) {\n")

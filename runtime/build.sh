@@ -121,7 +121,7 @@ prefix="-ffile-prefix-map=$root=runtime"
 # An instrumented build (--sanitize) adds its instrumentation here, so the
 # vendored libraries take it too.
 harden="-fstack-protector-strong -fstack-clash-protection -fcf-protection=full -D_FORTIFY_SOURCE=3 -Wformat -Wformat-security${san_cflags:+ $san_cflags}"
-cflags="-O3 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix -I$root -I$root/third_party/yyjson -I$root/third_party/zmij -I$root/third_party/uSockets/src -I$root/third_party/picohttpparser -DLIBUS_NO_SSL"
+cflags="-O3 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix -I$root -I$root/third_party/zmij -I$root/third_party/uSockets/src -I$root/third_party/picohttpparser -DLIBUS_NO_SSL"
 
 # The translation units compile at once: par starts a command in the
 # background, par_wait waits for every one started and stops the build when
@@ -247,7 +247,7 @@ build_core "$out"
 # The seed-ABI copy an older build made (a 32-bit avant_int for the
 # v0.40.0 seed's B) is gone; a checkout built before keeps none.
 rm -rf "$root/build/seed-abi"
-for name in avant_json.c avant_http.c avant_base64.c avant_sys.c avant_os.c avant_net.c; do
+for name in avant_http.c avant_base64.c avant_sys.c avant_os.c avant_net.c; do
   compile "$root/$name" "$out/${name%.c}.o"
 done
 
@@ -325,9 +325,10 @@ do
     -DHEAP_LIMIT=262144 -I"$pcre/src" -o "$pcre_out/pcre2_$f.o" "$pcre/src/pcre2_$f.c"
 done
 par "$cc" -c $cflags -DPCRE2_STATIC -I"$pcre/src" -o "$out/avant_re_own.o" "$root/avant_re.c"
-# yyjson, the longest unit, and picohttpparser compile beside PCRE2;
+# picohttpparser compiles beside PCRE2;
 # avant_http.o's merge below reads them.
-compile "$root/third_party/yyjson/yyjson.c" "$out/yyjson.o"
+# std.json is implemented in pure Avant; remove any stale object files.
+rm -f "$out/avant_json.o" "$out/yyjson.o"
 compile "$root/third_party/picohttpparser/picohttpparser.c" "$out/picohttpparser.o"
 par_wait
 ld -r -o "$out/avant_re.o" "$out/avant_re_own.o" "$pcre_out"/*.o

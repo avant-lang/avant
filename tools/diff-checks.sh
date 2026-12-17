@@ -46,7 +46,7 @@
 #   base64       lib/std/base64.av, runtime/avant_base64.c
 #   decode_component, params   lib/std/http.av
 #   url          lib/std/http.av, lib/std/ws.av
-#   json, json_decode          lib/std/json.av, runtime/avant_json.c
+#   json, json_decode          lib/std/json.av
 #   regex, regex_diff          lib/std/regex.av, runtime/avant_re.c,
 #                runtime/third_party/pcre2/, compiler/re2c_pat.av
 #   time_iso     lib/std/time.av
@@ -109,7 +109,7 @@ targets() {
       base64) p='^(lib/std/base64\.av|runtime/avant_base64\.c)' ;;
       decode_component|params) p='^lib/std/http\.av$' ;;
       url) p='^lib/std/(http|ws)\.av$' ;;
-      json|json_decode) p='^(lib/std/json\.av|runtime/avant_json\.c)$' ;;
+      json|json_decode) p='^lib/std/json\.av$' ;;
       regex|regex_diff) p='^(lib/std/regex\.av|runtime/avant_re\.c|runtime/third_party/pcre2/|compiler/re2c_pat\.av)' ;;
       time_iso) p='^lib/std/time\.av$' ;;
       utf8) p='^runtime/avant_str\.c$' ;;

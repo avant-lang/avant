@@ -91,9 +91,9 @@ install -m 644 "$root/runtime/avant_rt.h" "$dir/runtime/avant_rt.h"
 # examples/"), with the C sources its interop examples link; Avant's
 # LICENSE; and the third-party notices, which the vendored
 # libraries' terms require beside a binary that carries them (the
-# runtime objects carry all eight): runtime/third_party/NOTICE.md and each
-# tree's license, the two that keep theirs in a source header (yyjson,
-# picohttpparser) as that header's license comment.
+# runtime objects carry all of them): runtime/third_party/NOTICE.md and each
+# tree's license, including picohttpparser (which keeps its license in a source
+# header) as that header's license comment.
 (cd "$root" && find examples -type f | LC_ALL=C sort) | while IFS= read -r f; do
   install -D -m 644 "$root/$f" "$dir/$f"
 done
@@ -104,7 +104,7 @@ for f in pcre2/LICENCE.md pcre2/AUTHORS.md pcre2/deps/sljit/LICENSE uSockets/LIC
   [ -f "$tp/$f" ] || fail "third-party license is missing: runtime/third_party/$f"
   install -D -m 644 "$tp/$f" "$dir/third_party/$f"
 done
-for h in yyjson/yyjson.h picohttpparser/picohttpparser.h; do
+for h in picohttpparser/picohttpparser.h; do
   lic="$dir/third_party/$(dirname "$h")/LICENSE"
   mkdir -p "$(dirname "$lic")"
   sed -n '1,/\*\//p' "$tp/$h" > "$lic"

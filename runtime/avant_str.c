@@ -557,7 +557,14 @@ int avant_fmt_float_text(char *out, double v) {
     exp_p = end - 5;
   }
   if (__builtin_expect(!exp_p, 1)) {
-    if (!memchr(s, '.', len)) {
+    int has_dot = 0;
+    for (size_t i = 0; i < len; i++) {
+      if (s[i] == '.') {
+        has_dot = 1;
+        break;
+      }
+    }
+    if (!has_dot) {
       end[0] = '.';
       end[1] = '0';
       end += 2;
