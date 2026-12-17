@@ -95,10 +95,10 @@ fn main: Int {
     }
 
     p_trunc = "${dir}/utf8_trunc.av"
-    _ = fs.write(p_trunc, "fn main {\n  a = '${chr(226)}'\n  b = @\n}\n")
+    _ = fs.write(p_trunc, "fn main {\n  a = '${chr(226)}'\n  b = `\n}\n")
     if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "check", p_trunc]) {
       t.check(res.status != 0, "truncated UTF-8 lead byte in char literal must fail")
-      t.check(res.stderr.contains("unexpected character @"), "truncated UTF-8 char literal must not swallow the following line: ${res.stderr}")
+      t.check(res.stderr.contains("unexpected character `"), "truncated UTF-8 char literal must not swallow the following line: ${res.stderr}")
     } else _ {
       t.fail("failed to run compiler on utf8_trunc")
     }

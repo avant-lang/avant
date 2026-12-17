@@ -1,0 +1,220 @@
+import harness
+
+// Regression tests for Buf.push_slice(Bytes), Buf.append_within(src, len),
+// and Buf.write_u32_le(off, val), covering inline 16-byte wild-copy, bulk
+// memcpy, overlapping back-references, views, growth, and zero-length ops.
+
+// Promoted Bytes + dead-slot clear: data is used multiple times, then a
+// non-data allocating call runs before return so the dead-slot clearer zeroes
+// the data parameter slot.
+fn sum_promoted_words(data: Bytes, off2: Int, off4: Int, off8: Int): Int {
+  a = data.read_u16_le(off2)
+  b = data.read_u32_le(off4)
+  d = data.read_u64_le(off8)
+  _tmp = Buf.new(16)
+  _tmp.push_str("keep")
+  a + b + d.wrap_i()
+}
+
+// Promoted Buf + promoted Bytes + Array.fill_i32 in the same function.
+fn fill_and_copy_promoted(data: Bytes, out: Buf, ht: Array(Int32)) {
+  ht.fill(-1.wrap_i32())
+  out.push_byte(60)
+  out.push_slice(data, 0, 0)
+  out.push_slice(data, 0, 4)
+  out.append_within(1, 4)
+  out.push_byte(62)
+  _ = out.size
+}
+
+fn pure_mix_byte(x: Int): Int {
+  (x ^ 0x5a) & 0xff
+}
+
+// Promoted Buf with a pure-value leaf helper + promoted Array.size across
+// Array.fill and Buf pushes (including growth).
+fn fill_hash_and_emit(arr: Array(Int32), out: Buf, n: Int): Int {
+  if arr.size < 16 {
+    return -1
+  }
+  arr.fill(0.wrap_i32())
+  i = 0
+  while i < n {
+    idx = i & 15
+    arr[idx] = (arr[idx].to_i() + 1).wrap_i32()
+    out.push_byte(pure_mix_byte(i))
+    out.push_byte(arr[idx].to_i())
+    i = i + 1
+  }
+  arr.size
+}
+
+// Must NOT promote arr.size because arr.push resizes the Array.
+fn grow_and_read_size(arr: Array(Int32)): Int {
+  before = arr.size
+  arr.push(99.wrap_i32())
+  after = arr.size
+  before * 100 + after
+}
+
+fn test_buf_within(c: Checks) {
+  c.suite("tests/cases/test_buf_within.av")
+
+  // push_slice on Bytes: tiny (<= 16 wild-copy), bulk (> 16), tail (< 16 remaining), empty
+  src = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".bytes
+  b = Buf.new(64)
+  b.push_slice(src, 0, 5)
+  c.eq_str(b.to_s(), "01234", "push_slice tiny 5 bytes (wild-copy)")
+  b.push_slice(src, 5, 5)
+  c.eq_str(b.to_s(), "01234", "push_slice empty slice")
+  b.push_slice(src, 10, 30)
+  c.eq_str(b.to_s(), "01234abcdefghijklmnopqrst", "push_slice 20 bytes (bulk)")
+  b.push_slice(src, src.size - 3, src.size)
+  c.eq_str(b.to_s(), "01234abcdefghijklmnopqrstXYZ", "push_slice tail 3 bytes (< 16 remaining)")
+
+  // push_slice on real AvantStrView (>= 64 bytes)
+  big = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".bytes
+  view = big.slice(10, 90)
+  bv = Buf.new(32)
+  bv.push_slice(view, 0, 4)
+  bv.push_slice(view, 26, 30)
+  c.eq_str(bv.to_s(), "abcdABCD", "push_slice on sliced Bytes view")
+
+  // push_slice forcing growth across initial capacity
+  bg = Buf.new(4)
+  bg.push_slice(src, 0, 26)
+  c.eq_str(bg.to_s(), "0123456789abcdefghijklmnop", "push_slice grows Buf")
+
+  // push_slice on empty Buf (cap 0) with len 0
+  be = Buf.new()
+  be.push_slice(src, 0, 0)
+  c.eq_int(be.size, 0, "push_slice empty into empty Buf")
+
+  // append_within: non-overlapping (<= 16 wild-copy and > 16 bulk)
+  a = Buf.new(128)
+  a.push_str("0123456789abcdef")
+  a.append_within(0, 6)
+  c.eq_str(a.to_s(), "0123456789abcdef012345", "append_within non-overlap 6 bytes")
+  a.append_within(0, 20)
+  c.eq_str(a.to_s(), "0123456789abcdef0123450123456789abcdef0123", "append_within non-overlap 20 bytes")
+
+  // append_within: zero length
+  a.append_within(0, 0)
+  a.append_within(a.size, 0)
+  c.eq_int(a.size, 42, "append_within len 0 is no-op")
+
+  // append_within: overlapping dist == 1 (RLE fill)
+  r1 = Buf.new(32)
+  r1.push_byte(65)
+  r1.append_within(0, 10)
+  c.eq_str(r1.to_s(), "AAAAAAAAAAA", "append_within dist 1 RLE")
+
+  // append_within: overlapping dist == 2, 3, 4
+  r2 = Buf.new(32)
+  r2.push_str("ab")
+  r2.append_within(0, 7)
+  c.eq_str(r2.to_s(), "ababababa", "append_within dist 2")
+
+  r3 = Buf.new(32)
+  r3.push_str("xyz")
+  r3.append_within(0, 8)
+  c.eq_str(r3.to_s(), "xyzxyzxyzxy", "append_within dist 3")
+
+  // append_within: overlapping dist == 8 and dist == 10 (8-byte loop)
+  r8 = Buf.new(64)
+  r8.push_str("12345678")
+  r8.append_within(0, 18)
+  c.eq_str(r8.to_s(), "12345678123456781234567812", "append_within dist 8")
+
+  r10 = Buf.new(64)
+  r10.push_str("0123456789")
+  r10.append_within(0, 15)
+  c.eq_str(r10.to_s(), "0123456789012345678901234", "append_within dist 10")
+
+  // Wild-copy exact boundary (dist == 15/16, rem == 15/16)
+  rb15 = Buf.new(30)
+  rb15.push_str("0123456789abcde")
+  rb15.append_within(0, 15)
+  c.eq_str(rb15.to_s(), "0123456789abcde0123456789abcde", "append_within dist 15 rem 15 exact")
+
+  // append_within: overlapping dist >= 16 (doubling memcpy)
+  rd = Buf.new(600)
+  pat = "0123456789abcdefghij"
+  rd.push_str(pat)
+  rd.append_within(0, 500)
+  c.eq_int(rd.size, 520, "append_within dist 20 doubling size")
+  c.expect(rd.to_s().starts_with("0123456789abcdefghij0123456789abcdefghij") && rd.to_s().ends_with("0123456789abcdefghij"), "append_within dist 20 doubling content")
+
+  // Dynamic zero-length push_slice into empty Buf (cap 0)
+  be_dyn = Buf.new()
+  zi = 0
+  while zi < 1 {
+    be_dyn.push_slice(src, zi, zi)
+    zi = zi + 1
+  }
+  c.eq_int(be_dyn.size, 0, "push_slice dynamic empty into empty Buf")
+
+  // append_within: growth across initial capacity (GC-rooted slow path)
+  rg = Buf.new(4)
+  rg.push_str("hi!")
+  rg.append_within(0, 100)
+  c.eq_int(rg.size, 103, "append_within grows across capacity")
+  c.expect(rg.to_s().starts_with("hi!hi!hi!") && rg.to_s().ends_with("hi!h"), "append_within grown content exact")
+
+  // write_u32_le: offset 0, middle, size - 4, max u32, negative -1
+  w = Buf.new(12)
+  w.push_str("000000000000")
+  w.write_u32_le(0, 0x04030201)
+  w.write_u32_le(4, 0x80000000)
+  w.write_u32_le(8, -1)
+  wb = w.to_bytes()
+  c.eq_int(wb[0], 1, "write_u32_le byte 0")
+  c.eq_int(wb[1], 2, "write_u32_le byte 1")
+  c.eq_int(wb[2], 3, "write_u32_le byte 2")
+  c.eq_int(wb[3], 4, "write_u32_le byte 3")
+  c.eq_int(wb[4], 0, "write_u32_le 0x80000000 byte 0")
+  c.eq_int(wb[7], 0x80, "write_u32_le 0x80000000 byte 3")
+  c.eq_int(wb[8], 0xff, "write_u32_le -1 byte 0")
+  c.eq_int(wb[11], 0xff, "write_u32_le -1 byte 3")
+
+  // Promoted Bytes with dead-slot clear (flat and AvantStrView, exact bounds)
+  pw = "\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10".bytes
+  c.eq_int(sum_promoted_words(pw, 0, 0, 8), 0x0201 + 0x04030201 + 0x100f0e0d0c0b0a09, "promoted words flat exact end")
+  pw_big = "0123456789\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x1001234567890123456789012345678901234567890123456789012345678901234567890123456789".bytes
+  pw_view = pw_big.slice(10, 90)
+  c.eq_int(sum_promoted_words(pw_view, 0, 0, 8), 0x0201 + 0x04030201 + 0x100f0e0d0c0b0a09, "promoted words view exact")
+
+  // Promoted Buf + promoted Bytes + Array.fill_i32 (flat, view, growth)
+  ht: Array(Int32) = [1.wrap_i32(), 2.wrap_i32(), 3.wrap_i32(), 4.wrap_i32()]
+  pf = Buf.new(32)
+  fill_and_copy_promoted("abcdef".bytes, pf, ht)
+  c.eq_str(pf.to_s(), "<abcdabcd>", "promoted fill + push_slice + append_within flat")
+  c.eq_int(ht[0].to_i(), -1, "promoted fill wrote element 0")
+  c.eq_int(ht[3].to_i(), -1, "promoted fill wrote element 3")
+
+  pv = Buf.new(2)
+  fill_and_copy_promoted(view, pv, ht)
+  c.eq_str(pv.to_s(), "<abcdabcd>", "promoted fill + push_slice + append_within view + grow")
+
+  // Promoted Buf + pure leaf + promoted Array.size across fill and Buf growth
+  small_ht: Array(Int32) = [1.wrap_i32(), 2.wrap_i32()]
+  pe = Buf.new(2)
+  c.eq_int(fill_hash_and_emit(small_ht, pe, 4), -1, "promoted arr.size guard rejects undersized array")
+  c.eq_int(pe.size, 0, "undersized array writes no bytes")
+  ht16: Array(Int32) = [0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32()]
+  c.eq_int(fill_hash_and_emit(ht16, pe, 20), 16, "promoted arr.size stays 16 across fill and Buf growth")
+  c.eq_int(pe.size, 40, "promoted Buf + pure leaf emitted 40 bytes")
+  c.eq_int(ht16[0].to_i(), 2, "ht16[0] incremented twice")
+  c.eq_int(ht16[15].to_i(), 1, "ht16[15] incremented once")
+  c.eq_int(grow_and_read_size(small_ht), 203, "resized array size is not stale-promoted")
+}
+
+fn main: Int {
+  if list_only() {
+    return 0
+  }
+  c = Checks.new()
+  c.started = now_ms()
+  test_buf_within(c)
+  c.finish()
+}

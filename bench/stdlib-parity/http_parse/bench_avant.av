@@ -1,0 +1,28 @@
+import std.http_parse
+
+fn run_case(name: String, raw: String, iters: Int) {
+  data = raw.bytes
+  len = data.size
+  headers: Array(http_parse.HeaderSpan) = []
+  headers.reserve(32)
+  acc = 0u64
+  t0 = now_us()
+  i = 0
+  while i < iters {
+    res = http_parse.parse_request(data, headers, 32)
+    acc = acc &+ res.consumed.wrap_u64() &+ res.method_len.wrap_u64() &+ res.path_len.wrap_u64() &+ res.num_headers.wrap_u64()
+    i = i + 1
+  }
+  dt = (now_us() - t0).to_f() / 1000000.0
+  mb = (len.to_f() * iters.to_f()) / (1024.0 * 1024.0)
+  print("${name} len=${len} iters=${iters} time=${dt} s throughput=${mb / dt} MB/s checksum=${acc}\n")
+}
+
+fn main {
+  req_short = "GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+  req_typical = "GET /cookies HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nConnection: keep-alive\r\nCache-Control: max-age=0\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nUser-Agent: Mozilla/5.0 (Windows NT 6.1; WOW64) AppleWebKit/537.17 (KHTML, like Gecko) Chrome/24.0.1312.56 Safari/537.17\r\nAccept-Encoding: gzip,deflate,sdch\r\nAccept-Language: en-US,en;q=0.8\r\nAccept-Charset: ISO-8859-1,utf-8;q=0.7,*;q=0.3\r\nCookie: name=wookie\r\n\r\n"
+  req_large = "POST /api/v2/workspaces/acme-corp/projects/alpha-01/deployments/2026-12-17?dry_run=false&force=true&region=eu-central-1 HTTP/1.1\r\nHost: api.example.com:8443\r\nUser-Agent: avant-bench-client/1.0 (Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0\r\nAccept: application/json, application/vnd.api+json;q=0.9, */*;q=0.1\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nAccept-Language: en-US,en;q=0.9,pt-BR;q=0.8,de;q=0.7\r\nAuthorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkF2YW50In0.signature\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 4096\r\nX-Request-Id: 9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d\r\nX-Correlation-Id: 109156be-c4fb-41ea-b1b4-efe1671c5836\r\nX-Forwarded-For: 203.0.113.195, 70.41.3.18, 150.172.238.178\r\nX-Forwarded-Proto: https\r\nX-Trace-Parent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\nOrigin: https://dashboard.example.com\r\nReferer: https://dashboard.example.com/workspaces/acme-corp/deployments\r\nCache-Control: no-cache, no-store, must-revalidate\r\nConnection: keep-alive\r\nCookie: session_id=abcdef0123456789; theme=dark; locale=en-US; csrftoken=xyz987654321\r\n\r\n"
+  run_case("short", req_short, 10000000)
+  run_case("typical", req_typical, 5000000)
+  run_case("large", req_large, 2000000)
+}

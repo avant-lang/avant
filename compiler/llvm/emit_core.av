@@ -52,6 +52,10 @@ pub class LlEmit {
   pub frame_maps: Array(String) = []
   pub lazy_frame: Bool = false
   pub buf_promo: Int = -1
+  pub str_promo: Int = -1
+  pub arr_sz_promo: Int = -1
+  pub feat_attrs: Array(String) = []
+  pub feat_attr_idx: Hash(String, Int) = Hash(String, Int).new()
   pub addr_taken: Set(String) = Set(String).new()
   // Whether the function being emitted names each slot local's address
   // once, in its entry block (%sl<n>, an optimized build), instead of a
@@ -686,6 +690,10 @@ pub class LlEmit {
   // here (E1); constants are immediate.
   pub fn value(o: MOperand): String {
     if p = o.place {
+      if self.arr_sz_promo > 0 && p.local == self.arr_sz_promo && p.proj.size == 2 && p.proj[0].kind == mpk_deref && p.proj[1].kind == mpk_field && p.proj[1].field == 1 {
+        self.ov_ty = mt_i32
+        return "%ap_sz"
+      }
       if p.proj.size == 0 && ssa(p.local) {
         self.ov_ty = self.f.locals[p.local].ty
         return self.ssa_val[p.local]

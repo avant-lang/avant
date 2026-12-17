@@ -7,6 +7,7 @@ import source
 import mir.types
 import mir.ir
 import mir.flow
+import mir.loops
 import llvm.emit_core
 
 // Frames. A frame function keeps its frame record in its own stack
@@ -131,7 +132,7 @@ pub fn ll_gc_frame_check_lazy(e: LlEmit, f: MFunc) {
         if x = e.m.ext(st.callee) {
           if x.name == "avant_gc_poll" || (x.alloc && ll_alloc_inline(e, st.args)) {
             deferred = true
-          } else if e.inline_fast && (x.name == "avant_buf_push_byte" || x.name == "avant_array_push_i32" || x.name == "avant_array_push_i64" || x.name == "avant_array_push_ptr" || x.name == "avant_array_push_slot" || x.name == "avant_array_pop_ptr" || x.name == "avant_array_pop_slot" || x.name == "avant_str_flat" || x.name == "avant_str_c_arg") {
+          } else if e.inline_fast && (x.name == "avant_buf_push_byte" || x.name == "avant_buf_push_slice" || x.name == "avant_buf_append_within" || x.name == "avant_array_push_i32" || x.name == "avant_array_push_i64" || x.name == "avant_array_push_ptr" || x.name == "avant_array_push_slot" || x.name == "avant_array_pop_ptr" || x.name == "avant_array_pop_slot" || x.name == "avant_str_flat" || x.name == "avant_str_c_arg") {
             deferred = true
           }
         }
@@ -222,7 +223,7 @@ pub fn ll_sh_inline(e: LlEmit, st: MStmt): Bool {
     if !e.inline_fast {
       return false
     }
-    return n == "avant_buf_push_byte" || n == "avant_array_push_i32" || n == "avant_array_push_i64" || n == "avant_array_push_ptr" || n == "avant_array_push_slot" || n == "avant_array_pop_ptr" || n == "avant_array_pop_slot" || n == "avant_str_flat" || n == "avant_str_c_arg"
+    return n == "avant_buf_push_byte" || n == "avant_buf_push_slice" || n == "avant_buf_append_within" || n == "avant_array_push_i32" || n == "avant_array_push_i64" || n == "avant_array_push_ptr" || n == "avant_array_push_slot" || n == "avant_array_pop_ptr" || n == "avant_array_pop_slot" || n == "avant_str_flat" || n == "avant_str_c_arg"
   }
   false
 }
@@ -980,6 +981,9 @@ pub fn ll_str_header(n: Int): Int {
 // invariant: LLVM may hoist them out of a loop and merge two of the same
 // string. The call form when inline fast paths are off.
 pub fn ll_str_size(e: LlEmit, args: Array(MOperand)): String {
+  if e.str_promo > 0 && ll_op_is_bare_local(args[0], e.str_promo) {
+    return "%sp_len"
+  }
   e.used_str_nil = true
   e.used_tbaa = true
   e.need_intrinsic("declare i1 @llvm.expect.i1(i1, i1)")
@@ -1191,6 +1195,50 @@ pub fn ll_bytes_read_word(e: LlEmit, name: String, args: Array(MOperand)): Strin
   }
   s = e.value(args[0])
   off = e.value(args[1])
+  if e.str_promo > 0 && ll_op_is_bare_local(args[0], e.str_promo) {
+    fast = e.part("brfast")
+    slow = e.part("brslow")
+    done = e.part("brdone")
+    has = e.tmp()
+    e.line("${has} = icmp ule i64 ${width}, %sp_flat_len")
+    lim0 = e.tmp()
+    e.line("${lim0} = sub i64 %sp_flat_len, ${width - 1}")
+    lim = e.tmp()
+    e.line("${lim} = select i1 ${has}, i64 ${lim0}, i64 0")
+    ok = e.tmp()
+    e.line("${ok} = icmp ult i64 ${off}, ${lim}")
+    oke = e.tmp()
+    e.line("${oke} = call i1 @llvm.expect.i1(i1 ${ok}, i1 true)")
+    e.line("br i1 ${oke}, label %${fast}, label %${slow}")
+    e.block(fast)
+    ep = e.tmp()
+    e.line("${ep} = getelementptr inbounds i8, ptr ${s}, i64 ${off}")
+    v = e.tmp()
+    e.line("${v} = load ${load_ty}, ptr ${ep}, align 1, !invariant.load !13")
+    if be {
+      sw = e.tmp()
+      e.line("${sw} = call ${load_ty} @llvm.bswap.${load_ty}(${load_ty} ${v})")
+      v = sw
+    }
+    fv = v
+    if load_ty != "i64" {
+      fv = e.tmp()
+      if sext {
+        e.line("${fv} = sext ${load_ty} ${v} to i64")
+      } else {
+        e.line("${fv} = zext ${load_ty} ${v} to i64")
+      }
+    }
+    e.line("br label %${done}")
+    e.block(slow)
+    sv = e.tmp()
+    e.line("${sv} = call i64 @${name}(ptr ${s}, i64 ${off}) #2")
+    e.line("br label %${done}")
+    e.block(done)
+    r = e.tmp()
+    e.line("${r} = phi i64 [ ${fv}, %${fast} ], [ ${sv}, %${slow} ]")
+    return r
+  }
   isn = e.tmp()
   e.line("${isn} = icmp eq ptr ${s}, null")
   q = e.tmp()
@@ -1256,6 +1304,13 @@ pub fn ll_bytes_read_word(e: LlEmit, name: String, args: Array(MOperand)): Strin
 // runtime reads as empty, reads the static zero header @buf.nil instead
 // (a select, no branch). The call form when inline fast paths are off.
 pub fn ll_buf_size(e: LlEmit, args: Array(MOperand)): String {
+  if e.buf_promo > 0 && ll_op_is_bare_local(args[0], e.buf_promo) {
+    sz = e.tmp()
+    e.line("${sz} = load i32, ptr %bp_sz, align 4, !range !12")
+    w = e.tmp()
+    e.line("${w} = zext i32 ${sz} to i64")
+    return w
+  }
   e.used_tbaa = true
   e.used_buf_nil = true
   b = e.value(args[0])
@@ -1277,7 +1332,108 @@ fn ll_is_buf_ty(e: LlEmit, ty: Int): Bool {
   e.ts.is_refkind(ty) && t.layout >= 0 && e.ts.layouts[t.layout].kind == mlk_buf
 }
 
-fn ll_op_is_bare_local(o: MOperand?, loc: Int): Bool {
+fn ll_is_arr_ty(e: LlEmit, ty: Int): Bool {
+  t = e.ts.get(ty)
+  e.ts.is_refkind(ty) && t.layout >= 0 && e.ts.layouts[t.layout].kind == mlk_array
+}
+
+fn ll_place_has_deref(p: MPlace?): Bool {
+  if pl = p {
+    if pl.local < 0 {
+      return true
+    }
+    for pr in pl.proj {
+      if pr.kind == mpk_deref {
+        return true
+      }
+      if ll_op_has_deref(pr.index) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn ll_op_has_deref(o: MOperand?): Bool {
+  if op = o {
+    if op.kind == mok_global {
+      return true
+    }
+    return ll_place_has_deref(op.place)
+  }
+  false
+}
+
+fn ll_rvalue_has_deref(rv: MRvalue?): Bool {
+  if r = rv {
+    if r.kind == mrk_addr || r.kind == mrk_addr_raw {
+      return true
+    }
+    if ll_op_has_deref(r.a) || ll_op_has_deref(r.b) || ll_place_has_deref(r.place) {
+      return true
+    }
+    for item in r.ops {
+      if ll_op_has_deref(item) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+// Whether an internal Avant function is a small pure-value leaf: no calls, no
+// barriers, no derefs, no globals, no address-taking, and no traced/pointer
+// parameters. Safe to call without flushing or reloading promoted Buf headers.
+pub fn ll_is_pure_leaf(e: LlEmit, g: MFunc): Bool {
+  if g.blocks.size == 0 || g.blocks.size > 4 || g.caller_site {
+    return false
+  }
+  i = 1
+  while i <= g.nparams {
+    if i >= g.locals.size {
+      return false
+    }
+    ty = g.locals[i].ty
+    mt = e.ts.get(ty)
+    if e.ts.traced(ty) || ty == mt_ptr || (mt.layout >= 0 && e.ts.layouts[mt.layout].kind == mlk_cunion) {
+      return false
+    }
+    i += 1
+  }
+  for blk in g.blocks {
+    for st in blk.stmts {
+      if st.kind != msk_assign && st.kind != msk_check_bounds {
+        return false
+      }
+      if ll_place_has_deref(st.place) || ll_rvalue_has_deref(st.rv) {
+        return false
+      }
+      for arg in st.args {
+        if ll_op_has_deref(arg) {
+          return false
+        }
+      }
+    }
+    if tm = blk.term {
+      if ll_op_has_deref(tm.cond) {
+        return false
+      }
+    }
+  }
+  true
+}
+
+// Whether any operand in args references loc.
+fn ll_args_use_local(args: Array(MOperand), loc: Int): Bool {
+  for arg in args {
+    if ll_op_uses_local(arg, loc) {
+      return true
+    }
+  }
+  false
+}
+
+pub fn ll_op_is_bare_local(o: MOperand?, loc: Int): Bool {
   if op = o {
     if op.kind == mok_copy {
       if pl = op.place {
@@ -1323,11 +1479,24 @@ fn ll_rvalue_uses_local(rv: MRvalue?, loc: Int): Bool {
   false
 }
 
-// Promote a push_byte-only Buf parameter's (data, size, cap) fields into local
+// Whether st is a dead-slot clear (_loc = zero) emitted for a non-nilable local
+// after its last use. Because msk_assign stores its target in st.place (leaving
+// st.dest == -1), match st.place with an empty projection list.
+fn ll_is_dead_clear(f: MFunc, st: MStmt, loc: Int): Bool {
+  if st.kind == msk_assign && st.dest < 0 && loc < f.nonnull.size && f.nonnull[loc] {
+    if pl = st.place, rv0 = st.rv {
+      return pl.local == loc && pl.proj.size == 0 && rv0.kind == mrk_zero
+    }
+  }
+  false
+}
+
+// Promote a push-only Buf parameter's (data, size, cap) fields into local
 // allocas (promoted to CPU registers by mem2reg) across the function. Sound
-// when no other local in the function has type Buf, no non-trap call other
-// than avant_buf_push_byte(cand, ...) runs, and cand is never otherwise read
-// or written in the function.
+// when no other local in the function has type Buf, only whitelisted Buf or
+// pure non-collecting runtime calls run, and cand is never otherwise read or
+// written (including dead-slot clears, because ll_buf_promo_flush reloads cand
+// on return).
 pub fn ll_buf_promo_plan(e: LlEmit, f: MFunc) {
   e.buf_promo = -1
   if !e.shadows_on || !e.inline_fast {
@@ -1337,7 +1506,7 @@ pub fn ll_buf_promo_plan(e: LlEmit, f: MFunc) {
   i = 0
   while i < f.locals.size {
     if f.valid_local(i) && ll_is_buf_ty(e, f.locals[i].ty) {
-      if i >= 1 && i <= f.nparams && cand < 0 {
+      if i >= 1 && i <= f.nparams && i < f.nonnull.size && f.nonnull[i] && cand < 0 {
         cand = i
       } else {
         return
@@ -1345,7 +1514,7 @@ pub fn ll_buf_promo_plan(e: LlEmit, f: MFunc) {
     }
     i += 1
   }
-  if cand < 0 {
+  if cand < 0 || !f.locals[cand].slot {
     return
   }
   pushes = 0
@@ -1355,14 +1524,32 @@ pub fn ll_buf_promo_plan(e: LlEmit, f: MFunc) {
         continue
       }
       if st.kind == msk_call {
-        if st.indirect.is_nil() && st.callee == "avant_buf_push_byte" && st.args.size == 2 && ll_op_is_bare_local(st.args[0], cand) && !ll_op_uses_local(st.args[1], cand) && st.dest != cand {
-          pushes += 1
-        } else if st.indirect.is_nil() && st.callee.starts_with("avant_trap_") {
-          for arg in st.args {
-            if ll_op_uses_local(arg, cand) {
+        cn = st.callee
+        is_buf_op = (cn == "avant_buf_push_byte" && st.args.size == 2) ||
+        (cn == "avant_buf_push_slice" && st.args.size == 4) ||
+        (cn == "avant_buf_append_within" && st.args.size == 3) ||
+        (cn == "avant_buf_size" && st.args.size == 1)
+        is_pure_rt = !st.collects && (cn.starts_with("avant_trap_") || cn.starts_with("avant_bytes_read_") || cn == "avant_str_size" || cn == "avant_str_data" || cn == "avant_str_view_test" || cn.starts_with("avant_bits_") || cn.starts_with("avant_simd_") || cn.starts_with("avant_array_fill_"))
+        if st.indirect.is_nil() && is_buf_op && ll_op_is_bare_local(st.args[0], cand) && st.dest != cand {
+          ai = 1
+          while ai < st.args.size {
+            if ll_op_uses_local(st.args[ai], cand) {
               return
             }
+            ai += 1
           }
+          if cn != "avant_buf_size" {
+            pushes += 1
+          }
+        } else if st.indirect.is_nil() && is_pure_rt && st.dest != cand {
+          if ll_args_use_local(st.args, cand) {
+            return
+          }
+        } else if st.indirect.is_nil() && st.dest != cand {
+          if g = e.m.func(cn), ll_is_pure_leaf(e, g) && !ll_args_use_local(st.args, cand) {
+            continue
+          }
+          return
         } else {
           return
         }
@@ -1393,6 +1580,240 @@ pub fn ll_buf_promo_plan(e: LlEmit, f: MFunc) {
   e.line("%bp_cap = alloca i32, align 4")
 }
 
+pub fn ll_str_promo_plan(e: LlEmit, f: MFunc) {
+  e.str_promo = -1
+  if !e.inline_fast {
+    return
+  }
+  i = 1
+  while i <= f.nparams {
+    if f.locals[i].ty != mt_str {
+      i += 1
+      continue
+    }
+    ok = true
+    uses = 0
+    simd_uses = 0
+    for blk in f.blocks {
+      for st in blk.stmts {
+        if ll_is_dead_clear(f, st, i) {
+          continue
+        }
+        if st.dest == i || ll_place_uses_local(st.place, i) {
+          ok = false
+          break
+        }
+        if rv = st.rv {
+          if (rv.kind == mrk_addr || rv.kind == mrk_addr_raw) && ll_place_uses_local(rv.place, i) {
+            ok = false
+            break
+          }
+        }
+        if st.kind == msk_call && st.indirect.is_nil() {
+          cn = st.callee
+          if (cn == "avant_str_size" || cn == "avant_str_view_test" || cn.starts_with("avant_bytes_read_") || cn.starts_with("avant_simd_load_")) && st.args.size >= 1 && ll_op_is_bare_local(st.args[0], i) {
+            uses += 1
+          } else if (cn == "av.std.simd/u8x16_load" || cn == "av.std.simd/u8x32_load") && st.args.size == 2 && ll_op_is_bare_local(st.args[0], i) {
+            simd_uses += 1
+          } else if cn == "avant_buf_push_slice" && st.args.size == 4 && ll_op_is_bare_local(st.args[1], i) {
+            uses += 1
+          }
+        }
+      }
+      if !ok {
+        break
+      }
+    }
+    if ok && (uses >= 2 || uses + simd_uses >= 4) {
+      e.str_promo = i
+      return
+    }
+    i += 1
+  }
+}
+
+pub fn ll_str_promo_load(e: LlEmit, s: String) {
+  e.used_str_nil = true
+  e.used_tbaa = true
+  e.need_intrinsic("declare i1 @llvm.expect.i1(i1, i1)")
+  e.line("%sp_isn = icmp eq ptr ${s}, null")
+  e.line("%sp_q = select i1 %sp_isn, ptr getelementptr inbounds (i8, ptr @str.nil, i64 8), ptr ${s}")
+  e.line("%sp_tp = getelementptr inbounds i8, ptr %sp_q, i64 -4")
+  e.line("%sp_ty = load i16, ptr %sp_tp, align 4, !invariant.load !13")
+  e.line("%sp_isv_raw = icmp eq i16 %sp_ty, 1020")
+  e.line("%sp_isv = call i1 @llvm.expect.i1(i1 %sp_isv_raw, i1 false)")
+  e.line("br i1 %sp_isv, label %sp_view, label %sp_flat")
+  e.block("sp_flat")
+  e.line("%sp_hp = getelementptr inbounds i8, ptr %sp_q, i64 -8")
+  e.line("%sp_sz = load i32, ptr %sp_hp, align 8, !invariant.load !13, !range !14")
+  e.line("%sp_sw = zext i32 %sp_sz to i64")
+  e.line("%sp_flen = sub nuw nsw i64 %sp_sw, 1")
+  e.line("br label %sp_done")
+  e.block("sp_view")
+  e.line("%sp_lp = getelementptr inbounds i8, ptr %sp_q, i64 12")
+  e.line("%sp_lv = load i32, ptr %sp_lp, align 4, !invariant.load !13, !range !12")
+  e.line("%sp_vlen = zext i32 %sp_lv to i64")
+  e.line("br label %sp_done")
+  e.block("sp_done")
+  e.line("%sp_len = phi i64 [ %sp_flen, %sp_flat ], [ %sp_vlen, %sp_view ]")
+  e.line("%sp_flat_len = select i1 %sp_isv, i64 0, i64 %sp_len")
+}
+
+fn ll_place_writes_arr_size(ts: MTypes, f: MFunc, p: MPlace): Bool {
+  if p.local < 0 || p.local >= f.locals.size {
+    return true
+  }
+  ty = f.locals[p.local].ty
+  for pr in p.proj {
+    mt = ts.get(ty)
+    if pr.kind == mpk_deref {
+      if ts.is_refkind(ty) && mt.layout >= 0 {
+        ty = ts.agg(mt.layout)
+      } else {
+        ty = mt.pointee
+      }
+      if ty < 0 {
+        return true
+      }
+    } else if pr.kind == mpk_field {
+      if mt.layout < 0 {
+        return true
+      }
+      lay = ts.layouts[mt.layout]
+      if lay.kind == mlk_array && pr.field == 1 {
+        return true
+      }
+      if pr.field >= lay.fields.size {
+        return true
+      }
+      ty = lay.fields[pr.field]
+    } else {
+      if mt.kind == mk_agg && mt.layout >= 0 && ts.layouts[mt.layout].kind == mlk_elems {
+        ty = ts.layouts[mt.layout].fields[0]
+      } else {
+        return true
+      }
+    }
+  }
+  p.proj.size > 0 && p.proj[p.proj.size - 1].kind == mpk_deref
+}
+
+fn ll_ext_keeps_arr_sizes(m: MModule, name: String): Bool {
+  if mir_has_finalizers(m) && mir_rt_may_collect(m, name) {
+    return false
+  }
+  mir_lv_keeps_sizes_in(m, name) || name == "avant_buf_push_byte" || name == "avant_buf_push_slice" || name == "avant_buf_append_within"
+}
+
+fn ll_fn_keeps_arr_sizes(e: LlEmit, g: MFunc, depth: Int, safe: Set(String)): Bool {
+  if safe.has(g.symbol) {
+    return true
+  }
+  if depth > 4 {
+    return false
+  }
+  for blk in g.blocks {
+    for st in blk.stmts {
+      if st.kind == msk_assign {
+        if p = st.place, p.last_deref() >= 0 && ll_place_writes_arr_size(e.ts, g, p) {
+          return false
+        }
+      } else if st.kind == msk_call {
+        if st.indirect.is_some() {
+          return false
+        }
+        if g2 = e.m.func(st.callee) {
+          if !ll_fn_keeps_arr_sizes(e, g2, depth + 1, safe) {
+            return false
+          }
+        } else if st.callee.starts_with("av.") || !ll_ext_keeps_arr_sizes(e.m, st.callee) {
+          return false
+        }
+      }
+    }
+  }
+  safe.add(g.symbol)
+  true
+}
+
+fn ll_place_is_arr_size(p: MPlace?, loc: Int): Bool {
+  if pl = p {
+    return pl.local == loc && pl.proj.size == 2 && pl.proj[0].kind == mpk_deref && pl.proj[1].kind == mpk_field && pl.proj[1].field == 1
+  }
+  false
+}
+
+fn ll_count_arr_size_op(o: MOperand?, loc: Int): Int {
+  if op = o, ll_place_is_arr_size(op.place, loc) {
+    return 1
+  }
+  0
+}
+
+// Promote a fixed-size Array parameter's length field ((*a).1) into an
+// entry-block SSA i32 (%ap_sz) when no statement or call in f can resize any
+// Array and a is never reassigned or address-taken.
+pub fn ll_arr_sz_promo_plan(e: LlEmit, f: MFunc) {
+  e.arr_sz_promo = -1
+  if !e.inline_fast || !ll_fn_keeps_arr_sizes(e, f, 0, Set(String).new()) {
+    return
+  }
+  i = 1
+  while i <= f.nparams {
+    if !f.valid_local(i) || !ll_is_arr_ty(e, f.locals[i].ty) || i >= f.nonnull.size || !f.nonnull[i] {
+      i += 1
+      continue
+    }
+    ok = true
+    reads = 0
+    for blk in f.blocks {
+      for st in blk.stmts {
+        if ll_is_dead_clear(f, st, i) {
+          continue
+        }
+        if st.dest == i {
+          ok = false
+          break
+        }
+        if pl = st.place, pl.local == i && pl.proj.size == 0 {
+          ok = false
+          break
+        }
+        if rv = st.rv {
+          if (rv.kind == mrk_addr || rv.kind == mrk_addr_raw) && ll_place_uses_local(rv.place, i) {
+            ok = false
+            break
+          }
+          reads += ll_count_arr_size_op(rv.a, i) + ll_count_arr_size_op(rv.b, i)
+          for item in rv.ops {
+            reads += ll_count_arr_size_op(item, i)
+          }
+        }
+        for arg in st.args {
+          reads += ll_count_arr_size_op(arg, i)
+        }
+      }
+      if !ok {
+        break
+      }
+      if tm = blk.term {
+        reads += ll_count_arr_size_op(tm.cond, i)
+      }
+    }
+    if ok && reads >= 2 {
+      e.arr_sz_promo = i
+      return
+    }
+    i += 1
+  }
+}
+
+pub fn ll_arr_sz_promo_load(e: LlEmit, a: String) {
+  e.used_tbaa = true
+  e.line("%ap_sp = getelementptr inbounds i8, ptr ${a}, i64 8")
+  e.line("%ap_sz = load i32, ptr %ap_sp, align 4, !tbaa !7, !range !12")
+}
+
 pub fn ll_buf_promo_load(e: LlEmit, b: String) {
   dp = e.tmp()
   e.line("${dp} = load ptr, ptr ${b}, align 8, !tbaa !5")
@@ -1413,7 +1834,7 @@ pub fn ll_buf_promo_flush(e: LlEmit) {
   if e.buf_promo < 0 {
     return
   }
-  b = e.load(e.f.locals[e.buf_promo].ty, e.read_addr(e.buf_promo), false)
+  b = e.load(e.f.locals[e.buf_promo].ty, e.local_addr(e.buf_promo), false)
   sz = e.tmp()
   e.line("${sz} = load i32, ptr %bp_sz, align 4")
   sp = e.tmp()
@@ -1512,6 +1933,299 @@ pub fn ll_buf_push_byte(e: LlEmit, args: Array(MOperand)): String {
   ll_gc_frame_ensure(e)
   e.line("call void @avant_buf_push_byte(ptr ${b}, i64 ${v}) #2")
   e.resync()
+  e.line("br label %${done}")
+  e.block(done)
+  ""
+}
+
+// Inline fast path for avant_buf_push_slice(b, s, start, stop): when b and s
+// are non-null, s is flat, 0 <= start <= stop <= s.size, and b has room for
+// (stop - start) bytes, copy directly with llvm.memcpy and bump b->size.
+// Views, growth, and out-of-bounds traps go to the cold runtime call.
+pub fn ll_buf_push_slice(e: LlEmit, args: Array(MOperand)): String {
+  e.used_tbaa = true
+  e.need("avant_buf_push_slice")
+  e.need_intrinsic("declare i1 @llvm.expect.i1(i1, i1)")
+  e.need_intrinsic("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)")
+  b = e.value(args[0])
+  s = e.value(args[1])
+  start = e.value(args[2])
+  stop = e.value(args[3])
+  promo = e.buf_promo > 0 && ll_op_is_bare_local(args[0], e.buf_promo)
+  spromo = e.str_promo > 0 && ll_op_is_bare_local(args[1], e.str_promo)
+  fast = e.part("bpsok")
+  slow = e.part("bpsslow")
+  done = e.part("bpsdone")
+  slen = "%sp_flat_len"
+  if spromo {
+    if !promo {
+      bn = e.tmp()
+      e.line("${bn} = icmp ne ptr ${b}, null")
+      chk2 = e.part("bps2")
+      e.line("br i1 ${bn}, label %${chk2}, label %${slow}")
+      e.block(chk2)
+    }
+  } else {
+    chk1 = e.part("bps1")
+    chk2 = e.part("bps2")
+    if promo {
+      sn = e.tmp()
+      e.line("${sn} = icmp ne ptr ${s}, null")
+      e.line("br i1 ${sn}, label %${chk1}, label %${slow}")
+    } else {
+      bn = e.tmp()
+      e.line("${bn} = icmp ne ptr ${b}, null")
+      sn = e.tmp()
+      e.line("${sn} = icmp ne ptr ${s}, null")
+      nn = e.tmp()
+      e.line("${nn} = and i1 ${bn}, ${sn}")
+      e.line("br i1 ${nn}, label %${chk1}, label %${slow}")
+    }
+    e.block(chk1)
+    isv = ll_str_is_view(e, s)
+    e.line("br i1 ${isv}, label %${slow}, label %${chk2}")
+    e.block(chk2)
+    sh = e.tmp()
+    e.line("${sh} = getelementptr inbounds i8, ptr ${s}, i64 -8")
+    ssz = e.tmp()
+    e.line("${ssz} = load i32, ptr ${sh}, align 8, !invariant.load !13, !range !14")
+    sw = e.tmp()
+    e.line("${sw} = zext i32 ${ssz} to i64")
+    slen = e.tmp()
+    e.line("${slen} = sub nuw nsw i64 ${sw}, 1")
+  }
+  ok_st = e.tmp()
+  e.line("${ok_st} = icmp ule i64 ${stop}, ${slen}")
+  ok_sr = e.tmp()
+  e.line("${ok_sr} = icmp ule i64 ${start}, ${stop}")
+  len = e.tmp()
+  e.line("${len} = sub i64 ${stop}, ${start}")
+  sp = ""
+  sz = e.tmp()
+  cap = e.tmp()
+  if promo {
+    e.line("${sz} = load i32, ptr %bp_sz, align 4, !range !12")
+    e.line("${cap} = load i32, ptr %bp_cap, align 4")
+  } else {
+    sp = e.tmp()
+    e.line("${sp} = getelementptr inbounds i8, ptr ${b}, i64 8")
+    e.line("${sz} = load i32, ptr ${sp}, align 8, !tbaa !7, !range !12")
+    cp = e.tmp()
+    e.line("${cp} = getelementptr inbounds i8, ptr ${b}, i64 12")
+    e.line("${cap} = load i32, ptr ${cp}, align 4, !tbaa !7")
+  }
+  sz64 = e.tmp()
+  e.line("${sz64} = zext i32 ${sz} to i64")
+  cap64 = e.tmp()
+  e.line("${cap64} = zext i32 ${cap} to i64")
+  rem = e.tmp()
+  e.line("${rem} = sub i64 ${cap64}, ${sz64}")
+  ok_rm = e.tmp()
+  e.line("${ok_rm} = icmp ule i64 ${len}, ${rem}")
+  ok_pos = e.tmp()
+  e.line("${ok_pos} = icmp ugt i64 ${len}, 0")
+  ok_cap = e.tmp()
+  e.line("${ok_cap} = icmp sge i32 ${cap}, ${sz}")
+  o1 = e.tmp()
+  e.line("${o1} = and i1 ${ok_st}, ${ok_sr}")
+  o2 = e.tmp()
+  e.line("${o2} = and i1 ${ok_rm}, ${ok_cap}")
+  o3 = e.tmp()
+  e.line("${o3} = and i1 ${o1}, ${o2}")
+  ok = e.tmp()
+  e.line("${ok} = and i1 ${o3}, ${ok_pos}")
+  oke = e.tmp()
+  e.line("${oke} = call i1 @llvm.expect.i1(i1 ${ok}, i1 true)")
+  e.line("br i1 ${oke}, label %${fast}, label %${slow}")
+  e.block(fast)
+  dp = e.tmp()
+  if promo {
+    e.line("${dp} = load ptr, ptr %bp_data, align 8")
+  } else {
+    e.line("${dp} = load ptr, ptr ${b}, align 8, !tbaa !5")
+  }
+  dst = e.tmp()
+  e.line("${dst} = getelementptr inbounds i8, ptr ${dp}, i64 ${sz64}")
+  srcp = e.tmp()
+  e.line("${srcp} = getelementptr inbounds i8, ptr ${s}, i64 ${start}")
+  // Wild-copy 16 bytes inline when len <= 16 and both source and dest have
+  // >= 16 bytes available, avoiding a glibc memcpy call on tiny literals.
+  w_len = e.tmp()
+  e.line("${w_len} = icmp ule i64 ${len}, 16")
+  w_rem = e.tmp()
+  e.line("${w_rem} = icmp uge i64 ${rem}, 16")
+  w_srem = e.tmp()
+  e.line("${w_srem} = sub i64 ${slen}, ${start}")
+  w_sok = e.tmp()
+  e.line("${w_sok} = icmp uge i64 ${w_srem}, 16")
+  w1 = e.tmp()
+  e.line("${w1} = and i1 ${w_len}, ${w_rem}")
+  w_ok = e.tmp()
+  e.line("${w_ok} = and i1 ${w1}, ${w_sok}")
+  w_exp = e.tmp()
+  e.line("${w_exp} = call i1 @llvm.expect.i1(i1 ${w_ok}, i1 true)")
+  wild = e.part("bpsw")
+  bulk = e.part("bpsb")
+  bump = e.part("bpsu")
+  e.line("br i1 ${w_exp}, label %${wild}, label %${bulk}")
+  e.block(wild)
+  wv = e.tmp()
+  e.line("${wv} = load <2 x i64>, ptr ${srcp}, align 1, !invariant.load !13")
+  e.line("store <2 x i64> ${wv}, ptr ${dst}, align 1")
+  e.line("br label %${bump}")
+  e.block(bulk)
+  e.line("call void @llvm.memcpy.p0.p0.i64(ptr align 1 ${dst}, ptr align 1 ${srcp}, i64 ${len}, i1 false)")
+  e.line("br label %${bump}")
+  e.block(bump)
+  len32 = e.tmp()
+  e.line("${len32} = trunc i64 ${len} to i32")
+  nsz = e.tmp()
+  e.line("${nsz} = add nuw nsw i32 ${sz}, ${len32}")
+  if promo {
+    e.line("store i32 ${nsz}, ptr %bp_sz, align 4")
+  } else {
+    e.line("store i32 ${nsz}, ptr ${sp}, align 8, !tbaa !7")
+  }
+  e.line("br label %${done}")
+  e.block(slow)
+  if promo {
+    ll_buf_promo_flush(e)
+  }
+  ll_gc_frame_ensure(e)
+  e.line("call void @avant_buf_push_slice(ptr ${b}, ptr ${s}, i64 ${start}, i64 ${stop}) #2")
+  e.resync()
+  if promo {
+    ll_buf_promo_load(e, e.value(args[0]))
+  }
+  e.line("br label %${done}")
+  e.block(done)
+  ""
+}
+
+// Inline fast path for avant_buf_append_within(b, src, len): when b is
+// non-null, 0 <= src < b->size, 0 < len <= (b->size - src) (non-overlapping),
+// and b has room for len bytes, copy directly with llvm.memcpy and bump b->size.
+// Overlapping copies, len == 0, growth, and traps go to the cold runtime call.
+pub fn ll_buf_append_within(e: LlEmit, args: Array(MOperand)): String {
+  e.used_tbaa = true
+  e.need("avant_buf_append_within")
+  e.need_intrinsic("declare i1 @llvm.expect.i1(i1, i1)")
+  e.need_intrinsic("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)")
+  b = e.value(args[0])
+  src = e.value(args[1])
+  len = e.value(args[2])
+  promo = e.buf_promo > 0 && ll_op_is_bare_local(args[0], e.buf_promo)
+  fast = e.part("bawok")
+  slow = e.part("bawslow")
+  done = e.part("bawdone")
+  if !promo {
+    bn = e.tmp()
+    e.line("${bn} = icmp ne ptr ${b}, null")
+    chk = e.part("baw1")
+    e.line("br i1 ${bn}, label %${chk}, label %${slow}")
+    e.block(chk)
+  }
+  sp = ""
+  sz = e.tmp()
+  cap = e.tmp()
+  if promo {
+    e.line("${sz} = load i32, ptr %bp_sz, align 4, !range !12")
+    e.line("${cap} = load i32, ptr %bp_cap, align 4")
+  } else {
+    sp = e.tmp()
+    e.line("${sp} = getelementptr inbounds i8, ptr ${b}, i64 8")
+    e.line("${sz} = load i32, ptr ${sp}, align 8, !tbaa !7, !range !12")
+    cp = e.tmp()
+    e.line("${cp} = getelementptr inbounds i8, ptr ${b}, i64 12")
+    e.line("${cap} = load i32, ptr ${cp}, align 4, !tbaa !7")
+  }
+  sz64 = e.tmp()
+  e.line("${sz64} = zext i32 ${sz} to i64")
+  cap64 = e.tmp()
+  e.line("${cap64} = zext i32 ${cap} to i64")
+  ok_src = e.tmp()
+  e.line("${ok_src} = icmp ult i64 ${src}, ${sz64}")
+  dist = e.tmp()
+  e.line("${dist} = sub i64 ${sz64}, ${src}")
+  ok_ov = e.tmp()
+  e.line("${ok_ov} = icmp ule i64 ${len}, ${dist}")
+  ok_pos = e.tmp()
+  e.line("${ok_pos} = icmp ugt i64 ${len}, 0")
+  rem = e.tmp()
+  e.line("${rem} = sub i64 ${cap64}, ${sz64}")
+  ok_rm = e.tmp()
+  e.line("${ok_rm} = icmp ule i64 ${len}, ${rem}")
+  ok_cap = e.tmp()
+  e.line("${ok_cap} = icmp sge i32 ${cap}, ${sz}")
+  o1 = e.tmp()
+  e.line("${o1} = and i1 ${ok_src}, ${ok_ov}")
+  o2 = e.tmp()
+  e.line("${o2} = and i1 ${ok_pos}, ${ok_rm}")
+  o3 = e.tmp()
+  e.line("${o3} = and i1 ${o1}, ${o2}")
+  ok = e.tmp()
+  e.line("${ok} = and i1 ${o3}, ${ok_cap}")
+  oke = e.tmp()
+  e.line("${oke} = call i1 @llvm.expect.i1(i1 ${ok}, i1 true)")
+  e.line("br i1 ${oke}, label %${fast}, label %${slow}")
+  e.block(fast)
+  dp = e.tmp()
+  if promo {
+    e.line("${dp} = load ptr, ptr %bp_data, align 8")
+  } else {
+    e.line("${dp} = load ptr, ptr ${b}, align 8, !tbaa !5")
+  }
+  dst = e.tmp()
+  e.line("${dst} = getelementptr inbounds i8, ptr ${dp}, i64 ${sz64}")
+  srcp = e.tmp()
+  e.line("${srcp} = getelementptr inbounds i8, ptr ${dp}, i64 ${src}")
+  // Wild-copy 16 bytes inline when len <= 16, dist >= 16, and rem >= 16,
+  // avoiding a glibc memcpy call on short LZ4/deflate matches.
+  w_len = e.tmp()
+  e.line("${w_len} = icmp ule i64 ${len}, 16")
+  w_dist = e.tmp()
+  e.line("${w_dist} = icmp uge i64 ${dist}, 16")
+  w_rem = e.tmp()
+  e.line("${w_rem} = icmp uge i64 ${rem}, 16")
+  w1 = e.tmp()
+  e.line("${w1} = and i1 ${w_len}, ${w_dist}")
+  w_ok = e.tmp()
+  e.line("${w_ok} = and i1 ${w1}, ${w_rem}")
+  w_exp = e.tmp()
+  e.line("${w_exp} = call i1 @llvm.expect.i1(i1 ${w_ok}, i1 true)")
+  wild = e.part("baww")
+  bulk = e.part("bawb")
+  bump = e.part("bawu")
+  e.line("br i1 ${w_exp}, label %${wild}, label %${bulk}")
+  e.block(wild)
+  wv = e.tmp()
+  e.line("${wv} = load <2 x i64>, ptr ${srcp}, align 1")
+  e.line("store <2 x i64> ${wv}, ptr ${dst}, align 1")
+  e.line("br label %${bump}")
+  e.block(bulk)
+  e.line("call void @llvm.memcpy.p0.p0.i64(ptr align 1 ${dst}, ptr align 1 ${srcp}, i64 ${len}, i1 false)")
+  e.line("br label %${bump}")
+  e.block(bump)
+  len32 = e.tmp()
+  e.line("${len32} = trunc i64 ${len} to i32")
+  nsz = e.tmp()
+  e.line("${nsz} = add nuw nsw i32 ${sz}, ${len32}")
+  if promo {
+    e.line("store i32 ${nsz}, ptr %bp_sz, align 4")
+  } else {
+    e.line("store i32 ${nsz}, ptr ${sp}, align 8, !tbaa !7")
+  }
+  e.line("br label %${done}")
+  e.block(slow)
+  if promo {
+    ll_buf_promo_flush(e)
+  }
+  ll_gc_frame_ensure(e)
+  e.line("call void @avant_buf_append_within(ptr ${b}, i64 ${src}, i64 ${len}) #2")
+  e.resync()
+  if promo {
+    ll_buf_promo_load(e, e.value(args[0]))
+  }
   e.line("br label %${done}")
   e.block(done)
   ""
@@ -1759,7 +2473,7 @@ pub fn ll_array_pop(e: LlEmit, name: String, args: Array(MOperand)): String {
 
 // Whether the string object at Q (not null) is a view: its header's type
 // id (the 16 bits at Q - 4) is 1020; expected false.
-fn ll_str_is_view(e: LlEmit, q: String): String {
+pub fn ll_str_is_view(e: LlEmit, q: String): String {
   tp = e.tmp()
   e.line("${tp} = getelementptr inbounds i8, ptr ${q}, i64 -4")
   ty = e.tmp()
@@ -1807,6 +2521,11 @@ pub fn ll_str_unview(e: LlEmit, name: String, args: Array(MOperand)): String {
 // (null reads the static empty string's header). The call form when
 // inline fast paths are off.
 pub fn ll_str_view_test(e: LlEmit, args: Array(MOperand)): String {
+  if e.str_promo > 0 && ll_op_is_bare_local(args[0], e.str_promo) {
+    r = e.tmp()
+    e.line("${r} = zext i1 %sp_isv to i32")
+    return r
+  }
   e.used_str_nil = true
   e.used_tbaa = true
   e.need_intrinsic("declare i1 @llvm.expect.i1(i1, i1)")

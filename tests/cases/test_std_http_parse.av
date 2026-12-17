@@ -1,0 +1,135 @@
+import harness
+import std.http_parse
+
+// std.http_parse: streaming-first, zero-allocation HTTP/1.x request and
+// response parser tests covering all standard methods, custom RFC 9110
+// methods, byte-by-byte partial/incomplete inputs (no OOB reads), strict
+// RFC 9110 tchar header-name validation, HTAB and OWS trimming, bare LF
+// vs CRLF, max_headers enforcement, pipelined trailing bytes, and views.
+
+fn span_str(data: Bytes, start: Int, len: Int): String {
+  data.slice(start, start + len).to_s()
+}
+
+fn is_ok(s: http_parse.ParseStatus): Bool {
+  switch s {
+    case ok { true }
+    else { false }
+  }
+}
+
+fn is_incomplete(s: http_parse.ParseStatus): Bool {
+  switch s {
+    case incomplete { true }
+    else { false }
+  }
+}
+
+fn is_invalid(s: http_parse.ParseStatus): Bool {
+  switch s {
+    case invalid { true }
+    else { false }
+  }
+}
+
+fn test_std_http_parse(c: Checks) {
+  c.suite("tests/cases/test_std_http_parse.av")
+  headers: Array(http_parse.HeaderSpan) = []
+  headers.reserve(32)
+
+  // Standard GET request
+  raw = "GET /hello?a=1 HTTP/1.1\r\nHost: example.com\r\nUser-Agent:   avant/1.0  \t \r\nX-Tab: a\tb\r\n\r\nBODY".bytes
+  r = http_parse.parse_request(raw, headers, 32)
+  c.expect(is_ok(r.status), "GET request ok")
+  c.expect(r.method == http_parse.Method.get, "method is GET")
+  c.eq_str(span_str(raw, r.method_start, r.method_len), "GET", "method span")
+  c.eq_str(span_str(raw, r.path_start, r.path_len), "/hello?a=1", "path span")
+  c.eq_int(r.minor_version, 1, "HTTP/1.1")
+  c.eq_int(r.num_headers, 3, "3 headers")
+  c.eq_int(r.consumed, raw.size - 4, "consumed stops before BODY")
+  c.eq_str(span_str(raw, headers[0].name_start, headers[0].name_len), "Host", "h0 name")
+  c.eq_str(span_str(raw, headers[0].value_start, headers[0].value_len), "example.com", "h0 value")
+  c.eq_str(span_str(raw, headers[1].name_start, headers[1].name_len), "User-Agent", "h1 name")
+  c.eq_str(span_str(raw, headers[1].value_start, headers[1].value_len), "avant/1.0", "h1 OWS trimmed")
+  c.eq_str(span_str(raw, headers[2].value_start, headers[2].value_len), "a\tb", "h2 preserves HTAB")
+
+  // Byte-by-byte streaming: every strict prefix must return incomplete (no OOB, no invalid)
+  full = "POST /api/v1/items/1234567890abcdef HTTP/1.0\r\nContent-Type: application/json\r\nX-Custom_123: value-longer-than-thirty-two-bytes-0123456789\r\n\r\n".bytes
+  i = 0
+  all_inc = true
+  while i < full.size {
+    pr = http_parse.parse_request(full.slice(0, i), headers, 32)
+    if !is_incomplete(pr.status) {
+      all_inc = false
+      break
+    }
+    i = i + 1
+  }
+  c.expect(all_inc, "every strict prefix of full request is incomplete")
+  rf = http_parse.parse_request(full, headers, 32)
+  c.expect(is_ok(rf.status) && rf.method == http_parse.Method.post && rf.minor_version == 0, "full POST HTTP/1.0 ok")
+  c.eq_int(rf.num_headers, 2, "full POST has 2 headers")
+  c.eq_str(span_str(full, headers[1].name_start, headers[1].name_len), "X-Custom_123", "header name with underscore and digits")
+
+  // All 9 standard methods + custom RFC 9110 method
+  c.expect(http_parse.parse_request("HEAD / HTTP/1.1\r\n\r\n".bytes, headers, 8).method == http_parse.Method.head, "HEAD")
+  c.expect(http_parse.parse_request("PUT / HTTP/1.1\r\n\r\n".bytes, headers, 8).method == http_parse.Method.put, "PUT")
+  c.expect(http_parse.parse_request("DELETE / HTTP/1.1\r\n\r\n".bytes, headers, 8).method == http_parse.Method.delete, "DELETE")
+  c.expect(http_parse.parse_request("CONNECT a:443 HTTP/1.1\r\n\r\n".bytes, headers, 8).method == http_parse.Method.connect, "CONNECT")
+  c.expect(http_parse.parse_request("OPTIONS * HTTP/1.1\r\n\r\n".bytes, headers, 8).method == http_parse.Method.options, "OPTIONS")
+  c.expect(http_parse.parse_request("TRACE / HTTP/1.1\r\n\r\n".bytes, headers, 8).method == http_parse.Method.trace, "TRACE")
+  c.expect(http_parse.parse_request("PATCH / HTTP/1.1\r\n\r\n".bytes, headers, 8).method == http_parse.Method.patch, "PATCH")
+  custom = "PROPFIND /dav HTTP/1.1\r\nDepth: 1\r\n\r\n".bytes
+  rc = http_parse.parse_request(custom, headers, 8)
+  c.expect(is_ok(rc.status) && rc.method == http_parse.Method.other, "custom PROPFIND method")
+  c.eq_str(span_str(custom, rc.method_start, rc.method_len), "PROPFIND", "custom method span")
+
+  // Bare LF line endings
+  rlf = http_parse.parse_request("GET / HTTP/1.1\nHost: a\n\n".bytes, headers, 8)
+  c.expect(is_ok(rlf.status) && rlf.num_headers == 1, "bare LF accepted")
+
+  // Malformed requests (RFC 9110 / smuggling guards)
+  c.expect(is_invalid(http_parse.parse_request(" / HTTP/1.1\r\n\r\n".bytes, headers, 8).status), "empty method rejected")
+  c.expect(is_invalid(http_parse.parse_request("GET  HTTP/1.1\r\n\r\n".bytes, headers, 8).status), "empty path rejected")
+  c.expect(is_invalid(http_parse.parse_request("GET /\xff HTTP/1.1\r\n\r\n".bytes, headers, 8).status), "non-ASCII path rejected")
+  c.expect(is_invalid(http_parse.parse_request("GET /aaaaaaaaaaaaaaaa\xff HTTP/1.1\r\n\r\n".bytes, headers, 8).status), "non-ASCII path past 16 bytes rejected")
+  c.expect(is_invalid(http_parse.parse_request("GET / HTTP/2.0\r\n\r\n".bytes, headers, 8).status), "unsupported version rejected")
+  c.expect(is_invalid(http_parse.parse_request("GET / HTTP/1.1\rX\r\n\r\n".bytes, headers, 8).status), "bare CR in request line rejected")
+  c.expect(is_invalid(http_parse.parse_request("GET / HTTP/1.1\r\n: val\r\n\r\n".bytes, headers, 8).status), "empty header name rejected")
+  c.expect(is_invalid(http_parse.parse_request("GET / HTTP/1.1\r\nHost : a\r\n\r\n".bytes, headers, 8).status), "space before colon rejected")
+  c.expect(is_invalid(http_parse.parse_request("GET / HTTP/1.1\r\nBad(Name): a\r\n\r\n".bytes, headers, 8).status), "non-tchar delimiter in header name rejected")
+  c.expect(is_invalid(http_parse.parse_request("GET / HTTP/1.1\r\nVery-Long-Header-Name(Bad): a\r\n\r\n".bytes, headers, 8).status), "non-tchar past 16 bytes rejected")
+  c.expect(is_invalid(http_parse.parse_request("GET / HTTP/1.1\r\n obs-fold: a\r\n\r\n".bytes, headers, 8).status), "obs-fold rejected")
+  c.expect(is_invalid(http_parse.parse_request("GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\n\r\n".bytes, headers, 1).status), "max_headers overflow rejected")
+  c.eq_int(http_parse.parse_headers_at("A: 1\r\n\r\n".bytes, -1, headers, 8), -1, "negative start rejected")
+  c.eq_int(http_parse.parse_headers_at("A: 1\r\n\r\n".bytes, 0, headers, -1), -1, "negative max_headers rejected")
+
+  // Response parsing + byte-by-byte streaming
+  resp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".bytes
+  i = 0
+  resp_inc = true
+  while i < resp.size - 5 {
+    rp = http_parse.parse_response(resp.slice(0, i), headers, 8)
+    if !is_incomplete(rp.status) {
+      resp_inc = false
+      break
+    }
+    i = i + 1
+  }
+  c.expect(resp_inc, "every strict prefix of response is incomplete")
+  rr = http_parse.parse_response(resp, headers, 8)
+  c.expect(is_ok(rr.status) && rr.minor_version == 1 && rr.status_code == 200, "200 OK response parsed")
+  c.eq_str(span_str(resp, rr.reason_start, rr.reason_len), "OK", "reason phrase span")
+  c.eq_int(rr.num_headers, 1, "response has 1 header")
+  c.eq_int(rr.consumed, resp.size - 5, "response consumed stops before body")
+}
+
+fn main: Int {
+  if list_only() {
+    return 0
+  }
+  c = Checks.new()
+  c.started = now_ms()
+  test_std_http_parse(c)
+  c.finish()
+}

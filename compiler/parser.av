@@ -584,6 +584,19 @@ pub class Parser {
     while self.current().kind != tk_eof {
       mark = self.err_count()
       start_idx = self.index
+      attr_loc = self.current().loc
+      target_features = ""
+      while self.current().kind == tk_at {
+        tf = self.parse_target_feature()
+        if tf.size > 0 {
+          if target_features.size > 0 {
+            target_features = "${target_features},${tf}"
+          } else {
+            target_features = tf
+          }
+        }
+        self.skip_newlines()
+      }
       vis = false
       if self.current().kind == tk_pub {
         vis = true
@@ -591,6 +604,9 @@ pub class Parser {
         self.skip_newlines()
       }
       k = self.current().kind
+      if target_features.size > 0 && k != tk_fn {
+        fail(attr_loc, "@target_feature is only allowed on functions")
+      }
       if k == tk_import {
         if vis {
           fail(self.current().loc, "import cannot be pub")
@@ -622,7 +638,14 @@ pub class Parser {
         program.libs.push(ldef)
         program.structs.concat(ldef.enums)
       } else if k == tk_fn {
-        program.functions.push(parse_fn("", vis))
+        fnn = parse_fn("", vis)
+        if target_features.size > 0 {
+          if fnn.name == "main" {
+            fail(attr_loc, "@target_feature cannot be used on main")
+          }
+          fnn.target_features = target_features
+        }
+        program.functions.push(fnn)
       } else if k == tk_interface {
         program.interfaces.push(parse_interface(vis))
       } else if k == tk_ident && self.current().value == "type" && self.index + 1 < self.tokens.size && self.tokens[self.index + 1].kind == tk_ident {
@@ -1821,6 +1844,45 @@ pub class Parser {
       field.default = self.parse_expr()
     }
     field
+  }
+
+  pub fn parse_target_feature: String {
+    at_loc = self.current().loc
+    self.bump()
+    if self.current().kind != tk_ident || self.current().value != "target_feature" {
+      fail(at_loc, "unknown attribute: only @target_feature(\"...\") is supported")
+      return ""
+    }
+    self.bump()
+    if self.current().kind != tk_l_paren {
+      fail(self.current().loc, "expected `(` after @target_feature")
+      return ""
+    }
+    self.bump()
+    if self.current().kind != tk_string {
+      fail(self.current().loc, "expected string literal inside @target_feature(...)")
+      return ""
+    }
+    raw = self.current().value
+    str_loc = self.current().loc
+    self.bump()
+    if self.current().kind != tk_r_paren {
+      fail(self.current().loc, "expected `)` after @target_feature argument")
+      return ""
+    }
+    self.bump()
+    parts = raw.split(",")
+    out: Array(String) = []
+    for part in parts {
+      feat = part.strip()
+      if feat == "ssse3" || feat == "sse4.1" || feat == "sse4.2" || feat == "pclmul" || feat == "avx" || feat == "avx2" || feat == "bmi1" || feat == "bmi2" || feat == "sha" || feat == "aes" {
+        out.push("+${feat}")
+      } else {
+        fail(str_loc, "unsupported target feature `${feat}` in @target_feature")
+        return ""
+      }
+    }
+    out.join(",")
   }
 
   pub fn parse_fn(owner: String, vis: Bool): Function {

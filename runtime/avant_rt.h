@@ -373,6 +373,8 @@ void avant_ffi_buf_pin(void *buf);
 void avant_ffi_buf_unpin(int32_t mark);
 void avant_buf_push_str(void *buf, const char *s);
 void avant_buf_push_slice(void *buf, const char *s, avant_int start, avant_int stop);
+void avant_buf_append_within(void *buf, avant_int src, avant_int len);
+void avant_buf_write_u32_le(void *buf, avant_int off, avant_int v);
 void avant_buf_push_fmt_f(void *buf, double v, avant_int prec);
 void avant_buf_push_fmt_i(void *buf, avant_int n);
 void avant_buf_push_float(void *buf, double v);
@@ -1152,6 +1154,7 @@ int32_t avant_str_view_test(const char *s);
  * (the base's terminator ends them, and the call keeps the base where it
  * is); any other view, a fresh terminated copy (a collecting call then). */
 char *avant_str_c_arg(const char *s);
+int64_t avant_cpu_features(void);
 
 static inline void avant_str_tag(void *payload) {
   if (payload) {
