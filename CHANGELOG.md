@@ -1,5 +1,26 @@
 # Avant Language changelog
 
+## 0.78.0 - 2026-12-17
+
+### Added
+
+* Portable SIMD & runtime CPUID (`lib/std/simd.av`, `runtime/avant_io.c`, `runtime/avant_rt.h`, `compiler/llvm/emit.av`): added zero-allocation value structs `U8x16` and `U8x32` lowered directly to LLVM vector IR (`zero`, `splat`, `from_words`, inline bounds-checked `load` over flat `Bytes` and sliced views, bitwise ops, `lane`, `low16`/`high16`, unsigned `eq`/`lt`/`le`/`gt`/`ge` returning `UInt64` bitmasks, and portable `U8x16.add_u32` / `bswap_u32`); added cached runtime CPUID feature detection `avant_cpu_features()` (`std.simd.cpu_features()` and `cpu_has_*()` for `ssse3`, `sse41`, `sse42`, `pclmul`, `avx`, `avx2`, `bmi1`, `bmi2`, `sha`, `aes`, gating AVX/AVX2 on OSXSAVE + XGETBV(0) + AVX and honoring `AVANT_CPU_PORTABLE=1`); and added hardware-accelerated `U8x16.swizzle`, `U8x32.swizzle`, `clmul_{00,01,10,11}`, `sha256_rnds2`, `sha256_msg1`, and `sha256_msg2` intrinsics.
+* `@target_feature("...")` function attribute (`compiler/token.av`, `compiler/lexer.av`, `compiler/format.av`, `compiler/ast.av`, `compiler/parser.av`, `compiler/mir/`, `compiler/llvm/`, `runtime/avant_llvm.c`): added per-function `@target_feature("...")` annotations validated against a strict allowlist (`ssse3`, `sse4.1`, `sse4.2`, `pclmul`, `avx`, `avx2`, `bmi1`, `bmi2`, `sha`, `aes`; disallowed on `main` and non-functions), emitting deduplicated LLVM `target-features` attribute groups without raising the binary's ELF ISA requirement (and preserving host `LLVMGetHostCPUFeatures()` under `--cpu=native`).
+* Pure-Avant `std.http_parse` (`lib/std/http_parse.av`): added a streaming-first, zero-allocation, zero-copy HTTP/1.x request and response parser (`parse_request`, `parse_response`, `parse_headers_at`) built on `std.simd` with RFC 9110 `tchar` validation, RFC 9112 `VCHAR` path checking, HTAB support, OWS trimming, rejection of `obs-fold`/bare CR/NUL/non-ASCII paths, and explicit `max_headers` caps (`1.07×–2.03×` C `picohttpparser` on baseline SSE2 and `0.99×–1.35×` on `x86-64-v3`).
+* `Buf` bulk operations (`runtime/avant_buf.c`, `runtime/avant_rt.h`, `compiler/checker/builtins.av`, `compiler/llvm/emit_gc.av`): added `Buf.append_within(src, len)` (with overflow-guarded doubling `memcpy` for overlapping distances `>= 16`), `Buf.write_u32_le(off, val)`, and `Bytes` support for `Buf.push_slice`, backed by strictly guarded inline LLVM 16-byte wild-copy fast paths.
+* Standard library parity benchmark harness (`bench/stdlib-parity/`): added deterministic parity benchmarks and conformance checks comparing pure-Avant `http_parse`, `lz4_codec` (raw block + frame + XXH32 shadow candidate), and `digest_hash` (pure-Avant `PCLMULQDQ` CRC-32 and `SHA-NI` SHA-256 shadow candidates reaching `0.93×–0.998×` and `0.98×–1.000×` vendored C on 4 KB–1 MB inputs, ready to graduate into `std.digest` once `v0.78.0` rotates the bootstrap seed).
+
+### Performance
+
+* LLVM parameter promotion & bounds-check collapse (`compiler/llvm/emit_core.av`, `compiler/llvm/emit_gc.av`, `compiler/llvm/emit.av`): hoisted read-only `String`/`Bytes` `is_view`, `len`, and `flat_len` metadata into entry-block SSA (`ll_str_promo`), collapsed promoted `Bytes.read_*` and `u8x{16,32}_load` checks into a single unsigned `icmp ult`, skipped redundant null/view checks in `ll_buf_push_slice` and `ll_buf_append_within` when promoted, extended `ll_str_promo` across dead-slot clears on `st.place` (plus `mrk_addr_raw` rejection), extended `ll_buf_promo` across `push_slice`/`append_within`/`size`, `avant_array_fill_*`, and pure-value leaf calls (flushing via `local_addr` and requiring a GC frame slot), and added direct `ll_simd_load` interception for `@target_feature` callers.
+* Invariant `Array.size` hoisting & non-null loop headers (`compiler/llvm/emit_gc.av`, `compiler/llvm/emit_core.av`, `compiler/mir/heads.av`, `compiler/mir/loops.av`, `compiler/mir/rows.av`): promoted fixed-size `Array` parameter lengths into entry-block SSA (`ll_arr_sz_promo`) across non-`Array` calls (including `avant_buf_push_*` and memoized bounded-depth helpers), skipped redundant `a != null` branches when hoisting loop headers of non-nilable `Array` parameters in `heads.av`, and registered `avant_simd_` as pure in MIR loop/row analyses.
+
+### Changed
+
+* Full benchmark tables in `BENCHMARKS.md` and `README.md` are retained from v0.77.0 in this release; the next full cross-language benchmark run will follow after the remaining pure-Avant standard library migrations land.
+* Verification summary: added dedicated regression suites for `std.simd`, `std.http_parse`, `Buf` bulk/within ops, and promoted `String`/`Buf`/`Array.size` paths plus `@target_feature` refusal fixtures (280 Avant test suites, 31,561 tests), verified with byte-identical bootstrap fixed point (`C' = D'`), `AVANT_CHECK_VERDICTS=1`, ASan/UBSan/TSan, GC verify/stress, and `qemu-x86_64 -cpu Nehalem` portability checks.
+* The compiler is built from v0.77.0.
+
 ## 0.77.0 - 2026-12-16
 
 ### Added
