@@ -1032,6 +1032,10 @@ fn ll_call(e: LlEmit, st: MStmt) {
       ll_simd_load(e, st, if g.symbol == "av.std.simd/u8x16_load" { 2 } else { 4 })
       return
     }
+    if e.inline_fast && (g.symbol == "av.std.simd/buf_load_u8x16" || g.symbol == "av.std.simd/buf_load_u8x32") && st.args.size == 2 {
+      ll_simd_buf_load(e, st, if g.symbol == "av.std.simd/buf_load_u8x16" { 2 } else { 4 })
+      return
+    }
     if e.inline_fast && (g.symbol == "av.std.simd/buf_store_u8x16" || g.symbol == "av.std.simd/buf_store_u8x32") && st.args.size == 3 {
       words = if g.symbol == "av.std.simd/buf_store_u8x16" { 2 } else { 4 }
       gs = e.ts.sigs[g.sig]
@@ -1070,6 +1074,10 @@ fn ll_call(e: LlEmit, st: MStmt) {
     ret = s.ret
     if (x.name == "avant_simd_load_u8x16" || x.name == "avant_simd_load_u8x32") && st.args.size == 2 {
       ll_simd_load(e, st, if x.name == "avant_simd_load_u8x16" { 2 } else { 4 })
+      return
+    }
+    if (x.name == "avant_simd_buf_load_u8x16" || x.name == "avant_simd_buf_load_u8x32") && st.args.size == 2 {
+      ll_simd_buf_load(e, st, if x.name == "avant_simd_buf_load_u8x16" { 2 } else { 4 })
       return
     }
     if (x.name == "avant_simd_buf_store_u8x16" && st.args.size == 4) || (x.name == "avant_simd_buf_store_u8x32" && st.args.size == 6) {
@@ -1542,6 +1550,87 @@ fn ll_pack_u32_vec(e: LlEmit, xs: Array(String), start: Int): String {
   v
 }
 
+fn ll_simd_buf_load(e: LlEmit, st: MStmt, words: Int) {
+  e.used_tbaa = true
+  e.need("avant_trap_bounds_in")
+  e.need_intrinsic("declare i1 @llvm.expect.i1(i1, i1)")
+  width = words * 8
+  off = e.value(st.args[1])
+  fast = e.part("sbl_ok")
+  oob = e.part("sbl_oob")
+  dp = ""
+  sz64 = ""
+  if e.buf_promo > 0 && ll_op_is_bare_local(st.args[0], e.buf_promo) {
+    sz = e.tmp()
+    e.line("${sz} = load i32, ptr %bp_sz, align 4, !range !12")
+    sz64 = e.tmp()
+    e.line("${sz64} = zext i32 ${sz} to i64")
+    has = e.tmp()
+    e.line("${has} = icmp ule i64 ${width}, ${sz64}")
+    lim0 = e.tmp()
+    e.line("${lim0} = sub i64 ${sz64}, ${width - 1}")
+    lim = e.tmp()
+    e.line("${lim} = select i1 ${has}, i64 ${lim0}, i64 0")
+    ok = e.tmp()
+    e.line("${ok} = icmp ult i64 ${off}, ${lim}")
+    oke = e.tmp()
+    e.line("${oke} = call i1 @llvm.expect.i1(i1 ${ok}, i1 true)")
+    e.line("br i1 ${oke}, label %${fast}, label %${oob}")
+    e.block(oob)
+    site = e.site_ref()
+    e.line("call void @avant_trap_bounds_in(i64 ${off}, i64 ${sz64}, i32 ${site}) #2")
+    e.line("unreachable")
+    e.block(fast)
+    if st.dest >= 0 {
+      dp = e.tmp()
+      e.line("${dp} = load ptr, ptr %bp_data, align 8")
+      ep = e.tmp()
+      e.line("${ep} = getelementptr inbounds i8, ptr ${dp}, i64 ${off}")
+      vec = e.tmp()
+      e.line("${vec} = load <${words} x i64>, ptr ${ep}, align 1, !tbaa !3")
+      ll_store_u64_vec(e, st.dest, vec, words)
+    }
+    return
+  }
+  b = e.value(st.args[0])
+  isn = e.tmp()
+  e.line("${isn} = icmp eq ptr ${b}, null")
+  chk = e.part("sbl_chk")
+  e.line("br i1 ${isn}, label %${oob}, label %${chk}")
+  e.block(chk)
+  sp = e.tmp()
+  e.line("${sp} = getelementptr inbounds i8, ptr ${b}, i64 8")
+  sz = e.tmp()
+  e.line("${sz} = load i32, ptr ${sp}, align 8, !tbaa !7, !range !12")
+  sz64 = e.tmp()
+  e.line("${sz64} = zext i32 ${sz} to i64")
+  has = e.tmp()
+  e.line("${has} = icmp ule i64 ${width}, ${sz64}")
+  lim0 = e.tmp()
+  e.line("${lim0} = sub i64 ${sz64}, ${width - 1}")
+  lim = e.tmp()
+  e.line("${lim} = select i1 ${has}, i64 ${lim0}, i64 0")
+  ok = e.tmp()
+  e.line("${ok} = icmp ult i64 ${off}, ${lim}")
+  oke = e.tmp()
+  e.line("${oke} = call i1 @llvm.expect.i1(i1 ${ok}, i1 true)")
+  e.line("br i1 ${oke}, label %${fast}, label %${oob}")
+  e.block(oob)
+  site = e.site_ref()
+  e.line("call void @avant_trap_bounds_in(i64 ${off}, i64 0, i32 ${site}) #2")
+  e.line("unreachable")
+  e.block(fast)
+  if st.dest >= 0 {
+    dp = e.tmp()
+    e.line("${dp} = load ptr, ptr ${b}, align 8, !tbaa !5")
+    ep = e.tmp()
+    e.line("${ep} = getelementptr inbounds i8, ptr ${dp}, i64 ${off}")
+    vec = e.tmp()
+    e.line("${vec} = load <${words} x i64>, ptr ${ep}, align 1, !tbaa !3")
+    ll_store_u64_vec(e, st.dest, vec, words)
+  }
+}
+
 fn ll_simd_buf_store_vec(e: LlEmit, dst_op: MOperand, vec: String, n_op: MOperand, words: Int) {
   e.used_tbaa = true
   e.need("avant_trap_bounds_in")
@@ -1701,8 +1790,13 @@ fn ll_simd_u8_bin(e: LlEmit, st: MStmt, words: Int, op: String): Bool {
     e.line("${r} = call <${qlanes} x i32> @${intr}(<${hlanes} x i16> ${ha}, <${hlanes} x i16> ${hb})")
     rb = e.tmp()
     e.line("${rb} = bitcast <${qlanes} x i32> ${r} to <${words} x i64>")
-  } else if op == "add_u32" || op == "add_u64" {
-    vty = if op == "add_u32" { "<${qlanes} x i32>" } else { "<${words} x i64>" }
+  } else if op == "sad_u8" {
+    intr = if words == 2 { "llvm.x86.sse2.psad.bw" } else { "llvm.x86.avx2.psad.bw" }
+    e.need_intrinsic("declare <${words} x i64> @${intr}(<${lanes} x i8>, <${lanes} x i8>)")
+    rb = e.tmp()
+    e.line("${rb} = call <${words} x i64> @${intr}(<${lanes} x i8> ${va}, <${lanes} x i8> ${vb})")
+  } else if op == "add_u16" || op == "add_u32" || op == "add_u64" {
+    vty = if op == "add_u16" { "<${hlanes} x i16>" } else if op == "add_u32" { "<${qlanes} x i32>" } else { "<${words} x i64>" }
     qa = e.tmp()
     e.line("${qa} = bitcast <${lanes} x i8> ${va} to ${vty}")
     qb = e.tmp()

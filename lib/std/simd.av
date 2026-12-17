@@ -14,6 +14,8 @@ lib simdc {
   fun avant_simd_load_u8x32(data: Bytes, off: Int): U8x32
   fun avant_simd_buf_store_u8x16(dst: Buf, w0: UInt64, w1: UInt64, n: Int)
   fun avant_simd_buf_store_u8x32(dst: Buf, w0: UInt64, w1: UInt64, w2: UInt64, w3: UInt64, n: Int)
+  fun avant_simd_buf_load_u8x16(src: Buf, off: Int): U8x16
+  fun avant_simd_buf_load_u8x32(src: Buf, off: Int): U8x32
   fun avant_simd_u8x16_swizzle(a0: UInt64, a1: UInt64, i0: UInt64, i1: UInt64): U8x16
   fun avant_simd_u8x32_swizzle(a0: UInt64, a1: UInt64, a2: UInt64, a3: UInt64, i0: UInt64, i1: UInt64, i2: UInt64, i3: UInt64): U8x32
   fun avant_simd_u8x16_add_u8(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64): U8x16
@@ -36,6 +38,10 @@ lib simdc {
   fun avant_simd_u8x32_maddubs_i16(a0: UInt64, a1: UInt64, a2: UInt64, a3: UInt64, b0: UInt64, b1: UInt64, b2: UInt64, b3: UInt64): U8x32
   fun avant_simd_u8x16_madd_i16(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64): U8x16
   fun avant_simd_u8x32_madd_i16(a0: UInt64, a1: UInt64, a2: UInt64, a3: UInt64, b0: UInt64, b1: UInt64, b2: UInt64, b3: UInt64): U8x32
+  fun avant_simd_u8x16_sad_u8(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64): U8x16
+  fun avant_simd_u8x32_sad_u8(a0: UInt64, a1: UInt64, a2: UInt64, a3: UInt64, b0: UInt64, b1: UInt64, b2: UInt64, b3: UInt64): U8x32
+  fun avant_simd_u8x16_add_u16(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64): U8x16
+  fun avant_simd_u8x32_add_u16(a0: UInt64, a1: UInt64, a2: UInt64, a3: UInt64, b0: UInt64, b1: UInt64, b2: UInt64, b3: UInt64): U8x32
   fun avant_simd_u8x32_pack_12x2(a0: UInt64, a1: UInt64, a2: UInt64, a3: UInt64): U8x32
   fun avant_simd_u8x32_add_u32(a0: UInt64, a1: UInt64, a2: UInt64, a3: UInt64, b0: UInt64, b1: UInt64, b2: UInt64, b3: UInt64): U8x32
   fun avant_simd_u8x16_add_u64(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64): U8x16
@@ -120,6 +126,11 @@ pub fn u8x16_load(data: Bytes, off: Int): U8x16 {
   simdc.avant_simd_load_u8x16(data, off)
 }
 
+// Unaligned 16-byte load from a Buf starting at off. Traps if out of range.
+pub fn buf_load_u8x16(src: Buf, off: Int): U8x16 {
+  simdc.avant_simd_buf_load_u8x16(src, off)
+}
+
 pub fn (me: U8x16) eq(other: U8x16): UInt64 {
   simdc.avant_simd_u8x16_eq(me.lo, me.hi, other.lo, other.hi)
 }
@@ -190,6 +201,11 @@ pub fn u8x32_from_words(w0: UInt64, w1: UInt64, w2: UInt64, w3: UInt64): U8x32 {
 // Unaligned 32-byte load from data starting at off. Traps if out of range.
 pub fn u8x32_load(data: Bytes, off: Int): U8x32 {
   simdc.avant_simd_load_u8x32(data, off)
+}
+
+// Unaligned 32-byte load from a Buf starting at off. Traps if out of range.
+pub fn buf_load_u8x32(src: Buf, off: Int): U8x32 {
+  simdc.avant_simd_buf_load_u8x32(src, off)
 }
 
 pub fn (me: U8x32) eq(other: U8x32): UInt64 {
@@ -422,6 +438,27 @@ pub fn (me: U8x16) madd_i16(other: U8x16): U8x16 {
 @target_feature("avx2")
 pub fn (me: U8x32) madd_i16(other: U8x32): U8x32 {
   simdc.avant_simd_u8x32_madd_i16(me.w0, me.w1, me.w2, me.w3, other.w0, other.w1, other.w2, other.w3)
+}
+
+// Sum of absolute differences of unsigned bytes, horizontally summed per 8-byte lane into u64 lanes.
+pub fn (me: U8x16) sad_u8(other: U8x16): U8x16 {
+  simdc.avant_simd_u8x16_sad_u8(me.lo, me.hi, other.lo, other.hi)
+}
+
+// Sum of absolute differences of unsigned bytes, horizontally summed per 8-byte lane into u64 lanes.
+@target_feature("avx2")
+pub fn (me: U8x32) sad_u8(other: U8x32): U8x32 {
+  simdc.avant_simd_u8x32_sad_u8(me.w0, me.w1, me.w2, me.w3, other.w0, other.w1, other.w2, other.w3)
+}
+
+// Wrapping lane-wise 16-bit addition.
+pub fn (me: U8x16) add_u16(other: U8x16): U8x16 {
+  simdc.avant_simd_u8x16_add_u16(me.lo, me.hi, other.lo, other.hi)
+}
+
+// Wrapping lane-wise 16-bit addition.
+pub fn (me: U8x32) add_u16(other: U8x32): U8x32 {
+  simdc.avant_simd_u8x32_add_u16(me.w0, me.w1, me.w2, me.w3, other.w0, other.w1, other.w2, other.w3)
 }
 
 // Pack 32-bit lanes [0, 1, 2, 4, 5, 6, 3, 7] (compiles to VPERMD on AVX2).

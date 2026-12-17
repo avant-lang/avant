@@ -255,25 +255,8 @@ done
 # bootstrap SHA-256 hex shim); CRC-32, SHA-256, XXH3, and BLAKE3 are pure Avant.
 compile "$root/avant_digest.c" "$out/avant_digest.o"
 
-# zlib, vendored at the pin in third_party/zlib/PIN: the library
-# files compress and uncompress need, built as zlib's own configure builds
-# them (-O3 -D_LARGEFILE64_SOURCE=1 -DHAVE_HIDDEN). It folds into
-# avant_zlib.o, the object the compiler's std.zlib row names, so a program
-# needs no -lz; only the avant_* symbols stay global, so a program that
-# binds a system zlib itself (examples/zlib.av) cannot clash.
-zl="$root/third_party/zlib"
-zl_out="$out/zlib"
-rm -rf "$zl_out"
-mkdir -p "$zl_out"
-for f in adler32 compress crc32 deflate inffast inflate inftrees trees uncompr zutil; do
-  par "$cc" -c -O3 -pthread -fno-omit-frame-pointer $harden -D_LARGEFILE64_SOURCE=1 -DHAVE_HIDDEN \
-    -I"$zl" -o "$zl_out/$f.o" "$zl/$f.c"
-done
-par "$cc" -c $cflags -I"$zl" -o "$out/avant_zlib_own.o" "$root/avant_zlib.c"
-par_wait
-ld -r -o "$out/avant_zlib.o" "$out/avant_zlib_own.o" "$zl_out"/*.o
-objcopy -w --keep-global-symbol='avant_*' "$out/avant_zlib.o"
-rm -rf "$zl_out" "$out/avant_zlib_own.o"
+# std.zlib (RFC 1950/1951/1952 DEFLATE/zlib/gzip) is implemented in pure Avant.
+rm -f "$out/avant_zlib.o"
 
 # SQLite amalgamation, vendored at the pin in third_party/sqlite/PIN:
 # compiled with SQLITE_THREADSAFE=1 and SQLITE_OMIT_LOAD_EXTENSION=1,

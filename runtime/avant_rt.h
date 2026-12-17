@@ -410,11 +410,6 @@ avant_int avant_seq_find(void *hay, int32_t hay_kind, void *needle, int32_t need
 avant_int avant_seq_find_byte(void *hay, int32_t hay_kind, avant_int byte, avant_int from, int32_t mode);
 
 avant_int avant_base64_codec(void);
-char *avant_zlib_compress(const char *s);
-char *avant_zlib_uncompress(const char *s);
-avant_int avant_zlib_compress_into(const char *s, void *buf);
-avant_int avant_zlib_uncompress_into(const char *s, void *buf);
-avant_int avant_zlib_take_status(void);
 
 void *avant_re_compile(const char *pat, int32_t flags);
 int32_t avant_re_find(void *re, const char *s, int32_t from);

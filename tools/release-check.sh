@@ -210,7 +210,7 @@ FUZZ_C = {
     "json_decode": ["runtime/avant_json.c", "runtime/third_party/yyjson", "compiler/checker/json_codec.av"],
     "regex": ["runtime/avant_re.c", "runtime/third_party/pcre2", "compiler/re2c_pat.av"],
     "regex_diff": ["runtime/avant_re.c", "runtime/third_party/pcre2", "compiler/re2c_pat.av"],
-    "zlib": ["runtime/avant_zlib.c", "runtime/third_party/zlib"],
+    "zlib": ["lib/std/zlib.av"],
     "utf8": ["runtime/avant_str.c"],
 }
 HTTP_TARGETS = ("request", "stream", "ws", "response")

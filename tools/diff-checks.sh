@@ -51,7 +51,7 @@
 #                runtime/third_party/pcre2/, compiler/re2c_pat.av
 #   time_iso     lib/std/time.av
 #   utf8         runtime/avant_str.c
-#   zlib         lib/std/zlib.av, runtime/avant_zlib.c, runtime/third_party/zlib/
+#   zlib         lib/std/zlib.av
 #   http/request, http/response, http/stream, http/ws
 #                runtime/avant_http.c, runtime/third_party/picohttpparser/
 #   frontend     compiler/ outside compiler/llvm/, tests/fuzz/frontend/
@@ -113,7 +113,7 @@ targets() {
       regex|regex_diff) p='^(lib/std/regex\.av|runtime/avant_re\.c|runtime/third_party/pcre2/|compiler/re2c_pat\.av)' ;;
       time_iso) p='^lib/std/time\.av$' ;;
       utf8) p='^runtime/avant_str\.c$' ;;
-      zlib) p='^(lib/std/zlib\.av|runtime/avant_zlib\.c|runtime/third_party/zlib/)' ;;
+      zlib) p='^lib/std/zlib\.av$' ;;
     esac
     if changed "$p" || changed "$kit" || changed "^tests/fuzz/$t/"; then echo "$t"; fi
   done

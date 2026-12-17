@@ -1,6 +1,6 @@
 import harness
+import std.digest
 import std.fs
-import std.process
 import std.zlib
 
 type ZlibError = zlib.ZlibError
@@ -131,29 +131,162 @@ fn claimed_length_cases(c: Checks) {
   c.expect(invalid(with_claim(z, (z.size - 4) * 1032 + 1).uncompress()), "a claim past 1,032 times the stream: invalid data")
 }
 
-// Memory running out inside zlib (its compressor's state cannot be
-// allocated) stops the program as any allocation of the runtime does: it
-// is not a failure of the data, so no ZlibError (too_large before) names
-// it. The program runs under the LD_PRELOAD shim
-// tests/fixtures/http/malloc_fail.c, which fails the large mallocs (zlib's
-// 64 KiB window) once the program sets AVANT_TEST_MALLOC_FAIL.
-fn out_of_memory_cases(c: Checks, root: String) {
-  if compiler = process.env("AVANT_COMPILER") {
-    stamp = now_ms()
-    src = "${scratch()}/zlib-oom-${stamp}.av"
-    _ = fs.write(src, "import std.process\nimport std.zlib\n\nfn main {\n  raw = \"hello\".bytes\n  puts((raw.compress() ?? \"\".bytes).size > 0)\n  process.env_set(\"AVANT_TEST_MALLOC_FAIL\", \"65536\")\n  switch raw.compress_into(Buf.new()) {\n    case e: zlib.ZlibError { puts(\"error \${e}\") }\n    else { puts(\"compressed\") }\n  }\n}\n")
-    bin = "${scratch()}/zlib-oom-${stamp}.bin"
-    so = "${scratch()}/zlib-oom-${stamp}.so"
-    c.eq_int(compile_av(compiler, src, bin, "${scratch()}/zlib-oom-${stamp}.clog"), 0, "the out-of-memory program compiles")
-    cargs = ["-shared", "-fPIC", "-o", so, "${root}/tests/fixtures/http/malloc_fail.c"]
-    c.eq_int(run_out("cc", cargs, "${scratch()}/zlib-oom-${stamp}.cclog") ?? -1, 0, "the malloc-fail shim builds")
-    log = "${scratch()}/zlib-oom-${stamp}.log"
-    code = run_out("/usr/bin/env", ["LD_PRELOAD=${so}", bin], log) ?? -1
-    c.eq_int(code, 1, "zlib out of memory: status 1")
-    c.eq_str(fs.read(log) ?? "", "true\navant runtime: out of memory: zlib's compress could not allocate its state\n", "zlib out of memory: the runtime's stop, after the program's output")
+// std.zlib allocates its tables through the Avant GC heap (no separate C
+// malloc state). Verify RFC 1950/1951/1952 edge cases: empty, single-byte,
+// incompressible, concatenated gzip, gzip optional header flags (FEXTRA,
+// FNAME, FCOMMENT, FHCRC), bad header/trailer/CRC/Adler-32, invalid window
+// distance, and uncompress_into rollback on failure.
+fn rfc_edge_cases(c: Checks) {
+  // Empty roundtrip (zlib + gzip)
+  empty = "".bytes
+  ez = empty.compress() ?? "".bytes
+  c.expect(ez.size >= 10, "empty zlib non-empty frame")
+  if eb = ez.uncompress() {
+    c.eq_int(eb.size, 0, "empty zlib roundtrip")
   } else {
-    c.expect(false, "AVANT_COMPILER is set for the out-of-memory test")
+    c.expect(false, "empty zlib roundtrip")
   }
+  egz = empty.gzip_compress() ?? "".bytes
+  if egb = egz.gzip_uncompress() {
+    c.eq_int(egb.size, 0, "empty gzip roundtrip")
+  } else {
+    c.expect(false, "empty gzip roundtrip")
+  }
+  // Single byte & dynamic Huffman & incompressible (stored block fallback)
+  one = "z".bytes
+  if ob = (one.compress() ?? "".bytes).uncompress() {
+    c.expect(ob == one, "single-byte roundtrip")
+  } else {
+    c.expect(false, "single-byte roundtrip")
+  }
+  rb = Buf.new(4096)
+  x = 0x9e3779b97f4a7c15u64
+  for i in 0..4096 {
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    rb.push_byte((x & 0xffu64).wrap_i())
+  }
+  rand = rb.to_bytes()
+  if rback = (rand.compress() ?? "".bytes).uncompress() {
+    c.expect(rback == rand, "incompressible stored-block roundtrip")
+  } else {
+    c.expect(false, "incompressible stored-block roundtrip")
+  }
+  // Concatenated gzip members
+  g1 = "hello ".bytes.gzip_compress() ?? "".bytes
+  g2 = "world!".bytes.gzip_compress() ?? "".bytes
+  cat = Buf.new(g1.size + g2.size)
+  cat.push_bytes(g1)
+  cat.push_bytes(g2)
+  if cb = cat.to_bytes().gzip_uncompress() {
+    c.eq_str(String.from_utf8(cb) ?? "", "hello world!", "concatenated gzip members")
+  } else {
+    c.expect(false, "concatenated gzip members")
+  }
+  // Corrupted Adler-32 checksum & uncompress_into rollback
+  packed = "hello world hello world".bytes.compress() ?? "".bytes
+  bad = Buf.new(packed.size)
+  bad.push_bytes(packed.slice(0, packed.size - 1))
+  bad.push_byte(packed[packed.size - 1] ^ 1)
+  c.expect(invalid(bad.to_bytes().uncompress()), "corrupted adler32 rejected")
+  dst = Buf.new(16)
+  dst.push_str("keep:")
+  c.expect(invalid_into(bad.to_bytes().uncompress_into(dst)), "corrupted adler32 into rejected")
+  c.eq_str(dst.to_s(), "keep:", "uncompress_into rolls back dst on error")
+  // Trailing garbage after valid zlib stream
+  trail = Buf.new(packed.size + 1)
+  trail.push_bytes(packed)
+  trail.push_byte(0)
+  c.expect(invalid(trail.to_bytes().uncompress()), "trailing byte after zlib rejected")
+  // Corrupted gzip CRC-32 & truncated gzip & invalid header FCHECK
+  bad_gz = Buf.new(g1.size)
+  bad_gz.push_bytes(g1.slice(0, g1.size - 5))
+  bad_gz.push_byte(g1[g1.size - 5] ^ 0xff)
+  bad_gz.push_bytes(g1.slice(g1.size - 4, g1.size))
+  c.expect(invalid(bad_gz.to_bytes().gzip_uncompress()), "corrupted gzip crc32 rejected")
+  c.expect(invalid(g1.slice(0, g1.size - 1).gzip_uncompress()), "truncated gzip rejected")
+  bad_hdr = Buf.new(packed.size)
+  bad_hdr.push_bytes(packed.slice(0, 5))
+  bad_hdr.push_byte(packed[5] ^ 1)
+  bad_hdr.push_bytes(packed.slice(6, packed.size))
+  c.expect(invalid(bad_hdr.to_bytes().uncompress()), "bad zlib FCHECK rejected")
+  // Reserved BTYPE=3 deflate block
+  btype3 = Buf.new(11)
+  btype3.push_byte(0)
+  btype3.push_byte(0)
+  btype3.push_byte(0)
+  btype3.push_byte(0)
+  btype3.push_byte(0x78)
+  btype3.push_byte(0x9c)
+  btype3.push_byte(7) // bfinal=1, btype=3
+  btype3.push_byte(0)
+  btype3.push_byte(0)
+  btype3.push_byte(0)
+  btype3.push_byte(1)
+  c.expect(invalid(btype3.to_bytes().uncompress()), "reserved BTYPE=3 rejected")
+  // Gzip optional header flags: FEXTRA (4), FNAME (8), FCOMMENT (16), FHCRC (2)
+  // Using empty payload deflate block 0x03 0x00 (crc32 = 0, isize = 0).
+  gzh = Buf.new(64)
+  gzh.push_byte(0x1f)
+  gzh.push_byte(0x8b)
+  gzh.push_byte(8)
+  gzh.push_byte(4 | 8 | 16 | 2)
+  gzh.push_i32_le(0)
+  gzh.push_byte(0)
+  gzh.push_byte(255)
+  // FEXTRA: xlen = 2, bytes "ab"
+  gzh.push_byte(2)
+  gzh.push_byte(0)
+  gzh.push_byte(97)
+  gzh.push_byte(98)
+  // FNAME: "f\0"
+  gzh.push_byte(102)
+  gzh.push_byte(0)
+  // FCOMMENT: "c\0"
+  gzh.push_byte(99)
+  gzh.push_byte(0)
+  hcrc = digest.crc32(gzh.to_bytes()).to_i() & 0xffff
+  gzh.push_byte(hcrc & 255)
+  gzh.push_byte((hcrc >> 8) & 255)
+  gzh.push_byte(3)
+  gzh.push_byte(0)
+  gzh.push_i32_le(0)
+  gzh.push_i32_le(0)
+  gz_opt = gzh.to_bytes()
+  if go = gz_opt.gzip_uncompress() {
+    c.eq_int(go.size, 0, "gzip FEXTRA+FNAME+FCOMMENT+FHCRC accepted")
+  } else {
+    c.expect(false, "gzip FEXTRA+FNAME+FCOMMENT+FHCRC accepted")
+  }
+  bad_hcrc = Buf.new(gz_opt.size)
+  bad_hcrc.push_bytes(gz_opt.slice(0, 16))
+  bad_hcrc.push_byte(gz_opt[16] ^ 1)
+  bad_hcrc.push_bytes(gz_opt.slice(17, gz_opt.size))
+  c.expect(invalid(bad_hcrc.to_bytes().gzip_uncompress()), "gzip bad FHCRC rejected")
+  // Multi-member gzip with empty trailing members (verifies O(N) path)
+  mm = Buf.new(g1.size + egz.size * 2)
+  mm.push_bytes(g1)
+  mm.push_bytes(egz)
+  mm.push_bytes(egz)
+  if mmb = mm.to_bytes().gzip_uncompress() {
+    c.eq_str(String.from_utf8(mmb) ?? "", "hello ", "gzip with empty trailing members")
+  } else {
+    c.expect(false, "gzip with empty trailing members")
+  }
+  // Invalid window distance: compress 600 bytes where a match repeats at distance 300,
+  // then rewrite CMF to CINFO=0 (256-byte window, FLG=0x1d so (0x08*256+0x1d)%31==0).
+  p300 = Buf.new(600)
+  for i in 0..300 { p300.push_byte(((i * 73 + 19) ^ (i >> 2)) & 255) }
+  half = p300.to_bytes()
+  p300.push_bytes(half)
+  z300 = p300.to_bytes().compress() ?? "".bytes
+  cinfo0 = Buf.new(z300.size)
+  cinfo0.push_bytes(z300.slice(0, 4))
+  cinfo0.push_byte(0x08)
+  cinfo0.push_byte(0x1d)
+  cinfo0.push_bytes(z300.slice(6, z300.size))
+  c.expect(invalid(cinfo0.to_bytes().uncompress()), "distance past CINFO window rejected")
 }
 
 fn main: Int {
@@ -164,6 +297,6 @@ fn main: Int {
   c.started = now_ms()
   test_std_zlib(c)
   claimed_length_cases(c)
-  out_of_memory_cases(c, avant_test_root())
+  rfc_edge_cases(c)
   c.finish()
 }

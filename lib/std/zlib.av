@@ -1,16 +1,14 @@
-lib zlibc {
-  fun avant_zlib_compress(data: Bytes): Bytes
-  fun avant_zlib_uncompress(data: Bytes): Bytes
-  fun avant_zlib_compress_into(data: Bytes, dst: Buf): Int
-  fun avant_zlib_uncompress_into(data: Bytes, dst: Buf): Int
-  fun avant_zlib_gzip_compress(data: Bytes): Bytes
-  fun avant_zlib_gzip_uncompress(data: Bytes): Bytes
-  fun avant_zlib_take_status: Int
+import std.digest
+import std.simd
+
+lib zbuf {
+  fun avant_bytes_ensure(dst: Buf, need: Int)
+  fun avant_buf_set_size(dst: Buf, n: Int)
 }
 
-// Why a zlib call failed: the input is not zlib data (invalid_data),
-// or the result would not fit a Buf's size limit (too_large). The
-// runtime's status codes are 1 and 2.
+// Why a zlib call failed: the input is not valid zlib/gzip data
+// (invalid_data), or the result would pass a Buf's size limit or the
+// gzip decompression ceiling (too_large).
 pub enum ZlibError: Error {
   invalid_data
   too_large
@@ -23,59 +21,1871 @@ pub enum ZlibError: Error {
   }
 }
 
-fn zlib_error(code: Int): ZlibError {
-  if code == 1 {
-    return ZlibError.invalid_data
+const z_int32_max = 2147483647
+const z_max_ratio = 1032
+const z_fast_ratio = 64
+const z_fast_slack = 1048576
+const z_gzip_max = 268435456
+const z_adler_mod = 65521u64
+const z_adler_nmax = 5552
+const z_adler_nmax32 = 5536
+const z_block_cap = 32768
+
+// Fast Huffman table lookup widths (1-level root + overflow subtables).
+const z_lit_bits = 9
+const z_lit_mask = 511
+const z_dist_bits = 7
+const z_dist_mask = 127
+
+const z_len_base = [
+  3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+  35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+]
+const z_len_extra = [
+  0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+  3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+]
+const z_dist_base = [
+  1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+  257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+]
+const z_dist_extra = [
+  0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+  7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+]
+const z_cl_order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+fn z_filled(n: Int, val: Int): Array(Int) {
+  Array(Int).new(n, val)
+}
+
+fn z_filled32(n: Int, val: Int32): Array(Int32) {
+  Array(Int32).new(n, val)
+}
+
+fn z_make_rev8: Array(Int) {
+  a = z_filled(256, 0)
+  i = 0
+  while i < 256 {
+    x = i
+    r = 0
+    b = 0
+    while b < 8 {
+      r = (r << 1) | (x & 1)
+      x = x >> 1
+      b += 1
+    }
+    a[i] = r
+    i += 1
   }
-  ZlibError.too_large
+  a
+}
+
+fn z_rev_bits(code: Int, len: Int): Int {
+  x = code
+  r = 0
+  i = 0
+  while i < len {
+    r = (r << 1) | (x & 1)
+    x = x >> 1
+    i += 1
+  }
+  r
+}
+
+const z_rev8 = z_make_rev8()
+
+fn z_rev_fast(code: Int, len: Int): Int {
+  if len <= 8 {
+    return z_rev8[code] >> (8 - len)
+  }
+  lo = z_rev8[code & 255]
+  hi = z_rev8[code >> 8]
+  ((lo << 8) | hi) >> (16 - len)
+}
+
+// --- Adler-32 (AVX2 / SSSE3 / scalar) for Bytes and Buf ---
+
+@target_feature("avx2")
+fn z_adler32_bytes_avx2(data: Bytes, start: Int, stop: Int): UInt64 {
+  zero = simd.u8x32_zero()
+  ones_i16 = simd.u8x32_from_words(0x0001000100010001u64, 0x0001000100010001u64, 0x0001000100010001u64, 0x0001000100010001u64)
+  w32 = simd.u8x32_from_words(0x191a1b1c1d1e1f20u64, 0x1112131415161718u64, 0x090a0b0c0d0e0f10u64, 0x0102030405060708u64)
+  s1 = 1u64
+  s2 = 0u64
+  i = start
+  while i + 32 <= stop {
+    rem = stop - i
+    if rem > z_adler_nmax32 { rem = z_adler_nmax32 }
+    nbytes = rem - (rem & 31)
+    end = i + nbytes
+    vs1 = zero
+    vs2 = zero
+    vs2_acc = zero
+    while i &+ 64 <= end {
+      v0 = simd.u8x32_load(data, i)
+      vs2_acc = vs2_acc.add_u64(vs1)
+      vs1 = vs1.add_u64(v0.sad_u8(zero))
+      w0 = v0.maddubs_i16(w32)
+      v1 = simd.u8x32_load(data, i &+ 32)
+      vs2_acc = vs2_acc.add_u64(vs1)
+      vs1 = vs1.add_u64(v1.sad_u8(zero))
+      w1 = v1.maddubs_i16(w32)
+      // Max per i16 lane: 2 * 255 * (32 + 31) = 32,130 <= 32,767 (no signed overflow).
+      vs2 = vs2.add_u32(w0.add_u16(w1).madd_i16(ones_i16))
+      i = i &+ 64
+    }
+    while i < end {
+      v = simd.u8x32_load(data, i)
+      vs2_acc = vs2_acc.add_u64(vs1)
+      vs1 = vs1.add_u64(v.sad_u8(zero))
+      vs2 = vs2.add_u32(v.maddubs_i16(w32).madd_i16(ones_i16))
+      i = i &+ 32
+    }
+    a1 = vs1.w0 &+ vs1.w1 &+ vs1.w2 &+ vs1.w3
+    a2p = vs2_acc.w0 &+ vs2_acc.w1 &+ vs2_acc.w2 &+ vs2_acc.w3
+    a2 = (vs2.w0 & 0xffffffffu64) &+ (vs2.w0 >> 32u64) &+ (vs2.w1 & 0xffffffffu64) &+ (vs2.w1 >> 32u64) &+ (vs2.w2 & 0xffffffffu64) &+ (vs2.w2 >> 32u64) &+ (vs2.w3 & 0xffffffffu64) &+ (vs2.w3 >> 32u64)
+    s2 = (s2 &+ s1 &* nbytes.wrap_u64() &+ (a2p << 5u64) &+ a2) % z_adler_mod
+    s1 = (s1 &+ a1) % z_adler_mod
+  }
+  while i < stop {
+    s1 = s1 &+ data[i].wrap_u64()
+    s2 = s2 &+ s1
+    i += 1
+  }
+  ((s2 % z_adler_mod) << 16u64) | (s1 % z_adler_mod)
+}
+
+@target_feature("avx2")
+fn z_adler32_buf_avx2(data: Buf, start: Int, stop: Int): UInt64 {
+  zero = simd.u8x32_zero()
+  ones_i16 = simd.u8x32_from_words(0x0001000100010001u64, 0x0001000100010001u64, 0x0001000100010001u64, 0x0001000100010001u64)
+  w32 = simd.u8x32_from_words(0x191a1b1c1d1e1f20u64, 0x1112131415161718u64, 0x090a0b0c0d0e0f10u64, 0x0102030405060708u64)
+  s1 = 1u64
+  s2 = 0u64
+  i = start
+  while i + 32 <= stop {
+    rem = stop - i
+    if rem > z_adler_nmax32 { rem = z_adler_nmax32 }
+    nbytes = rem - (rem & 31)
+    end = i + nbytes
+    vs1 = zero
+    vs2 = zero
+    vs2_acc = zero
+    while i &+ 64 <= end {
+      v0 = simd.buf_load_u8x32(data, i)
+      vs2_acc = vs2_acc.add_u64(vs1)
+      vs1 = vs1.add_u64(v0.sad_u8(zero))
+      w0 = v0.maddubs_i16(w32)
+      v1 = simd.buf_load_u8x32(data, i &+ 32)
+      vs2_acc = vs2_acc.add_u64(vs1)
+      vs1 = vs1.add_u64(v1.sad_u8(zero))
+      w1 = v1.maddubs_i16(w32)
+      vs2 = vs2.add_u32(w0.add_u16(w1).madd_i16(ones_i16))
+      i = i &+ 64
+    }
+    while i < end {
+      v = simd.buf_load_u8x32(data, i)
+      vs2_acc = vs2_acc.add_u64(vs1)
+      vs1 = vs1.add_u64(v.sad_u8(zero))
+      vs2 = vs2.add_u32(v.maddubs_i16(w32).madd_i16(ones_i16))
+      i = i &+ 32
+    }
+    a1 = vs1.w0 &+ vs1.w1 &+ vs1.w2 &+ vs1.w3
+    a2p = vs2_acc.w0 &+ vs2_acc.w1 &+ vs2_acc.w2 &+ vs2_acc.w3
+    a2 = (vs2.w0 & 0xffffffffu64) &+ (vs2.w0 >> 32u64) &+ (vs2.w1 & 0xffffffffu64) &+ (vs2.w1 >> 32u64) &+ (vs2.w2 & 0xffffffffu64) &+ (vs2.w2 >> 32u64) &+ (vs2.w3 & 0xffffffffu64) &+ (vs2.w3 >> 32u64)
+    s2 = (s2 &+ s1 &* nbytes.wrap_u64() &+ (a2p << 5u64) &+ a2) % z_adler_mod
+    s1 = (s1 &+ a1) % z_adler_mod
+  }
+  while i < stop {
+    s1 = s1 &+ data[i].wrap_u64()
+    s2 = s2 &+ s1
+    i += 1
+  }
+  ((s2 % z_adler_mod) << 16u64) | (s1 % z_adler_mod)
+}
+
+@target_feature("ssse3")
+fn z_adler32_bytes_ssse3(data: Bytes, start: Int, stop: Int): UInt64 {
+  ones_u8 = simd.u8x16_splat(1)
+  ones_i16 = simd.u8x16_from_words(0x0001000100010001u64, 0x0001000100010001u64)
+  w16 = simd.u8x16_from_words(0x090a0b0c0d0e0f10u64, 0x0102030405060708u64)
+  s1 = 1u64
+  s2 = 0u64
+  i = start
+  while i + 16 <= stop {
+    rem = stop - i
+    if rem > z_adler_nmax { rem = z_adler_nmax }
+    nbytes = rem - (rem & 15)
+    end = i + nbytes
+    vs1 = simd.u8x16_zero()
+    vs2 = simd.u8x16_zero()
+    vs2_acc = simd.u8x16_zero()
+    while i < end {
+      v = simd.u8x16_load(data, i)
+      vs2_acc = vs2_acc.add_u32(vs1)
+      sp = v.maddubs_i16(ones_u8)
+      vs1 = vs1.add_u32(sp.madd_i16(ones_i16))
+      wp = v.maddubs_i16(w16)
+      vs2 = vs2.add_u32(wp.madd_i16(ones_i16))
+      i += 16
+    }
+    a1 = (vs1.lo & 0xffffffffu64) &+ (vs1.lo >> 32u64) &+ (vs1.hi & 0xffffffffu64) &+ (vs1.hi >> 32u64)
+    a2p = (vs2_acc.lo & 0xffffffffu64) &+ (vs2_acc.lo >> 32u64) &+ (vs2_acc.hi & 0xffffffffu64) &+ (vs2_acc.hi >> 32u64)
+    a2 = (vs2.lo & 0xffffffffu64) &+ (vs2.lo >> 32u64) &+ (vs2.hi & 0xffffffffu64) &+ (vs2.hi >> 32u64)
+    s2 = (s2 &+ s1 &* nbytes.wrap_u64() &+ (a2p << 4u64) &+ a2) % z_adler_mod
+    s1 = (s1 &+ a1) % z_adler_mod
+  }
+  while i < stop {
+    s1 = s1 &+ data[i].wrap_u64()
+    s2 = s2 &+ s1
+    i += 1
+  }
+  ((s2 % z_adler_mod) << 16u64) | (s1 % z_adler_mod)
+}
+
+@target_feature("ssse3")
+fn z_adler32_buf_ssse3(data: Buf, start: Int, stop: Int): UInt64 {
+  ones_u8 = simd.u8x16_splat(1)
+  ones_i16 = simd.u8x16_from_words(0x0001000100010001u64, 0x0001000100010001u64)
+  w16 = simd.u8x16_from_words(0x090a0b0c0d0e0f10u64, 0x0102030405060708u64)
+  s1 = 1u64
+  s2 = 0u64
+  i = start
+  while i + 16 <= stop {
+    rem = stop - i
+    if rem > z_adler_nmax { rem = z_adler_nmax }
+    nbytes = rem - (rem & 15)
+    end = i + nbytes
+    vs1 = simd.u8x16_zero()
+    vs2 = simd.u8x16_zero()
+    vs2_acc = simd.u8x16_zero()
+    while i < end {
+      v = simd.buf_load_u8x16(data, i)
+      vs2_acc = vs2_acc.add_u32(vs1)
+      sp = v.maddubs_i16(ones_u8)
+      vs1 = vs1.add_u32(sp.madd_i16(ones_i16))
+      wp = v.maddubs_i16(w16)
+      vs2 = vs2.add_u32(wp.madd_i16(ones_i16))
+      i += 16
+    }
+    a1 = (vs1.lo & 0xffffffffu64) &+ (vs1.lo >> 32u64) &+ (vs1.hi & 0xffffffffu64) &+ (vs1.hi >> 32u64)
+    a2p = (vs2_acc.lo & 0xffffffffu64) &+ (vs2_acc.lo >> 32u64) &+ (vs2_acc.hi & 0xffffffffu64) &+ (vs2_acc.hi >> 32u64)
+    a2 = (vs2.lo & 0xffffffffu64) &+ (vs2.lo >> 32u64) &+ (vs2.hi & 0xffffffffu64) &+ (vs2.hi >> 32u64)
+    s2 = (s2 &+ s1 &* nbytes.wrap_u64() &+ (a2p << 4u64) &+ a2) % z_adler_mod
+    s1 = (s1 &+ a1) % z_adler_mod
+  }
+  while i < stop {
+    s1 = s1 &+ data[i].wrap_u64()
+    s2 = s2 &+ s1
+    i += 1
+  }
+  ((s2 % z_adler_mod) << 16u64) | (s1 % z_adler_mod)
+}
+
+fn z_adler32(data: Bytes, start: Int, stop: Int): UInt64 {
+  n = stop - start
+  if n >= 64 && simd.cpu_has_avx2() {
+    return z_adler32_bytes_avx2(data, start, stop)
+  }
+  if n >= 32 && simd.cpu_has_ssse3() {
+    return z_adler32_bytes_ssse3(data, start, stop)
+  }
+  s1 = 1u64
+  s2 = 0u64
+  i = start
+  while i < stop {
+    rem = stop - i
+    if rem > z_adler_nmax { rem = z_adler_nmax }
+    end = i + rem
+    while i < end {
+      s1 = s1 &+ data[i].wrap_u64()
+      s2 = s2 &+ s1
+      i += 1
+    }
+    s1 = s1 % z_adler_mod
+    s2 = s2 % z_adler_mod
+  }
+  (s2 << 16u64) | s1
+}
+
+fn z_adler32_buf(data: Buf, start: Int, stop: Int): UInt64 {
+  n = stop - start
+  if n >= 64 && simd.cpu_has_avx2() {
+    return z_adler32_buf_avx2(data, start, stop)
+  }
+  if n >= 32 && simd.cpu_has_ssse3() {
+    return z_adler32_buf_ssse3(data, start, stop)
+  }
+  s1 = 1u64
+  s2 = 0u64
+  i = start
+  while i < stop {
+    rem = stop - i
+    if rem > z_adler_nmax { rem = z_adler_nmax }
+    end = i + rem
+    while i < end {
+      s1 = s1 &+ data[i].wrap_u64()
+      s2 = s2 &+ s1
+      i += 1
+    }
+    s1 = s1 % z_adler_mod
+    s2 = s2 % z_adler_mod
+  }
+  (s2 << 16u64) | s1
+}
+
+// --- Packed 32-bit Huffman decoding tables ---
+// mode 0 (code-length): (bits << 24) | sym
+// mode 1 (litlen):
+//   sym < 256:       (bits << 24) | sym
+//   sym == 256:      (bits << 24) | (1 << 22)
+//   257..285:        (bits << 24) | (1 << 23) | (lex << 16) | len_base
+//   286..287:        0x00400000 (invalid: bit 22 set, eb == 0)
+// mode 2 (dist):
+//   0..29:           (bits << 24) | (dex << 16) | dist_base
+//   30..31:          0 (invalid)
+// subtable pointer:  (1 << 30) | (sub_bits << 24) | sub_offset
+fn z_pack_entry(mode: Int, bits: Int, sym: Int): Int32 {
+  if mode == 0 {
+    return ((bits << 24) | sym).to_i32()
+  }
+  if mode == 1 {
+    if sym < 256 {
+      return ((bits << 24) | sym).to_i32()
+    }
+    if sym == 256 {
+      return ((bits << 24) | (1 << 22)).to_i32()
+    }
+    if sym > 285 {
+      // Tag invalid litlen entries with bit 22 (special/EOB) and eb == 0 so
+      // the fast literal path only needs (e & 0x40c00000) == 0.
+      return 0x00400000.to_i32()
+    }
+    li = sym - 257
+    return ((bits << 24) | (1 << 23) | (z_len_extra[li] << 16) | z_len_base[li]).to_i32()
+  }
+  if sym >= 30 {
+    return 0.to_i32()
+  }
+  ((bits << 24) | (z_dist_extra[sym] << 16) | z_dist_base[sym]).to_i32()
+}
+
+fn z_huff_build(lens: Array(Int), base_off: Int, nsym: Int, root_bits: Int, mode: Int, allow_incomplete: Bool, count: Array(Int), next_code: Array(Int)): Array(Int32) {
+  l = 0
+  while l < 16 {
+    count[l] = 0
+    l += 1
+  }
+  max_len = 0
+  i = 0
+  while i < nsym {
+    lv = lens[base_off + i]
+    if lv < 0 || lv > 15 { return [] }
+    if lv > 0 {
+      count[lv] = count[lv] + 1
+      if lv > max_len { max_len = lv }
+    }
+    i += 1
+  }
+  root_size = 1 << root_bits
+  empty_slot = if mode == 1 { 0x00400000.to_i32() } else { 0.to_i32() }
+  if max_len == 0 {
+    if !allow_incomplete { return [] }
+    return Array(Int32).new(root_size, empty_slot)
+  }
+  left = 1
+  l = 1
+  while l <= 15 {
+    left = (left << 1) - count[l]
+    if left < 0 { return [] }
+    l += 1
+  }
+  if left > 0 {
+    if !allow_incomplete || max_len != 1 || count[1] != 1 { return [] }
+  }
+  next_code[0] = 0
+  code = 0
+  l = 1
+  while l <= max_len {
+    code = (code + count[l - 1]) << 1
+    next_code[l] = code
+    l += 1
+  }
+  table = Array(Int32).new(root_size, empty_slot)
+  if max_len <= root_bits {
+    i = 0
+    while i < nsym {
+      cl = lens[base_off + i]
+      if cl > 0 {
+        c = z_rev_fast(next_code[cl], cl)
+        next_code[cl] = next_code[cl] + 1
+        entry = z_pack_entry(mode, cl, i)
+        step = 1 << cl
+        idx = c
+        while idx < root_size {
+          table[idx] = entry
+          idx += step
+        }
+      }
+      i += 1
+    }
+    return table
+  }
+  root_mask = root_size - 1
+  sub_max = Array(Int).new(root_size, 0)
+  codes = Array(Int).new(nsym, 0)
+  i = 0
+  while i < nsym {
+    cl = lens[base_off + i]
+    if cl > 0 {
+      c = z_rev_fast(next_code[cl], cl)
+      next_code[cl] = next_code[cl] + 1
+      codes[i] = c
+      if cl > root_bits {
+        pfx = c & root_mask
+        if cl - root_bits > sub_max[pfx] {
+          sub_max[pfx] = cl - root_bits
+        }
+      }
+    }
+    i += 1
+  }
+  pfx = 0
+  while pfx < root_size {
+    sb = sub_max[pfx]
+    if sb > 0 {
+      off = table.size
+      table[pfx] = ((1 << 30) | (sb << 24) | off).to_i32()
+      sz = 1 << sb
+      k = 0
+      while k < sz {
+        table.push(empty_slot)
+        k += 1
+      }
+    }
+    pfx += 1
+  }
+  i = 0
+  while i < nsym {
+    cl = lens[base_off + i]
+    if cl > 0 {
+      c = codes[i]
+      if cl <= root_bits {
+        entry = z_pack_entry(mode, cl, i)
+        step = 1 << cl
+        idx = c
+        while idx < root_size {
+          table[idx] = entry
+          idx += step
+        }
+      } else {
+        pfx = c & root_mask
+        meta = table[pfx].to_i()
+        sb = (meta >> 24) & 0x3f
+        off = meta & 0xffffff
+        sub_c = c >> root_bits
+        sub_l = cl - root_bits
+        entry = z_pack_entry(mode, sub_l, i)
+        step = 1 << sub_l
+        sz = 1 << sb
+        idx = sub_c
+        while idx < sz {
+          table[off + idx] = entry
+          idx += step
+        }
+      }
+    }
+    i += 1
+  }
+  table
+}
+
+fn z_make_fixed_lit: Array(Int32) {
+  lens = z_filled(288, 0)
+  i = 0
+  while i <= 143 {
+    lens[i] = 8
+    i += 1
+  }
+  while i <= 255 {
+    lens[i] = 9
+    i += 1
+  }
+  while i <= 279 {
+    lens[i] = 7
+    i += 1
+  }
+  while i <= 287 {
+    lens[i] = 8
+    i += 1
+  }
+  z_huff_build(lens, 0, 288, z_lit_bits, 1, false, Array(Int).new(16, 0), Array(Int).new(16, 0))
+}
+
+fn z_make_fixed_dist: Array(Int32) {
+  lens = Array(Int).new(32, 5)
+  z_huff_build(lens, 0, 32, z_dist_bits, 2, false, Array(Int).new(16, 0), Array(Int).new(16, 0))
+}
+
+const z_fixed_lit = z_make_fixed_lit()
+const z_fixed_dist = z_make_fixed_dist()
+
+// Pure non-collecting leaf decoder so Buf and Bytes pointers stay promoted in registers.
+// state = [pos, bitbuf_as_i64, bits]. Returns 0 on EOB, -1 invalid, -2 max_out exceeded.
+fn z_inflate_block(src: Bytes, dst: Buf, lit_tbl: Array(Int32), dist_tbl: Array(Int32), stop: Int, out_start: Int, max_out: Int, win_size: Int, dst_cap: Int, state: Array(Int)): Int {
+  if lit_tbl.size <= z_lit_mask || dist_tbl.size <= z_dist_mask { return -1 }
+  pos = state[0]
+  bitbuf = state[1].wrap_u64()
+  bits = state[2]
+  lit_mask = z_lit_mask.wrap_u64()
+  dist_mask = z_dist_mask.wrap_u64()
+  fast_in_lim = stop - 16
+  fast_out_lim = out_start + max_out - 300
+  cap_lim = dst_cap - 300
+  if fast_out_lim > cap_lim { fast_out_lim = cap_lim }
+
+  // Fast loop: enough input & output slack for branchless refill, 4-literal unroll,
+  // and 64/32/16-byte SIMD wildcard match copies (worst case 3 + 256 + 32 = 291 <= 300).
+  while pos <= fast_in_lim && dst.size <= fast_out_lim {
+    w = src.read_u64_le(pos)
+    bitbuf = bitbuf | (w << bits.wrap_u64())
+    pos = pos &+ ((63 &- bits) >> 3)
+    bits = bits | 56
+
+    e = lit_tbl[(bitbuf & lit_mask).wrap_i()].to_i()
+    if (e & 0x40c00000) == 0 {
+      eb = e >> 24
+      dst.push_byte(e & 0xff)
+      bitbuf = bitbuf >> eb.wrap_u64()
+      bits = bits &- eb
+      e2 = lit_tbl[(bitbuf & lit_mask).wrap_i()].to_i()
+      if (e2 & 0x40c00000) == 0 {
+        eb2 = e2 >> 24
+        dst.push_byte(e2 & 0xff)
+        bitbuf = bitbuf >> eb2.wrap_u64()
+        bits = bits &- eb2
+        e3 = lit_tbl[(bitbuf & lit_mask).wrap_i()].to_i()
+        if (e3 & 0x40c00000) == 0 {
+          eb3 = e3 >> 24
+          dst.push_byte(e3 & 0xff)
+          bitbuf = bitbuf >> eb3.wrap_u64()
+          bits = bits &- eb3
+          e4 = lit_tbl[(bitbuf & lit_mask).wrap_i()].to_i()
+          if (e4 & 0x40c00000) == 0 {
+            eb4 = e4 >> 24
+            dst.push_byte(e4 & 0xff)
+            bitbuf = bitbuf >> eb4.wrap_u64()
+            bits = bits &- eb4
+            continue
+          }
+          e = e4
+        } else {
+          e = e3
+        }
+      } else {
+        e = e2
+      }
+    }
+    eb = 0
+    if (e & 0x40000000) != 0 {
+      sb = (e >> 24) & 0x3f
+      off = e & 0xffffff
+      bitbuf = bitbuf >> z_lit_bits.wrap_u64()
+      bits = bits &- z_lit_bits
+      e = lit_tbl[off &+ (bitbuf & ((1 << sb) &- 1).wrap_u64()).wrap_i()].to_i()
+      eb = e >> 24
+      if eb == 0 { return -1 }
+      bitbuf = bitbuf >> eb.wrap_u64()
+      bits = bits &- eb
+      if (e & 0x00c00000) == 0 {
+        dst.push_byte(e & 0xff)
+        continue
+      }
+    } else {
+      eb = e >> 24
+      if eb == 0 { return -1 }
+      bitbuf = bitbuf >> eb.wrap_u64()
+      bits = bits &- eb
+    }
+    if (e & 0x00400000) != 0 {
+      state[0] = pos
+      state[1] = bitbuf.wrap_i()
+      state[2] = bits
+      return 0
+    }
+    // Length + extra bits.
+    lex = (e >> 16) & 0x3f
+    length = (e & 0xffff) &+ (bitbuf & ((1 << lex) &- 1).wrap_u64()).wrap_i()
+    bitbuf = bitbuf >> lex.wrap_u64()
+    bits = bits &- lex
+    // Distance symbol (refill if < 28 bits left for 15-bit code + 13 extra bits).
+    if bits < 28 {
+      w2 = src.read_u64_le(pos)
+      bitbuf = bitbuf | (w2 << bits.wrap_u64())
+      pos = pos &+ ((63 &- bits) >> 3)
+      bits = bits | 56
+    }
+    de = dist_tbl[(bitbuf & dist_mask).wrap_i()].to_i()
+    if (de & 0x40000000) != 0 {
+      sb = (de >> 24) & 0x3f
+      off = de & 0xffffff
+      bitbuf = bitbuf >> z_dist_bits.wrap_u64()
+      bits = bits &- z_dist_bits
+      de = dist_tbl[off &+ (bitbuf & ((1 << sb) &- 1).wrap_u64()).wrap_i()].to_i()
+    }
+    if de == 0 { return -1 }
+    deb = de >> 24
+    bitbuf = bitbuf >> deb.wrap_u64()
+    bits = bits &- deb
+    dex = (de >> 16) & 0xff
+    dist = (de & 0xffff) &+ (bitbuf & ((1 << dex) &- 1).wrap_u64()).wrap_i()
+    bitbuf = bitbuf >> dex.wrap_u64()
+    bits = bits &- dex
+    cur_sz = dst.size
+    if dist > cur_sz &- out_start || dist > win_size { return -1 }
+    if dist >= 16 {
+      sp = cur_sz &- dist
+      if length <= 16 {
+        v16 = simd.buf_load_u8x16(dst, sp)
+        simd.buf_store_u8x16(dst, v16, length)
+      } else if dist >= 64 {
+        rem = length
+        while rem > 64 {
+          va = simd.buf_load_u8x32(dst, sp)
+          vb = simd.buf_load_u8x32(dst, sp &+ 32)
+          simd.buf_store_u8x32(dst, va, 32)
+          simd.buf_store_u8x32(dst, vb, 32)
+          sp = sp &+ 64
+          rem = rem &- 64
+        }
+        if rem > 32 {
+          vc = simd.buf_load_u8x32(dst, sp)
+          simd.buf_store_u8x32(dst, vc, 32)
+          sp = sp &+ 32
+          rem = rem &- 32
+        }
+        vt = simd.buf_load_u8x32(dst, sp)
+        simd.buf_store_u8x32(dst, vt, rem)
+      } else if dist >= 32 {
+        rem = length
+        while rem > 32 {
+          vc = simd.buf_load_u8x32(dst, sp)
+          simd.buf_store_u8x32(dst, vc, 32)
+          sp = sp &+ 32
+          rem = rem &- 32
+        }
+        vt = simd.buf_load_u8x32(dst, sp)
+        simd.buf_store_u8x32(dst, vt, rem)
+      } else {
+        rem = length
+        while rem > 16 {
+          vc = simd.buf_load_u8x16(dst, sp)
+          simd.buf_store_u8x16(dst, vc, 16)
+          sp = sp &+ 16
+          rem = rem &- 16
+        }
+        vt = simd.buf_load_u8x16(dst, sp)
+        simd.buf_store_u8x16(dst, vt, rem)
+      }
+    } else {
+      dst.append_within(cur_sz &- dist, length)
+    }
+  }
+
+  // Exact tail loop (handles end of input, exact max_out, and stepped-inflate growth).
+  while true {
+    if bits < 15 {
+      if pos + 8 <= stop {
+        w = src.read_u64_le(pos)
+        bitbuf = bitbuf | (w << bits.wrap_u64())
+        pos += (63 - bits) >> 3
+        bits = bits | 56
+      } else {
+        while bits <= 56 && pos < stop {
+          bitbuf = bitbuf | (src[pos].wrap_u64() << bits.wrap_u64())
+          pos += 1
+          bits += 8
+        }
+      }
+    }
+    e = lit_tbl[(bitbuf & lit_mask).wrap_i()].to_i()
+    if (e & 0x40000000) != 0 {
+      if bits < z_lit_bits { return -1 }
+      sb = (e >> 24) & 0x3f
+      off = e & 0xffffff
+      bitbuf = bitbuf >> z_lit_bits.wrap_u64()
+      bits -= z_lit_bits
+      e = lit_tbl[off + (bitbuf & ((1 << sb) - 1).wrap_u64()).wrap_i()].to_i()
+    }
+    eb = e >> 24
+    if eb == 0 || eb > bits { return -1 }
+    bitbuf = bitbuf >> eb.wrap_u64()
+    bits -= eb
+    if (e & 0x00c00000) == 0 {
+      if dst.size - out_start >= max_out { return -2 }
+      dst.push_byte(e & 0xff)
+      continue
+    }
+    if (e & 0x00400000) != 0 {
+      state[0] = pos
+      state[1] = bitbuf.wrap_i()
+      state[2] = bits
+      return 0
+    }
+    lex = (e >> 16) & 0x3f
+    length = e & 0xffff
+    if lex > 0 {
+      while bits < lex && pos < stop {
+        bitbuf = bitbuf | (src[pos].wrap_u64() << bits.wrap_u64())
+        pos += 1
+        bits += 8
+      }
+      if bits < lex { return -1 }
+      length += (bitbuf & ((1 << lex) - 1).wrap_u64()).wrap_i()
+      bitbuf = bitbuf >> lex.wrap_u64()
+      bits -= lex
+    }
+    if bits < 15 {
+      if pos + 8 <= stop {
+        w = src.read_u64_le(pos)
+        bitbuf = bitbuf | (w << bits.wrap_u64())
+        pos += (63 - bits) >> 3
+        bits = bits | 56
+      } else {
+        while bits <= 56 && pos < stop {
+          bitbuf = bitbuf | (src[pos].wrap_u64() << bits.wrap_u64())
+          pos += 1
+          bits += 8
+        }
+      }
+    }
+    de = dist_tbl[(bitbuf & dist_mask).wrap_i()].to_i()
+    if (de & 0x40000000) != 0 {
+      if bits < z_dist_bits { return -1 }
+      sb = (de >> 24) & 0x3f
+      off = de & 0xffffff
+      bitbuf = bitbuf >> z_dist_bits.wrap_u64()
+      bits -= z_dist_bits
+      de = dist_tbl[off + (bitbuf & ((1 << sb) - 1).wrap_u64()).wrap_i()].to_i()
+    }
+    if de == 0 { return -1 }
+    deb = de >> 24
+    if deb > bits { return -1 }
+    bitbuf = bitbuf >> deb.wrap_u64()
+    bits -= deb
+    dex = (de >> 16) & 0xff
+    dist = de & 0xffff
+    if dex > 0 {
+      while bits < dex && pos < stop {
+        bitbuf = bitbuf | (src[pos].wrap_u64() << bits.wrap_u64())
+        pos += 1
+        bits += 8
+      }
+      if bits < dex { return -1 }
+      dist += (bitbuf & ((1 << dex) - 1).wrap_u64()).wrap_i()
+      bitbuf = bitbuf >> dex.wrap_u64()
+      bits -= dex
+    }
+    cur = dst.size - out_start
+    if dist > cur || dist > win_size { return -1 }
+    if cur + length > max_out { return -2 }
+    dst.append_within(dst.size - dist, length)
+  }
+  0
+}
+
+// Returns new input byte position (byte-aligned after final block), -1 on
+// invalid data, or -2 when output would exceed max_out.
+fn z_inflate_raw(src: Bytes, start: Int, stop: Int, dst: Buf, max_out: Int, win_size: Int, dst_cap: Int): Int {
+  out_start = dst.size
+  pos = start
+  bitbuf = 0u64
+  bits = 0
+  state: Array(Int) = []
+  state_init = false
+  dyn_init = false
+  cl_lens: Array(Int) = []
+  all_lens: Array(Int) = []
+  count: Array(Int) = []
+  next_code: Array(Int) = []
+  bfinal = 0
+  while bfinal == 0 {
+    while bits < 3 && pos < stop {
+      bitbuf = bitbuf | (src[pos].wrap_u64() << bits.wrap_u64())
+      pos += 1
+      bits += 8
+    }
+    if bits < 3 { return -1 }
+    bfinal = (bitbuf & 1u64).wrap_i()
+    btype = ((bitbuf >> 1u64) & 3u64).wrap_i()
+    bitbuf = bitbuf >> 3u64
+    bits -= 3
+    if btype == 3 { return -1 }
+    if btype == 0 {
+      drop = bits & 7
+      bitbuf = bitbuf >> drop.wrap_u64()
+      bits -= drop
+      pos -= bits >> 3
+      bitbuf = 0u64
+      bits = 0
+      if pos + 4 > stop { return -1 }
+      blen = src[pos] | (src[pos + 1] << 8)
+      nlen = src[pos + 2] | (src[pos + 3] << 8)
+      pos += 4
+      if (blen ^ 0xffff) != nlen { return -1 }
+      if pos + blen > stop { return -1 }
+      if dst.size - out_start + blen > max_out { return -2 }
+      dst.push_slice(src, pos, pos + blen)
+      pos += blen
+      continue
+    }
+    lit_tbl = z_fixed_lit
+    dist_tbl = z_fixed_dist
+    if btype == 2 {
+      if !dyn_init {
+        cl_lens = Array(Int).new(19, 0)
+        all_lens = Array(Int).new(320, 0)
+        count = Array(Int).new(16, 0)
+        next_code = Array(Int).new(16, 0)
+        dyn_init = true
+      }
+      while bits < 14 && pos < stop {
+        bitbuf = bitbuf | (src[pos].wrap_u64() << bits.wrap_u64())
+        pos += 1
+        bits += 8
+      }
+      if bits < 14 { return -1 }
+      hlit = (bitbuf & 31u64).wrap_i() + 257
+      hdist = ((bitbuf >> 5u64) & 31u64).wrap_i() + 1
+      hclen = ((bitbuf >> 10u64) & 15u64).wrap_i() + 4
+      bitbuf = bitbuf >> 14u64
+      bits -= 14
+      if hlit > 286 || hdist > 30 { return -1 }
+      k = 0
+      while k < 19 {
+        cl_lens[k] = 0
+        k += 1
+      }
+      k = 0
+      while k < hclen {
+        while bits < 3 && pos < stop {
+          bitbuf = bitbuf | (src[pos].wrap_u64() << bits.wrap_u64())
+          pos += 1
+          bits += 8
+        }
+        if bits < 3 { return -1 }
+        cl_lens[z_cl_order[k]] = (bitbuf & 7u64).wrap_i()
+        bitbuf = bitbuf >> 3u64
+        bits -= 3
+        k += 1
+      }
+      cl_tbl = z_huff_build(cl_lens, 0, 19, 7, 0, false, count, next_code)
+      if cl_tbl.size == 0 { return -1 }
+      total = hlit + hdist
+      k = 0
+      while k < total {
+        while bits < 15 && pos < stop {
+          bitbuf = bitbuf | (src[pos].wrap_u64() << bits.wrap_u64())
+          pos += 1
+          bits += 8
+        }
+        e = cl_tbl[(bitbuf & 127u64).wrap_i()].to_i()
+        if e == 0 { return -1 }
+        eb = e >> 24
+        if eb > bits { return -1 }
+        sym = e & 0xffff
+        bitbuf = bitbuf >> eb.wrap_u64()
+        bits -= eb
+        if sym < 16 {
+          all_lens[k] = sym
+          k += 1
+        } else {
+          rep = 0
+          val = 0
+          if sym == 16 {
+            if k == 0 { return -1 }
+            while bits < 2 && pos < stop {
+              bitbuf = bitbuf | (src[pos].wrap_u64() << bits.wrap_u64())
+              pos += 1
+              bits += 8
+            }
+            if bits < 2 { return -1 }
+            rep = (bitbuf & 3u64).wrap_i() + 3
+            bitbuf = bitbuf >> 2u64
+            bits -= 2
+            val = all_lens[k - 1]
+          } else if sym == 17 {
+            while bits < 3 && pos < stop {
+              bitbuf = bitbuf | (src[pos].wrap_u64() << bits.wrap_u64())
+              pos += 1
+              bits += 8
+            }
+            if bits < 3 { return -1 }
+            rep = (bitbuf & 7u64).wrap_i() + 3
+            bitbuf = bitbuf >> 3u64
+            bits -= 3
+          } else {
+            while bits < 7 && pos < stop {
+              bitbuf = bitbuf | (src[pos].wrap_u64() << bits.wrap_u64())
+              pos += 1
+              bits += 8
+            }
+            if bits < 7 { return -1 }
+            rep = (bitbuf & 127u64).wrap_i() + 11
+            bitbuf = bitbuf >> 7u64
+            bits -= 7
+          }
+          if k + rep > total { return -1 }
+          r = 0
+          while r < rep {
+            all_lens[k] = val
+            k += 1
+            r += 1
+          }
+        }
+      }
+      if all_lens[256] == 0 { return -1 }
+      lit_tbl = z_huff_build(all_lens, 0, hlit, z_lit_bits, 1, true, count, next_code)
+      if lit_tbl.size == 0 { return -1 }
+      dist_tbl = z_huff_build(all_lens, hlit, hdist, z_dist_bits, 2, true, count, next_code)
+      if dist_tbl.size == 0 { return -1 }
+    }
+    if !state_init {
+      state = Array(Int).new(3, 0)
+      state_init = true
+    }
+    state[0] = pos
+    state[1] = bitbuf.wrap_i()
+    state[2] = bits
+    rc = z_inflate_block(src, dst, lit_tbl, dist_tbl, stop, out_start, max_out, win_size, dst_cap, state)
+    if rc < 0 { return rc }
+    pos = state[0]
+    bitbuf = state[1].wrap_u64()
+    bits = state[2]
+  }
+  drop = bits & 7
+  bits -= drop
+  pos - (bits >> 3)
+}
+
+// --- DEFLATE compressor (32-bit LZ77 hash-chain + dynamic/fixed Huffman / stored) ---
+
+fn z_make_fixed_lit_lens: Array(Int) {
+  out = z_filled(288, 0)
+  i = 0
+  while i <= 143 {
+    out[i] = 8
+    i += 1
+  }
+  while i <= 255 {
+    out[i] = 9
+    i += 1
+  }
+  while i <= 279 {
+    out[i] = 7
+    i += 1
+  }
+  while i <= 287 {
+    out[i] = 8
+    i += 1
+  }
+  out
+}
+
+fn z_make_enc_fixed_lit: Array(Int) {
+  out = z_filled(288, 0)
+  i = 0
+  while i <= 143 {
+    out[i] = (8 << 16) | z_rev_bits(0x30 + i, 8)
+    i += 1
+  }
+  while i <= 255 {
+    out[i] = (9 << 16) | z_rev_bits(0x190 + (i - 144), 9)
+    i += 1
+  }
+  while i <= 279 {
+    out[i] = (7 << 16) | z_rev_bits(i - 256, 7)
+    i += 1
+  }
+  while i <= 287 {
+    out[i] = (8 << 16) | z_rev_bits(0xc0 + (i - 280), 8)
+    i += 1
+  }
+  out
+}
+
+fn z_make_enc_fixed_dist: Array(Int) {
+  out = z_filled(32, 0)
+  i = 0
+  while i < 32 {
+    out[i] = (5 << 16) | z_rev_bits(i, 5)
+    i += 1
+  }
+  out
+}
+
+fn z_make_len_sym: Array(Int) {
+  out = z_filled(259, 0)
+  s = 0
+  while s < 29 {
+    base = z_len_base[s]
+    cnt = 1 << z_len_extra[s]
+    k = 0
+    while k < cnt && base + k <= 258 {
+      out[base + k] = (z_len_extra[s] << 24) | ((257 + s) << 8) | k
+      k += 1
+    }
+    s += 1
+  }
+  out
+}
+
+fn z_dist_slot_slow(d: Int): Int {
+  lo = 0
+  hi = 29
+  while lo < hi {
+    mid = (lo + hi + 1) >> 1
+    if z_dist_base[mid] <= d {
+      lo = mid
+    } else {
+      hi = mid - 1
+    }
+  }
+  lo
+}
+
+fn z_make_dist_lut: Array(Int) {
+  out = z_filled(512, 0)
+  i = 0
+  while i < 256 {
+    out[i] = z_dist_slot_slow(i + 1)
+    i += 1
+  }
+  i = 0
+  while i < 256 {
+    out[256 + i] = z_dist_slot_slow((i << 7) + 1)
+    i += 1
+  }
+  out
+}
+
+const z_fix_lit_lens = z_make_fixed_lit_lens()
+const z_enc_lit = z_make_enc_fixed_lit()
+const z_enc_dist = z_make_enc_fixed_dist()
+const z_len_sym = z_make_len_sym()
+const z_dist_lut = z_make_dist_lut()
+
+fn z_dist_slot(d: Int): Int {
+  dm = d - 1
+  if dm < 256 {
+    return z_dist_lut[dm]
+  }
+  z_dist_lut[256 + (dm >> 7)]
+}
+
+fn z_build_code_lens(freqs: Array(Int), nsym: Int, max_bits: Int, lens: Array(Int)) {
+  i = 0
+  while i < nsym {
+    lens[i] = 0
+    i += 1
+  }
+  syms: Array(Int) = []
+  wts: Array(Int) = []
+  i = 0
+  while i < nsym {
+    f = freqs[i]
+    if f > 0 {
+      syms.push(i)
+      wts.push(f)
+    }
+    i += 1
+  }
+  m = syms.size
+  if m == 0 { return }
+  if m == 1 {
+    lens[syms[0]] = 1
+    return
+  }
+  total_nodes = 2 * m - 1
+  parent = z_filled(total_nodes, -1)
+  heap: Array(Int) = []
+  heap.reserve(m)
+  i = 0
+  while i < m {
+    heap.push((wts[i] << 12) | i)
+    cur = i
+    while cur > 0 {
+      p = (cur - 1) >> 1
+      if heap[p] <= heap[cur] { break }
+      tmp = heap[p]
+      heap[p] = heap[cur]
+      heap[cur] = tmp
+      cur = p
+    }
+    i += 1
+  }
+  hsz = m
+  next_node = m
+  while hsz > 1 {
+    a = heap[0]
+    hsz -= 1
+    heap[0] = heap[hsz]
+    cur = 0
+    while true {
+      l = (cur << 1) + 1
+      if l >= hsz { break }
+      r = l + 1
+      best = if r < hsz && heap[r] < heap[l] { r } else { l }
+      if heap[cur] <= heap[best] { break }
+      tmp = heap[cur]
+      heap[cur] = heap[best]
+      heap[best] = tmp
+      cur = best
+    }
+    b = heap[0]
+    hsz -= 1
+    heap[0] = heap[hsz]
+    cur = 0
+    while true {
+      l = (cur << 1) + 1
+      if l >= hsz { break }
+      r = l + 1
+      best = if r < hsz && heap[r] < heap[l] { r } else { l }
+      if heap[cur] <= heap[best] { break }
+      tmp = heap[cur]
+      heap[cur] = heap[best]
+      heap[best] = tmp
+      cur = best
+    }
+    aid = a & 0xfff
+    bid = b & 0xfff
+    parent[aid] = next_node
+    parent[bid] = next_node
+    nw = (a >> 12) + (b >> 12)
+    heap[hsz] = (nw << 12) | next_node
+    cur = hsz
+    hsz += 1
+    while cur > 0 {
+      p = (cur - 1) >> 1
+      if heap[p] <= heap[cur] { break }
+      tmp = heap[p]
+      heap[p] = heap[cur]
+      heap[cur] = tmp
+      cur = p
+    }
+    next_node += 1
+  }
+  depth = z_filled(total_nodes, 0)
+  k = total_nodes - 2
+  while k >= 0 {
+    depth[k] = depth[parent[k]] + 1
+    k -= 1
+  }
+  bl_count = z_filled(max_bits + 1, 0)
+  overflow = 0
+  i = 0
+  while i < m {
+    d = depth[i]
+    if d > max_bits {
+      d = max_bits
+      overflow += 1
+    }
+    bl_count[d] = bl_count[d] + 1
+    depth[i] = d
+    i += 1
+  }
+  if overflow > 0 {
+    max_kraft = 1 << max_bits
+    kraft = 0
+    b = 1
+    while b <= max_bits {
+      kraft += bl_count[b] << (max_bits - b)
+      b += 1
+    }
+    order = z_filled(m, 0)
+    i = 0
+    while i < m {
+      order[i] = i
+      i += 1
+    }
+    i = 1
+    while i < m {
+      key = order[i]
+      kw = wts[key]
+      j = i - 1
+      while j >= 0 && wts[order[j]] < kw {
+        order[j + 1] = order[j]
+        j -= 1
+      }
+      order[j + 1] = key
+      i += 1
+    }
+    while kraft > max_kraft {
+      j = m - 1
+      while j >= 0 && depth[order[j]] >= max_bits { j -= 1 }
+      if j < 0 { break }
+      idx = order[j]
+      d = depth[idx]
+      depth[idx] = d + 1
+      kraft -= 1 << (max_bits - d - 1)
+    }
+    while kraft < max_kraft {
+      j = 0
+      while j < m {
+        idx = order[j]
+        d = depth[idx]
+        if d > 1 {
+          gain = 1 << (max_bits - d)
+          if kraft + gain <= max_kraft {
+            depth[idx] = d - 1
+            kraft += gain
+            break
+          }
+        }
+        j += 1
+      }
+      if j == m { break }
+    }
+  }
+  i = 0
+  while i < m {
+    lens[syms[i]] = depth[i]
+    i += 1
+  }
+}
+
+fn z_make_enc_codes(lens: Array(Int), nsym: Int, max_bits: Int, out: Array(Int)) {
+  count = z_filled(max_bits + 1, 0)
+  i = 0
+  while i < nsym {
+    lv = lens[i]
+    if lv > 0 { count[lv] = count[lv] + 1 }
+    i += 1
+  }
+  next_code = z_filled(max_bits + 1, 0)
+  code = 0
+  b = 1
+  while b <= max_bits {
+    code = (code + count[b - 1]) << 1
+    next_code[b] = code
+    b += 1
+  }
+  i = 0
+  while i < nsym {
+    lv = lens[i]
+    if lv > 0 {
+      out[i] = (lv << 16) | z_rev_fast(next_code[lv], lv)
+      next_code[lv] = next_code[lv] + 1
+    } else {
+      out[i] = 0
+    }
+    i += 1
+  }
+}
+
+fn z_rle_lens(lit_lens: Array(Int), hlit: Int, dist_lens: Array(Int), hdist: Int, rle: Array(Int), cl_freqs: Array(Int)) {
+  rle.clear()
+  i = 0
+  while i < 19 {
+    cl_freqs[i] = 0
+    i += 1
+  }
+  total = hlit + hdist
+  i = 0
+  while i < total {
+    v = if i < hlit { lit_lens[i] } else { dist_lens[i - hlit] }
+    run = 1
+    while i + run < total {
+      nv = if i + run < hlit { lit_lens[i + run] } else { dist_lens[i + run - hlit] }
+      if nv != v { break }
+      run += 1
+    }
+    if v == 0 {
+      rem = run
+      while rem >= 11 {
+        take = if rem > 138 { 138 } else { rem }
+        rle.push((18 << 8) | (take - 11))
+        cl_freqs[18] = cl_freqs[18] + 1
+        rem -= take
+      }
+      if rem >= 3 {
+        rle.push((17 << 8) | (rem - 3))
+        cl_freqs[17] = cl_freqs[17] + 1
+        rem = 0
+      }
+      while rem > 0 {
+        rle.push(0)
+        cl_freqs[0] = cl_freqs[0] + 1
+        rem -= 1
+      }
+    } else {
+      rle.push(v << 8)
+      cl_freqs[v] = cl_freqs[v] + 1
+      rem = run - 1
+      while rem >= 3 {
+        take = if rem > 6 { 6 } else { rem }
+        rle.push((16 << 8) | (take - 3))
+        cl_freqs[16] = cl_freqs[16] + 1
+        rem -= take
+      }
+      while rem > 0 {
+        rle.push(v << 8)
+        cl_freqs[v] = cl_freqs[v] + 1
+        rem -= 1
+      }
+    }
+    i += run
+  }
+}
+
+fn z_deflate_raw(src: Bytes, dst: Buf) {
+  n = src.size
+  if n == 0 {
+    dst.push_byte(3)
+    dst.push_byte(0)
+    return
+  }
+  ht_bits = 15
+  if n <= 2048 {
+    ht_bits = 10
+  } else if n <= 4096 {
+    ht_bits = 11
+  } else if n <= 8192 {
+    ht_bits = 12
+  } else if n <= 16384 {
+    ht_bits = 13
+  } else if n <= 32768 {
+    ht_bits = 14
+  }
+  ht_size = 1 << ht_bits
+  ht_mask = ht_size - 1
+  ht_shift = 32 - ht_bits
+  sentinel = 0.to_i32()
+  ht = z_filled32(ht_size, sentinel)
+  prev_mask = 32767
+  prev = z_filled32(if n > 32768 { 32768 } else { n + 1 }, sentinel)
+  max_chain = 4
+  block_cap = if n < z_block_cap { n + 1 } else { z_block_cap }
+  tokens: Array(Int32) = []
+  tokens.reserve(block_cap)
+  lit_freq = z_filled(286, 0)
+  dist_freq = z_filled(30, 0)
+  lit_lens = z_filled(286, 0)
+  dist_lens = z_filled(30, 0)
+  dyn_lit_enc = z_filled(286, 0)
+  dyn_dist_enc = z_filled(30, 0)
+  cl_freqs = z_filled(19, 0)
+  cl_lens = z_filled(19, 0)
+  cl_enc = z_filled(19, 0)
+  rle: Array(Int) = []
+  rle.reserve(320)
+
+  bitbuf = 0u64
+  bits = 0
+  ip = 0
+  limit = n - 4
+  while ip < n {
+    tokens.clear()
+    k = 0
+    while k < 286 {
+      lit_freq[k] = 0
+      k += 1
+    }
+    k = 0
+    while k < 30 {
+      dist_freq[k] = 0
+      k += 1
+    }
+    blk_start = ip
+    miss = 0
+    while ip < n && tokens.size < block_cap {
+      best_len = 0
+      best_dist = 0
+      if ip <= limit {
+        v4 = src.read_u32_le(ip)
+        h = ((v4.to_i() &* 0x1e35a7bd) >> ht_shift) & ht_mask
+        cand = ht[h].to_i() - 1
+        ht[h] = (ip + 1).to_i32()
+        prev[ip & prev_mask] = (cand + 1).to_i32()
+        max_m = n - ip
+        if max_m > 258 { max_m = 258 }
+        steps = 0
+        while cand >= 0 && steps < max_chain {
+          dist = ip - cand
+          if dist <= 0 || dist > 32768 { break }
+          if src.read_u32_le(cand) == v4 {
+            mlen = 4
+            while mlen + 8 <= max_m && src.read_u64_le(cand + mlen) == src.read_u64_le(ip + mlen) {
+              mlen += 8
+            }
+            while mlen < max_m && src[cand + mlen] == src[ip + mlen] {
+              mlen += 1
+            }
+            if mlen > best_len {
+              best_len = mlen
+              best_dist = dist
+              if best_len >= 32 || best_len == max_m { break }
+            }
+          }
+          next_cand = prev[cand & prev_mask].to_i() - 1
+          if next_cand >= cand { break }
+          cand = next_cand
+          steps += 1
+        }
+      }
+      if best_len >= 4 {
+        miss = 0
+        info = z_len_sym[best_len]
+        sym = (info >> 8) & 0xffff
+        ds = z_dist_slot(best_dist)
+        lit_freq[sym] = lit_freq[sym] + 1
+        dist_freq[ds] = dist_freq[ds] + 1
+        tokens.push(((best_len << 16) | best_dist).to_i32())
+        if best_len < 32 {
+          ins = ip + 1
+          ins_end = ip + best_len
+          if ins_end > limit + 1 { ins_end = limit + 1 }
+          if ins_end - ins > 2 { ins_end = ins + 2 }
+          while ins < ins_end {
+            ih = ((src.read_u32_le(ins).to_i() &* 0x1e35a7bd) >> ht_shift) & ht_mask
+            prev[ins & prev_mask] = ht[ih]
+            ht[ih] = (ins + 1).to_i32()
+            ins += 1
+          }
+        }
+        ip += best_len
+      } else {
+        b = src[ip]
+        lit_freq[b] = lit_freq[b] + 1
+        tokens.push(b.to_i32())
+        ip += 1
+        miss += 1
+        if miss > 64 {
+          skip = miss >> 5
+          if skip > 16 { skip = 16 }
+          while skip > 0 && ip < n && tokens.size < block_cap {
+            sb = src[ip]
+            lit_freq[sb] = lit_freq[sb] + 1
+            tokens.push(sb.to_i32())
+            ip += 1
+            skip -= 1
+          }
+        }
+      }
+    }
+    lit_freq[256] = 1
+    is_final = if ip >= n { 1u64 } else { 0u64 }
+    raw_len = ip - blk_start
+
+    extra_bits = 0
+    fix_bits = 3 + 7
+    s = 0
+    while s < 256 {
+      f = lit_freq[s]
+      if f > 0 { fix_bits += f * z_fix_lit_lens[s] }
+      s += 1
+    }
+    s = 257
+    while s < 286 {
+      f = lit_freq[s]
+      if f > 0 {
+        fix_bits += f * z_fix_lit_lens[s]
+        extra_bits += f * z_len_extra[s - 257]
+      }
+      s += 1
+    }
+    s = 0
+    while s < 30 {
+      f = dist_freq[s]
+      if f > 0 {
+        fix_bits += f * 5
+        extra_bits += f * z_dist_extra[s]
+      }
+      s += 1
+    }
+    fix_bits += extra_bits
+
+    use_dyn = false
+    hlit = 257
+    hdist = 1
+    hclen = 4
+    dyn_bits = fix_bits + 1
+    if raw_len >= 64 {
+      z_build_code_lens(lit_freq, 286, 15, lit_lens)
+      z_build_code_lens(dist_freq, 30, 15, dist_lens)
+      hlit = 286
+      while hlit > 257 && lit_lens[hlit - 1] == 0 { hlit -= 1 }
+      hdist = 30
+      while hdist > 1 && dist_lens[hdist - 1] == 0 { hdist -= 1 }
+      z_rle_lens(lit_lens, hlit, dist_lens, hdist, rle, cl_freqs)
+      z_build_code_lens(cl_freqs, 19, 7, cl_lens)
+      hclen = 19
+      while hclen > 4 && cl_lens[z_cl_order[hclen - 1]] == 0 { hclen -= 1 }
+      db = 3 + 14 + hclen * 3 + extra_bits
+      ri = 0
+      while ri < rle.size {
+        rv = rle[ri] >> 8
+        db += cl_lens[rv]
+        if rv == 16 { db += 2 } else if rv == 17 { db += 3 } else if rv == 18 { db += 7 }
+        ri += 1
+      }
+      s = 0
+      while s < hlit {
+        f = lit_freq[s]
+        if f > 0 { db += f * lit_lens[s] }
+        s += 1
+      }
+      s = 0
+      while s < hdist {
+        f = dist_freq[s]
+        if f > 0 { db += f * dist_lens[s] }
+        s += 1
+      }
+      dyn_bits = db
+      if dyn_bits < fix_bits { use_dyn = true }
+    }
+
+    best_huff_bits = if use_dyn { dyn_bits } else { fix_bits }
+    pad_bits = (8 - ((bits + 3) & 7)) & 7
+    nchunks = (raw_len + 65534) / 65535
+    stored_bits = 3 + pad_bits + 32 + (nchunks - 1) * 40 + raw_len * 8
+    if stored_bits <= best_huff_bits {
+      p = blk_start
+      while p < ip {
+        chunk = ip - p
+        if chunk > 65535 { chunk = 65535 }
+        cf = if is_final == 1u64 && p + chunk == ip { 1u64 } else { 0u64 }
+        bitbuf = bitbuf | (cf << bits.wrap_u64())
+        bits += 3
+        while bits > 0 {
+          dst.push_byte((bitbuf & 0xffu64).wrap_i())
+          bitbuf = bitbuf >> 8u64
+          bits -= 8
+        }
+        bitbuf = 0u64
+        bits = 0
+        dst.push_byte(chunk & 255)
+        dst.push_byte((chunk >> 8) & 255)
+        nc = chunk ^ 0xffff
+        dst.push_byte(nc & 255)
+        dst.push_byte((nc >> 8) & 255)
+        dst.push_slice(src, p, p + chunk)
+        p += chunk
+      }
+      continue
+    }
+
+    lit_code = z_enc_lit
+    dist_code = z_enc_dist
+    if use_dyn {
+      z_make_enc_codes(cl_lens, 19, 7, cl_enc)
+      z_make_enc_codes(lit_lens, hlit, 15, dyn_lit_enc)
+      z_make_enc_codes(dist_lens, hdist, 15, dyn_dist_enc)
+      lit_code = dyn_lit_enc
+      dist_code = dyn_dist_enc
+      bitbuf = bitbuf | ((is_final | 4u64) << bits.wrap_u64())
+      bits += 3
+      hdr = (hlit - 257).wrap_u64() | ((hdist - 1).wrap_u64() << 5u64) | ((hclen - 4).wrap_u64() << 10u64)
+      bitbuf = bitbuf | (hdr << bits.wrap_u64())
+      bits += 14
+      while bits >= 8 {
+        dst.push_byte((bitbuf & 0xffu64).wrap_i())
+        bitbuf = bitbuf >> 8u64
+        bits -= 8
+      }
+      k = 0
+      while k < hclen {
+        bitbuf = bitbuf | (cl_lens[z_cl_order[k]].wrap_u64() << bits.wrap_u64())
+        bits += 3
+        if bits >= 32 {
+          dst.push_i32_le((bitbuf & 0xffffffffu64).wrap_i())
+          bitbuf = bitbuf >> 32u64
+          bits -= 32
+        }
+        k += 1
+      }
+      ri = 0
+      while ri < rle.size {
+        rv = rle[ri]
+        csym = rv >> 8
+        ce = cl_enc[csym]
+        bitbuf = bitbuf | ((ce & 0xffff).wrap_u64() << bits.wrap_u64())
+        bits += ce >> 16
+        if csym == 16 {
+          bitbuf = bitbuf | ((rv & 0xff).wrap_u64() << bits.wrap_u64())
+          bits += 2
+        } else if csym == 17 {
+          bitbuf = bitbuf | ((rv & 0xff).wrap_u64() << bits.wrap_u64())
+          bits += 3
+        } else if csym == 18 {
+          bitbuf = bitbuf | ((rv & 0xff).wrap_u64() << bits.wrap_u64())
+          bits += 7
+        }
+        if bits >= 32 {
+          dst.push_i32_le((bitbuf & 0xffffffffu64).wrap_i())
+          bitbuf = bitbuf >> 32u64
+          bits -= 32
+        }
+        ri += 1
+      }
+    } else {
+      bitbuf = bitbuf | ((is_final | 2u64) << bits.wrap_u64())
+      bits += 3
+    }
+
+    ti = 0
+    tn = tokens.size
+    while ti < tn {
+      tok = tokens[ti].to_i()
+      if tok < 256 {
+        ec = lit_code[tok]
+        bitbuf = bitbuf | ((ec & 0xffff).wrap_u64() << bits.wrap_u64())
+        bits += ec >> 16
+      } else {
+        mlen = tok >> 16
+        dist = tok & 0xffff
+        info = z_len_sym[mlen]
+        sym = (info >> 8) & 0xffff
+        lex = info >> 24
+        lrem = info & 0xff
+        ec = lit_code[sym]
+        bitbuf = bitbuf | ((ec & 0xffff).wrap_u64() << bits.wrap_u64())
+        bits += ec >> 16
+        if lex > 0 {
+          bitbuf = bitbuf | (lrem.wrap_u64() << bits.wrap_u64())
+          bits += lex
+        }
+        if bits >= 32 {
+          dst.push_i32_le((bitbuf & 0xffffffffu64).wrap_i())
+          bitbuf = bitbuf >> 32u64
+          bits -= 32
+        }
+        ds = z_dist_slot(dist)
+        dc = dist_code[ds]
+        bitbuf = bitbuf | ((dc & 0xffff).wrap_u64() << bits.wrap_u64())
+        bits += dc >> 16
+        dex = z_dist_extra[ds]
+        if dex > 0 {
+          bitbuf = bitbuf | ((dist - z_dist_base[ds]).wrap_u64() << bits.wrap_u64())
+          bits += dex
+        }
+      }
+      if bits >= 32 {
+        dst.push_i32_le((bitbuf & 0xffffffffu64).wrap_i())
+        bitbuf = bitbuf >> 32u64
+        bits -= 32
+      }
+      ti += 1
+    }
+    eob = lit_code[256]
+    bitbuf = bitbuf | ((eob & 0xffff).wrap_u64() << bits.wrap_u64())
+    bits += eob >> 16
+    while bits >= 32 {
+      dst.push_i32_le((bitbuf & 0xffffffffu64).wrap_i())
+      bitbuf = bitbuf >> 32u64
+      bits -= 32
+    }
+  }
+  while bits > 0 {
+    dst.push_byte((bitbuf & 0xffu64).wrap_i())
+    bitbuf = bitbuf >> 8u64
+    bits -= 8
+  }
+}
+
+fn z_copy_buf_range(src: Buf, start: Int, len: Int): Bytes {
+  if len == 0 { return "".bytes }
+  tmp = Buf.new(len)
+  i = start
+  stop = start + len
+  while i + 32 <= stop {
+    v = simd.buf_load_u8x32(src, i)
+    simd.buf_store_u8x32(tmp, v, 32)
+    i += 32
+  }
+  while i < stop {
+    tmp.push_byte(src[i])
+    i += 1
+  }
+  tmp.to_bytes()
+}
+
+fn z_compress_into_raw(src: Bytes, dst: Buf): Int {
+  n = src.size
+  stored_blocks = if n == 0 { 1 } else { (n + z_block_cap - 1) / z_block_cap }
+  bound = 4 + 2 + n + stored_blocks * 5 + 4
+  if dst.size + bound > z_int32_max {
+    return 2
+  }
+  dst.push_byte((n >> 24) & 255)
+  dst.push_byte((n >> 16) & 255)
+  dst.push_byte((n >> 8) & 255)
+  dst.push_byte(n & 255)
+  dst.push_byte(0x78)
+  dst.push_byte(0x9c)
+  z_deflate_raw(src, dst)
+  ad = z_adler32(src, 0, n)
+  dst.push_byte(((ad >> 24u64) & 255u64).wrap_i())
+  dst.push_byte(((ad >> 16u64) & 255u64).wrap_i())
+  dst.push_byte(((ad >> 8u64) & 255u64).wrap_i())
+  dst.push_byte((ad & 255u64).wrap_i())
+  0
+}
+
+fn z_uncompress_into_raw(src: Bytes, dst: Buf, over_max_is_too_large: Bool): Int {
+  n = src.size
+  if n < 10 { return 1 }
+  orig = (src[0] << 24) | (src[1] << 16) | (src[2] << 8) | src[3]
+  at = dst.size
+  if orig > z_int32_max - at {
+    return if over_max_is_too_large { 2 } else { 1 }
+  }
+  stream = n - 4
+  if orig > stream * z_max_ratio { return 1 }
+  cmf = src[4]
+  flg = src[5]
+  if (cmf & 15) != 8 || (cmf >> 4) > 7 || ((cmf * 256 + flg) % 31) != 0 || (flg & 32) != 0 {
+    return 1
+  }
+  win_size = 1 << ((cmf >> 4) + 8)
+  fast_cap = stream * z_fast_ratio + z_fast_slack
+  want = (src[n - 4].wrap_u64() << 24u64) | (src[n - 3].wrap_u64() << 16u64) | (src[n - 2].wrap_u64() << 8u64) | src[n - 1].wrap_u64()
+  if orig > fast_cap && over_max_is_too_large {
+    // High-ratio claim: inflate into a temporary buffer so a failing call never
+    // leaves the caller's Buf capacity expanded.
+    tmp_cap = fast_cap + 32
+    tmp = Buf.new(tmp_cap)
+    end_pos = z_inflate_raw(src, 6, n - 4, tmp, orig, win_size, tmp_cap)
+    if end_pos < 0 || end_pos != n - 4 || tmp.size != orig { return 1 }
+    if z_adler32_buf(tmp, 0, orig) != want { return 1 }
+    dst.push_bytes(tmp.to_bytes())
+    return 0
+  }
+  init_cap = if orig > fast_cap { fast_cap } else { orig }
+  ensure_cap = at + init_cap + 32
+  if ensure_cap > z_int32_max { ensure_cap = z_int32_max }
+  zbuf.avant_bytes_ensure(dst, ensure_cap)
+  end_pos = z_inflate_raw(src, 6, n - 4, dst, orig, win_size, ensure_cap)
+  if end_pos < 0 || end_pos != n - 4 || dst.size - at != orig {
+    zbuf.avant_buf_set_size(dst, at)
+    return 1
+  }
+  got = z_adler32_buf(dst, at, at + orig)
+  if got != want {
+    zbuf.avant_buf_set_size(dst, at)
+    return 1
+  }
+  0
 }
 
 pub fn (b: Bytes) compress: Bytes | ZlibError {
-  out = zlibc.avant_zlib_compress(b)
-  code = zlibc.avant_zlib_take_status()
-  if code != 0 {
-    return zlib_error(code)
-  }
-  out
+  dst = Buf.new(b.size / 2 + 64)
+  code = z_compress_into_raw(b, dst)
+  if code != 0 { return ZlibError.too_large }
+  dst.to_bytes()
 }
 
 pub fn (b: Bytes) compress_into(dst: Buf): Void | ZlibError {
-  code = zlibc.avant_zlib_compress_into(b, dst)
-  if code != 0 {
-    return zlib_error(code)
-  }
+  code = z_compress_into_raw(b, dst)
+  if code != 0 { return ZlibError.too_large }
 }
 
 pub fn (b: Bytes) uncompress: Bytes | ZlibError {
-  out = zlibc.avant_zlib_uncompress(b)
-  code = zlibc.avant_zlib_take_status()
-  if code != 0 {
-    return zlib_error(code)
-  }
-  out
+  dst = Buf.new(0)
+  code = z_uncompress_into_raw(b, dst, false)
+  if code != 0 { return ZlibError.invalid_data }
+  dst.to_bytes()
 }
 
 pub fn (b: Bytes) uncompress_into(dst: Buf): Void | ZlibError {
-  code = zlibc.avant_zlib_uncompress_into(b, dst)
-  if code != 0 {
-    return zlib_error(code)
-  }
+  code = z_uncompress_into_raw(b, dst, true)
+  if code == 1 { return ZlibError.invalid_data }
+  if code != 0 { return ZlibError.too_large }
 }
 
 pub fn (b: Bytes) gzip_compress: Bytes | ZlibError {
-  out = zlibc.avant_zlib_gzip_compress(b)
-  code = zlibc.avant_zlib_take_status()
-  if code != 0 {
-    return zlib_error(code)
+  n = b.size
+  stored_blocks = if n == 0 { 1 } else { (n + z_block_cap - 1) / z_block_cap }
+  if 10 + n + stored_blocks * 5 + 8 > z_int32_max {
+    return ZlibError.too_large
   }
-  out
+  dst = Buf.new(n / 2 + 64)
+  dst.push_byte(0x1f)
+  dst.push_byte(0x8b)
+  dst.push_byte(8)
+  dst.push_byte(0)
+  dst.push_i32_le(0)
+  dst.push_byte(0)
+  dst.push_byte(255)
+  z_deflate_raw(b, dst)
+  crc = digest.crc32(b).to_i()
+  dst.push_i32_le(crc)
+  dst.push_i32_le(n)
+  dst.to_bytes()
 }
 
 pub fn (b: Bytes) gzip_uncompress: Bytes | ZlibError {
-  out = zlibc.avant_zlib_gzip_uncompress(b)
-  code = zlibc.avant_zlib_take_status()
-  if code != 0 {
-    return zlib_error(code)
+  n = b.size
+  if n < 18 { return ZlibError.invalid_data }
+  init_cap = if n > z_gzip_max / 4 { z_gzip_max } else { n * 4 + 256 }
+  dst = Buf.new(init_cap + 32)
+  pos = 0
+  while pos < n {
+    if pos + 18 > n || b[pos] != 0x1f || b[pos + 1] != 0x8b || b[pos + 2] != 8 {
+      return ZlibError.invalid_data
+    }
+    flg = b[pos + 3]
+    if (flg & 0xe0) != 0 { return ZlibError.invalid_data }
+    p = pos + 10
+    if (flg & 4) != 0 {
+      if p + 2 > n { return ZlibError.invalid_data }
+      xlen = b[p] | (b[p + 1] << 8)
+      p += 2 + xlen
+      if p > n { return ZlibError.invalid_data }
+    }
+    if (flg & 8) != 0 {
+      while p < n && b[p] != 0 { p += 1 }
+      if p >= n { return ZlibError.invalid_data }
+      p += 1
+    }
+    if (flg & 16) != 0 {
+      while p < n && b[p] != 0 { p += 1 }
+      if p >= n { return ZlibError.invalid_data }
+      p += 1
+    }
+    if (flg & 2) != 0 {
+      if p + 2 > n { return ZlibError.invalid_data }
+      want_hcrc = b[p] | (b[p + 1] << 8)
+      got_hcrc = digest.crc32(b.slice(pos, p)).to_i() & 0xffff
+      if got_hcrc != want_hcrc { return ZlibError.invalid_data }
+      p += 2
+    }
+    if p + 8 > n { return ZlibError.invalid_data }
+    member_start = dst.size
+    rem_max = z_gzip_max - member_start
+    end_pos = z_inflate_raw(b, p, n - 8, dst, rem_max, 32768, init_cap + 32)
+    if end_pos == -2 { return ZlibError.too_large }
+    if end_pos < 0 || end_pos + 8 > n { return ZlibError.invalid_data }
+    want_crc = b.read_u32_le(end_pos).to_i() & 0xffffffff
+    want_sz = b.read_u32_le(end_pos + 4).to_i() & 0xffffffff
+    if member_start == 0 && end_pos + 8 == n {
+      out = dst.to_bytes()
+      if (digest.crc32(out).to_i() & 0xffffffff) != want_crc || (out.size & 0xffffffff) != want_sz {
+        return ZlibError.invalid_data
+      }
+      return out
+    }
+    member_len = dst.size - member_start
+    got_crc = if member_len == 0 {
+      0
+    } else {
+      digest.crc32(z_copy_buf_range(dst, member_start, member_len)).to_i() & 0xffffffff
+    }
+    if got_crc != want_crc || (member_len & 0xffffffff) != want_sz {
+      return ZlibError.invalid_data
+    }
+    pos = end_pos + 8
   }
-  out
+  dst.to_bytes()
 }

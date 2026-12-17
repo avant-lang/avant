@@ -15,7 +15,7 @@
 #     sha256;
 #   par-fail-status: a compiler that refuses avant_str.c: status not 0;
 #   par-fail-named: the build says a compile failed, and stops before the
-#     merges that read the objects (no avant_zlib.o).
+#     merges that read the objects (no avant_re.o).
 # Prints one line per check, `ok: NAME` or `FAIL: NAME: why`, then `done`.
 set -u
 [ $# -eq 1 ] || { echo "usage: sh tests/tools/runtime-par.sh WORK" >&2; exit 2; }
@@ -65,7 +65,7 @@ if [ -s "$w/serial.sha256" ] && cmp -s "$w/serial.sha256" "$w/par.sha256"; then 
 else say par-same-bytes 1 "$(diff "$w/serial.sha256" "$w/par.sha256" | head -n 3 | tr '\n' ' ')"; fi
 rc=$(cat "$w/fail.rc")
 [ $rc -ne 0 ]; say par-fail-status $? "status 0 with a failing compile"
-grep -q 'a compile failed' "$w/fail.log" && [ ! -f "$w/fail/runtime/build/avant_zlib.o" ]
+grep -q 'a compile failed' "$w/fail.log" && [ ! -f "$w/fail/runtime/build/avant_re.o" ]
 say par-fail-named $? "$(tail -n 2 "$w/fail.log" | tr '\n' ' ')"
 rm -rf "$w/serial" "$w/par" "$w/fail"
 echo done

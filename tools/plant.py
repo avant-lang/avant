@@ -1552,7 +1552,7 @@ def detector_tsan(root, compiler, out):
 # the closures' files).
 OWN = {
     "avant_http.c": "test_std_http test_std_http_safety test_http_seam",
-    "avant_zlib.c": "test_std_zlib",
+    "zlib.av": "test_std_zlib",
     "avant_base64.c": "test_std_base64 test_base64_paths",
     "avant_json.c": "test_std_json test_json_decode test_heap_waits",
     "avant_str.c": "test_strings test_stdlib test_types_and_text",

@@ -115,6 +115,17 @@ fn test_std_simd(c: Checks) {
   bv32 = simd.u8x32_load(big_view, 48)
   c.eq_int(bv32.lane(0), 84, "u8x32_load real view off 48 lane 0 == 'T'")
   c.eq_int(bv32.lane(31), 111, "u8x32_load real view off 48 lane 31 == 'o'")
+  lb = Buf.new(64)
+  lb.push_str("0123456789abcdef0123456789ABCDEFzzzz")
+  c.eq_int(simd.buf_load_u8x16(lb, 1).lane(0), 49, "buf_load_u8x16 unaligned lane 0 == '1'")
+  c.eq_int(simd.buf_load_u8x16(lb, 1).lane(15), 48, "buf_load_u8x16 unaligned lane 15 == '0'")
+  c.eq_int(simd.buf_load_u8x32(lb, 0).lane(16), 48, "buf_load_u8x32 lane 16 == '0'")
+  c.eq_int(simd.buf_load_u8x32(lb, 0).lane(31), 70, "buf_load_u8x32 lane 31 == 'F'")
+  sd = simd.u8x16_splat(3).sad_u8(simd.u8x16_splat(1))
+  c.expect(sd.lo == 16u64 && sd.hi == 16u64, "u8x16 sad_u8 sums |3-1| across 8 bytes per lane")
+  a16 = simd.u8x16_from_words(0x0001ffff00020003u64, 0x0000000000000000u64)
+  b16 = simd.u8x16_from_words(0x0001000200030004u64, 0x0000000000000000u64)
+  c.expect(a16.add_u16(b16).lo == 0x0002000100050007u64, "u8x16 add_u16 wraps per 16-bit lane")
 
   // Portable 4x32-bit add (wrapping) and byte-swap
   a32 = simd.u8x16_from_words(0x00000001ffffffffu64, 0x0102030480000000u64)

@@ -385,7 +385,7 @@ else
 fi
 expect example-hello "Hello Avant" "$avant" run "$inst/examples/hello.av"
 missing=""
-for f in LICENSE third_party/NOTICE.md third_party/pcre2/LICENCE.md third_party/pcre2/deps/sljit/LICENSE third_party/uSockets/LICENSE third_party/zlib/LICENSE third_party/yyjson/LICENSE third_party/picohttpparser/LICENSE; do
+for f in LICENSE third_party/NOTICE.md third_party/pcre2/LICENCE.md third_party/pcre2/deps/sljit/LICENSE third_party/uSockets/LICENSE third_party/yyjson/LICENSE third_party/picohttpparser/LICENSE; do
   [ -s "$inst/$f" ] || missing="$missing $f"
 done
 if [ -z "$missing" ]; then

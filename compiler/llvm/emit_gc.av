@@ -1537,9 +1537,11 @@ pub fn ll_buf_promo_plan(e: LlEmit, f: MFunc) {
         (cn == "avant_buf_size" && st.args.size == 1) ||
         ((cn == "av.std.simd/buf_store_u8x16" || cn == "av.std.simd/buf_store_u8x32") && st.args.size == 3) ||
         (cn == "avant_simd_buf_store_u8x16" && st.args.size == 4) ||
-        (cn == "avant_simd_buf_store_u8x32" && st.args.size == 6)
-        is_simd_store = cn.starts_with("avant_simd_buf_store_") || cn == "av.std.simd/buf_store_u8x16" || cn == "av.std.simd/buf_store_u8x32"
-        is_pure_rt = !st.collects && !is_simd_store && (cn.starts_with("avant_trap_") || cn.starts_with("avant_bytes_read_") || cn == "avant_str_size" || cn == "avant_str_data" || cn == "avant_str_view_test" || cn.starts_with("avant_bits_") || cn.starts_with("avant_simd_") || cn.starts_with("av.std.simd/") || cn.starts_with("avant_array_fill_"))
+        (cn == "avant_simd_buf_store_u8x32" && st.args.size == 6) ||
+        ((cn == "av.std.simd/buf_load_u8x16" || cn == "av.std.simd/buf_load_u8x32") && st.args.size == 2) ||
+        ((cn == "avant_simd_buf_load_u8x16" || cn == "avant_simd_buf_load_u8x32") && st.args.size == 2)
+        is_simd_buf = cn.starts_with("avant_simd_buf_") || cn.starts_with("av.std.simd/buf_")
+        is_pure_rt = !st.collects && !is_simd_buf && (cn.starts_with("avant_trap_") || cn.starts_with("avant_bytes_read_") || cn == "avant_str_size" || cn == "avant_str_data" || cn == "avant_str_view_test" || cn.starts_with("avant_bits_") || cn.starts_with("avant_simd_") || cn.starts_with("av.std.simd/") || cn.starts_with("avant_array_fill_"))
         if st.indirect.is_nil() && is_buf_op && ll_op_is_bare_local(st.args[0], cand) && st.dest != cand {
           ai = 1
           while ai < st.args.size {
@@ -1548,7 +1550,7 @@ pub fn ll_buf_promo_plan(e: LlEmit, f: MFunc) {
             }
             ai += 1
           }
-          if cn != "avant_buf_size" {
+          if cn != "avant_buf_size" && !cn.starts_with("avant_simd_buf_load_") && !cn.starts_with("av.std.simd/buf_load_") {
             pushes += 1
           }
         } else if st.indirect.is_nil() && is_pure_rt && st.dest != cand {
