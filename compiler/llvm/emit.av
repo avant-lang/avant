@@ -211,7 +211,7 @@ fn ll_declarations(e: LlEmit, out: Buf) {
       // written as an instruction, need no declaration. If a libm name is also
       // called directly with an alternate signature, declare it with that
       // signature.
-      if !name.starts_with("avant_bits_") {
+      if !name.starts_with("avant_bits_") && !name.starts_with("avant_simd_") {
         if ll_math_intrinsic(e.ts, x.name, x.sig).size == 0 {
           if ll_cabi_needed(e.ts, x.sig) {
             out.push_str(ll_cabi_declare(e.ts, name, x.sig))
@@ -1026,6 +1026,10 @@ fn ll_call(e: LlEmit, st: MStmt) {
     sig = if st.sig >= 0 { st.sig } else { x.sig }
     s = e.ts.sigs[sig]
     ret = s.ret
+    if (x.name == "avant_simd_load_u8x16" || x.name == "avant_simd_load_u8x32") && st.args.size == 2 {
+      ll_simd_load(e, st, if x.name == "avant_simd_load_u8x16" { 2 } else { 4 })
+      return
+    }
     if ll_cabi_needed(e.ts, sig) || ll_cabi_needed(e.ts, x.sig) {
       // An aggregate at the C boundary (emit_cabi.av); the
       // destination is written there.
@@ -1037,6 +1041,9 @@ fn ll_call(e: LlEmit, st: MStmt) {
     }
     intr = ll_math_intrinsic(e.ts, x.name, sig)
     bits = if intr.size == 0 { ll_bits_op(e, x.name, st.args) } else { "" }
+    if intr.size == 0 && bits.size == 0 {
+      bits = ll_simd_op(e, x.name, st.args)
+    }
     if intr.size > 0 {
       // The libm row as its LLVM intrinsic (no errno, so LLVM may
       // vectorize and fold it; a NaN where libm gives one).
@@ -1256,6 +1263,157 @@ fn ll_bits_u64(e: LlEmit, name: String, args: Array(MOperand)): String {
     return r5
   }
   ""
+}
+
+// std.simd (lib/std/simd.av): portable unsigned byte-vector comparisons
+// lowered directly to LLVM vector IR (<16 x i8> or <32 x i8>) returning
+// a lane bitmask in the low 16 or 32 bits of an i64. LLVM lowers this to
+// baseline SSE2 (pcmpeqb + pmovmskb) or AVX2 (vpcmpeqb + vpmovmskb) on
+// --cpu=v3, and legalizes cleanly to NEON on AArch64.
+fn ll_simd_load(e: LlEmit, st: MStmt, words: Int) {
+  e.used_str_nil = true
+  e.used_tbaa = true
+  e.need("avant_trap_bounds_in")
+  e.need_intrinsic("declare i1 @llvm.expect.i1(i1, i1)")
+  width = words * 8
+  s = e.value(st.args[0])
+  off = e.value(st.args[1])
+  isn = e.tmp()
+  e.line("${isn} = icmp eq ptr ${s}, null")
+  q = e.tmp()
+  e.line("${q} = select i1 ${isn}, ptr getelementptr inbounds (i8, ptr @str.nil, i64 8), ptr ${s}")
+  isv = ll_str_is_view(e, q)
+  flat = e.part("sflat")
+  view = e.part("sview")
+  chk = e.part("schk")
+  okb = e.part("sok")
+  oob = e.part("soob")
+  e.line("br i1 ${isv}, label %${view}, label %${flat}")
+  e.block(flat)
+  h = e.tmp()
+  e.line("${h} = getelementptr inbounds i8, ptr ${q}, i64 -8")
+  sz = e.tmp()
+  e.line("${sz} = load i32, ptr ${h}, align 8, !invariant.load !13, !range !14")
+  w = e.tmp()
+  e.line("${w} = zext i32 ${sz} to i64")
+  fn_len = e.tmp()
+  e.line("${fn_len} = sub nuw nsw i64 ${w}, 1")
+  e.line("br label %${chk}")
+  e.block(view)
+  bp = e.tmp()
+  e.line("${bp} = load ptr, ptr ${q}, align 8")
+  op = e.tmp()
+  e.line("${op} = getelementptr inbounds i8, ptr ${q}, i64 8")
+  ov = e.tmp()
+  e.line("${ov} = load i32, ptr ${op}, align 8, !invariant.load !13")
+  oz = e.tmp()
+  e.line("${oz} = zext i32 ${ov} to i64")
+  vp = e.tmp()
+  e.line("${vp} = getelementptr inbounds i8, ptr ${bp}, i64 ${oz}")
+  lp = e.tmp()
+  e.line("${lp} = getelementptr inbounds i8, ptr ${q}, i64 12")
+  lv = e.tmp()
+  e.line("${lv} = load i32, ptr ${lp}, align 4, !invariant.load !13, !range !12")
+  vn_len = e.tmp()
+  e.line("${vn_len} = zext i32 ${lv} to i64")
+  e.line("br label %${chk}")
+  e.block(chk)
+  base = e.tmp()
+  e.line("${base} = phi ptr [ ${q}, %${flat} ], [ ${vp}, %${view} ]")
+  n = e.tmp()
+  e.line("${n} = phi i64 [ ${fn_len}, %${flat} ], [ ${vn_len}, %${view} ]")
+  ok1 = e.tmp()
+  e.line("${ok1} = icmp ule i64 ${width}, ${n}")
+  lim = e.tmp()
+  e.line("${lim} = sub i64 ${n}, ${width}")
+  ok2 = e.tmp()
+  e.line("${ok2} = icmp ule i64 ${off}, ${lim}")
+  ok = e.tmp()
+  e.line("${ok} = and i1 ${ok1}, ${ok2}")
+  oke = e.tmp()
+  e.line("${oke} = call i1 @llvm.expect.i1(i1 ${ok}, i1 true)")
+  e.line("br i1 ${oke}, label %${okb}, label %${oob}")
+  e.block(oob)
+  site = e.site_ref()
+  e.line("call void @avant_trap_bounds_in(i64 ${off}, i64 ${n}, i32 ${site}) #2")
+  e.line("unreachable")
+  e.block(okb)
+  if st.dest >= 0 {
+    ep = e.tmp()
+    e.line("${ep} = getelementptr inbounds i8, ptr ${base}, i64 ${off}")
+    vec = e.tmp()
+    e.line("${vec} = load <${words} x i64>, ptr ${ep}, align 1, !invariant.load !13")
+    rty = ll_type_text(e.ts, e.f.locals[st.dest].ty)
+    cur = "poison"
+    i = 0
+    while i < words {
+      wi = e.tmp()
+      e.line("${wi} = extractelement <${words} x i64> ${vec}, i32 ${i}")
+      nxt = e.tmp()
+      e.line("${nxt} = insertvalue ${rty} ${cur}, i64 ${wi}, ${i}")
+      cur = nxt
+      i = i + 1
+    }
+    e.store_local(st.dest, cur)
+  }
+}
+
+fn ll_pack_u8_vec(e: LlEmit, xs: Array(String), start: Int, words: Int): String {
+  lanes = words * 8
+  cur = "poison"
+  i = 0
+  while i < words {
+    nxt = e.tmp()
+    e.line("${nxt} = insertelement <${words} x i64> ${cur}, i64 ${xs[start + i]}, i32 ${i}")
+    cur = nxt
+    i = i + 1
+  }
+  v = e.tmp()
+  e.line("${v} = bitcast <${words} x i64> ${cur} to <${lanes} x i8>")
+  v
+}
+
+fn ll_simd_op(e: LlEmit, name: String, args: Array(MOperand)): String {
+  if !name.starts_with("avant_simd_u8x") {
+    return ""
+  }
+  words = 0
+  if name.starts_with("avant_simd_u8x16_") && args.size == 4 {
+    words = 2
+  } else if name.starts_with("avant_simd_u8x32_") && args.size == 8 {
+    words = 4
+  } else {
+    return ""
+  }
+  pfx = if words == 2 { "avant_simd_u8x16_" } else { "avant_simd_u8x32_" }
+  pred = ""
+  if name == "${pfx}eq" {
+    pred = "eq"
+  } else if name == "${pfx}lt" {
+    pred = "ult"
+  } else if name == "${pfx}le" {
+    pred = "ule"
+  } else if name == "${pfx}gt" {
+    pred = "ugt"
+  } else if name == "${pfx}ge" {
+    pred = "uge"
+  } else {
+    return ""
+  }
+  xs: Array(String) = []
+  for a in args {
+    xs.push(e.value(a))
+  }
+  lanes = words * 8
+  va = ll_pack_u8_vec(e, xs, 0, words)
+  vb = ll_pack_u8_vec(e, xs, words, words)
+  cmp = e.tmp()
+  e.line("${cmp} = icmp ${pred} <${lanes} x i8> ${va}, ${vb}")
+  mask = e.tmp()
+  e.line("${mask} = bitcast <${lanes} x i1> ${cmp} to i${lanes}")
+  out = e.tmp()
+  e.line("${out} = zext i${lanes} ${mask} to i64")
+  out
 }
 
 // The site a call into a library function that names its caller's site

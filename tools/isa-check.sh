@@ -113,6 +113,8 @@ import std.lz4
 import std.msgpack
 import std.base64
 import std.http
+import std.http_parse
+import std.simd
 import std.digest
 
 fn main {
@@ -144,6 +146,10 @@ fn main {
   if server = http.listen(0) {
     server.close()
   }
+  v32 = simd.u8x32_load("0123456789abcdef0123456789abcdef".bytes, 0)
+  puts(v32.eq(simd.u8x32_splat(48)).count_ones())
+  hdrs: Array(http_parse.HeaderSpan) = []
+  puts(http_parse.parse_request("GET / HTTP/1.1\r\nHost: a\r\n\r\n".bytes, hdrs, 4).consumed)
   h = spawn {
     1
   }

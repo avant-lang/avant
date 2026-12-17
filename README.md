@@ -245,6 +245,7 @@ Avant is pre-1.0: the language changes between releases ([CHANGELOG](CHANGELOG.m
   - [std.json](#stdjson)
   - [std.regex](#stdregex)
   - [std.http](#stdhttp)
+  - [std.http_parse](#stdhttp_parse)
   - [std.tls](#stdtls)
   - [std.sqlite](#stdsqlite)
   - [std.msgpack](#stdmsgpack)
@@ -257,6 +258,7 @@ Avant is pre-1.0: the language changes between releases ([CHANGELOG](CHANGELOG.m
   - [std.digest](#stddigest)
   - [std.crypto](#stdcrypto)
   - [std.bits](#stdbits)
+  - [std.simd](#stdsimd)
   - [std.time](#stdtime)
   - [std.random](#stdrandom)
 - [Testing](#testing):
@@ -5300,6 +5302,27 @@ fn main {
 
 Both timeouts use the monotonic clock. An unclosed connection keeps its thread until the process exits. A `spawn` block may capture a `WsConnection`, so one task can wait in `recv` while another sends; a `close` makes the waiting `recv` return a `WsClosed`.
 
+### std.http_parse
+
+A streaming-first, zero-allocation, zero-copy HTTP/1.x request and response parser implemented in pure Avant on top of `std.simd`. Callers pass a `Bytes` buffer and a reusable `Array(HeaderSpan)` with an explicit `max_headers` cap; returned offsets index directly into the caller's `Bytes` with no copying or heap allocation when the header array is pre-reserved. Partial inputs return `ParseStatus.incomplete` so the caller can append more bytes and retry, and malformed inputs return `ParseStatus.invalid`.
+
+```avant
+import std.http_parse
+
+fn main {
+  raw = "GET /ok HTTP/1.1\r\nHost: example.com\r\n\r\n".bytes
+  headers: Array(http_parse.HeaderSpan) = []
+  res = http_parse.parse_request(raw, headers, 16)
+  puts("${res.consumed} ${res.num_headers}")   // => 39 1
+}
+```
+
+| Call | Parameters | Result | Note |
+| --- | --- | --- | --- |
+| `http_parse.parse_request(data, headers, max_headers)` | `Bytes`, reusable `Array(HeaderSpan)`, `Int` | `RequestResult` | clears and fills `headers`; validates RFC 9110 `tchar` methods and header names, trims leading/trailing OWS, rejects `obs-fold` and bare CR |
+| `http_parse.parse_response(data, headers, max_headers)` | `Bytes`, reusable `Array(HeaderSpan)`, `Int` | `ResponseResult` | parses HTTP/1.0 or HTTP/1.1 status line, 3-digit `status_code`, optional reason phrase span, and headers |
+| `http_parse.parse_headers_at(data, start, headers, max_headers)` | `Bytes`, `Int`, `Array(HeaderSpan)`, `Int` | `Int` | returns new offset `>= 0` past the blank line, `-2` if incomplete, or `-1` if invalid |
+
 ### std.tls
 
 `std.tls` provides OpenSSL-backed TLS client and server sockets, plain TCP with in-place STARTTLS upgrade, HTTPS client and server helpers, and WebSocket over TLS (WSS). OpenSSL (`-lssl -lcrypto`) is linked on demand only when a program imports `std.tls`; all socket and handshake operations run in blocking mode so they never stall GC safepoints or sibling tasks. Cross-language measurements are in [BENCHMARKS.md](BENCHMARKS.md#stdtls).
@@ -5769,6 +5792,31 @@ fn main {
 | `bits.rotate_left(x, k)` | `UInt64` | by `k` modulo 64, `k` an `Int`; a negative `k` rotates right |
 | `bits.reverse(x)`, `bits.reverse_bytes(x)` | `UInt64` | the bits, the bytes, in reverse order |
 | `bits.len(x)` | `Int` | the bits needed to write `x`: `64 - x.leading_zeros()` |
+
+### std.simd
+
+Portable, zero-allocation SIMD byte-vector value types lowered directly to LLVM vector IR with no C dependencies and no GC pointer fields. `U8x16` holds 16 unsigned bytes and `U8x32` holds 32 unsigned bytes in little-endian lane order. Unsigned lane comparisons return a `UInt64` bitmask with bit `i` set when lane `i` matches (pair with `.trailing_zeros()` or `.count_ones()`). On x86-64, `U8x16` compiles to baseline SSE2 instructions and `U8x32` compiles to AVX2 under `--cpu=v3` (or two SSE2 instructions on the baseline target, keeping shipped binaries portable).
+
+```avant
+import std.simd
+
+fn main {
+  v = simd.u8x16_load("hello world!!!!!".bytes, 0)
+  mask = v.eq(simd.u8x16_splat(32))
+  puts(mask.trailing_zeros())   // => 5
+}
+```
+
+| Call | Result | Note |
+| --- | --- | --- |
+| `simd.u8x16_zero()`, `simd.u8x32_zero()` | `U8x16` / `U8x32` | all lanes `0` |
+| `simd.u8x16_splat(b)`, `simd.u8x32_splat(b)` | `U8x16` / `U8x32` | broadcasts `b & 0xff` to every lane |
+| `simd.u8x16_from_words(...)`, `simd.u8x32_from_words(...)` | `U8x16` / `U8x32` | builds a vector from little-endian `UInt64` words |
+| `simd.u8x16_load(data, off)`, `simd.u8x32_load(data, off)` | `U8x16` / `U8x32` | single bounds-checked unaligned load from flat `Bytes` or sliced views; traps if out of range |
+| `v.eq(w)`, `v.lt(w)`, `v.le(w)`, `v.gt(w)`, `v.ge(w)` | `UInt64` | unsigned per-lane comparison bitmask in the low 16 or 32 bits |
+| `v.bit_and(w)`, `v.bit_or(w)`, `v.bit_xor(w)`, `v.bit_not()` | `U8x16` / `U8x32` | bitwise lane operations |
+| `v.lane(i)` | `Int` | extracts unsigned byte `0..255` at lane `i`; traps if out of range |
+| `v32.low16()`, `v32.high16()` | `U8x16` | splits a `U8x32` into its lower and upper 16 bytes |
 
 ### std.time
 

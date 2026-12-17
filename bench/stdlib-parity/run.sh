@@ -1,0 +1,40 @@
+#!/bin/sh
+# Stdlib Parity benchmark harness: compares pure-Avant standard library
+# candidates directly against their vendored C baselines on identical
+# deterministic corpora, verifying checksums on every run.
+#
+# Usage: sh bench/stdlib-parity/run.sh [AVANT_BIN] [TASK]
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
+avant=${1:-"$root/bin/avant-b"}
+task=${2:-all}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+run_http_parse() {
+  echo "=== Stdlib Parity: http_parse (std.http_parse vs picohttpparser) ==="
+  cc -O3 -o "$tmp/pico_base" \
+    "$root/bench/stdlib-parity/http_parse/baseline_pico.c" \
+    "$root/runtime/third_party/picohttpparser/picohttpparser.c"
+  cc -O3 -march=x86-64-v3 -o "$tmp/pico_v3" \
+    "$root/bench/stdlib-parity/http_parse/baseline_pico.c" \
+    "$root/runtime/third_party/picohttpparser/picohttpparser.c"
+  "$avant" compile "$root/bench/stdlib-parity/http_parse/bench_avant.av" "$tmp/avant_base" --release --cpu=baseline
+  "$avant" compile "$root/bench/stdlib-parity/http_parse/bench_avant.av" "$tmp/avant_v3" --release --cpu=v3
+
+  echo "--- Baseline x86-64 (SSE2): C picohttpparser ---"
+  "$tmp/pico_base"
+  echo "--- Baseline x86-64 (SSE2): Pure Avant (std.http_parse + std.simd) ---"
+  "$tmp/avant_base"
+  echo "--- x86-64-v3 (AVX2): C picohttpparser ---"
+  "$tmp/pico_v3"
+  echo "--- x86-64-v3 (AVX2): Pure Avant (std.http_parse + std.simd) ---"
+  "$tmp/avant_v3"
+}
+
+case "$task" in
+  all) run_http_parse ;;
+  http_parse) run_http_parse ;;
+  *) echo "unknown task: $task" >&2; exit 2 ;;
+esac

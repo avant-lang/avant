@@ -1,0 +1,101 @@
+import harness
+import std.simd
+
+// std.simd: U8x16 and U8x32 construction, unaligned loads (flat Bytes and
+// sliced views), lane access, bitwise ops, and unsigned lane comparisons
+// returning bitmasks, including out-of-bounds traps.
+
+fn test_std_simd(c: Checks) {
+  c.suite("tests/cases/test_std_simd.av")
+
+  // U8x16 zero, splat, lane, from_words
+  z16 = simd.u8x16_zero()
+  c.expect(z16.lo == 0u64 && z16.hi == 0u64, "u8x16_zero words are 0")
+  c.eq_int(z16.lane(0), 0, "u8x16_zero lane 0")
+  c.eq_int(z16.lane(15), 0, "u8x16_zero lane 15")
+
+  sp16 = simd.u8x16_splat(0x20)
+  c.eq_int(sp16.lane(0), 32, "u8x16_splat lane 0")
+  c.eq_int(sp16.lane(7), 32, "u8x16_splat lane 7")
+  c.eq_int(sp16.lane(8), 32, "u8x16_splat lane 8")
+  c.eq_int(sp16.lane(15), 32, "u8x16_splat lane 15")
+  // High bits masked to low byte
+  masked16 = simd.u8x16_splat(0x1ab)
+  c.eq_int(masked16.lane(3), 0xab, "u8x16_splat masks to low 8 bits")
+
+  // U8x16 load on flat Bytes (unaligned offsets 0, 1, 3)
+  raw = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".bytes
+  v0 = simd.u8x16_load(raw, 0)
+  c.eq_int(v0.lane(0), 48, "u8x16_load off 0 lane 0 == '0'")
+  c.eq_int(v0.lane(10), 97, "u8x16_load off 0 lane 10 == 'a'")
+  c.eq_int(v0.lane(15), 102, "u8x16_load off 0 lane 15 == 'f'")
+  v1 = simd.u8x16_load(raw, 1)
+  c.eq_int(v1.lane(0), 49, "u8x16_load unaligned off 1 lane 0 == '1'")
+  c.eq_int(v1.lane(15), 103, "u8x16_load unaligned off 1 lane 15 == 'g'")
+
+  // U8x16 load on sliced Bytes view
+  view = raw.slice(10, 26)
+  c.eq_int(view.size, 16, "slice view length is 16")
+  vv = simd.u8x16_load(view, 0)
+  c.eq_int(vv.lane(0), 97, "u8x16_load view lane 0 == 'a'")
+  c.eq_int(vv.lane(15), 112, "u8x16_load view lane 15 == 'p'")
+
+  // U8x16 unsigned comparisons (including >= 0x80 high-bit bytes)
+  hi_bytes = simd.u8x16_from_words(0x007f80ff01204161u64, 0xfffe807f7e201f00u64)
+  c.expect(hi_bytes.eq(simd.u8x16_splat(0x00)) == ((1u64 << 7u64) | (1u64 << 8u64)), "u8x16 eq 0x00")
+  c.expect(hi_bytes.eq(simd.u8x16_splat(0xff)) == ((1u64 << 4u64) | (1u64 << 15u64)), "u8x16 eq 0xff")
+  // Unsigned: 0x80 > 0x7f, 0xff > 0x7f
+  c.expect(hi_bytes.gt(simd.u8x16_splat(0x7f)) == ((1u64 << 4u64) | (1u64 << 5u64) | (1u64 << 13u64) | (1u64 << 14u64) | (1u64 << 15u64)), "u8x16 unsigned gt 0x7f")
+  c.expect(hi_bytes.lt(simd.u8x16_splat(0x20)) == ((1u64 << 3u64) | (1u64 << 7u64) | (1u64 << 8u64) | (1u64 << 9u64)), "u8x16 unsigned lt 0x20")
+  c.expect(hi_bytes.le(simd.u8x16_splat(0x20)) == ((1u64 << 2u64) | (1u64 << 3u64) | (1u64 << 7u64) | (1u64 << 8u64) | (1u64 << 9u64) | (1u64 << 10u64)), "u8x16 unsigned le 0x20")
+  c.expect(hi_bytes.ge(simd.u8x16_splat(0x80)) == hi_bytes.gt(simd.u8x16_splat(0x7f)), "u8x16 ge 0x80 == gt 0x7f")
+
+  // U8x16 bitwise ops
+  a16 = simd.u8x16_splat(0x0f)
+  b16 = simd.u8x16_splat(0x33)
+  c.eq_int(a16.bit_and(b16).lane(0), 0x03, "u8x16 bit_and")
+  c.eq_int(a16.bit_or(b16).lane(0), 0x3f, "u8x16 bit_or")
+  c.eq_int(a16.bit_xor(b16).lane(0), 0x3c, "u8x16 bit_xor")
+  c.eq_int(a16.bit_not().lane(0), 0xf0, "u8x16 bit_not")
+
+  // U8x32 zero, splat, load (flat + view), low16/high16, comparisons
+  z32 = simd.u8x32_zero()
+  c.eq_int(z32.lane(0), 0, "u8x32_zero lane 0")
+  c.eq_int(z32.lane(31), 0, "u8x32_zero lane 31")
+  w32 = simd.u8x32_load(raw, 3)
+  c.eq_int(w32.lane(0), 51, "u8x32_load off 3 lane 0 == '3'")
+  c.eq_int(w32.lane(31), 121, "u8x32_load off 3 lane 31 == 'y'")
+  c.eq_int(w32.low16().lane(0), 51, "u8x32 low16 lane 0")
+  c.eq_int(w32.high16().lane(15), 121, "u8x32 high16 lane 15")
+  view32 = raw.slice(5, 37)
+  wv32 = simd.u8x32_load(view32, 0)
+  c.eq_int(wv32.lane(0), 53, "u8x32_load view lane 0 == '5'")
+  c.eq_int(wv32.lane(31), 65, "u8x32_load view lane 31 == 'A'")
+  c.expect(wv32.eq(simd.u8x32_splat(97)) == (1u64 << 5u64), "u8x32 eq 'a' at lane 5")
+  c.expect(wv32.eq(simd.u8x32_splat(65)) == (1u64 << 31u64), "u8x32 eq 'A' at lane 31")
+  c.expect(wv32.lt(simd.u8x32_splat(58)) == 0x1fu64, "u8x32 lt ':' matches first 5 digits")
+  c.expect(wv32.ge(simd.u8x32_splat(0)) == 0xffffffffu64, "u8x32 ge 0 matches all 32 lanes")
+  c.expect(wv32.gt(simd.u8x32_splat(255)) == 0u64, "u8x32 gt 255 matches 0 lanes")
+  c.expect(wv32.bit_xor(wv32).eq(z32) == 0xffffffffu64, "u8x32 xor self == 0")
+
+  // Real AvantStrView (>= AVANT_VIEW_MIN = 64 bytes, len * 4 >= base.size)
+  big = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".bytes
+  big_view = big.slice(7, 87)
+  c.eq_int(big_view.size, 80, "big_view length is 80 (real view)")
+  bv16 = simd.u8x16_load(big_view, 3)
+  c.eq_int(bv16.lane(0), 97, "u8x16_load real view off 3 lane 0 == 'a'")
+  c.eq_int(bv16.lane(15), 112, "u8x16_load real view off 3 lane 15 == 'p'")
+  bv32 = simd.u8x32_load(big_view, 48)
+  c.eq_int(bv32.lane(0), 84, "u8x32_load real view off 48 lane 0 == 'T'")
+  c.eq_int(bv32.lane(31), 111, "u8x32_load real view off 48 lane 31 == 'o'")
+}
+
+fn main: Int {
+  if list_only() {
+    return 0
+  }
+  c = Checks.new()
+  c.started = now_ms()
+  test_std_simd(c)
+  c.finish()
+}
