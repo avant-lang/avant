@@ -1028,6 +1028,10 @@ fn ll_call(e: LlEmit, st: MStmt) {
     result = ll_call_indirect(e, st, fo)
     ret = e.ov_ty
   } else if g = e.m.func(st.callee) {
+    if e.inline_fast && e.f.target_features.size > 0 && (g.symbol == "av.std.simd/u8x16_load" || g.symbol == "av.std.simd/u8x32_load") && st.args.size == 2 {
+      ll_simd_load(e, st, if g.symbol == "av.std.simd/u8x16_load" { 2 } else { 4 })
+      return
+    }
     s = e.ts.sigs[g.sig]
     ret = s.ret
     args = ll_args(e, st.args, s.params, false)
@@ -1307,15 +1311,66 @@ fn ll_simd_load(e: LlEmit, st: MStmt, words: Int) {
   s = e.value(st.args[0])
   off = e.value(st.args[1])
   spromo = e.str_promo > 0 && ll_op_is_bare_local(st.args[0], e.str_promo)
-  q = s
-  isv = "%sp_isv"
-  if !spromo {
-    isn = e.tmp()
-    e.line("${isn} = icmp eq ptr ${s}, null")
-    q = e.tmp()
-    e.line("${q} = select i1 ${isn}, ptr getelementptr inbounds (i8, ptr @str.nil, i64 8), ptr ${s}")
-    isv = ll_str_is_view(e, q)
+  if spromo {
+    prev_lbl = e.label
+    fast = e.part("sfst")
+    view = e.part("sview")
+    has = e.tmp()
+    e.line("${has} = icmp ule i64 ${width}, %sp_flat_len")
+    lim0 = e.tmp()
+    e.line("${lim0} = sub i64 %sp_flat_len, ${width - 1}")
+    lim = e.tmp()
+    e.line("${lim} = select i1 ${has}, i64 ${lim0}, i64 0")
+    ok = e.tmp()
+    e.line("${ok} = icmp ult i64 ${off}, ${lim}")
+    oke = e.tmp()
+    e.line("${oke} = call i1 @llvm.expect.i1(i1 ${ok}, i1 true)")
+    e.line("br i1 ${oke}, label %${fast}, label %${view}")
+    e.block(view)
+    chk = e.part("schk")
+    oob = e.part("soob")
+    e.line("br i1 %sp_isv, label %${chk}, label %${oob}")
+    e.block(chk)
+    bp = e.tmp()
+    e.line("${bp} = load ptr, ptr ${s}, align 8")
+    op = e.tmp()
+    e.line("${op} = getelementptr inbounds i8, ptr ${s}, i64 8")
+    ov = e.tmp()
+    e.line("${ov} = load i32, ptr ${op}, align 8, !invariant.load !13")
+    oz = e.tmp()
+    e.line("${oz} = zext i32 ${ov} to i64")
+    vp = e.tmp()
+    e.line("${vp} = getelementptr inbounds i8, ptr ${bp}, i64 ${oz}")
+    vhas = e.tmp()
+    e.line("${vhas} = icmp ule i64 ${width}, %sp_len")
+    vlim0 = e.tmp()
+    e.line("${vlim0} = sub i64 %sp_len, ${width - 1}")
+    vlim = e.tmp()
+    e.line("${vlim} = select i1 ${vhas}, i64 ${vlim0}, i64 0")
+    vok = e.tmp()
+    e.line("${vok} = icmp ult i64 ${off}, ${vlim}")
+    e.line("br i1 ${vok}, label %${fast}, label %${oob}")
+    e.block(oob)
+    site = e.site_ref()
+    e.line("call void @avant_trap_bounds_in(i64 ${off}, i64 %sp_len, i32 ${site}) #2")
+    e.line("unreachable")
+    e.block(fast)
+    base = e.tmp()
+    e.line("${base} = phi ptr [ ${s}, %${prev_lbl} ], [ ${vp}, %${chk} ]")
+    if st.dest >= 0 {
+      ep = e.tmp()
+      e.line("${ep} = getelementptr inbounds i8, ptr ${base}, i64 ${off}")
+      vec = e.tmp()
+      e.line("${vec} = load <${words} x i64>, ptr ${ep}, align 1, !invariant.load !13")
+      ll_store_u64_vec(e, st.dest, vec, words)
+    }
+    return
   }
+  isn = e.tmp()
+  e.line("${isn} = icmp eq ptr ${s}, null")
+  q = e.tmp()
+  e.line("${q} = select i1 ${isn}, ptr getelementptr inbounds (i8, ptr @str.nil, i64 8), ptr ${s}")
+  isv = ll_str_is_view(e, q)
   flat = e.part("sflat")
   view = e.part("sview")
   chk = e.part("schk")

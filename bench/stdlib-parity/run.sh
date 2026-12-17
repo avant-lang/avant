@@ -51,9 +51,20 @@ run_lz4_codec() {
   "$tmp/avant_lz4_v3"
 }
 
+run_digest_hash() {
+  echo "=== Stdlib Parity: digest_hash (pure Avant CRC-32/SHA-256 vs vendored C) ==="
+  "$avant" compile "$root/bench/stdlib-parity/digest_hash/bench_avant.av" "$tmp/avant_dig_base" --release --cpu=baseline
+  "$avant" compile "$root/bench/stdlib-parity/digest_hash/bench_avant.av" "$tmp/avant_dig_v3" --release --cpu=v3
+  echo "--- Baseline x86-64 (runtime CPUID dispatch) ---"
+  "$tmp/avant_dig_base"
+  echo "--- x86-64-v3 ---"
+  "$tmp/avant_dig_v3"
+}
+
 case "$task" in
-  all) run_http_parse; run_lz4_codec ;;
+  all) run_http_parse; run_lz4_codec; run_digest_hash ;;
   http_parse) run_http_parse ;;
   lz4_codec) run_lz4_codec ;;
+  digest_hash) run_digest_hash ;;
   *) echo "unknown task: $task" >&2; exit 2 ;;
 esac

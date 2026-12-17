@@ -1593,6 +1593,7 @@ pub fn ll_str_promo_plan(e: LlEmit, f: MFunc) {
     }
     ok = true
     uses = 0
+    simd_uses = 0
     for blk in f.blocks {
       for st in blk.stmts {
         if ll_is_dead_clear(f, st, i) {
@@ -1612,6 +1613,8 @@ pub fn ll_str_promo_plan(e: LlEmit, f: MFunc) {
           cn = st.callee
           if (cn == "avant_str_size" || cn == "avant_str_view_test" || cn.starts_with("avant_bytes_read_") || cn.starts_with("avant_simd_load_")) && st.args.size >= 1 && ll_op_is_bare_local(st.args[0], i) {
             uses += 1
+          } else if (cn == "av.std.simd/u8x16_load" || cn == "av.std.simd/u8x32_load") && st.args.size == 2 && ll_op_is_bare_local(st.args[0], i) {
+            simd_uses += 1
           } else if cn == "avant_buf_push_slice" && st.args.size == 4 && ll_op_is_bare_local(st.args[1], i) {
             uses += 1
           }
@@ -1621,7 +1624,7 @@ pub fn ll_str_promo_plan(e: LlEmit, f: MFunc) {
         break
       }
     }
-    if ok && uses >= 2 {
+    if ok && (uses >= 2 || uses + simd_uses >= 4) {
       e.str_promo = i
       return
     }
