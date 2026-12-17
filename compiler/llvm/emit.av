@@ -695,6 +695,7 @@ fn ll_function(e: LlEmit, f: MFunc) {
   }
   ll_shadow_slots(e, f)
   ll_buf_promo_plan(e, f)
+  ll_str_promo_plan(e, f)
   i = 1
   while i <= f.nparams {
     e.store_local(i, "%a${i}")
@@ -702,6 +703,9 @@ fn ll_function(e: LlEmit, f: MFunc) {
   }
   if e.buf_promo > 0 {
     ll_buf_promo_load(e, "%a${e.buf_promo}")
+  }
+  if e.str_promo > 0 {
+    ll_str_promo_load(e, "%a${e.str_promo}")
   }
   e.line("br label %bb0")
   for b, blk in f.blocks {
@@ -1282,11 +1286,16 @@ fn ll_simd_load(e: LlEmit, st: MStmt, words: Int) {
   width = words * 8
   s = e.value(st.args[0])
   off = e.value(st.args[1])
-  isn = e.tmp()
-  e.line("${isn} = icmp eq ptr ${s}, null")
-  q = e.tmp()
-  e.line("${q} = select i1 ${isn}, ptr getelementptr inbounds (i8, ptr @str.nil, i64 8), ptr ${s}")
-  isv = ll_str_is_view(e, q)
+  spromo = e.str_promo > 0 && ll_op_is_bare_local(st.args[0], e.str_promo)
+  q = s
+  isv = "%sp_isv"
+  if !spromo {
+    isn = e.tmp()
+    e.line("${isn} = icmp eq ptr ${s}, null")
+    q = e.tmp()
+    e.line("${q} = select i1 ${isn}, ptr getelementptr inbounds (i8, ptr @str.nil, i64 8), ptr ${s}")
+    isv = ll_str_is_view(e, q)
+  }
   flat = e.part("sflat")
   view = e.part("sview")
   chk = e.part("schk")
@@ -1294,14 +1303,17 @@ fn ll_simd_load(e: LlEmit, st: MStmt, words: Int) {
   oob = e.part("soob")
   e.line("br i1 ${isv}, label %${view}, label %${flat}")
   e.block(flat)
-  h = e.tmp()
-  e.line("${h} = getelementptr inbounds i8, ptr ${q}, i64 -8")
-  sz = e.tmp()
-  e.line("${sz} = load i32, ptr ${h}, align 8, !invariant.load !13, !range !14")
-  w = e.tmp()
-  e.line("${w} = zext i32 ${sz} to i64")
-  fn_len = e.tmp()
-  e.line("${fn_len} = sub nuw nsw i64 ${w}, 1")
+  fn_len = "%sp_len"
+  if !spromo {
+    h = e.tmp()
+    e.line("${h} = getelementptr inbounds i8, ptr ${q}, i64 -8")
+    sz = e.tmp()
+    e.line("${sz} = load i32, ptr ${h}, align 8, !invariant.load !13, !range !14")
+    w = e.tmp()
+    e.line("${w} = zext i32 ${sz} to i64")
+    fn_len = e.tmp()
+    e.line("${fn_len} = sub nuw nsw i64 ${w}, 1")
+  }
   e.line("br label %${chk}")
   e.block(view)
   bp = e.tmp()
@@ -1314,18 +1326,23 @@ fn ll_simd_load(e: LlEmit, st: MStmt, words: Int) {
   e.line("${oz} = zext i32 ${ov} to i64")
   vp = e.tmp()
   e.line("${vp} = getelementptr inbounds i8, ptr ${bp}, i64 ${oz}")
-  lp = e.tmp()
-  e.line("${lp} = getelementptr inbounds i8, ptr ${q}, i64 12")
-  lv = e.tmp()
-  e.line("${lv} = load i32, ptr ${lp}, align 4, !invariant.load !13, !range !12")
-  vn_len = e.tmp()
-  e.line("${vn_len} = zext i32 ${lv} to i64")
+  vn_len = "%sp_len"
+  if !spromo {
+    lp = e.tmp()
+    e.line("${lp} = getelementptr inbounds i8, ptr ${q}, i64 12")
+    lv = e.tmp()
+    e.line("${lv} = load i32, ptr ${lp}, align 4, !invariant.load !13, !range !12")
+    vn_len = e.tmp()
+    e.line("${vn_len} = zext i32 ${lv} to i64")
+  }
   e.line("br label %${chk}")
   e.block(chk)
   base = e.tmp()
   e.line("${base} = phi ptr [ ${q}, %${flat} ], [ ${vp}, %${view} ]")
-  n = e.tmp()
-  e.line("${n} = phi i64 [ ${fn_len}, %${flat} ], [ ${vn_len}, %${view} ]")
+  n = if spromo { "%sp_len" } else { e.tmp() }
+  if !spromo {
+    e.line("${n} = phi i64 [ ${fn_len}, %${flat} ], [ ${vn_len}, %${view} ]")
+  }
   ok1 = e.tmp()
   e.line("${ok1} = icmp ule i64 ${width}, ${n}")
   lim = e.tmp()
