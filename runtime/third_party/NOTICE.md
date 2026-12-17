@@ -12,8 +12,6 @@ Avant wraps these; it does not reimplement JSON or HTTP.
 | `picohttpparser/` | HTTP/1 request/response parser (h2o/picohttpparser) | MIT (dual-licensed MIT/Perl; the MIT side is taken), copyright Kazuho Oku, Tokuhiro Matsuno, Daisuke Murase, and Shigeo Mitsunari (see the license header in `picohttpparser.h`) | `dd573d8` |
 | `sqlite/` | Embedded SQLite database for `std.sqlite` (official SQLite amalgamation) | public domain (https://www.sqlite.org/copyright.html) | 3.54.1 (`sqlite/PIN`: amalgamation zip sha256 recorded) |
 | `lz4/` | LZ4 frame and raw block compression for `std.lz4` (lz4/lz4 `lib/` only) | BSD-2-Clause, copyright Yann Collet (see `lz4/LICENSE`) | `v1.11.1` / `aa4647fad575d01a874aaaadcdbe8e6a40e072f5` (`lz4/PIN`: file sha256s recorded) |
-| `xxhash/` | XXH3-64 and XXH3-128 non-cryptographic hashing for `std.digest` (Cyan4973/xxHash) | BSD-2-Clause, copyright Yann Collet (see `xxhash/LICENSE`) | `v0.8.3` / `e626a72bc2321cd320e953a0ccf1584cad60f363` (`xxhash/PIN`: file sha256s recorded) |
-| `blake3/` | BLAKE3 cryptographic hashing, keyed MAC, and KDF for `std.digest` (BLAKE3-team/BLAKE3 pure C11 + baseline SSE2) | Dual CC0-1.0 / Apache-2.0 (see `blake3/LICENSE_CC0`, `blake3/LICENSE_A2`) | `1.8.9` / `3d2992d47ca48a023da9f20dd458d1dadc3ab895` (`blake3/PIN`: file sha256s recorded) |
 
 Attribution: PCRE2 and sljit keep their license files in place (`pcre2/LICENCE.md`, `pcre2/deps/sljit/LICENSE`), as their terms require; a binary that links `std.regex` carries PCRE2, so its distributor reproduces that notice. uSockets is licensed under the Apache License, Version 2.0 (`uSockets/LICENSE`); this notice satisfies its redistribution terms for the vendored `src/` tree.
 
@@ -21,7 +19,7 @@ Do not tidy these trees except to update the pin.
 
 ## CVE and update policy
 
-Each vendored tree has exactly one pin of record: the table above for `yyjson/` and `uSockets/`, `zmij/PIN` for `zmij/`, `lz4/PIN` for `lz4/`, `xxhash/PIN` for `xxhash/`, `blake3/PIN` for `blake3/`, `pcre2/PIN` for `pcre2/`, and `zlib/PIN` for `zlib/`. A security fix or a needed upstream fix updates the work the same way every time: replace the tree with the fixed upstream revision, update the pin in this file (and the tree's `PIN` file where it has one) in the same change, and record the reason in the commit message. There is no floating "latest" anywhere: a build always names the revision it vendored. If upstream has no fixed revision yet, the pin stays and the exposure is recorded here rather than patched silently in-tree, so the vendored tree never diverges from its named pin without this file saying so.
+Each vendored tree has exactly one pin of record: the table above for `yyjson/` and `uSockets/`, `zmij/PIN` for `zmij/`, `lz4/PIN` for `lz4/`, `pcre2/PIN` for `pcre2/`, and `zlib/PIN` for `zlib/`. A security fix or a needed upstream fix updates the work the same way every time: replace the tree with the fixed upstream revision, update the pin in this file (and the tree's `PIN` file where it has one) in the same change, and record the reason in the commit message. There is no floating "latest" anywhere: a build always names the revision it vendored. If upstream has no fixed revision yet, the pin stays and the exposure is recorded here rather than patched silently in-tree, so the vendored tree never diverges from its named pin without this file saying so.
 
 ## yyjson: local patches
 

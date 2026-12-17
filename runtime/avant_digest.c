@@ -1,11 +1,9 @@
-/* std.digest / std.crypto runtime: CPUID path reporting (avant_digest_paths),
- * XXH3-64/128, BLAKE3, and constant-wipe HMAC-SHA256 / PBKDF2 helpers.
- * CRC-32 and SHA-256 themselves live in pure Avant (lib/std/digest.av).
- * The object links only into a program that imports std.digest or std.crypto
+/* std.digest / std.crypto runtime: CPUID path reporting (avant_digest_paths)
+ * and constant-wipe HMAC-SHA256 / PBKDF2 helpers. CRC-32, SHA-256, XXH3, and
+ * BLAKE3 themselves live in pure Avant (lib/std/digest.av). The object links
+ * only into a program that imports std.digest or std.crypto
  * (pipeline.av fill_std_link). */
 #include "avant_rt.h"
-#include "third_party/blake3/blake3.h"
-#include "third_party/xxhash/xxhash.h"
 #include "avant_gc.h"
 
 #include <stdint.h>
@@ -135,15 +133,6 @@ static void sha256_blocks_c(uint32_t st[8], const uint8_t *p, size_t n) {
     p += 64;
     n -= 64;
   }
-}
-
-/* gc-lint: holds nothing (d is C stack memory; no Avant ref held across alloc). */
-static char *digest_bytes_alloc(const uint8_t *d, size_t n) {
-  char *out = avant_str_alloc(n);
-  memcpy(out, d, n);
-  out[n] = 0;
-  avant_str_tag(out);
-  return out;
 }
 
 /* gc-lint: holds nothing (d is C stack memory; no Avant ref held across alloc). */
@@ -378,95 +367,4 @@ char *avant_crypto_pbkdf2_hmac_sha256(const char *password, const char *salt, av
   return out;
 }
 
-/* =========================================================================
- * xxHash3 (64-bit and 128-bit) and BLAKE3 (standard, keyed MAC, KDF)
- * ========================================================================= */
 
-uint64_t avant_digest_xxh3_64(const char *s) {
-  size_t n = 0;
-  const void *p = avant_str_bytes(s, &n);
-  return (uint64_t)XXH3_64bits(p, n);
-}
-
-uint64_t avant_digest_xxh3_64_seeded(const char *s, uint64_t seed) {
-  size_t n = 0;
-  const void *p = avant_str_bytes(s, &n);
-  return (uint64_t)XXH3_64bits_withSeed(p, n, (XXH64_hash_t)seed);
-}
-
-char *avant_digest_xxh3_128(const char *s) {
-  size_t n = 0;
-  const void *p = avant_str_bytes(s, &n);
-  XXH128_hash_t h = XXH3_128bits(p, n);
-  XXH128_canonical_t canon;
-  XXH128_canonicalFromHash(&canon, h);
-  return digest_bytes_alloc(canon.digest, 16);
-}
-
-char *avant_digest_xxh3_128_hex(const char *s) {
-  size_t n = 0;
-  const void *p = avant_str_bytes(s, &n);
-  XXH128_hash_t h = XXH3_128bits(p, n);
-  XXH128_canonical_t canon;
-  XXH128_canonicalFromHash(&canon, h);
-  return digest_hex_alloc(canon.digest, 16);
-}
-
-static void blake3_of(const char *s, uint8_t out[BLAKE3_OUT_LEN]) {
-  size_t n = 0;
-  const void *p = avant_str_bytes(s, &n);
-  blake3_hasher hasher;
-  blake3_hasher_init(&hasher);
-  blake3_hasher_update(&hasher, p, n);
-  blake3_hasher_finalize(&hasher, out, BLAKE3_OUT_LEN);
-}
-
-char *avant_digest_blake3(const char *s) {
-  uint8_t d[BLAKE3_OUT_LEN];
-  blake3_of(s, d);
-  return digest_bytes_alloc(d, BLAKE3_OUT_LEN);
-}
-
-char *avant_digest_blake3_hex(const char *s) {
-  uint8_t d[BLAKE3_OUT_LEN];
-  blake3_of(s, d);
-  return digest_hex_alloc(d, BLAKE3_OUT_LEN);
-}
-
-/* Returns NULL if key length != 32 bytes (mapped to nil in lib/std/digest.av). */
-/* gc-lint: holds nothing (d is C stack memory; inputs read before alloc). */
-char *avant_digest_blake3_keyed(const char *key, const char *data) {
-  size_t kn = 0;
-  const uint8_t *kp = (const uint8_t *)avant_str_bytes(key, &kn);
-  if (kn != BLAKE3_KEY_LEN) {
-    return NULL;
-  }
-  size_t dn = 0;
-  const void *dp = avant_str_bytes(data, &dn);
-  uint8_t d[BLAKE3_OUT_LEN];
-  blake3_hasher hasher;
-  blake3_hasher_init_keyed(&hasher, kp);
-  blake3_hasher_update(&hasher, dp, dn);
-  blake3_hasher_finalize(&hasher, d, BLAKE3_OUT_LEN);
-  crypto_wipe(&hasher, sizeof(hasher));
-  char *out = digest_bytes_alloc(d, BLAKE3_OUT_LEN);
-  crypto_wipe(d, sizeof(d));
-  return out;
-}
-
-/* gc-lint: holds nothing (d is C stack memory; inputs read before alloc). */
-char *avant_digest_blake3_derive_key(const char *context, const char *material) {
-  size_t cn = 0;
-  const void *cp = avant_str_bytes(context, &cn);
-  size_t mn = 0;
-  const void *mp = avant_str_bytes(material, &mn);
-  uint8_t d[BLAKE3_OUT_LEN];
-  blake3_hasher hasher;
-  blake3_hasher_init_derive_key_raw(&hasher, cp, cn);
-  blake3_hasher_update(&hasher, mp, mn);
-  blake3_hasher_finalize(&hasher, d, BLAKE3_OUT_LEN);
-  crypto_wipe(&hasher, sizeof(hasher));
-  char *out = digest_bytes_alloc(d, BLAKE3_OUT_LEN);
-  crypto_wipe(d, sizeof(d));
-  return out;
-}

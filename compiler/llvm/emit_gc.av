@@ -1595,6 +1595,7 @@ pub fn ll_buf_promo_plan(e: LlEmit, f: MFunc) {
 
 pub fn ll_str_promo_plan(e: LlEmit, f: MFunc) {
   e.str_promo = -1
+  e.str_promo_ptr = false
   if !e.inline_fast {
     return
   }
@@ -1639,6 +1640,7 @@ pub fn ll_str_promo_plan(e: LlEmit, f: MFunc) {
     }
     if ok && (uses >= 2 || uses + simd_uses >= 4 || (f.target_features.size > 0 && simd_uses >= 1)) {
       e.str_promo = i
+      e.str_promo_ptr = f.kind == mfk_leaf
       return
     }
     i += 1
@@ -1666,9 +1668,19 @@ pub fn ll_str_promo_load(e: LlEmit, s: String) {
   e.line("%sp_lp = getelementptr inbounds i8, ptr %sp_q, i64 12")
   e.line("%sp_lv = load i32, ptr %sp_lp, align 4, !invariant.load !13, !range !12")
   e.line("%sp_vlen = zext i32 %sp_lv to i64")
+  if e.str_promo_ptr {
+    e.line("%sp_bp = load ptr, ptr %sp_q, align 8")
+    e.line("%sp_op = getelementptr inbounds i8, ptr %sp_q, i64 8")
+    e.line("%sp_ov = load i32, ptr %sp_op, align 8, !invariant.load !13")
+    e.line("%sp_oz = zext i32 %sp_ov to i64")
+    e.line("%sp_vptr = getelementptr i8, ptr %sp_bp, i64 %sp_oz")
+  }
   e.line("br label %sp_done")
   e.block("sp_done")
   e.line("%sp_len = phi i64 [ %sp_flen, %sp_flat ], [ %sp_vlen, %sp_view ]")
+  if e.str_promo_ptr {
+    e.line("%sp_ptr = phi ptr [ %sp_q, %sp_flat ], [ %sp_vptr, %sp_view ]")
+  }
   e.line("%sp_flat_len = select i1 %sp_isv, i64 0, i64 %sp_len")
 }
 

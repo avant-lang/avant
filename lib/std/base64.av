@@ -216,6 +216,63 @@ fn b64_decode_ssse3_loop(src: Bytes, m: Int, dst: Buf, url: Bool): Int {
   i
 }
 
+// Standard Base64 AVX2 decoder using pavgb + paddsb lookup (100% byte validation)
+// and split 128-bit stores (avoiding cross-lane vpermd).
+@target_feature("avx2")
+fn b64_decode_avx2_std(src: Bytes, m: Int, dst: Buf): Int {
+  da = simd.u8x32_from_words(0x0101010101010101u64, 0x0f000f0000000000u64, 0x0101010101010101u64, 0x0f000f0000000000u64)
+  dv = simd.u8x32_from_words(0xb9bfbf0413000000u64, 0xb9b9bfbfc31000b9u64, 0xb9bfbf0413000000u64, 0xb9b9bfbfc31000b9u64)
+  ca = simd.u8x32_from_words(0x010101010101010du64, 0x0f0b0b0b07030101u64, 0x010101010101010du64, 0x0f0b0b0b07030101u64)
+  cv = simd.u8x32_from_words(0xa6d5bfcf80808080u64, 0x809180b180d186b5u64, 0xa6d5bfcf80808080u64, 0x809180b180d186b5u64)
+  cmaddubs = simd.u8x32_from_words(0x0140014001400140u64, 0x0140014001400140u64, 0x0140014001400140u64, 0x0140014001400140u64)
+  cmadd = simd.u8x32_from_words(0x0001100000011000u64, 0x0001100000011000u64, 0x0001100000011000u64, 0x0001100000011000u64)
+  pack = simd.u8x32_from_words(0x090a040506000102u64, 0xffffffff0c0d0e08u64, 0x090a040506000102u64, 0xffffffff0c0d0e08u64)
+  err = simd.u8x32_zero()
+  i = 0
+  lim2 = m - 64
+  while i <= lim2 {
+    va = simd.u8x32_load(src, i)
+    vb = simd.u8x32_load(src, i + 32)
+    sa = va.shr3_u32()
+    sb = vb.shr3_u32()
+    dha = da.swizzle(va).avg_u8(sa)
+    dhb = da.swizzle(vb).avg_u8(sb)
+    cha = ca.swizzle(va).avg_u8(sa)
+    chb = ca.swizzle(vb).avg_u8(sb)
+    err = err.bit_or(cv.swizzle(cha).adds_i8(va))
+    err = err.bit_or(cv.swizzle(chb).adds_i8(vb))
+    ma = dv.swizzle(dha).add_u8(va).maddubs_i16(cmaddubs).madd_i16(cmadd).swizzle(pack)
+    mb = dv.swizzle(dhb).add_u8(vb).maddubs_i16(cmaddubs).madd_i16(cmadd).swizzle(pack)
+    ma0 = ma.low16()
+    ma1 = ma.high16()
+    mb0 = mb.low16()
+    mb1 = mb.high16()
+    simd.buf_store_u8x16(dst, ma0, 12)
+    simd.buf_store_u8x16(dst, ma1, 12)
+    simd.buf_store_u8x16(dst, mb0, 12)
+    simd.buf_store_u8x16(dst, mb1, 12)
+    i += 64
+  }
+  lim = m - 32
+  while i <= lim {
+    v = simd.u8x32_load(src, i)
+    s = v.shr3_u32()
+    dh = da.swizzle(v).avg_u8(s)
+    ch = ca.swizzle(v).avg_u8(s)
+    err = err.bit_or(cv.swizzle(ch).adds_i8(v))
+    mv = dv.swizzle(dh).add_u8(v).maddubs_i16(cmaddubs).madd_i16(cmadd).swizzle(pack)
+    m0 = mv.low16()
+    m1 = mv.high16()
+    simd.buf_store_u8x16(dst, m0, 12)
+    simd.buf_store_u8x16(dst, m1, 12)
+    i += 32
+  }
+  if ((err.w0 | err.w1 | err.w2 | err.w3) & 0x8080808080808080u64) != 0u64 {
+    return -1
+  }
+  i
+}
+
 @target_feature("avx2")
 fn b64_decode_avx2_loop(src: Bytes, m: Int, dst: Buf, url: Bool): Int {
   lut_lo_hi = if url { 0x333b3a3b3b131111u64 } else { 0x3a3b3b3b3a131111u64 }
@@ -244,10 +301,16 @@ fn b64_decode_avx2_loop(src: Bytes, m: Int, dst: Buf, url: Bool): Int {
     err = err.bit_or(lut_lo.swizzle(lob).bit_and(lut_hi.swizzle(hib)))
     ria = hia.bit_or(va.eq_mask(special).bit_and(c08))
     rib = hib.bit_or(vb.eq_mask(special).bit_and(c08))
-    ma = va.add_u8(lut_roll.swizzle(ria)).maddubs_i16(cmaddubs).madd_i16(cmadd).swizzle(pack).pack_12x2()
-    mb = vb.add_u8(lut_roll.swizzle(rib)).maddubs_i16(cmaddubs).madd_i16(cmadd).swizzle(pack).pack_12x2()
-    simd.buf_store_u8x32(dst, ma, 24)
-    simd.buf_store_u8x32(dst, mb, 24)
+    ma = va.add_u8(lut_roll.swizzle(ria)).maddubs_i16(cmaddubs).madd_i16(cmadd).swizzle(pack)
+    mb = vb.add_u8(lut_roll.swizzle(rib)).maddubs_i16(cmaddubs).madd_i16(cmadd).swizzle(pack)
+    ma0 = ma.low16()
+    ma1 = ma.high16()
+    mb0 = mb.low16()
+    mb1 = mb.high16()
+    simd.buf_store_u8x16(dst, ma0, 12)
+    simd.buf_store_u8x16(dst, ma1, 12)
+    simd.buf_store_u8x16(dst, mb0, 12)
+    simd.buf_store_u8x16(dst, mb1, 12)
     i += 64
   }
   lim = m - 32
@@ -258,8 +321,11 @@ fn b64_decode_avx2_loop(src: Bytes, m: Int, dst: Buf, url: Bool): Int {
     err = err.bit_or(lut_lo.swizzle(lo).bit_and(lut_hi.swizzle(hi)))
     ri = hi.bit_or(v.eq_mask(special).bit_and(c08))
     vals = v.add_u8(lut_roll.swizzle(ri))
-    merged = vals.maddubs_i16(cmaddubs).madd_i16(cmadd).swizzle(pack).pack_12x2()
-    simd.buf_store_u8x32(dst, merged, 24)
+    merged = vals.maddubs_i16(cmaddubs).madd_i16(cmadd).swizzle(pack)
+    m0 = merged.low16()
+    m1 = merged.high16()
+    simd.buf_store_u8x16(dst, m0, 12)
+    simd.buf_store_u8x16(dst, m1, 12)
     i += 32
   }
   if (err.w0 | err.w1 | err.w2 | err.w3) != 0u64 {
@@ -333,7 +399,7 @@ fn b64_decode_into_trimmed(src: Bytes, m: Int, dst: Buf, url: Bool): Int {
   if use_simd {
     codec = base64c.avant_base64_codec()
     if codec >= 5 && m >= 32 {
-      pos = b64_decode_avx2_loop(src, m, dst, url)
+      pos = if !url { b64_decode_avx2_std(src, m, dst) } else { b64_decode_avx2_loop(src, m, dst, true) }
       if pos < 0 {
         b64buf.avant_buf_set_size(dst, at)
         return 1

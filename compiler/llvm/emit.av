@@ -1341,6 +1341,34 @@ fn ll_simd_load(e: LlEmit, st: MStmt, words: Int) {
   off = e.value(st.args[1])
   spromo = e.str_promo > 0 && ll_op_is_bare_local(st.args[0], e.str_promo)
   if spromo {
+    if e.str_promo_ptr {
+      fast = e.part("sfst")
+      oob = e.part("soob")
+      has = e.tmp()
+      e.line("${has} = icmp ule i64 ${width}, %sp_len")
+      lim0 = e.tmp()
+      e.line("${lim0} = sub i64 %sp_len, ${width - 1}")
+      lim = e.tmp()
+      e.line("${lim} = select i1 ${has}, i64 ${lim0}, i64 0")
+      ok = e.tmp()
+      e.line("${ok} = icmp ult i64 ${off}, ${lim}")
+      oke = e.tmp()
+      e.line("${oke} = call i1 @llvm.expect.i1(i1 ${ok}, i1 true)")
+      e.line("br i1 ${oke}, label %${fast}, label %${oob}")
+      e.block(oob)
+      site = e.site_ref()
+      e.line("call void @avant_trap_bounds_in(i64 ${off}, i64 %sp_len, i32 ${site}) #2")
+      e.line("unreachable")
+      e.block(fast)
+      if st.dest >= 0 {
+        ep = e.tmp()
+        e.line("${ep} = getelementptr inbounds i8, ptr %sp_ptr, i64 ${off}")
+        vec = e.tmp()
+        e.line("${vec} = load <${words} x i64>, ptr ${ep}, align 1, !invariant.load !13")
+        ll_store_u64_vec(e, st.dest, vec, words)
+      }
+      return
+    }
     prev_lbl = e.label
     fast = e.part("sfst")
     view = e.part("sview")
@@ -1673,6 +1701,109 @@ fn ll_simd_u8_bin(e: LlEmit, st: MStmt, words: Int, op: String): Bool {
     e.line("${r} = call <${qlanes} x i32> @${intr}(<${hlanes} x i16> ${ha}, <${hlanes} x i16> ${hb})")
     rb = e.tmp()
     e.line("${rb} = bitcast <${qlanes} x i32> ${r} to <${words} x i64>")
+  } else if op == "add_u32" || op == "add_u64" {
+    vty = if op == "add_u32" { "<${qlanes} x i32>" } else { "<${words} x i64>" }
+    qa = e.tmp()
+    e.line("${qa} = bitcast <${lanes} x i8> ${va} to ${vty}")
+    qb = e.tmp()
+    e.line("${qb} = bitcast <${lanes} x i8> ${vb} to ${vty}")
+    r = e.tmp()
+    e.line("${r} = add ${vty} ${qa}, ${qb}")
+    rb = e.tmp()
+    e.line("${rb} = bitcast ${vty} ${r} to <${words} x i64>")
+  } else if op == "mul_epu32" {
+    qa = e.tmp()
+    e.line("${qa} = bitcast <${lanes} x i8> ${va} to <${qlanes} x i32>")
+    qb = e.tmp()
+    e.line("${qb} = bitcast <${lanes} x i8> ${vb} to <${qlanes} x i32>")
+    intr = if words == 2 { "llvm.x86.sse2.pmulu.dq" } else { "llvm.x86.avx2.pmulu.dq" }
+    e.need_intrinsic("declare <${words} x i64> @${intr}(<${qlanes} x i32>, <${qlanes} x i32>)")
+    rb = e.tmp()
+    e.line("${rb} = call <${words} x i64> @${intr}(<${qlanes} x i32> ${qa}, <${qlanes} x i32> ${qb})")
+  } else if op == "unpacklo_u32" || op == "unpackhi_u32" {
+    qa = e.tmp()
+    e.line("${qa} = bitcast <${lanes} x i8> ${va} to <${qlanes} x i32>")
+    qb = e.tmp()
+    e.line("${qb} = bitcast <${lanes} x i8> ${vb} to <${qlanes} x i32>")
+    mask = if words == 2 {
+      if op == "unpacklo_u32" { "<4 x i32> <i32 0, i32 4, i32 1, i32 5>" } else { "<4 x i32> <i32 2, i32 6, i32 3, i32 7>" }
+    } else {
+      if op == "unpacklo_u32" { "<8 x i32> <i32 0, i32 8, i32 1, i32 9, i32 4, i32 12, i32 5, i32 13>" } else { "<8 x i32> <i32 2, i32 10, i32 3, i32 11, i32 6, i32 14, i32 7, i32 15>" }
+    }
+    r = e.tmp()
+    e.line("${r} = shufflevector <${qlanes} x i32> ${qa}, <${qlanes} x i32> ${qb}, ${mask}")
+    rb = e.tmp()
+    e.line("${rb} = bitcast <${qlanes} x i32> ${r} to <${words} x i64>")
+  } else if op == "unpacklo_u64" || op == "unpackhi_u64" || (words == 4 && (op == "lo128_pair" || op == "hi128_pair")) {
+    qa = e.tmp()
+    e.line("${qa} = bitcast <${lanes} x i8> ${va} to <${words} x i64>")
+    qb = e.tmp()
+    e.line("${qb} = bitcast <${lanes} x i8> ${vb} to <${words} x i64>")
+    mask = if words == 2 {
+      if op == "unpacklo_u64" { "<2 x i32> <i32 0, i32 2>" } else { "<2 x i32> <i32 1, i32 3>" }
+    } else if op == "unpacklo_u64" {
+      "<4 x i32> <i32 0, i32 4, i32 2, i32 6>"
+    } else if op == "unpackhi_u64" {
+      "<4 x i32> <i32 1, i32 5, i32 3, i32 7>"
+    } else if op == "lo128_pair" {
+      "<4 x i32> <i32 0, i32 1, i32 4, i32 5>"
+    } else {
+      "<4 x i32> <i32 2, i32 3, i32 6, i32 7>"
+    }
+    rb = e.tmp()
+    e.line("${rb} = shufflevector <${words} x i64> ${qa}, <${words} x i64> ${qb}, ${mask}")
+  } else if op == "avg_u8" {
+    intr = if words == 2 { "llvm.x86.sse2.pavg.b" } else { "llvm.x86.avx2.pavg.b" }
+    e.need_intrinsic("declare <${lanes} x i8> @${intr}(<${lanes} x i8>, <${lanes} x i8>)")
+    r = e.tmp()
+    e.line("${r} = call <${lanes} x i8> @${intr}(<${lanes} x i8> ${va}, <${lanes} x i8> ${vb})")
+    rb = e.tmp()
+    e.line("${rb} = bitcast <${lanes} x i8> ${r} to <${words} x i64>")
+  } else if op == "adds_i8" {
+    e.need_intrinsic("declare <${lanes} x i8> @llvm.sadd.sat.v${lanes}i8(<${lanes} x i8>, <${lanes} x i8>)")
+    r = e.tmp()
+    e.line("${r} = call <${lanes} x i8> @llvm.sadd.sat.v${lanes}i8(<${lanes} x i8> ${va}, <${lanes} x i8> ${vb})")
+    rb = e.tmp()
+    e.line("${rb} = bitcast <${lanes} x i8> ${r} to <${words} x i64>")
+  } else {
+    return false
+  }
+  ll_store_u64_vec(e, st.dest, rb, words)
+  true
+}
+
+fn ll_simd_u8_un(e: LlEmit, st: MStmt, words: Int, op: String): Bool {
+  xs: Array(String) = []
+  for a in st.args { xs.push(e.value(a)) }
+  if st.dest < 0 { return true }
+  qlanes = words * 2
+  vq = ll_pack_u64_vec(e, xs, 0, words)
+  rb = ""
+  if op == "swap_u64" {
+    mask = if words == 2 { "<2 x i32> <i32 1, i32 0>" } else { "<4 x i32> <i32 1, i32 0, i32 3, i32 2>" }
+    rb = e.tmp()
+    e.line("${rb} = shufflevector <${words} x i64> ${vq}, <${words} x i64> poison, ${mask}")
+  } else if op == "shr32_u64" || op == "shr47_u64" || op == "shl32_u64" {
+    ir = if op == "shl32_u64" { "shl" } else { "lshr" }
+    amt = if op == "shr47_u64" { "47" } else { "32" }
+    rb = e.tmp()
+    e.line("${rb} = ${ir} <${words} x i64> ${vq}, splat (i64 ${amt})")
+  } else if op == "shr3_u32" {
+    va = e.tmp()
+    e.line("${va} = bitcast <${words} x i64> ${vq} to <${qlanes} x i32>")
+    r = e.tmp()
+    e.line("${r} = lshr <${qlanes} x i32> ${va}, splat (i32 3)")
+    rb = e.tmp()
+    e.line("${rb} = bitcast <${qlanes} x i32> ${r} to <${words} x i64>")
+  } else if op == "rotr16_u32" || op == "rotr12_u32" || op == "rotr8_u32" || op == "rotr7_u32" {
+    amt = if op == "rotr16_u32" { "16" } else if op == "rotr12_u32" { "12" } else if op == "rotr8_u32" { "8" } else { "7" }
+    va = e.tmp()
+    e.line("${va} = bitcast <${words} x i64> ${vq} to <${qlanes} x i32>")
+    e.need_intrinsic("declare <${qlanes} x i32> @llvm.fshr.v${qlanes}i32(<${qlanes} x i32>, <${qlanes} x i32>, <${qlanes} x i32>)")
+    r = e.tmp()
+    e.line("${r} = call <${qlanes} x i32> @llvm.fshr.v${qlanes}i32(<${qlanes} x i32> ${va}, <${qlanes} x i32> ${va}, <${qlanes} x i32> splat (i32 ${amt}))")
+    rb = e.tmp()
+    e.line("${rb} = bitcast <${qlanes} x i32> ${r} to <${words} x i64>")
   } else {
     return false
   }
@@ -1805,6 +1936,14 @@ fn ll_simd_vec_op(e: LlEmit, st: MStmt, name: String): Bool {
     e.line("${rb} = bitcast <8 x i32> ${r} to <4 x i64>")
     ll_store_u64_vec(e, st.dest, rb, 4)
     return true
+  }
+  if name.starts_with("avant_simd_u8x16_") && st.args.size == 2 {
+    op = name.slice(17, name.size)
+    if ll_simd_u8_un(e, st, 2, op) { return true }
+  }
+  if name.starts_with("avant_simd_u8x32_") && st.args.size == 4 {
+    op = name.slice(17, name.size)
+    if ll_simd_u8_un(e, st, 4, op) { return true }
   }
   if name.starts_with("avant_simd_u8x16_") && st.args.size == 4 {
     return ll_simd_u8_bin(e, st, 2, name.slice(17, name.size))
