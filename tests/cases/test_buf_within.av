@@ -27,6 +27,36 @@ fn fill_and_copy_promoted(data: Bytes, out: Buf, ht: Array(Int32)) {
   _ = out.size
 }
 
+fn pure_mix_byte(x: Int): Int {
+  (x ^ 0x5a) & 0xff
+}
+
+// Promoted Buf with a pure-value leaf helper + promoted Array.size across
+// Array.fill and Buf pushes (including growth).
+fn fill_hash_and_emit(arr: Array(Int32), out: Buf, n: Int): Int {
+  if arr.size < 16 {
+    return -1
+  }
+  arr.fill(0.wrap_i32())
+  i = 0
+  while i < n {
+    idx = i & 15
+    arr[idx] = (arr[idx].to_i() + 1).wrap_i32()
+    out.push_byte(pure_mix_byte(i))
+    out.push_byte(arr[idx].to_i())
+    i = i + 1
+  }
+  arr.size
+}
+
+// Must NOT promote arr.size because arr.push resizes the Array.
+fn grow_and_read_size(arr: Array(Int32)): Int {
+  before = arr.size
+  arr.push(99.wrap_i32())
+  after = arr.size
+  before * 100 + after
+}
+
 fn test_buf_within(c: Checks) {
   c.suite("tests/cases/test_buf_within.av")
 
@@ -165,6 +195,18 @@ fn test_buf_within(c: Checks) {
   pv = Buf.new(2)
   fill_and_copy_promoted(view, pv, ht)
   c.eq_str(pv.to_s(), "<abcdabcd>", "promoted fill + push_slice + append_within view + grow")
+
+  // Promoted Buf + pure leaf + promoted Array.size across fill and Buf growth
+  small_ht: Array(Int32) = [1.wrap_i32(), 2.wrap_i32()]
+  pe = Buf.new(2)
+  c.eq_int(fill_hash_and_emit(small_ht, pe, 4), -1, "promoted arr.size guard rejects undersized array")
+  c.eq_int(pe.size, 0, "undersized array writes no bytes")
+  ht16: Array(Int32) = [0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32(), 0.wrap_i32()]
+  c.eq_int(fill_hash_and_emit(ht16, pe, 20), 16, "promoted arr.size stays 16 across fill and Buf growth")
+  c.eq_int(pe.size, 40, "promoted Buf + pure leaf emitted 40 bytes")
+  c.eq_int(ht16[0].to_i(), 2, "ht16[0] incremented twice")
+  c.eq_int(ht16[15].to_i(), 1, "ht16[15] incremented once")
+  c.eq_int(grow_and_read_size(small_ht), 203, "resized array size is not stale-promoted")
 }
 
 fn main: Int {
