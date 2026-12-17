@@ -1,18 +1,20 @@
+import std.simd
+
 lib base64c {
-  fun avant_base64_encode(data: Bytes): String
-  fun avant_base64_decode(data: Bytes): Bytes
-  fun avant_base64_encode_into(data: Bytes, dst: Buf): Int
-  fun avant_base64_decode_into(data: Bytes, dst: Buf): Int
-  fun avant_base64_take_status: Int
-  fun avant_base64url_encode(data: Bytes): String
-  fun avant_base64url_decode(data: Bytes): Bytes
-  fun avant_base64url_encode_into(data: Bytes, dst: Buf): Int
-  fun avant_base64url_decode_into(data: Bytes, dst: Buf): Int
+  fun avant_base64_codec: Int
 }
 
+lib b64buf {
+  fun avant_bytes_ensure(dst: Buf, need: Int)
+  fun avant_buf_set_size(dst: Buf, n: Int)
+}
+
+const b64_int32_max = 2147483647
+const b64_std_alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+const b64_url_alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
 // Why a base64 call failed: the input is not Base64 data (invalid_data),
-// or the result would not fit a Buf's size limit (too_large). The
-// runtime's status codes are 1 and 2.
+// or the result would not fit a Buf's size limit (too_large).
 pub enum Base64Error: Error {
   invalid_data
   too_large
@@ -32,28 +34,407 @@ fn base64_error(code: Int): Base64Error {
   Base64Error.too_large
 }
 
+fn b64_val_std(c: Int): Int {
+  if c >= 65 && c <= 90 { return c - 65 }
+  if c >= 97 && c <= 122 { return c - 71 }
+  if c >= 48 && c <= 57 { return c + 4 }
+  if c == 43 { return 62 }
+  if c == 47 { return 63 }
+  -1
+}
+
+fn b64_val_url(c: Int): Int {
+  if c >= 65 && c <= 90 { return c - 65 }
+  if c >= 97 && c <= 122 { return c - 71 }
+  if c >= 48 && c <= 57 { return c + 4 }
+  if c == 45 { return 62 }
+  if c == 95 { return 63 }
+  -1
+}
+
+fn b64_val(c: Int, url: Bool): Int {
+  if url { b64_val_url(c) } else { b64_val_std(c) }
+}
+
+fn b64_encode_scalar(src: Bytes, start: Int, n: Int, dst: Buf, url: Bool) {
+  alpha = if url { b64_url_alpha.bytes } else { b64_std_alpha.bytes }
+  i = start
+  while i + 3 <= n {
+    b0 = src[i]
+    b1 = src[i + 1]
+    b2 = src[i + 2]
+    dst.push_byte(alpha[b0 >> 2])
+    dst.push_byte(alpha[((b0 & 3) << 4) | (b1 >> 4)])
+    dst.push_byte(alpha[((b1 & 15) << 2) | (b2 >> 6)])
+    dst.push_byte(alpha[b2 & 63])
+    i += 3
+  }
+  rem = n - i
+  if rem == 1 {
+    b0 = src[i]
+    dst.push_byte(alpha[b0 >> 2])
+    dst.push_byte(alpha[(b0 & 3) << 4])
+    if !url {
+      dst.push_byte(61)
+      dst.push_byte(61)
+    }
+  } else if rem == 2 {
+    b0 = src[i]
+    b1 = src[i + 1]
+    dst.push_byte(alpha[b0 >> 2])
+    dst.push_byte(alpha[((b0 & 3) << 4) | (b1 >> 4)])
+    dst.push_byte(alpha[(b1 & 15) << 2])
+    if !url {
+      dst.push_byte(61)
+    }
+  }
+}
+
+@target_feature("ssse3")
+fn b64_encode_ssse3_chunk(src: Bytes, off: Int, dst: Buf, url: Bool): Int {
+  n = src.size
+  shuf = simd.u8x16_from_words(0x0405030401020001u64, 0x0a0b090a07080607u64)
+  m0 = simd.u8x16_from_words(0x0fc0fc000fc0fc00u64, 0x0fc0fc000fc0fc00u64)
+  mul0 = simd.u8x16_from_words(0x0400004004000040u64, 0x0400004004000040u64)
+  m1 = simd.u8x16_from_words(0x003f03f0003f03f0u64, 0x003f03f0003f03f0u64)
+  mul1 = simd.u8x16_from_words(0x0100001001000010u64, 0x0100001001000010u64)
+  c51 = simd.u8x16_splat(51)
+  c25 = simd.u8x16_splat(25)
+  lut = if url {
+    simd.u8x16_from_words(0xfcfcfcfcfcfc4741u64, 0x000020effcfcfcfcu64)
+  } else {
+    simd.u8x16_from_words(0xfcfcfcfcfcfc4741u64, 0x0000f0edfcfcfcfcu64)
+  }
+  i = off
+  lim = n - 16
+  while i <= lim {
+    v = simd.u8x16_load(src, i).swizzle(shuf)
+    idx = v.bit_and(m0).mulhi_u16(mul0).bit_or(v.bit_and(m1).mullo_i16(mul1))
+    res = idx.subs_u8(c51).sub_u8(idx.gt_mask_i8(c25))
+    o = idx.add_u8(lut.swizzle(res))
+    simd.buf_store_u8x16(dst, o, 16)
+    i += 12
+  }
+  i
+}
+
+@target_feature("avx2")
+fn b64_encode_avx2_loop(src: Bytes, dst: Buf, url: Bool): Int {
+  n = src.size
+  // Emit first 12 bytes with a 128-bit lane so src[i - 4] is always in range.
+  shuf16 = simd.u8x16_from_words(0x0405030401020001u64, 0x0a0b090a07080607u64)
+  m0_16 = simd.u8x16_from_words(0x0fc0fc000fc0fc00u64, 0x0fc0fc000fc0fc00u64)
+  mul0_16 = simd.u8x16_from_words(0x0400004004000040u64, 0x0400004004000040u64)
+  m1_16 = simd.u8x16_from_words(0x003f03f0003f03f0u64, 0x003f03f0003f03f0u64)
+  mul1_16 = simd.u8x16_from_words(0x0100001001000010u64, 0x0100001001000010u64)
+  lut_lo = 0xfcfcfcfcfcfc4741u64
+  lut_hi = if url { 0x000020effcfcfcfcu64 } else { 0x0000f0edfcfcfcfcu64 }
+  lut16 = simd.u8x16_from_words(lut_lo, lut_hi)
+  c51_16 = simd.u8x16_splat(51)
+  c25_16 = simd.u8x16_splat(25)
+  v0 = simd.u8x16_load(src, 0).swizzle(shuf16)
+  idx0 = v0.bit_and(m0_16).mulhi_u16(mul0_16).bit_or(v0.bit_and(m1_16).mullo_i16(mul1_16))
+  r0 = idx0.subs_u8(c51_16).sub_u8(idx0.gt_mask_i8(c25_16))
+  o0 = idx0.add_u8(lut16.swizzle(r0))
+  simd.buf_store_u8x16(dst, o0, 16)
+
+  shuf = simd.u8x32_from_words(0x0809070805060405u64, 0x0e0f0d0e0b0c0a0bu64, 0x0405030401020001u64, 0x0a0b090a07080607u64)
+  m0 = simd.u8x32_from_words(0x0fc0fc000fc0fc00u64, 0x0fc0fc000fc0fc00u64, 0x0fc0fc000fc0fc00u64, 0x0fc0fc000fc0fc00u64)
+  mul0 = simd.u8x32_from_words(0x0400004004000040u64, 0x0400004004000040u64, 0x0400004004000040u64, 0x0400004004000040u64)
+  m1 = simd.u8x32_from_words(0x003f03f0003f03f0u64, 0x003f03f0003f03f0u64, 0x003f03f0003f03f0u64, 0x003f03f0003f03f0u64)
+  mul1 = simd.u8x32_from_words(0x0100001001000010u64, 0x0100001001000010u64, 0x0100001001000010u64, 0x0100001001000010u64)
+  c51 = simd.u8x32_splat(51)
+  c25 = simd.u8x32_splat(25)
+  lut = simd.u8x32_from_words(lut_lo, lut_hi, lut_lo, lut_hi)
+  i = 12
+  lim2 = n - 52
+  while i <= lim2 {
+    va = simd.u8x32_load(src, i - 4).swizzle(shuf)
+    vb = simd.u8x32_load(src, i + 20).swizzle(shuf)
+    idxa = va.bit_and(m0).mulhi_u16(mul0).bit_or(va.bit_and(m1).mullo_i16(mul1))
+    idxb = vb.bit_and(m0).mulhi_u16(mul0).bit_or(vb.bit_and(m1).mullo_i16(mul1))
+    resa = idxa.subs_u8(c51).sub_u8(idxa.gt_mask_i8(c25))
+    resb = idxb.subs_u8(c51).sub_u8(idxb.gt_mask_i8(c25))
+    oa = idxa.add_u8(lut.swizzle(resa))
+    ob = idxb.add_u8(lut.swizzle(resb))
+    simd.buf_store_u8x32(dst, oa, 32)
+    simd.buf_store_u8x32(dst, ob, 32)
+    i += 48
+  }
+  lim = n - 28
+  while i <= lim {
+    v = simd.u8x32_load(src, i - 4).swizzle(shuf)
+    idx = v.bit_and(m0).mulhi_u16(mul0).bit_or(v.bit_and(m1).mullo_i16(mul1))
+    res = idx.subs_u8(c51).sub_u8(idx.gt_mask_i8(c25))
+    o = idx.add_u8(lut.swizzle(res))
+    simd.buf_store_u8x32(dst, o, 32)
+    i += 24
+  }
+  lim16 = n - 16
+  while i <= lim16 {
+    vs = simd.u8x16_load(src, i).swizzle(shuf16)
+    idxs = vs.bit_and(m0_16).mulhi_u16(mul0_16).bit_or(vs.bit_and(m1_16).mullo_i16(mul1_16))
+    rs = idxs.subs_u8(c51_16).sub_u8(idxs.gt_mask_i8(c25_16))
+    os = idxs.add_u8(lut16.swizzle(rs))
+    simd.buf_store_u8x16(dst, os, 16)
+    i += 12
+  }
+  i
+}
+
+@target_feature("ssse3")
+fn b64_decode_ssse3_loop(src: Bytes, m: Int, dst: Buf, url: Bool): Int {
+  lut_lo_hi = if url { 0x333b3a3b3b131111u64 } else { 0x3a3b3b3b3a131111u64 }
+  lut_lo = simd.u8x16_from_words(0x1111111111111115u64, lut_lo_hi)
+  lut_hi = simd.u8x16_from_words(0x2004080402011010u64, 0x1010101010101010u64)
+  roll_lo = if url { 0xb9b9bfbf04110000u64 } else { 0xb9b9bfbf04130000u64 }
+  roll_hi = if url { 0x0000e00000000000u64 } else { 0x0000000000100000u64 }
+  lut_roll = simd.u8x16_from_words(roll_lo, roll_hi)
+  special = simd.u8x16_splat(if url { 0x5f } else { 0x2f })
+  c0f = simd.u8x16_splat(0x0f)
+  c08 = simd.u8x16_splat(0x08)
+  cmaddubs = simd.u8x16_from_words(0x0140014001400140u64, 0x0140014001400140u64)
+  cmadd = simd.u8x16_from_words(0x0001100000011000u64, 0x0001100000011000u64)
+  pack = simd.u8x16_from_words(0x090a040506000102u64, 0xffffffff0c0d0e08u64)
+  err = simd.u8x16_zero()
+  i = 0
+  lim = m - 16
+  while i <= lim {
+    v = simd.u8x16_load(src, i)
+    lo = v.bit_and(c0f)
+    hi = v.shr4()
+    err = err.bit_or(lut_lo.swizzle(lo).bit_and(lut_hi.swizzle(hi)))
+    ri = hi.bit_or(v.eq_mask(special).bit_and(c08))
+    vals = v.add_u8(lut_roll.swizzle(ri))
+    merged = vals.maddubs_i16(cmaddubs).madd_i16(cmadd).swizzle(pack)
+    simd.buf_store_u8x16(dst, merged, 12)
+    i += 16
+  }
+  if (err.lo | err.hi) != 0u64 {
+    return -1
+  }
+  i
+}
+
+@target_feature("avx2")
+fn b64_decode_avx2_loop(src: Bytes, m: Int, dst: Buf, url: Bool): Int {
+  lut_lo_hi = if url { 0x333b3a3b3b131111u64 } else { 0x3a3b3b3b3a131111u64 }
+  lut_lo = simd.u8x32_from_words(0x1111111111111115u64, lut_lo_hi, 0x1111111111111115u64, lut_lo_hi)
+  lut_hi = simd.u8x32_from_words(0x2004080402011010u64, 0x1010101010101010u64, 0x2004080402011010u64, 0x1010101010101010u64)
+  roll_lo = if url { 0xb9b9bfbf04110000u64 } else { 0xb9b9bfbf04130000u64 }
+  roll_hi = if url { 0x0000e00000000000u64 } else { 0x0000000000100000u64 }
+  lut_roll = simd.u8x32_from_words(roll_lo, roll_hi, roll_lo, roll_hi)
+  special = simd.u8x32_splat(if url { 0x5f } else { 0x2f })
+  c0f = simd.u8x32_splat(0x0f)
+  c08 = simd.u8x32_splat(0x08)
+  cmaddubs = simd.u8x32_from_words(0x0140014001400140u64, 0x0140014001400140u64, 0x0140014001400140u64, 0x0140014001400140u64)
+  cmadd = simd.u8x32_from_words(0x0001100000011000u64, 0x0001100000011000u64, 0x0001100000011000u64, 0x0001100000011000u64)
+  pack = simd.u8x32_from_words(0x090a040506000102u64, 0xffffffff0c0d0e08u64, 0x090a040506000102u64, 0xffffffff0c0d0e08u64)
+  err = simd.u8x32_zero()
+  i = 0
+  lim2 = m - 64
+  while i <= lim2 {
+    va = simd.u8x32_load(src, i)
+    vb = simd.u8x32_load(src, i + 32)
+    loa = va.bit_and(c0f)
+    hia = va.shr4()
+    lob = vb.bit_and(c0f)
+    hib = vb.shr4()
+    err = err.bit_or(lut_lo.swizzle(loa).bit_and(lut_hi.swizzle(hia)))
+    err = err.bit_or(lut_lo.swizzle(lob).bit_and(lut_hi.swizzle(hib)))
+    ria = hia.bit_or(va.eq_mask(special).bit_and(c08))
+    rib = hib.bit_or(vb.eq_mask(special).bit_and(c08))
+    ma = va.add_u8(lut_roll.swizzle(ria)).maddubs_i16(cmaddubs).madd_i16(cmadd).swizzle(pack).pack_12x2()
+    mb = vb.add_u8(lut_roll.swizzle(rib)).maddubs_i16(cmaddubs).madd_i16(cmadd).swizzle(pack).pack_12x2()
+    simd.buf_store_u8x32(dst, ma, 24)
+    simd.buf_store_u8x32(dst, mb, 24)
+    i += 64
+  }
+  lim = m - 32
+  while i <= lim {
+    v = simd.u8x32_load(src, i)
+    lo = v.bit_and(c0f)
+    hi = v.shr4()
+    err = err.bit_or(lut_lo.swizzle(lo).bit_and(lut_hi.swizzle(hi)))
+    ri = hi.bit_or(v.eq_mask(special).bit_and(c08))
+    vals = v.add_u8(lut_roll.swizzle(ri))
+    merged = vals.maddubs_i16(cmaddubs).madd_i16(cmadd).swizzle(pack).pack_12x2()
+    simd.buf_store_u8x32(dst, merged, 24)
+    i += 32
+  }
+  if (err.w0 | err.w1 | err.w2 | err.w3) != 0u64 {
+    return -1
+  }
+  i
+}
+
+fn b64_encode_len(n: Int, url: Bool): Int {
+  if url {
+    rem = n % 3
+    (n / 3) * 4 + (if rem == 0 { 0 } else { rem + 1 })
+  } else {
+    ((n + 2) / 3) * 4
+  }
+}
+
+fn b64_encode_into(src: Bytes, dst: Buf, url: Bool): Int {
+  n = src.size
+  out_n = b64_encode_len(n, url)
+  at = dst.size
+  if out_n > b64_int32_max - at {
+    return 2
+  }
+  use_simd = out_n <= b64_int32_max - at - 32
+  b64buf.avant_bytes_ensure(dst, at + out_n + (if use_simd { 32 } else { 0 }))
+  pos = 0
+  if use_simd {
+    codec = base64c.avant_base64_codec()
+    if codec >= 5 && n >= 40 {
+      pos = b64_encode_avx2_loop(src, dst, url)
+    } else if codec >= 1 && n >= 16 {
+      pos = b64_encode_ssse3_chunk(src, 0, dst, url)
+    }
+  }
+  b64_encode_scalar(src, pos, n, dst, url)
+  0
+}
+
+// Returns stripped payload length (excluding trailing '='), or -1 if invalid.
+fn b64_decode_trim(src: Bytes, url: Bool): Int {
+  n = src.size
+  m = n
+  while m > 0 && src[m - 1] == 61 {
+    m -= 1
+  }
+  pad = n - m
+  if pad > 2 || m % 4 == 1 {
+    return -1
+  }
+  if !url {
+    if n % 4 != 0 {
+      return -1
+    }
+  } else if pad > 0 && n % 4 != 0 {
+    return -1
+  }
+  m
+}
+
+fn b64_decode_into_trimmed(src: Bytes, m: Int, dst: Buf, url: Bool): Int {
+  rem = m % 4
+  out_n = (m / 4) * 3 + (if rem == 0 { 0 } else { rem - 1 })
+  at = dst.size
+  if out_n > b64_int32_max - at {
+    return 2
+  }
+  use_simd = out_n <= b64_int32_max - at - 32
+  b64buf.avant_bytes_ensure(dst, at + out_n + (if use_simd { 32 } else { 0 }))
+  pos = 0
+  if use_simd {
+    codec = base64c.avant_base64_codec()
+    if codec >= 5 && m >= 32 {
+      pos = b64_decode_avx2_loop(src, m, dst, url)
+      if pos < 0 {
+        b64buf.avant_buf_set_size(dst, at)
+        return 1
+      }
+    } else if codec >= 1 && m >= 16 {
+      pos = b64_decode_ssse3_loop(src, m, dst, url)
+      if pos < 0 {
+        b64buf.avant_buf_set_size(dst, at)
+        return 1
+      }
+    }
+  }
+  while pos + 4 <= m {
+    v0 = b64_val(src[pos], url)
+    v1 = b64_val(src[pos + 1], url)
+    v2 = b64_val(src[pos + 2], url)
+    v3 = b64_val(src[pos + 3], url)
+    if (v0 | v1 | v2 | v3) < 0 {
+      b64buf.avant_buf_set_size(dst, at)
+      return 1
+    }
+    dst.push_byte((v0 << 2) | (v1 >> 4))
+    dst.push_byte(((v1 & 15) << 4) | (v2 >> 2))
+    dst.push_byte(((v2 & 3) << 6) | v3)
+    pos += 4
+  }
+  // RFC 4648 section 3.5: reject non-zero trailing padding bits.
+  if rem == 2 {
+    v0 = b64_val(src[pos], url)
+    v1 = b64_val(src[pos + 1], url)
+    if (v0 | v1) < 0 || (v1 & 15) != 0 {
+      b64buf.avant_buf_set_size(dst, at)
+      return 1
+    }
+    dst.push_byte((v0 << 2) | (v1 >> 4))
+  } else if rem == 3 {
+    v0 = b64_val(src[pos], url)
+    v1 = b64_val(src[pos + 1], url)
+    v2 = b64_val(src[pos + 2], url)
+    if (v0 | v1 | v2) < 0 || (v2 & 3) != 0 {
+      b64buf.avant_buf_set_size(dst, at)
+      return 1
+    }
+    dst.push_byte((v0 << 2) | (v1 >> 4))
+    dst.push_byte(((v1 & 15) << 4) | (v2 >> 2))
+  }
+  0
+}
+
+fn b64_decode_into(src: Bytes, dst: Buf, url: Bool): Int {
+  m = b64_decode_trim(src, url)
+  if m < 0 {
+    return 1
+  }
+  b64_decode_into_trimmed(src, m, dst, url)
+}
+
+fn b64_encode(src: Bytes, url: Bool): String {
+  out_n = b64_encode_len(src.size, url)
+  cap = if out_n <= b64_int32_max - 32 { out_n + 32 } else { out_n }
+  dst = Buf.new(cap)
+  code = b64_encode_into(src, dst, url)
+  if code != 0 {
+    panic(base64_error(code).message)
+  }
+  dst.to_s()
+}
+
+fn b64_decode(src: Bytes, url: Bool): Bytes | Base64Error {
+  m = b64_decode_trim(src, url)
+  if m < 0 {
+    return Base64Error.invalid_data
+  }
+  rem = m % 4
+  out_n = (m / 4) * 3 + (if rem == 0 { 0 } else { rem - 1 })
+  cap = if out_n <= b64_int32_max - 32 { out_n + 32 } else { out_n }
+  dst = Buf.new(cap)
+  code = b64_decode_into_trimmed(src, m, dst, url)
+  if code != 0 {
+    return base64_error(code)
+  }
+  dst.to_bytes()
+}
+
 pub fn (b: Bytes) to_base64: String {
-  base64c.avant_base64_encode(b)
+  b64_encode(b, false)
 }
 
 pub fn (b: Bytes) to_base64_into(dst: Buf): Void | Base64Error {
-  code = base64c.avant_base64_encode_into(b, dst)
+  code = b64_encode_into(b, dst, false)
   if code != 0 {
     return base64_error(code)
   }
 }
 
 pub fn (b: Bytes) from_base64: Bytes | Base64Error {
-  out = base64c.avant_base64_decode(b)
-  code = base64c.avant_base64_take_status()
-  if code != 0 {
-    return base64_error(code)
-  }
-  out
+  b64_decode(b, false)
 }
 
 pub fn (b: Bytes) from_base64_into(dst: Buf): Void | Base64Error {
-  code = base64c.avant_base64_decode_into(b, dst)
+  code = b64_decode_into(b, dst, false)
   if code != 0 {
     return base64_error(code)
   }
@@ -63,27 +444,22 @@ pub fn (b: Bytes) from_base64_into(dst: Buf): Void | Base64Error {
 // for `+` and `/`, no `=`), as JWT and URL tokens write it. The decoder
 // takes the text with or without its padding, and refuses `+` and `/`.
 pub fn (b: Bytes) to_base64_url: String {
-  base64c.avant_base64url_encode(b)
+  b64_encode(b, true)
 }
 
 pub fn (b: Bytes) to_base64_url_into(dst: Buf): Void | Base64Error {
-  code = base64c.avant_base64url_encode_into(b, dst)
+  code = b64_encode_into(b, dst, true)
   if code != 0 {
     return base64_error(code)
   }
 }
 
 pub fn (b: Bytes) from_base64_url: Bytes | Base64Error {
-  out = base64c.avant_base64url_decode(b)
-  code = base64c.avant_base64_take_status()
-  if code != 0 {
-    return base64_error(code)
-  }
-  out
+  b64_decode(b, true)
 }
 
 pub fn (b: Bytes) from_base64_url_into(dst: Buf): Void | Base64Error {
-  code = base64c.avant_base64url_decode_into(b, dst)
+  code = b64_decode_into(b, dst, true)
   if code != 0 {
     return base64_error(code)
   }

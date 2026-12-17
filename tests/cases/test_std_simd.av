@@ -15,6 +15,11 @@ fn run_swizzle32(v: simd.U8x32, idx: simd.U8x32): simd.U8x32 {
   v.swizzle(idx)
 }
 
+@target_feature("avx2")
+fn run_pack12x2(v: simd.U8x32): simd.U8x32 {
+  v.pack_12x2()
+}
+
 @target_feature("pclmul")
 fn run_clmul(a: simd.U8x16, b: simd.U8x16): Array(simd.U8x16) {
   [simd.clmul_00(a, b), simd.clmul_01(a, b), simd.clmul_10(a, b), simd.clmul_11(a, b)]
@@ -146,6 +151,12 @@ fn test_std_simd(c: Checks) {
     r32 = run_swizzle32(t32, i32v)
     c.expect(r32.w0 == 0x0000010203040506u64, "u8x32 swizzle lane0 w0")
     c.expect(r32.w2 == 0x0010111213141516u64, "u8x32 swizzle lane1 w2 (in-lane)")
+    p32 = simd.u8x32_from_words(0x1111111100000000u64, 0x3333333322222222u64, 0x5555555544444444u64, 0x7777777766666666u64)
+    pr = run_pack12x2(p32)
+    c.expect(pr.w0 == 0x1111111100000000u64, "pack_12x2 w0 == [0, 1]")
+    c.expect(pr.w1 == 0x4444444422222222u64, "pack_12x2 w1 == [2, 4]")
+    c.expect(pr.w2 == 0x6666666655555555u64, "pack_12x2 w2 == [5, 6]")
+    c.expect(pr.w3 == 0x7777777733333333u64, "pack_12x2 w3 == [3, 7] (defined, not poison)")
   }
   if simd.cpu_has_pclmul() {
     // 0b11 (x+1) * 0b11 (x+1) in GF(2)[x] = x^2 + 1 = 0b101 (5)

@@ -121,7 +121,7 @@ prefix="-ffile-prefix-map=$root=runtime"
 # An instrumented build (--sanitize) adds its instrumentation here, so the
 # vendored libraries take it too.
 harden="-fstack-protector-strong -fstack-clash-protection -fcf-protection=full -D_FORTIFY_SOURCE=3 -Wformat -Wformat-security${san_cflags:+ $san_cflags}"
-cflags="-O3 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix -I$root -I$root/third_party/yyjson -I$root/third_party/zmij -I$root/third_party/base64/include -I$root/third_party/uSockets/src -I$root/third_party/picohttpparser -DLIBUS_NO_SSL"
+cflags="-O3 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix -I$root -I$root/third_party/yyjson -I$root/third_party/zmij -I$root/third_party/uSockets/src -I$root/third_party/picohttpparser -DLIBUS_NO_SSL"
 
 # The translation units compile at once: par starts a command in the
 # background, par_wait waits for every one started and stops the build when
@@ -379,31 +379,7 @@ rm -rf "$pcre_out" "$out/avant_re_own.o"
 par_wait
 ld -r -o "$out/avant_http_merged.o" "$out/avant_http.o" "$out/picohttpparser.o"
 mv "$out/avant_http_merged.o" "$out/avant_http.o"
-rm -f "$out/picohttpparser.o"
-
-# aklomp/base64 e4cc438. LangArena's C port calls this library.
-# x86_64 builds the SIMD codecs; other machines get the plain codec.
-# The runtime picks a codec from CPUID on first use. The AVX-512 codec is
-# left out on purpose (no AVX512_CFLAGS: the library's config.h then says
-# HAVE_AVX512 0), so a machine with AVX-512 runs the AVX2 codec; adding it
-# is a speed change, measured first, with "avx512" added to the suite's
-# forced codecs.
-b64="$root/third_party/base64"
-rm -f "$b64/lib/config.h" "$b64/lib/libbase64.o" "$b64/lib/exports.build.txt"
-simd=""
-case "$(uname -m)" in
-  x86_64|amd64)
-    simd="AVX2_CFLAGS=-mavx2 SSSE3_CFLAGS=-mssse3 SSE41_CFLAGS=-msse4.1 SSE42_CFLAGS=-msse4.2 AVX_CFLAGS=-mavx"
-    ;;
-esac
-# shellcheck disable=SC2086
-# The library's Makefile adds its own flags to CFLAGS; function sections,
-# so its hot codecs can be placed (runtime/hot.txt, place_hot below).
-( cd "$b64" && env CC="$cc" CFLAGS="$harden -ffunction-sections" $simd make -j"$(nproc 2> /dev/null || echo 1)" lib/libbase64.o )
-cp "$b64/lib/libbase64.o" "$out/libbase64.o"
-# The aklomp object stays separate: the compiler links it only for a
-# program that imports std.base64. The SIMD codecs need their own -m
-# flags, so they cannot be one translation unit with avant_base64.c.
+rm -f "$out/picohttpparser.o" "$out/libbase64.o"
 
 us="$root/third_party/uSockets/src"
 compile "$us/bsd.c" "$out/us_bsd.o"
@@ -456,10 +432,8 @@ place_hot() {
   # padding between functions.
   printf 'SECTIONS\n{\n  .text.unlikely : { *(.text.unlikely .text.unlikely.*) }\n  .text.exit : { *(.text.exit .text.exit.*) }\n  .text.startup : { *(.text.startup .text.startup.*) }\n  .text.hot : { *(.text.hot .text.hot.*) }\n  .text : { *(.text .text.*) }\n}\n' > "$out/text_merge.ld"
   for o in "$out"/*.o; do
-    # avant_llvm.o is the compiler's alone; libbase64.o's functions keep
-    # their library's 16-byte alignment, so one .text would place them
-    # otherwise (and it holds a few dozen).
-    case "$o" in */avant_llvm.o|*/libbase64.o) continue ;; esac
+    # avant_llvm.o is the compiler's alone.
+    case "$o" in */avant_llvm.o) continue ;; esac
     ld -r -T "$out/text_merge.ld" -o "$o.merged" "$o" || exit 1
     mv "$o.merged" "$o"
   done

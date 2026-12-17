@@ -409,15 +409,6 @@ int32_t avant_buf_starts(void *buf, const char *s);
 avant_int avant_seq_find(void *hay, int32_t hay_kind, void *needle, int32_t needle_kind, avant_int from, int32_t mode);
 avant_int avant_seq_find_byte(void *hay, int32_t hay_kind, avant_int byte, avant_int from, int32_t mode);
 
-char *avant_base64_encode(const char *s);
-char *avant_base64_decode(const char *s);
-avant_int avant_base64_encode_into(const char *s, void *buf);
-char *avant_base64url_encode(const char *s);
-char *avant_base64url_decode(const char *s);
-avant_int avant_base64url_encode_into(const char *s, void *buf);
-avant_int avant_base64url_decode_into(const char *s, void *buf);
-avant_int avant_base64_decode_into(const char *s, void *buf);
-avant_int avant_base64_take_status(void);
 avant_int avant_base64_codec(void);
 char *avant_zlib_compress(const char *s);
 char *avant_zlib_uncompress(const char *s);

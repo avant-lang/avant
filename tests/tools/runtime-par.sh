@@ -30,8 +30,6 @@ copy() {
   mkdir -p "$w/$1/tools"
   (cd "$root" && tar --exclude=runtime/build -cf - runtime) | tar -xf - -C "$w/$1"
   cp "$root/tools/bind.c" "$w/$1/tools/bind.c"
-  # The base64 library's make leaves its objects in its own tree.
-  find "$w/$1/runtime/third_party/base64" -name '*.o' -delete
 }
 run() { # NAME ENV... : build the copy NAME, its log WORK/NAME.log
   n=$1; shift

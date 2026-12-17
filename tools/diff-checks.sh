@@ -43,7 +43,7 @@
 # The fuzz targets' paths (a change to tests/fuzz/kit*, tools/fuzz.sh
 # reaches every std target; tests/fuzz/http/, tools/http-seam.sh and
 # runtime/avant_http.c the HTTP ones):
-#   base64       lib/std/base64.av, runtime/avant_base64.c, runtime/third_party/base64/
+#   base64       lib/std/base64.av, runtime/avant_base64.c
 #   decode_component, params   lib/std/http.av
 #   url          lib/std/http.av, lib/std/ws.av
 #   json, json_decode          lib/std/json.av, runtime/avant_json.c
@@ -106,7 +106,7 @@ targets() {
   kit='^(tests/fuzz/kit|tools/fuzz\.sh$)'
   for t in base64 decode_component params url json json_decode regex regex_diff time_iso utf8 zlib; do
     case "$t" in
-      base64) p='^(lib/std/base64\.av|runtime/avant_base64\.c|runtime/third_party/base64/)' ;;
+      base64) p='^(lib/std/base64\.av|runtime/avant_base64\.c)' ;;
       decode_component|params) p='^lib/std/http\.av$' ;;
       url) p='^lib/std/(http|ws)\.av$' ;;
       json|json_decode) p='^(lib/std/json\.av|runtime/avant_json\.c)$' ;;

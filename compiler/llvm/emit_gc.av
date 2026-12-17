@@ -1403,7 +1403,9 @@ pub fn ll_is_pure_leaf(e: LlEmit, g: MFunc): Bool {
   for blk in g.blocks {
     for st in blk.stmts {
       if st.kind != msk_assign && st.kind != msk_check_bounds {
-        return false
+        if !(st.kind == msk_call && st.indirect.is_nil() && !st.collects && st.callee.starts_with("avant_simd_") && !st.callee.starts_with("avant_simd_buf_store_")) {
+          return false
+        }
       }
       if ll_place_has_deref(st.place) || ll_rvalue_has_deref(st.rv) {
         return false
@@ -1499,7 +1501,7 @@ fn ll_is_dead_clear(f: MFunc, st: MStmt, loc: Int): Bool {
 // on return).
 pub fn ll_buf_promo_plan(e: LlEmit, f: MFunc) {
   e.buf_promo = -1
-  if !e.shadows_on || !e.inline_fast {
+  if !e.inline_fast {
     return
   }
   cand = -1
@@ -1514,22 +1516,30 @@ pub fn ll_buf_promo_plan(e: LlEmit, f: MFunc) {
     }
     i += 1
   }
-  if cand < 0 || !f.locals[cand].slot {
+  if cand < 0 {
     return
   }
   pushes = 0
+  has_collect = false
   for blk in f.blocks {
     for st in blk.stmts {
       if st.kind == msk_gc_enter || st.kind == msk_gc_leave || st.kind == msk_gc_roots {
         continue
       }
       if st.kind == msk_call {
+        if st.collects {
+          has_collect = true
+        }
         cn = st.callee
         is_buf_op = (cn == "avant_buf_push_byte" && st.args.size == 2) ||
         (cn == "avant_buf_push_slice" && st.args.size == 4) ||
         (cn == "avant_buf_append_within" && st.args.size == 3) ||
-        (cn == "avant_buf_size" && st.args.size == 1)
-        is_pure_rt = !st.collects && (cn.starts_with("avant_trap_") || cn.starts_with("avant_bytes_read_") || cn == "avant_str_size" || cn == "avant_str_data" || cn == "avant_str_view_test" || cn.starts_with("avant_bits_") || cn.starts_with("avant_simd_") || cn.starts_with("avant_array_fill_"))
+        (cn == "avant_buf_size" && st.args.size == 1) ||
+        ((cn == "av.std.simd/buf_store_u8x16" || cn == "av.std.simd/buf_store_u8x32") && st.args.size == 3) ||
+        (cn == "avant_simd_buf_store_u8x16" && st.args.size == 4) ||
+        (cn == "avant_simd_buf_store_u8x32" && st.args.size == 6)
+        is_simd_store = cn.starts_with("avant_simd_buf_store_") || cn == "av.std.simd/buf_store_u8x16" || cn == "av.std.simd/buf_store_u8x32"
+        is_pure_rt = !st.collects && !is_simd_store && (cn.starts_with("avant_trap_") || cn.starts_with("avant_bytes_read_") || cn == "avant_str_size" || cn == "avant_str_data" || cn == "avant_str_view_test" || cn.starts_with("avant_bits_") || cn.starts_with("avant_simd_") || cn.starts_with("av.std.simd/") || cn.starts_with("avant_array_fill_"))
         if st.indirect.is_nil() && is_buf_op && ll_op_is_bare_local(st.args[0], cand) && st.dest != cand {
           ai = 1
           while ai < st.args.size {
@@ -1570,7 +1580,10 @@ pub fn ll_buf_promo_plan(e: LlEmit, f: MFunc) {
       }
     }
   }
-  if pushes < 2 {
+  if has_collect && (!e.shadows_on || !f.locals[cand].slot) {
+    return
+  }
+  if pushes < 2 && !(f.target_features.size > 0 && pushes >= 1) {
     return
   }
   e.buf_promo = cand
@@ -1624,7 +1637,7 @@ pub fn ll_str_promo_plan(e: LlEmit, f: MFunc) {
         break
       }
     }
-    if ok && (uses >= 2 || uses + simd_uses >= 4) {
+    if ok && (uses >= 2 || uses + simd_uses >= 4 || (f.target_features.size > 0 && simd_uses >= 1)) {
       e.str_promo = i
       return
     }
@@ -1834,7 +1847,7 @@ pub fn ll_buf_promo_flush(e: LlEmit) {
   if e.buf_promo < 0 {
     return
   }
-  b = e.load(e.f.locals[e.buf_promo].ty, e.local_addr(e.buf_promo), false)
+  b = if e.f.locals[e.buf_promo].slot { e.load(e.f.locals[e.buf_promo].ty, e.local_addr(e.buf_promo), false) } else { "%a${e.buf_promo}" }
   sz = e.tmp()
   e.line("${sz} = load i32, ptr %bp_sz, align 4")
   sp = e.tmp()

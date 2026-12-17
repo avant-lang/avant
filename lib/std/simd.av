@@ -12,8 +12,31 @@ lib simdc {
   fun avant_cpu_features: Int
   fun avant_simd_load_u8x16(data: Bytes, off: Int): U8x16
   fun avant_simd_load_u8x32(data: Bytes, off: Int): U8x32
+  fun avant_simd_buf_store_u8x16(dst: Buf, w0: UInt64, w1: UInt64, n: Int)
+  fun avant_simd_buf_store_u8x32(dst: Buf, w0: UInt64, w1: UInt64, w2: UInt64, w3: UInt64, n: Int)
   fun avant_simd_u8x16_swizzle(a0: UInt64, a1: UInt64, i0: UInt64, i1: UInt64): U8x16
   fun avant_simd_u8x32_swizzle(a0: UInt64, a1: UInt64, a2: UInt64, a3: UInt64, i0: UInt64, i1: UInt64, i2: UInt64, i3: UInt64): U8x32
+  fun avant_simd_u8x16_add_u8(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64): U8x16
+  fun avant_simd_u8x32_add_u8(a0: UInt64, a1: UInt64, a2: UInt64, a3: UInt64, b0: UInt64, b1: UInt64, b2: UInt64, b3: UInt64): U8x32
+  fun avant_simd_u8x16_sub_u8(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64): U8x16
+  fun avant_simd_u8x32_sub_u8(a0: UInt64, a1: UInt64, a2: UInt64, a3: UInt64, b0: UInt64, b1: UInt64, b2: UInt64, b3: UInt64): U8x32
+  fun avant_simd_u8x16_subs_u8(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64): U8x16
+  fun avant_simd_u8x32_subs_u8(a0: UInt64, a1: UInt64, a2: UInt64, a3: UInt64, b0: UInt64, b1: UInt64, b2: UInt64, b3: UInt64): U8x32
+  fun avant_simd_u8x16_mulhi_u16(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64): U8x16
+  fun avant_simd_u8x32_mulhi_u16(a0: UInt64, a1: UInt64, a2: UInt64, a3: UInt64, b0: UInt64, b1: UInt64, b2: UInt64, b3: UInt64): U8x32
+  fun avant_simd_u8x16_mullo_i16(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64): U8x16
+  fun avant_simd_u8x32_mullo_i16(a0: UInt64, a1: UInt64, a2: UInt64, a3: UInt64, b0: UInt64, b1: UInt64, b2: UInt64, b3: UInt64): U8x32
+  fun avant_simd_u8x16_eq_mask(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64): U8x16
+  fun avant_simd_u8x32_eq_mask(a0: UInt64, a1: UInt64, a2: UInt64, a3: UInt64, b0: UInt64, b1: UInt64, b2: UInt64, b3: UInt64): U8x32
+  fun avant_simd_u8x16_gt_mask_i8(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64): U8x16
+  fun avant_simd_u8x32_gt_mask_i8(a0: UInt64, a1: UInt64, a2: UInt64, a3: UInt64, b0: UInt64, b1: UInt64, b2: UInt64, b3: UInt64): U8x32
+  fun avant_simd_u8x16_shr4(a0: UInt64, a1: UInt64): U8x16
+  fun avant_simd_u8x32_shr4(a0: UInt64, a1: UInt64, a2: UInt64, a3: UInt64): U8x32
+  fun avant_simd_u8x16_maddubs_i16(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64): U8x16
+  fun avant_simd_u8x32_maddubs_i16(a0: UInt64, a1: UInt64, a2: UInt64, a3: UInt64, b0: UInt64, b1: UInt64, b2: UInt64, b3: UInt64): U8x32
+  fun avant_simd_u8x16_madd_i16(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64): U8x16
+  fun avant_simd_u8x32_madd_i16(a0: UInt64, a1: UInt64, a2: UInt64, a3: UInt64, b0: UInt64, b1: UInt64, b2: UInt64, b3: UInt64): U8x32
+  fun avant_simd_u8x32_pack_12x2(a0: UInt64, a1: UInt64, a2: UInt64, a3: UInt64): U8x32
   fun avant_simd_clmul_00(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64): U8x16
   fun avant_simd_clmul_01(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64): U8x16
   fun avant_simd_clmul_10(a0: UInt64, a1: UInt64, b0: UInt64, b1: UInt64): U8x16
@@ -35,10 +58,6 @@ lib simdc {
   fun avant_simd_u8x32_ge(a0: UInt64, a1: UInt64, a2: UInt64, a3: UInt64, b0: UInt64, b1: UInt64, b2: UInt64, b3: UInt64): UInt64
 }
 
-fn broadcast_u64(b: Int): UInt64 {
-  (b & 0xff).wrap_u64() &* 0x0101010101010101u64
-}
-
 // 16 unsigned bytes in little-endian lane order (lane 0 is the low byte
 // of lo, lane 15 is the high byte of hi).
 pub struct U8x16 {
@@ -51,7 +70,7 @@ pub fn u8x16_zero: U8x16 {
 }
 
 pub fn u8x16_splat(b: Int): U8x16 {
-  w = broadcast_u64(b)
+  w = (b & 0xff).wrap_u64() &* 0x0101010101010101u64
   U8x16 { lo: w, hi: w }
 }
 
@@ -123,7 +142,7 @@ pub fn u8x32_zero: U8x32 {
 }
 
 pub fn u8x32_splat(b: Int): U8x32 {
-  w = broadcast_u64(b)
+  w = (b & 0xff).wrap_u64() &* 0x0101010101010101u64
   U8x32 { w0: w, w1: w, w2: w, w3: w }
 }
 
@@ -268,4 +287,108 @@ pub fn (me: U8x16) add_u32(other: U8x16): U8x16 {
 // Byte-swap each 32-bit lane inside U8x16 (portable).
 pub fn (me: U8x16) bswap_u32: U8x16 {
   simdc.avant_simd_u32x4_bswap(me.lo, me.hi)
+}
+
+// Store 16 or 32 bytes at dst.size and advance dst.size by n (0 <= n <= width).
+// Traps if dst is nil, dst.size + width > dst.cap, or n is out of range.
+// Callers must ensure spare capacity of at least width bytes beforehand.
+pub fn buf_store_u8x16(dst: Buf, v: U8x16, n: Int) {
+  simdc.avant_simd_buf_store_u8x16(dst, v.lo, v.hi, n)
+}
+
+pub fn buf_store_u8x32(dst: Buf, v: U8x32, n: Int) {
+  simdc.avant_simd_buf_store_u8x32(dst, v.w0, v.w1, v.w2, v.w3, n)
+}
+
+// Portable lane arithmetic and byte-mask comparisons.
+pub fn (me: U8x16) add_u8(other: U8x16): U8x16 {
+  simdc.avant_simd_u8x16_add_u8(me.lo, me.hi, other.lo, other.hi)
+}
+
+pub fn (me: U8x32) add_u8(other: U8x32): U8x32 {
+  simdc.avant_simd_u8x32_add_u8(me.w0, me.w1, me.w2, me.w3, other.w0, other.w1, other.w2, other.w3)
+}
+
+pub fn (me: U8x16) sub_u8(other: U8x16): U8x16 {
+  simdc.avant_simd_u8x16_sub_u8(me.lo, me.hi, other.lo, other.hi)
+}
+
+pub fn (me: U8x32) sub_u8(other: U8x32): U8x32 {
+  simdc.avant_simd_u8x32_sub_u8(me.w0, me.w1, me.w2, me.w3, other.w0, other.w1, other.w2, other.w3)
+}
+
+pub fn (me: U8x16) subs_u8(other: U8x16): U8x16 {
+  simdc.avant_simd_u8x16_subs_u8(me.lo, me.hi, other.lo, other.hi)
+}
+
+pub fn (me: U8x32) subs_u8(other: U8x32): U8x32 {
+  simdc.avant_simd_u8x32_subs_u8(me.w0, me.w1, me.w2, me.w3, other.w0, other.w1, other.w2, other.w3)
+}
+
+pub fn (me: U8x16) mulhi_u16(other: U8x16): U8x16 {
+  simdc.avant_simd_u8x16_mulhi_u16(me.lo, me.hi, other.lo, other.hi)
+}
+
+@target_feature("avx2")
+pub fn (me: U8x32) mulhi_u16(other: U8x32): U8x32 {
+  simdc.avant_simd_u8x32_mulhi_u16(me.w0, me.w1, me.w2, me.w3, other.w0, other.w1, other.w2, other.w3)
+}
+
+pub fn (me: U8x16) mullo_i16(other: U8x16): U8x16 {
+  simdc.avant_simd_u8x16_mullo_i16(me.lo, me.hi, other.lo, other.hi)
+}
+
+pub fn (me: U8x32) mullo_i16(other: U8x32): U8x32 {
+  simdc.avant_simd_u8x32_mullo_i16(me.w0, me.w1, me.w2, me.w3, other.w0, other.w1, other.w2, other.w3)
+}
+
+pub fn (me: U8x16) eq_mask(other: U8x16): U8x16 {
+  simdc.avant_simd_u8x16_eq_mask(me.lo, me.hi, other.lo, other.hi)
+}
+
+pub fn (me: U8x32) eq_mask(other: U8x32): U8x32 {
+  simdc.avant_simd_u8x32_eq_mask(me.w0, me.w1, me.w2, me.w3, other.w0, other.w1, other.w2, other.w3)
+}
+
+pub fn (me: U8x16) gt_mask_i8(other: U8x16): U8x16 {
+  simdc.avant_simd_u8x16_gt_mask_i8(me.lo, me.hi, other.lo, other.hi)
+}
+
+pub fn (me: U8x32) gt_mask_i8(other: U8x32): U8x32 {
+  simdc.avant_simd_u8x32_gt_mask_i8(me.w0, me.w1, me.w2, me.w3, other.w0, other.w1, other.w2, other.w3)
+}
+
+pub fn (me: U8x16) shr4: U8x16 {
+  simdc.avant_simd_u8x16_shr4(me.lo, me.hi)
+}
+
+pub fn (me: U8x32) shr4: U8x32 {
+  simdc.avant_simd_u8x32_shr4(me.w0, me.w1, me.w2, me.w3)
+}
+
+// Multiply-add unsigned*signed bytes into saturating i16 lanes (PMADDUBSW).
+@target_feature("ssse3")
+pub fn (me: U8x16) maddubs_i16(other: U8x16): U8x16 {
+  simdc.avant_simd_u8x16_maddubs_i16(me.lo, me.hi, other.lo, other.hi)
+}
+
+@target_feature("avx2")
+pub fn (me: U8x32) maddubs_i16(other: U8x32): U8x32 {
+  simdc.avant_simd_u8x32_maddubs_i16(me.w0, me.w1, me.w2, me.w3, other.w0, other.w1, other.w2, other.w3)
+}
+
+// Multiply-add signed i16 pairs into i32 lanes (PMADDWD).
+pub fn (me: U8x16) madd_i16(other: U8x16): U8x16 {
+  simdc.avant_simd_u8x16_madd_i16(me.lo, me.hi, other.lo, other.hi)
+}
+
+@target_feature("avx2")
+pub fn (me: U8x32) madd_i16(other: U8x32): U8x32 {
+  simdc.avant_simd_u8x32_madd_i16(me.w0, me.w1, me.w2, me.w3, other.w0, other.w1, other.w2, other.w3)
+}
+
+// Pack 32-bit lanes [0, 1, 2, 4, 5, 6, 3, 7] (compiles to VPERMD on AVX2).
+@target_feature("avx2")
+pub fn (me: U8x32) pack_12x2: U8x32 {
+  simdc.avant_simd_u8x32_pack_12x2(me.w0, me.w1, me.w2, me.w3)
 }
