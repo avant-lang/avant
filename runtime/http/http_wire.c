@@ -84,11 +84,22 @@ static void set_status(int32_t code) {
 /* RC1: P (a C buffer, or an address inside a heap Bytes such as the
  * packed headers, which its slot relocates with its offset) is a handle
  * across the allocation. */
+/* Allocate a fresh tagged String/Bytes of n bytes, skipping zero-fill on large
+ * allocations because the caller immediately fills all n bytes + NUL. */
+static inline char *http_alloc_bytes(size_t n) {
+  char *out = avant_str_alloc_try((uint64_t)n);
+  if (__builtin_expect(out != NULL, 1)) {
+    return out;
+  }
+  avant_size_check((uint64_t)n, AVANT_SIZE_STRING);
+  return (char *)avant_alloc_unzeroed((uint64_t)n + 1u, AVANT_TYPE_BYTES);
+}
+
 static char *make_string(const char *p, size_t n) {
   char *out;
   AVANT_GC_SCOPE(1);
   AVANT_GC_ROOT(0, &p);
-  out = avant_str_alloc((uint64_t)n);
+  out = http_alloc_bytes(n);
   if (n > 0) {
     memcpy(out, p, n);
   }
@@ -101,7 +112,7 @@ static char *make_bytes(const char *p, size_t n) {
   char *out;
   AVANT_GC_SCOPE(1);
   AVANT_GC_ROOT(0, &p);
-  out = avant_str_alloc((uint64_t)n);
+  out = http_alloc_bytes(n);
   if (n > 0) {
     memcpy(out, p, n);
   }

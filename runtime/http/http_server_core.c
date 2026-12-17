@@ -742,12 +742,15 @@ static __thread char *t_cork;
 static __thread size_t t_cork_cap;
 static __thread Conn *t_cork_owner;
 
-/* A loop thread's batch buffer is given back when its loop ends. */
+static void ws_cork_release(void);
+
+/* A loop thread's batch buffers are given back when its loop ends. */
 static void cork_release(void) {
   free(t_cork);
   t_cork = NULL;
   t_cork_cap = 0;
   t_cork_owner = NULL;
+  ws_cork_release();
 }
 
 

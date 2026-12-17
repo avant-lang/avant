@@ -522,12 +522,21 @@ static inline int ws_write_failed(AvantWsConn *ws) {
 }
 
 /* Per-loop-thread WebSocket cork buffer for batching multiple small outgoing
- * frames produced within a single ws_process_buf() turn (owner thread only). */
+ * frames produced within a single ws_process_buf() turn (owner thread only).
+ * Allocated lazily on first cork (not in .tbss) so idle/HTTP loop threads pay
+ * zero eager TLS memory, and freed in cork_release() when the loop ends. */
 #define WS_CORK_CAP 16384
 #define WS_CORK_FRAME_MAX 8192
-static __thread char t_ws_cork[WS_CORK_CAP];
+static __thread char *t_ws_cork;
 static __thread size_t t_ws_cork_len;
 static __thread AvantWsConn *t_ws_cork_owner;
+
+static void ws_cork_release(void) {
+  free(t_ws_cork);
+  t_ws_cork = NULL;
+  t_ws_cork_len = 0;
+  t_ws_cork_owner = NULL;
+}
 
 static __thread AvantWsConn *g_ws_active_conn = NULL;
 static int conn_buf_append(Conn *conn, const char *p, size_t n);
@@ -765,6 +774,10 @@ ws_send_frame_as(AvantWsConn *ws, int opcode, const char *payload, size_t len,
       int written;
       if (ws->corking && total <= WS_CORK_FRAME_MAX && len <= chunk &&
           (t_ws_cork_owner == NULL || t_ws_cork_owner == ws)) {
+        if (!t_ws_cork) {
+          t_ws_cork = (char *)malloc(WS_CORK_CAP);
+          if (!t_ws_cork) { goto no_ws_cork; }
+        }
         if (t_ws_cork_owner == ws && t_ws_cork_len + total > WS_CORK_CAP) {
           if (ws_uncork(ws) < 0) { return -1; }
           if (ws->owner_out_pending) { goto owner_locked; }
@@ -775,6 +788,7 @@ ws_send_frame_as(AvantWsConn *ws, int opcode, const char *payload, size_t len,
         t_ws_cork_len += total;
         return 1;
       }
+    no_ws_cork:
       if (t_ws_cork_owner == ws && t_ws_cork_len > 0) {
         if (ws_uncork(ws) < 0) { return -1; }
         if (ws->owner_out_pending) { goto owner_locked; }
@@ -1072,6 +1086,15 @@ static void ws_dispatch_event(AvantWsConn *ws, int32_t kind, int32_t is_text,
   }
 }
 
+/* Packed event metadata for ws_dispatch: kind (bits 0..1), is_text (bit 2),
+ * route + 1 (bits 3..62). Runs the heap-goal boundary once per dispatch. */
+avant_int avant_ws_event_meta(void *evp) {
+  AvantWsEvent *ev = (AvantWsEvent *)evp;
+  avant_gc_heap_goal_collect();
+  return (avant_int)((ev->kind & 3) | ((ev->is_text ? 1 : 0) << 2)) |
+         ((ev->ws->route + 1) << 3);
+}
+
 avant_int avant_ws_event_kind(void *evp) {
   AvantWsEvent *ev = (AvantWsEvent *)evp;
   /* First getter of every WS dispatch: the heap-goal boundary, in the
@@ -1247,15 +1270,18 @@ static int32_t ws_send_direct(void *handle, avant_int id, int32_t is_text,
                               const char *data) {
   AvantWsConn *ws = (AvantWsConn *)handle;
   size_t len;
-  int ok;
+  if (__builtin_expect(ws != NULL && ws == g_ws_active_conn && ws->id == id, 1)) {
+    if (ws->dead || ws->close_sent) { return 0; }
+    data = avant_str_bytes(data, &len);
+    return ws_send_sent(ws, ws_send_frame(ws, is_text ? 1 : 2, data, len));
+  }
   if (!ws || !ws_record_is(ws, id)) { return 0; }
   if (!ws_record_owned(ws)) {
     return ws_send_common(NULL, id, is_text, data);
   }
   if (ws->dead || ws->close_sent) { return 0; }
   data = avant_str_bytes(data, &len);
-  ok = ws_send_sent(ws, ws_send_frame(ws, is_text ? 1 : 2, data, len));
-  return ok;
+  return ws_send_sent(ws, ws_send_frame(ws, is_text ? 1 : 2, data, len));
 }
 
 avant_int avant_ws_send_text_direct(void *handle, avant_int id,
@@ -1475,6 +1501,15 @@ static int ws_close_payload(const unsigned char *payload, size_t n, int *code,
  * payloads are unmasked in place with SSE2 and dispatched borrowing the
  * slice; fragmented text messages validate UTF-8 incrementally and fail fast
  * with 1007 without waiting for FIN. */
+/* Bound continuation frames per message: allow up to 1024 frames for small or
+ * empty payloads, then at least 64 payload bytes per frame (up to 1,048,576
+ * frames total) so 0-byte and tiny-fragment floods are rejected with 1009 at
+ * 1025 frames while legitimate 4 MiB / 64-byte fragmented messages succeed. */
+static inline uint32_t ws_max_frag_frames(size_t assembled_bytes) {
+  size_t scaled = 1024u + (assembled_bytes / 64u);
+  return scaled > 1048576u ? 1048576u : (uint32_t)scaled;
+}
+
 static void ws_process_buf(Conn *conn, struct us_socket_t *s,
                            unsigned char *base, size_t total, int borrowed) {
   AvantWsConn *ws = conn->ws;
@@ -1540,7 +1575,7 @@ static void ws_process_buf(Conn *conn, struct us_socket_t *s,
       size_t msg_len = payload_len;
       int msg_opcode = opcode;
       if (opcode == 0) {
-        if (++ws->frag_frames > 1024u) {
+        if (++ws->frag_frames > ws_max_frag_frames(ws->frag_len + payload_len)) {
           (void)ws_uncork(ws);
           ws_fail(ws, 1009);
           break;

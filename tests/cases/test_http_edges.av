@@ -122,6 +122,7 @@ fn test_http_edges(c: Checks) {
   cork_chunk = spawn { peer(root, work, "cork_chunk", server, 0, "", "") }
   cork_trap = spawn { peer(root, work, "cork_trap", server, 0, "", "") }
   utf8_failfast = spawn { peer(root, work, "utf8_failfast", server, 0, "", "") }
+  many_frags = spawn { peer(root, work, "many_frags", server, 0, "", "") }
 
   // A frame past max_message fails the connection with 1009; the 64 MiB
   // the peer then sends were all kept by the server.
@@ -146,6 +147,7 @@ fn test_http_edges(c: Checks) {
   c.eq_str(cork_chunk.join() ?? "trapped", "cork_chunk=frames [(2, 3000), (2, 3000)]", "corked WebSocket replies larger than ws_write_chunk flush without stalling")
   c.eq_str(cork_trap.join() ?? "trapped", "cork_trap=close 1011", "a trapped WebSocket handler with corked replies still sends close 1011")
   c.eq_str(utf8_failfast.join() ?? "trapped", "utf8_failfast=close 1007", "fragmented WebSocket text frames fail fast with 1007 on invalid UTF-8 before FIN")
+  c.eq_str(many_frags.join() ?? "trapped", "many_frags=frames [(1, 65600)]", "fragmented WebSocket messages past 1024 frames succeed within max_message")
 }
 
 fn main: Int {

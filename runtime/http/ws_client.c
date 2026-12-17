@@ -65,7 +65,6 @@ typedef struct WsClient {
 #define WS_CLIENT_INBOX_MAX (64u * 1024u * 1024u)
 #define WS_CLIENT_OUT_MAX (1024u * 1024u)
 #define WS_CLIENT_MAX_TIMEOUT_MS 3153600000000LL
-#define WS_CLIENT_MAX_FRAG_FRAMES 1024u
 
 static void ws_client_fail(WsClient *c, int code);
 
@@ -474,7 +473,7 @@ static void ws_client_process(WsClient *c) {
           c->frag_opcode = opcode;
           c->frag_frames = 1;
         } else {
-          if (++c->frag_frames > WS_CLIENT_MAX_FRAG_FRAMES) {
+          if (++c->frag_frames > ws_max_frag_frames(c->frag_len + payload_len)) {
             ws_client_fail(c, 1009);
             break;
           }

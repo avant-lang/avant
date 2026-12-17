@@ -528,7 +528,39 @@ def utf8_failfast():
         stop_server(srv)
 
 
+def many_frags():
+    # 1,025 fragments of 64 bytes (65,600 B total) on a 1 MiB server must
+    # succeed (previously rejected by the hardcoded 1,024-fragment cap).
+    srv, port = start_server()
+    try:
+        s, buf = ws_connect(port)
+        s.settimeout(10)
+        m = b"\x01\x02\x03\x04"
+        chunk = b"a" * 64
+        masked = bytes(b ^ m[i & 3] for i, b in enumerate(chunk))
+        parts = []
+        for idx in range(1025):
+            if idx == 0:
+                b0 = 0x01
+            elif idx == 1024:
+                b0 = 0x80
+            else:
+                b0 = 0x00
+            parts.append(bytes([b0, 0x80 | 64]) + m + masked)
+        s.sendall(b"".join(parts))
+        want = 10 + 1025 * 64
+        while len(buf) < want:
+            d = s.recv(65536)
+            if not d:
+                break
+            buf += d
+        s.close()
+        print(f"many_frags=frames {frames_of(buf)}")
+    finally:
+        stop_server(srv)
+
+
 {"flood": flood, "order": order, "close_id": close_id, "close_full": close_full,
  "reset": reset, "evict": evict, "loops": loops, "after_close": after_close,
  "head": head, "cork_chunk": cork_chunk, "cork_trap": cork_trap,
- "utf8_failfast": utf8_failfast}[mode]()
+ "utf8_failfast": utf8_failfast, "many_frags": many_frags}[mode]()
