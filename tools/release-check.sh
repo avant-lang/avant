@@ -211,7 +211,7 @@ FUZZ_C = {
     "regex": ["runtime/avant_re.c", "runtime/third_party/pcre2", "compiler/re2c_pat.av"],
     "regex_diff": ["runtime/avant_re.c", "runtime/third_party/pcre2", "compiler/re2c_pat.av"],
     "base64": ["runtime/avant_base64.c", "runtime/third_party/base64"],
-    "zlib": ["runtime/avant_zlib.c", "runtime/third_party/zlib", "runtime/third_party/crc32-chromium"],
+    "zlib": ["runtime/avant_zlib.c", "runtime/third_party/zlib"],
     "utf8": ["runtime/avant_str.c"],
 }
 HTTP_TARGETS = ("request", "stream", "ws", "response")

@@ -1,5 +1,4 @@
 import std.digest
-import digest_pure
 
 fn make_buf(n: Int): Bytes {
   b = Buf.new(n)
@@ -15,42 +14,19 @@ fn make_buf(n: Int): Bytes {
   b.to_bytes()
 }
 
-fn check_all {
-  if digest_pure.crc32("123456789".bytes) != 0xcbf43926.wrap_u32() {
+fn check_vectors {
+  if digest.crc32("123456789".bytes) != 0xcbf43926.wrap_u32() {
     panic("crc32 123456789 mismatch")
   }
-  if digest_pure.sha256_hex("".bytes) != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" {
-    panic("sha256 empty mismatch: ${digest_pure.sha256_hex("".bytes)}")
+  if digest.sha256_hex("".bytes) != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" {
+    panic("sha256 empty mismatch")
   }
-  if digest_pure.sha256_hex("abc".bytes) != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" {
-    panic("sha256 abc mismatch: ${digest_pure.sha256_hex("abc".bytes)}")
+  if digest.sha256_hex("abc".bytes) != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" {
+    panic("sha256 abc mismatch")
   }
-  n = 0
-  while n <= 200 {
-    d = make_buf(n)
-    c1 = digest.crc32(d)
-    c2 = digest_pure.crc32(d)
-    if c1 != c2 {
-      panic("crc32 mismatch at len ${n}: got ${c2} want ${c1}")
-    }
-    s1 = digest.sha256_hex(d)
-    s2 = digest_pure.sha256_hex(d)
-    if s1 != s2 {
-      panic("sha256 mismatch at len ${n}: got ${s2} want ${s1}")
-    }
-    n += 1
-  }
-  // Streaming crc32_update + sliced view
   big = make_buf(2048)
-  v = big.slice(137, 1900)
-  if digest.crc32(v) != digest_pure.crc32(v) {
-    panic("crc32 view mismatch")
-  }
-  if digest.sha256_hex(v) != digest_pure.sha256_hex(v) {
-    panic("sha256 view mismatch")
-  }
-  u = digest_pure.crc32(big.slice(0, 500))
-  u = digest_pure.crc32_update(u, big.slice(500, 2048))
+  u = digest.crc32(big.slice(0, 500))
+  u = digest.crc32_update(u, big.slice(500, 2048))
   if u != digest.crc32(big) {
     panic("crc32_update mismatch")
   }
@@ -58,59 +34,33 @@ fn check_all {
 
 fn bench_crc(label: String, data: Bytes, iters: Int) {
   t0 = now_us()
-  acc_c = 0u64
+  acc = 0u64
   i = 0
   while i < iters {
-    acc_c = acc_c ^ digest.crc32(data).to_i().wrap_u64()
+    acc = acc ^ digest.crc32(data).to_i().wrap_u64()
     i += 1
   }
-  dt_c = (now_us() - t0).to_f() / 1000000.0
-  mb_c = (data.size.to_f() * iters.to_f()) / (1048576.0 * dt_c)
-
-  t1 = now_us()
-  acc_p = 0u64
-  i = 0
-  while i < iters {
-    acc_p = acc_p ^ digest_pure.crc32(data).to_i().wrap_u64()
-    i += 1
-  }
-  dt_p = (now_us() - t1).to_f() / 1000000.0
-  mb_p = (data.size.to_f() * iters.to_f()) / (1048576.0 * dt_p)
-  if acc_c != acc_p {
-    panic("crc bench checksum mismatch")
-  }
-  puts("crc32  ${label}: pure=${mb_p} MB/s  C=${mb_c} MB/s  ratio=${mb_p / mb_c}x")
+  dt = (now_us() - t0).to_f() / 1000000.0
+  mb = (data.size.to_f() * iters.to_f()) / (1048576.0 * dt)
+  puts("crc32  ${label}: std.digest(pure)=${mb} MB/s  acc=${acc}")
 }
 
 fn bench_sha(label: String, data: Bytes, iters: Int) {
   t0 = now_us()
-  acc_c = 0
+  acc = 0
   i = 0
   while i < iters {
-    acc_c = acc_c ^ digest.sha256(data)[0]
+    acc = acc ^ digest.sha256(data)[0]
     i += 1
   }
-  dt_c = (now_us() - t0).to_f() / 1000000.0
-  mb_c = (data.size.to_f() * iters.to_f()) / (1048576.0 * dt_c)
-
-  t1 = now_us()
-  acc_p = 0
-  i = 0
-  while i < iters {
-    acc_p = acc_p ^ digest_pure.sha256(data)[0]
-    i += 1
-  }
-  dt_p = (now_us() - t1).to_f() / 1000000.0
-  mb_p = (data.size.to_f() * iters.to_f()) / (1048576.0 * dt_p)
-  if acc_c != acc_p {
-    panic("sha bench checksum mismatch")
-  }
-  puts("sha256 ${label}: pure=${mb_p} MB/s  C=${mb_c} MB/s  ratio=${mb_p / mb_c}x")
+  dt = (now_us() - t0).to_f() / 1000000.0
+  mb = (data.size.to_f() * iters.to_f()) / (1048576.0 * dt)
+  puts("sha256 ${label}: std.digest(pure)=${mb} MB/s  acc=${acc}")
 }
 
 fn main {
-  check_all()
-  puts("conformance: PASS (0..200B + views + streaming)")
+  check_vectors()
+  puts("conformance: PASS")
   b64 = make_buf(64)
   b4k = make_buf(4096)
   b64k = make_buf(65536)
