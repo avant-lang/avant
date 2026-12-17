@@ -1,0 +1,84 @@
+// std.lz4: LZ4 frame and raw block compression/decompression backed by
+// vendored lz4/lz4 (v1.11.1, BSD-2-Clause).
+
+lib lz4_rt {
+  fun avant_lz4_take_status: Int
+  fun avant_lz4_compress(data: Bytes, level: Int): Bytes
+  fun avant_lz4_decompress(data: Bytes, max_size: Int): Bytes
+  fun avant_lz4_compress_block(data: Bytes, hc_level: Int): Bytes
+  fun avant_lz4_decompress_block(data: Bytes, max_size: Int): Bytes
+}
+
+pub enum Lz4Error: Error {
+  invalid_data
+  too_large
+  oom
+
+  pub fn message: String {
+    switch self {
+      case invalid_data { "invalid LZ4 data" }
+      case too_large { "LZ4 payload exceeds size limit" }
+      case oom { "LZ4 out of memory" }
+    }
+  }
+}
+
+fn lz4_error(code: Int): Lz4Error {
+  switch code {
+    case 2 { Lz4Error.too_large }
+    case 3 { Lz4Error.oom }
+    else { Lz4Error.invalid_data }
+  }
+}
+
+// Compress data into a standard LZ4 frame (with content checksum).
+// level 0 uses fast default LZ4; levels 1..12 use LZ4-HC.
+pub fn compress(data: Bytes, level: Int = 0): Bytes | Lz4Error {
+  out = lz4_rt.avant_lz4_compress(data, level)
+  code = lz4_rt.avant_lz4_take_status()
+  if code != 0 {
+    return lz4_error(code)
+  }
+  out
+}
+
+// Decompress a standard LZ4 frame, rejecting outputs exceeding max_size bytes.
+pub fn decompress(data: Bytes, max_size: Int = 67108864): Bytes | Lz4Error {
+  out = lz4_rt.avant_lz4_decompress(data, max_size)
+  code = lz4_rt.avant_lz4_take_status()
+  if code != 0 {
+    return lz4_error(code)
+  }
+  out
+}
+
+// Compress data into a raw LZ4 block (no frame header).
+pub fn compress_block(data: Bytes): Bytes | Lz4Error {
+  out = lz4_rt.avant_lz4_compress_block(data, 0)
+  code = lz4_rt.avant_lz4_take_status()
+  if code != 0 {
+    return lz4_error(code)
+  }
+  out
+}
+
+// Compress data into a raw LZ4-HC block (levels 1..12).
+pub fn compress_block_hc(data: Bytes, level: Int = 9): Bytes | Lz4Error {
+  lvl = if level < 1 { 1 } else { level }
+  out = lz4_rt.avant_lz4_compress_block(data, lvl)
+  code = lz4_rt.avant_lz4_take_status()
+  if code != 0 {
+    return lz4_error(code)
+  }
+  out
+}
+
+// Decompress a raw LZ4 block into at most max_size bytes.
+pub fn decompress_block(data: Bytes, max_size: Int): Bytes | Lz4Error {
+  out = lz4_rt.avant_lz4_decompress_block(data, max_size)
+  code = lz4_rt.avant_lz4_take_status()
+  if code != 0 {
+    return lz4_error(code)
+  }
+  out
+}

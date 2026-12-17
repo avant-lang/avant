@@ -1,0 +1,68 @@
+// Regression and reference-vector tests for std.digest XXH3-64, XXH3-128, and BLAKE3.
+
+import std.digest
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("xxh3-vectors", () {
+    // Official xxHash3 reference vectors for empty input
+    t.check(digest.xxh3_64("".bytes) == 0x2d06800538d394c2u64, "XXH3_64bits empty")
+    t.check(digest.xxh3_64_seeded("".bytes, 0u64) == 0x2d06800538d394c2u64, "XXH3_64bits seed 0")
+    t.check(digest.xxh3_64_seeded("".bytes, 12345u64) != 0x2d06800538d394c2u64, "XXH3_64bits non-zero seed differs")
+
+    t.check_eq(digest.xxh3_128_hex("".bytes), "99aa06d3014798d86001c324468d497f", "XXH3_128bits empty hex")
+    b128 = digest.xxh3_128("".bytes)
+    t.check_eq(b128.size, 16, "XXH3_128bits is 16 bytes")
+    t.check(b128[0] == 0x99 && b128[1] == 0xaa && b128[15] == 0x7f, "XXH3_128bits canonical BE bytes")
+
+    // Determinism & collision sensitivity on short, medium, and large (>240B) inputs
+    h1 = digest.xxh3_64("hello world".bytes)
+    h2 = digest.xxh3_64("hello world".bytes)
+    h3 = digest.xxh3_64("hello worle".bytes)
+    t.check(h1 == h2 && h1 != h3, "XXH3_64 deterministic and sensitive")
+
+    big1 = "A".repeat(4096).bytes
+    big2 = ("A".repeat(4095) + "B").bytes
+    t.check(digest.xxh3_64(big1) != digest.xxh3_64(big2), "XXH3_64 large input sensitive")
+    t.check(digest.xxh3_128_hex(big1) != digest.xxh3_128_hex(big2), "XXH3_128 large input sensitive")
+  })
+
+  t.test("blake3-vectors", () {
+    // Official BLAKE3 reference vectors
+    t.check_eq(digest.blake3_hex("".bytes), "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262", "BLAKE3 empty")
+    t.check_eq(digest.blake3_hex("abc".bytes), "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85", "BLAKE3 abc")
+    raw = digest.blake3("".bytes)
+    t.check_eq(raw.size, 32, "BLAKE3 raw is 32 bytes")
+    t.check(raw[0] == 0xaf && raw[1] == 0x13 && raw[31] == 0x62, "BLAKE3 raw bytes match hex")
+
+    // Multi-chunk (> 1024 bytes) exercises SSE2 4-way parent/chunk hashing
+    chunk1 = "x".repeat(8192).bytes
+    chunk2 = ("x".repeat(8191) + "y").bytes
+    t.check(digest.blake3_hex(chunk1).size == 64, "BLAKE3 multi-chunk hex len 64")
+    t.check(digest.blake3_hex(chunk1) != digest.blake3_hex(chunk2), "BLAKE3 multi-chunk sensitive")
+
+    // Keyed MAC: 32-byte key succeeds, wrong key length returns nil
+    key = "0123456789abcdef0123456789abcdef".bytes
+    if mac = digest.blake3_keyed(key, "message".bytes) {
+      t.check_eq(mac.size, 32, "BLAKE3 keyed MAC is 32 bytes")
+      t.check(mac != digest.blake3("message".bytes), "keyed MAC differs from unkeyed hash")
+    } else {
+      t.fail("BLAKE3 keyed with 32-byte key returned nil")
+    }
+    if _ = digest.blake3_keyed("short".bytes, "message".bytes) {
+      t.fail("BLAKE3 keyed with 5-byte key should return nil")
+    } else {
+      t.check(true, "BLAKE3 keyed rejects wrong key size")
+    }
+
+    // Derive key: distinct contexts produce distinct 32-byte keys
+    dk1 = digest.blake3_derive_key("avant-test-ctx-1", "secret-ikm".bytes)
+    dk2 = digest.blake3_derive_key("avant-test-ctx-2", "secret-ikm".bytes)
+    t.check_eq(dk1.size, 32, "derive_key is 32 bytes")
+    t.check(dk1 != dk2, "derive_key domain separation")
+  })
+
+  t.finish()
+}

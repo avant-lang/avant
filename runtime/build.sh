@@ -121,7 +121,7 @@ prefix="-ffile-prefix-map=$root=runtime"
 # An instrumented build (--sanitize) adds its instrumentation here, so the
 # vendored libraries take it too.
 harden="-fstack-protector-strong -fstack-clash-protection -fcf-protection=full -D_FORTIFY_SOURCE=3 -Wformat -Wformat-security${san_cflags:+ $san_cflags}"
-cflags="-O3 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix -I$root -I$root/third_party/yyjson -I$root/third_party/base64/include -I$root/third_party/uSockets/src -I$root/third_party/picohttpparser -DLIBUS_NO_SSL"
+cflags="-O3 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix -I$root -I$root/third_party/yyjson -I$root/third_party/zmij -I$root/third_party/base64/include -I$root/third_party/uSockets/src -I$root/third_party/picohttpparser -DLIBUS_NO_SSL"
 
 # The translation units compile at once: par starts a command in the
 # background, par_wait waits for every one started and stops the build when
@@ -208,10 +208,16 @@ build_core() {
   # object left here (they were 28 KB of dead weight in the release).
   rm -f "$@"
   mv "$out/avant_rt_merged.o" "$out/avant_rt.o"
-  for name in avant_str avant_buf avant_hash avant_array avant_task avant_wide avant_codec avant_io avant_cov; do
+  for name in avant_buf avant_hash avant_array avant_task avant_wide avant_codec avant_io avant_cov; do
     # shellcheck disable=SC2086
     par "$cc" -c $cflags -o "$out/$name.o" "$root/$name.c"
   done
+  # avant_str.o folds in third_party/zmij/zmij.c (pure-C11 shortest and fixed
+  # float-to-string), keeping only avant_* symbols global.
+  # shellcheck disable=SC2086
+  par "$cc" -c $cflags -o "$out/avant_str.unit.o" "$root/avant_str.c"
+  # shellcheck disable=SC2086
+  par "$cc" -c $cflags -Wno-unused-function -o "$out/zmij.unit.o" "$root/third_party/zmij/zmij.c"
   # The stack overflow's unit (avant_stack.c) joins the last object every
   # program links, so its code and its main-thread signal stack (.bss)
   # come after everything else: placed first, or among the core units, it
@@ -221,6 +227,9 @@ build_core() {
   # shellcheck disable=SC2086
   par "$cc" -c $cflags -o "$out/avant_stack.unit.o" "$root/avant_stack.c"
   par_wait
+  ld -r -o "$out/avant_str.o" "$out/avant_str.unit.o" "$out/zmij.unit.o"
+  objcopy -w --keep-global-symbol='avant_*' "$out/avant_str.o"
+  rm -f "$out/avant_str.unit.o" "$out/zmij.unit.o"
   mv "$out/avant_cov.o" "$out/avant_cov.unit.o"
   ld -r -o "$out/avant_cov.o" "$out/avant_cov.unit.o" "$out/avant_stack.unit.o"
   rm -f "$out/avant_cov.unit.o" "$out/avant_stack.unit.o"
@@ -238,9 +247,34 @@ build_core "$out"
 # The seed-ABI copy an older build made (a 32-bit avant_int for the
 # v0.40.0 seed's B) is gone; a checkout built before keeps none.
 rm -rf "$root/build/seed-abi"
-for name in avant_json.c avant_http.c avant_base64.c avant_sys.c avant_os.c avant_digest.c avant_net.c; do
+for name in avant_json.c avant_http.c avant_base64.c avant_sys.c avant_os.c avant_net.c; do
   compile "$root/$name" "$out/${name%.c}.o"
 done
+
+# Digest runtime (CRC-32, SHA-256, HMAC/PBKDF2, xxHash3, BLAKE3):
+# xxHash v0.8.3 and BLAKE3 1.8.9 (SSE2 + portable, baseline x86-64 clean)
+# folded into avant_digest.o with only avant_* symbols global.
+xxh="$root/third_party/xxhash"
+b3="$root/third_party/blake3"
+dig_out="$out/digest"
+rm -rf "$dig_out"
+mkdir -p "$dig_out"
+# shellcheck disable=SC2086
+par "$cc" -c -O3 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix \
+  -DXXH_NAMESPACE=AVANT_DIGEST_ -I"$xxh" -o "$dig_out/xxhash.o" "$xxh/xxhash.c"
+for f in blake3 blake3_dispatch blake3_portable blake3_sse2; do
+  # shellcheck disable=SC2086
+  par "$cc" -c -O3 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix \
+    -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512 \
+    -I"$b3" -o "$dig_out/$f.o" "$b3/$f.c"
+done
+# shellcheck disable=SC2086
+par "$cc" -c $cflags -DXXH_NAMESPACE=AVANT_DIGEST_ -I"$xxh" -I"$b3" -o "$dig_out/avant_digest_own.o" "$root/avant_digest.c"
+par_wait
+ld -r -o "$out/avant_digest.o" "$dig_out/avant_digest_own.o" "$dig_out/xxhash.o" \
+  "$dig_out/blake3.o" "$dig_out/blake3_dispatch.o" "$dig_out/blake3_portable.o" "$dig_out/blake3_sse2.o"
+objcopy -w --keep-global-symbol='avant_*' "$out/avant_digest.o"
+rm -rf "$dig_out"
 
 # zlib, vendored at the pin in third_party/zlib/PIN: the library
 # files compress and uncompress need, built as zlib's own configure builds
@@ -281,6 +315,23 @@ fi
 ld -r -o "$out/avant_sqlite.o" "$out/avant_sqlite_own.o" "$sq_obj"
 objcopy -w --keep-global-symbol='avant_*' "$out/avant_sqlite.o"
 rm -f "$out/avant_sqlite_own.o"
+
+# LZ4 (lib/ only), vendored at the pin in third_party/lz4/PIN:
+# folded into avant_lz4.o with only avant_* symbols global.
+lz4="$root/third_party/lz4"
+lz4_out="$out/lz4"
+rm -rf "$lz4_out"
+mkdir -p "$lz4_out"
+for f in lz4 lz4hc lz4frame xxhash; do
+  # shellcheck disable=SC2086
+  par "$cc" -c -O3 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix \
+    -DXXH_NAMESPACE=AVANT_LZ4_ -I"$lz4" -o "$lz4_out/$f.o" "$lz4/$f.c"
+done
+par "$cc" -c $cflags -I"$lz4" -o "$out/avant_lz4_own.o" "$root/avant_lz4.c"
+par_wait
+ld -r -o "$out/avant_lz4.o" "$out/avant_lz4_own.o" "$lz4_out"/*.o
+objcopy -w --keep-global-symbol='avant_*' "$out/avant_lz4.o"
+rm -rf "$lz4_out" "$out/avant_lz4_own.o"
 
 # OpenSSL TLS runtime for std.tls: linked on demand with -lssl -lcrypto only
 # when a program imports std.tls.

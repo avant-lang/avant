@@ -1,0 +1,117 @@
+struct Pair {
+  k: String
+  v: Int
+}
+
+fn check(cond: Bool, name: String) {
+  if cond {
+    puts("PASS ${name}")
+  } else {
+    puts("FAIL ${name}")
+    exit(1)
+  }
+}
+
+fn main {
+  // 1. Array.slice fast path (inline young alloc) and boundary cases.
+  nums = [10, 20, 30, 40, 50]
+  s1 = nums[1..4]
+  check(s1.size == 3 && s1[0] == 20 && s1[2] == 40, "int slice middle")
+  s2 = nums[0..0]
+  check(s2.size == 0, "int slice empty")
+  s3 = nums[0..5]
+  check(s3.size == 5 && s3[0] == 10 && s3[4] == 50, "int slice full")
+
+  strs = ["aa", "bb", "cc", "dd"]
+  ss = strs[1..3]
+  check(ss.size == 2 && ss[0] == "bb" && ss[1] == "cc", "string slice")
+
+  pairs = [Pair { k: "x", v: 1 }, Pair { k: "y", v: 2 }, Pair { k: "z", v: 3 }]
+  ps = pairs[1..3]
+  check(ps.size == 2 && ps[0].k == "y" && ps[1].v == 3, "struct slice")
+
+  // 2. Carded mature large Array(String) across 64-byte (8-slot) card boundaries.
+  n = 10000
+  table = Array(String).new(n, "")
+  i = 0
+  while i < n {
+    table[i] = "init_${i}"
+    i = i + 1
+  }
+  // Promote table to mature space via GC cycles.
+  g = 0
+  while g < 4 {
+    tmp = Array(String).new(512, "")
+    j = 0
+    while j < 512 {
+      tmp[j] = "junk_${g}_${j}"
+      j = j + 1
+    }
+    g = g + 1
+  }
+
+  // Mutate single slots straddling 64-byte (8-slot) card boundaries with fresh young strings.
+  spots = [0, 7, 8, 9, 15, 16, 31, 32, 63, 64, 511, 512, 4095, 4096, 9999]
+  round = 0
+  while round < 20 {
+    si = 0
+    while si < spots.size {
+      idx = spots[si]
+      table[idx] = "r${round}_i${idx}"
+      si = si + 1
+    }
+    k = 0
+    acc = 0
+    while k < 2000 {
+      s = "churn_${round}_${k}"
+      acc = acc + s.size
+      k = k + 1
+    }
+    if acc == 0 {
+      puts("impossible")
+    }
+    round = round + 1
+  }
+
+  // Verify all updated slots and untouched neighbors survived GC intact.
+  ok_spots = true
+  si = 0
+  while si < spots.size {
+    idx = spots[si]
+    if table[idx] != "r19_i${idx}" {
+      ok_spots = false
+    }
+    si = si + 1
+  }
+  check(ok_spots, "carded mature array updated slots intact after young GC")
+  check(table[1] == "init_1" && table[6] == "init_6" && table[10] == "init_10" && table[9998] == "init_9998", "carded mature array untouched neighbors intact")
+
+  // 3. Large struct array (elements > 16B) straddling 64-byte card boundaries.
+  ptable = Array(Pair).new(5000, Pair { k: "", v: 0 })
+  pi = 0
+  while pi < 5000 {
+    ptable[pi] = Pair { k: "p_${pi}", v: pi }
+    pi = pi + 1
+  }
+  pr = 0
+  while pr < 10 {
+    si2 = 0
+    while si2 < spots.size {
+      idx = spots[si2] % 5000
+      ptable[idx] = Pair { k: "pr${pr}_${idx}", v: pr * 10000 + idx }
+      si2 = si2 + 1
+    }
+    k2 = 0
+    acc2 = 0
+    while k2 < 1000 {
+      ps2 = "pchurn_${pr}_${k2}"
+      acc2 = acc2 + ps2.size
+      k2 = k2 + 1
+    }
+    if acc2 == 0 {
+      puts("impossible")
+    }
+    pr = pr + 1
+  }
+  check(ptable[0].k == "pr9_0" && ptable[7].k == "pr9_7" && ptable[8].k == "pr9_8" && ptable[4999].v == 94999, "carded mature struct array intact across 64B card boundaries")
+}

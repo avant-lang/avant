@@ -247,7 +247,9 @@ Avant is pre-1.0: the language changes between releases ([CHANGELOG](CHANGELOG.m
   - [std.http](#stdhttp)
   - [std.tls](#stdtls)
   - [std.sqlite](#stdsqlite)
+  - [std.msgpack](#stdmsgpack)
   - [std.zlib](#stdzlib)
+  - [std.lz4](#stdlz4)
   - [std.base64](#stdbase64)
   - [std.net](#stdnet)
   - [std.path](#stdpath)
@@ -4798,7 +4800,9 @@ Each module is imported on its own and links only its own C library: a program t
 | [`std.ws`](#websocket-client) | the WebSocket client, `ws.connect(url)` | `std.http` |
 | [`std.tls`](#stdtls) | TLS client and server (`tls.connect`, `tls.listen`), TCP + STARTTLS, HTTPS, and WSS | system OpenSSL (`-lssl -lcrypto`), linked on demand |
 | [`std.sqlite`](#stdsqlite) | embedded SQLite database (`sqlite.open`, prepared statements, transactions) | vendored SQLite 3.54.1 amalgamation, linked on demand |
+| [`std.msgpack`](#stdmsgpack) | pure-Avant MessagePack streaming `Packer`/`Unpacker` and bounded DOM `parse` | pure Avant (zero C dependencies) |
 | [`std.zlib`](#stdzlib) | `Bytes.compress`, `Bytes.uncompress` | zlib |
+| [`std.lz4`](#stdlz4) | LZ4 frame and raw block `compress`/`decompress` | vendored LZ4 v1.11.1 (`lib/` only), linked on demand |
 | [`std.base64`](#stdbase64) | `Bytes.to_base64`, `Bytes.from_base64`, and the URL-safe `to_base64_url`, `from_base64_url` | the aklomp Base64 codec |
 | `std.hex` | `hex.encode(b)`, `hex.encode_upper(b)`, `hex.decode(s)` (`Bytes \| HexError`) | pure Avant hexadecimal codec |
 | `std.io` | `io.flush_stdout()`, `io.flush_stderr()` | standard stream flushing (for piped/line-delimited IPC) |
@@ -4806,7 +4810,7 @@ Each module is imported on its own and links only its own C library: a program t
 | [`std.net`](#stdnet) | `TcpConn`, `TcpListener`, `UnixConn`, `UnixListener` | blocking TCP and Unix sockets, zero OpenSSL |
 | [`std.path`](#stdpath) | `join`, `join_all`, `dirname`, `basename`, `ext`, `clean`, `is_abs` | pure Avant POSIX path helpers |
 | [`std.log`](#stdlog) | `Level`, `Logger` | structured text and JSON-lines logging with UTC timestamps |
-| [`std.digest`](#stddigest) | `digest.crc32(b)`, `digest.sha256(b)`, `digest.sha256_hex(b)` | Chromium's carry-less-multiply CRC-32 and the SHA-Intrinsics SHA-256, chosen by the CPU, with portable C beside them |
+| [`std.digest`](#stddigest) | `crc32`, `sha256`, `xxh3_64`, `xxh3_128`, `blake3`, `blake3_keyed`, `blake3_derive_key` | hardware-accelerated CRC-32 and SHA-256, vendored xxHash3 and BLAKE3 |
 | [`std.crypto`](#stdcrypto) | `crypto.hmac_sha256(key, data)`, `crypto.hmac_sha256_hex`, `crypto.constant_time_eq` | `std.digest`'s hardware-accelerated SHA-256 |
 | [`std.bits`](#stdbits) | `bits.mul`, `bits.add`, `bits.sub`, `bits.div` on 128 bits in two words, `bits.rotate_left`, `bits.reverse`, `bits.reverse_bytes`, `bits.len` | the CPU's instructions, through LLVM's |
 | [`std.time`](#stdtime) | `time.now()`, `t.iso()`, `time.Time.parse_iso(s)`, `time.sleep_ms(ms)` | the system clock |
@@ -5504,6 +5508,64 @@ fn main {
 }
 ```
 
+### std.msgpack
+
+`std.msgpack` provides pure-Avant streaming MessagePack encoding (`msgpack.packer` / `msgpack.packer_into`), zero-copy streaming decoding (`msgpack.unpacker`), and bounded GC-managed DOM decoding (`msgpack.parse`), with zero C dependencies and no manual `close()` lifecycle.
+
+#### Packing and DOM parsing
+
+```avant
+import std.msgpack
+
+fn main {
+  p = msgpack.packer()
+  _ = p.start_map(1)
+  p.write_str("n")
+  p.write_int(42)
+  if root = msgpack.parse(p.finish()), v = root.get("n") {
+    puts(v.as_int() ?? 0)    // => 42
+  }
+}
+```
+
+| Call | Parameters | Result | Errors | Note |
+| --- | --- | --- | --- | --- |
+| `msgpack.packer()`, `msgpack.packer_into(buf)` | optional `buf: Buf` | `Packer` | — | streaming encoder writing directly into an Avant `Buf` |
+| `p.write_nil()`, `write_bool(v)`, `write_int(v)`, `write_u64(v)` | value | `Void` | — | picks shortest MessagePack encoding automatically |
+| `p.write_f64(v)`, `write_str(s)`, `write_bin(b)` | value | `Void` | — | |
+| `p.start_array(n)`, `p.start_map(n)` | `n: Int` | `Void \| MsgPackError` | `MsgPackError` | validates `0 <= n <= 2^32 - 1`; followed by `n` values (array) or `n` key/value pairs (map) |
+| `p.finish()`, `p.to_bytes()`, `p.reset()` | — | `Bytes` / `Void` | — | snapshot encoded bytes or clear `Buf` for reuse |
+| `msgpack.parse(data, max_bytes, max_nodes, max_depth)` | `data: Bytes`, defaults `64 MiB`, `1M`, `128` | `Node \| MsgPackError` | `MsgPackError` | bounded GC-managed DOM tree; rejects trailing bytes and invalid UTF-8 |
+| `node.kind()`, `is_nil()`, `as_bool()`, `as_int()`, `as_u64()`, `as_f64()`, `as_str()`, `as_bin()` | — | typed optional | — | inspect DOM node value |
+| `node.size()`, `at(i)`, `get(key)`, `key_at(i)`, `val_at(i)` | index or `String` key | `Int` / `Node?` | — | inspect arrays and maps |
+
+#### Streaming decoding (`Unpacker`)
+
+```avant
+import std.msgpack
+
+fn main {
+  p = msgpack.packer()
+  _ = p.start_array(2)
+  p.write_str("ok")
+  p.write_int(7)
+  u = msgpack.unpacker(p.finish())
+  if n = u.read_array_len(), s = u.read_str(), v = u.read_int() {
+    puts("${n} ${s} ${v}")   // => 2 ok 7
+  }
+}
+```
+
+| Call | Parameters | Result | Errors | Note |
+| --- | --- | --- | --- | --- |
+| `msgpack.unpacker(data)` | `data: Bytes` | `Unpacker` | — | zero-copy streaming decoder over `data` |
+| `u.peek_kind()`, `u.remaining()` | — | `MsgPackKind \| MsgPackError` / `Int` | `MsgPackError` | inspect next tag or unread byte count |
+| `u.read_nil()`, `read_bool()`, `read_int()`, `read_u64()`, `read_f64()` | — | `T \| MsgPackError` | `MsgPackError` | typed scalar reads (`read_f64` decodes both `float32` and `float64`) |
+| `u.read_str(max_len)`, `u.read_bin(max_len)` | default `16 MiB` / `64 MiB` | `String \| MsgPackError` / `Bytes \| MsgPackError` | `MsgPackError` | bounded UTF-8 string and binary reads |
+| `u.read_array_len()`, `u.read_map_len()`, `u.skip(max_depth)` | default `max_depth = 128` | `Int \| MsgPackError` / `Void \| MsgPackError` | `MsgPackError` | container headers and iterative depth-bounded skip |
+
+`MsgPackError` is `invalid_data`, `eof`, `too_deep`, `too_large`, or `type_mismatch`.
+
 ### std.zlib
 
 ```avant
@@ -5525,6 +5587,32 @@ fn main {
 | `compress_into(buf)`, `uncompress_into(buf)` | `buf: Buf` | `Void \| ZlibError` | a `ZlibError` | write into a `Buf` |
 
 `ZlibError` is `invalid_data` (not zlib's format, or a length that does not match) or `too_large` (the result would pass a `Buf`'s size limit). Memory running out inside zlib is no `ZlibError`: it stops the program, as any allocation does.
+
+### std.lz4
+
+`std.lz4` provides standard LZ4 frame compression (`lz4.compress` / `lz4.decompress`, interoperable with the `lz4` CLI, Kafka, and ClickHouse) and raw LZ4 block compression (`lz4.compress_block`, `lz4.compress_block_hc`, `lz4.decompress_block`), backed by vendored `lz4/lz4` v1.11.1 (`lib/` only) and linked on demand.
+
+#### LZ4 frames and raw blocks
+
+```avant
+import std.lz4
+
+fn main {
+  if packed = lz4.compress("avant avant avant avant".bytes), back = lz4.decompress(packed), text = String.from_utf8(back) {
+    puts(text)       // => avant avant avant avant
+  }
+}
+```
+
+| Call | Parameters | Result | Errors | Note |
+| --- | --- | --- | --- | --- |
+| `lz4.compress(data, level)` | `data: Bytes`, `level: Int = 0` | `Bytes \| Lz4Error` | `Lz4Error` | standard LZ4 frame with content checksum; `0` = fast, `1..12` = HC |
+| `lz4.decompress(data, max_size)` | `data: Bytes`, `max_size: Int = 67108864` | `Bytes \| Lz4Error` | `Lz4Error` | rejects outputs exceeding `max_size`, truncated frames, and trailing bytes |
+| `lz4.compress_block(data)` | `data: Bytes` | `Bytes \| Lz4Error` | `Lz4Error` | raw LZ4 block with no frame header |
+| `lz4.compress_block_hc(data, level)` | `data: Bytes`, `level: Int = 9` | `Bytes \| Lz4Error` | `Lz4Error` | raw LZ4-HC block (`level` `1..12`) |
+| `lz4.decompress_block(data, max_size)` | `data: Bytes`, `max_size: Int` | `Bytes \| Lz4Error` | `Lz4Error` | raw block decompression bounded to `max_size` bytes |
+
+`Lz4Error` is `invalid_data`, `too_large`, or `oom`.
 
 ### std.base64
 
@@ -5619,6 +5707,12 @@ fn main {
 | `digest.crc32_update(crc, data)` | `crc: UInt32`, `data: Bytes` | `UInt32` | — | the CRC of the bytes `crc` covered followed by `data`: a stream's CRC a piece at a time |
 | `digest.sha256(data)` | `data: Bytes` | `Bytes`, 32 of them | — | FIPS 180-4's SHA-256 |
 | `digest.sha256_hex(data)` | `data: Bytes` | `String`, 64 lower-case hex digits | — | |
+| `digest.xxh3_64(data)` | `data: Bytes` | `UInt64` | — | non-cryptographic 64-bit XXH3 (seed 0) |
+| `digest.xxh3_64_seeded(data, seed)` | `data: Bytes`, `seed: UInt64` | `UInt64` | — | non-cryptographic 64-bit XXH3 with explicit seed |
+| `digest.xxh3_128(data)`, `xxh3_128_hex(data)` | `data: Bytes` | `Bytes` (16B) / `String` (32 hex) | — | canonical big-endian 128-bit XXH3 |
+| `digest.blake3(data)`, `blake3_hex(data)` | `data: Bytes` | `Bytes` (32B) / `String` (64 hex) | — | cryptographic BLAKE3 digest |
+| `digest.blake3_keyed(key, data)` | `key: Bytes`, `data: Bytes` | `Bytes?` (32B) | — | keyed BLAKE3 MAC (`nil` if `key.size != 32`) |
+| `digest.blake3_derive_key(context, material)` | `context: String`, `material: Bytes` | `Bytes` (32B) | — | BLAKE3 domain-separated key derivation |
 
 A `String`'s bytes are `s.bytes`, no copy. Each call takes the fastest code the CPU runs, chosen once: CRC-32 folds 64 bytes at a time with carry-less multiplies (PCLMULQDQ; about 0.25 cycles a byte), with eight-table slicing for the rest and on a CPU without it (about 2 cycles a byte); SHA-256 uses the SHA instructions (about 2 cycles a byte) or C (about 14). The vendored code and its licences are in `runtime/third_party/NOTICE.md`.
 
@@ -6170,7 +6264,7 @@ What is missing, also said beside each feature it limits. **Decided**: designed,
 
 ## Benchmarks
 
-One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.76.0 `--release --cpu=v3` on 2026-12-16 (the other languages' LangArena runs 2026-11-14; other HTTP/WS/GC reference rows 2026-12-02); peak memory is `ru_maxrss`.
+One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.77.0 `--release --cpu=v3` on 2026-12-16 (the other languages' LangArena runs 2026-11-14; other HTTP/WS/GC reference rows 2026-12-02); peak memory is `ru_maxrss`.
 
 How each number was taken, the per-task tables, where Avant loses, standard library (`std.sqlite`, `std.tls`) benchmarks, and every note: [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -6178,31 +6272,31 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Language | 50 tasks (s) | Average peak memory | time × Avant | peak memory × Avant | time, geometric mean × Avant |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Avant | **80.599** | 25.7 MB | 1.00× | 1.00× | 1.00× |
-| C (Clang) | 138.008 | **23.0 MB** | 1.71× | 0.90× | 1.77× |
-| C (GCC) | 143.231 | 23.0 MB | 1.78× | 0.90× | 1.84× |
-| Rust | 137.709 | 29.3 MB | 1.71× | 1.14× | 1.80× |
-| Crystal | 194.527 | 65.2 MB | 2.41× | 2.54× | 2.72× |
-| Go | 311.401 | 62.8 MB | 3.86× | 2.44× | 3.32× |
+| Avant | **80.696** | 24.2 MB | 1.00× | 1.00× | 1.00× |
+| C (Clang) | 138.008 | **23.0 MB** | 1.71× | 0.95× | 1.77× |
+| C (GCC) | 143.231 | 23.0 MB | 1.77× | 0.95× | 1.83× |
+| Rust | 137.709 | 29.3 MB | 1.71× | 1.21× | 1.80× |
+| Crystal | 194.527 | 65.2 MB | 2.41× | 2.69× | 2.72× |
+| Go | 311.401 | 62.8 MB | 3.86× | 2.59× | 3.31× |
 
 ### The second half (52 additional tasks)
 
-52 held-out tasks covering services, large long-lived heaps, indexes, databases, text/UTF-8, serialization, interpreters, simulation, media, and concurrency (Avant 0.76.0 on 2026-12-16, reference languages on 2026-12-15, median of 3 rounds; per-task table and combined 102-task totals in [BENCHMARKS.md](BENCHMARKS.md#the-second-half-52-additional-tasks)).
+52 held-out tasks covering services, large long-lived heaps, indexes, databases, text/UTF-8, serialization, interpreters, simulation, media, and concurrency (Avant 0.77.0 on 2026-12-16, reference languages on 2026-12-15, median of 3 rounds; per-task table and combined 102-task totals in [BENCHMARKS.md](BENCHMARKS.md#the-second-half-52-additional-tasks)).
 
 | Language | 52 tasks (s) | Average peak memory | time × Avant | peak memory × Avant | time, geometric mean × Avant | Combined 102 tasks (s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Avant | **84.550** | 44.9 MB | 1.00× | 1.00× | 1.00× | **165.149** |
-| C (Clang) | 89.566 | 40.5 MB | 1.06× | 0.90× | 1.03× | 227.574 |
-| Rust | 89.639 | **38.0 MB** | 1.06× | 0.84× | 1.02× | 227.348 |
-| C (GCC) | 91.268 | 40.5 MB | 1.08× | 0.90× | 1.05× | 234.499 |
-| Crystal | 116.457 | 56.4 MB | 1.38× | 1.26× | 1.32× | 310.984 |
-| Go | 121.751 | 54.2 MB | 1.44× | 1.21× | 1.35× | 433.152 |
+| Avant | **84.235** | 44.4 MB | 1.00× | 1.00× | 1.00× | **164.931** |
+| C (Clang) | 89.566 | 40.5 MB | 1.06× | 0.91× | 1.03× | 227.574 |
+| Rust | 89.639 | **38.0 MB** | 1.06× | 0.86× | 1.02× | 227.348 |
+| C (GCC) | 91.268 | 40.5 MB | 1.08× | 0.91× | 1.05× | 234.499 |
+| Crystal | 116.457 | 56.4 MB | 1.38× | 1.27× | 1.33× | 310.984 |
+| Go | 121.751 | 54.2 MB | 1.45× | 1.22× | 1.36× | 433.152 |
 
 ### HTTP servers
 
 | Server | No pipelining (requests per second) | Peak memory | 16 pipelined (requests per second) | Peak memory |
 | --- | ---: | ---: | ---: | ---: |
-| Avant (`std.http`) | 352,018 | 3.8 MB | **4,167,597** | 4.2 MB |
+| Avant (`std.http`) | 348,867 | 3.8 MB | **4,169,783** | 4.2 MB |
 | C (h2o) | 339,779 | 9.6 MB | 1,601,605 | 10.7 MB |
 | Rust (std, thread per connection) | 345,557 | 7.0 MB | 1,730,916 | 19.1 MB |
 | Rust (hyper) | **352,456** | 13.1 MB | 3,948,764 | 29.1 MB |
@@ -6215,7 +6309,7 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Server | Messages per second | Peak memory |
 | --- | ---: | ---: |
-| Avant (`std.http`) | 79,909 | 5.1 MB |
+| Avant (`std.http`) | 78,054 | 5.1 MB |
 | C (h2o) | 71,798 | 9.0 MB |
 | Rust (std, thread per connection) | **88,843** | 2.6 MB |
 | Go (`net/http`) | 53,492 | 11.4 MB |
@@ -6223,7 +6317,7 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 ### Garbage collector
 
-Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`, 2026-12-16, release 0.76.0), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 7 runs, the whole machine.
+Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`, 2026-12-16, release 0.77.0), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 7 runs, the whole machine.
 
 | Language | 1 short-lived (ms) | 2 stable collects (ms) | 3 build chain (ms) | 4 free chain (ms) | 5 mutate links (ms) | 6 churn + live (ms) | 7 tree churn (ms) | whole process (s) | peak memory (MB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

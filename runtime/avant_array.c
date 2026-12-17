@@ -1464,11 +1464,14 @@ void *avant_array_copy(void *arr, uint64_t elem_size, uint32_t buf_type_id) {
 /* xs[start..stop], xs.slice(start, stop): a new array holding a copy of
  * the elements start up to stop; traps unless 0 <= start <= stop <= size,
  * as a String's slice does. */
-void *avant_array_slice(void *arr, avant_int start, avant_int stop, uint64_t elem_size, uint32_t buf_type_id) {
+static inline void *array_slice_impl(void *arr, avant_int start, avant_int stop, uint64_t elem_size, uint32_t buf_type_id, int32_t site) {
   AvantArray *a = (AvantArray *)arr;
   AvantArray *r = NULL;
   avant_int n = a ? a->size : 0;
-  if (start < 0 || stop < start || stop > n) {
+  if (__builtin_expect(start < 0 || stop < start || stop > n, 0)) {
+    if (site >= 0) {
+      avant_trap_set_site(site);
+    }
     avant_trap_slice(start, stop, n);
   }
   if (stop > start) {
@@ -2226,12 +2229,14 @@ void avant_bwt_inverse(void *bwt_arr, void *next_arr, void *out_arr, avant_int s
 }
 
 /* Sited wrappers for trappable array operations. */
-/* gc-lint: holds nothing (returns callee result directly). */
+/* gc-lint: holds nothing (delegates to array_slice_impl). */
+void *avant_array_slice(void *arr, avant_int start, avant_int stop, uint64_t elem_size, uint32_t buf_type_id) {
+  return array_slice_impl(arr, start, stop, elem_size, buf_type_id, -1);
+}
+
+/* gc-lint: holds nothing (delegates to array_slice_impl, sets site only on trap). */
 void *avant_array_slice_at(void *arr, avant_int start, avant_int stop, uint64_t elem_size, uint32_t buf_type_id, int32_t site) {
-  avant_trap_set_site(site);
-  void *r = avant_array_slice(arr, start, stop, elem_size, buf_type_id);
-  avant_trap_clear_site();
-  return r;
+  return array_slice_impl(arr, start, stop, elem_size, buf_type_id, site);
 }
 
 /* gc-lint: holds nothing (returns callee result directly). */

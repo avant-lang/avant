@@ -144,12 +144,11 @@
  * of the side table gc_heap.cards. Settable at build time for a
  * measurement. */
 #ifndef CARD_SHIFT
-#define CARD_SHIFT 8
+#define CARD_SHIFT 6
 #endif
-/* 8 (256 bytes, 32 slots, a line) by measurement (the four
- * heap fixtures under the full stress mode 110.0 / 120.9 / 131.9 s at
- * 8 / 9 / 10, split_held.av 41.5 / 55.8 / 60.2 s; the default mode equal).
- * At most 10: each chunk's slice of the table is whole pages. */
+/* 6 (64 bytes, 8 slots, one CPU cache line): finer cards cut young-GC
+ * card scanning work on large mature pointer tables without raising peak
+ * RSS. At most 10: each chunk's slice of the table is whole pages. */
 #if CARD_SHIFT > 10
 #error "CARD_SHIFT above 10: a chunk's card slice would not be whole pages"
 #endif
@@ -2735,6 +2734,7 @@ void gc_collect(GcKind kind, int allow_move, GcWhy why);
 void gc_limit_collect_pending(void);
 void gc_region_limit_check(uint64_t bytes);
 void gc_maybe_collect(void);
+void gc_maybe_collect_large(uint64_t need, int already_collected);
 int gc_finalizers_has_pending(void);
 void gc_finalizers_run_pending(void);
 void gc_stress_point(void);
@@ -3115,8 +3115,8 @@ static inline uint64_t gc_card_index(const void *a) {
 
 /* A mutator's mark of card C: a relaxed atomic byte store. Threads mark
  * cards of one buffer without a common lock (the bodies of a .parallel
- * store their results into one large buffer, and two slots 256 bytes
- * apart share a card), so a plain store beside another thread's is a
+ * store their results into one large buffer, and two slots within
+ * CARD_SIZE bytes share a card), so a plain store beside another thread's is a
  * data race by C's rules, though both write 1; the relaxed store is the
  * same one-byte move on x86-64. Only a collection clears a card or reads
  * one, with every other thread stopped, so no order is needed. */

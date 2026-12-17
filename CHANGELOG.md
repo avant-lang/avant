@@ -1,5 +1,26 @@
 # Avant Language changelog
 
+## 0.77.0 - 2026-12-16
+
+### Added
+
+* `std.msgpack` (`lib/std/msgpack.av`): pure-Avant MessagePack streaming encoder (`Packer`, writing directly into `Buf`), zero-copy streaming decoder (`Unpacker`, with UTF-8 validation, exact IEEE-754 `float32`/`float64` decoding, and iterative depth-bounded `skip`), and bounded GC-managed DOM parser (`parse` / `Node` with byte, node-count, and nesting-depth caps), with zero C dependencies.
+* `std.lz4` (`lib/std/lz4.av`, `runtime/avant_lz4.c`, `runtime/third_party/lz4/`): standard LZ4 frame (`compress`, `decompress`) and raw block (`compress_block`, `compress_block_hc`, `decompress_block`) compression backed by vendored `lz4/lz4` v1.11.1 (`lib/` only, BSD-2-Clause), linked on demand with strict `max_size` decompression caps (`9.7×` faster than `std.zlib` on 1 MB payloads).
+* `std.digest` (`lib/std/digest.av`, `runtime/avant_digest.c`, `runtime/third_party/xxhash/`, `runtime/third_party/blake3/`): added `xxh3_64`, `xxh3_64_seeded`, `xxh3_128`, `xxh3_128_hex` (vendored `xxHash` v0.8.3, ~16.7 GB/s) and `blake3`, `blake3_hex`, `blake3_keyed`, `blake3_derive_key` (vendored `BLAKE3` 1.8.9, baseline SSE2 + portable C11 fallback, ~1.06 GB/s, with secret state wiping and NUL-safe context strings).
+
+### Performance
+
+* Float-to-string (`runtime/avant_str.c`, `runtime/avant_buf.c`, `runtime/third_party/zmij/`): replaced the vendored `yyjson` Schubfach excerpt (`f64_to_dec.h`) with the vendored `vitaut/zmij` pure-C11 port (`1.50×` faster on `avant_fmt_float_text` and `5.94×` faster on `zmij_write_fixed` vs `snprintf`, verified 0 diffs across 1M random IEEE-754 bit patterns), and normalized negative NaN to `"nan"` in `avant_str_fmt_float` and `avant_buf_push_fmt_f`.
+* Integer/float formatting fast paths (`runtime/avant_io.c`, `compiler/prelude_src.av`): switched `avant_out_i64`/`avant_out_u64` to the 200-byte two-digit `avant_fmt_u64` table and added a zero-allocation shift/mask fast path in `__avant_digits` for power-of-2 bases (2, 8, 16).
+* LLVM `Buf.push_byte` register promotion (`compiler/llvm/emit_core.av`, `compiler/llvm/emit_gc.av`, `compiler/llvm/emit.av`): promoted `size`, `cap`, and `data` header fields of `push_byte`-only `Buf` locals into registers across tight loops (`Serialize::Varint` 2.559 s → 2.245 s, −12.3%, now below 2.0× C; `Serialize::MsgPack` 1.882 s → 1.863 s).
+* Garbage collector & array slicing (`runtime/avant_gc_collect.c`, `runtime/avant_gc_alloc.c`, `runtime/avant_gc_internal.h`, `runtime/avant_array.c`): added prospective pre-LOS collection (`gc_maybe_collect_large`) and capped young-generation growth on small mature heaps (`Text::AhoCorasick` peak RSS 60.7 → 25.1 MB, −58.6%, time 1.635 s → 1.575 s; `Db::BTree` RSS −20.8%; `Graph::MST` RSS −13.2%); lowered GC card size from 256 B to 64 B (`CARD_SHIFT = 6`, one cache line) and deferred `avant_array_slice_at` trap-site writes to the cold bounds-error branch (`Service::LargeHeap` 4.945 s → 4.801 s, −2.9%; Valk GC 0.548 s → 0.531 s, −3.1%, Scenario 3 −7.8%). Tradeoff note: pre-LOS collection triggers extra full collections when large buffers are overwritten while live (`Template::Regex` 1.217 s → 1.420 s and `Template::Parse` 1.112 s → 1.206 s; both still win against all reference languages); removing the pre-LOS mature trigger recovered `Template::Parse` to 1.111 s but regressed `Text::AhoCorasick` RSS back to 43.2 MB (+72%), so the memory-saving behavior was retained.
+
+### Changed
+
+* Full release benchmark results (`BENCHMARKS.md`, `README.md`): LangArena 50 tasks in 80.696 s (37/50 wins, up from 36/50 in v0.76.0; 24.2 MB average peak RSS; 12.955 s total compile time; 1.71×–3.86× faster than C, Rust, Crystal, and Go); 52-task held-out second half in 84.235 s (down from 84.550 s in v0.76.0; 44.4 MB average peak RSS; 13/52 wins, up from 12/52; 164.931 s combined across all 102 tasks, 1.38×–2.63× faster than the five references; 16.26 s compile time); HTTP/WebSocket at 348,867 req/s (A8), 4,169,783 req/s (16-pipelined, `ulimit -n 65536`, 4.2 MB RSS), and 78,054 msg/s WS; Valk GC 0.531 s (`--release`, 85.7 MB RSS); `std.sqlite` 347 ms; `std.tls` 1,127 ms.
+* Verification summary: added dedicated regression suites for pre-LOS GC sizing, integer/float formatting and negative-NaN normalization, `Buf.push_byte` register promotion, 64-byte card marking and `Array.slice`, `std.msgpack`, `std.lz4`, and `std.digest` XXH3/BLAKE3 (277 Avant test suites, 31,403 tests; plus 12 ecosystem suites, 1,188 tests), verified with byte-identical bootstrap fixed point (`C' = D'`), ASan/UBSan/TSan, and GC verify/stress runs.
+* The compiler is built from v0.76.0.
+
 ## 0.76.0 - 2026-12-16
 
 ### Performance

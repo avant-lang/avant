@@ -1,0 +1,106 @@
+// Regression tests for integer/float formatting fast paths:
+// - avant_out_i64 / avant_out_u64 (print / eprint via avant_fmt_u64)
+// - avant_fmt_float_text scientific-notation exponent formatting (inline avant_fmt_d2)
+// - Int/Int32/UInt32/UInt64.to_s(base) power-of-2 shift/mask fast path (bases 2, 8, 16)
+
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("float-scientific-exponents", () {
+    // 1-digit, 2-digit, and 3-digit positive and negative exponents
+    t.check_eq("${1e-7}", "1e-7", "1e-7")
+    t.check_eq("${-1e-7}", "-1e-7", "-1e-7")
+    t.check_eq("${1.5e-10}", "1.5e-10", "1.5e-10")
+    t.check_eq("${1.25e-100}", "1.25e-100", "1.25e-100")
+    t.check_eq("${5e-324}", "5e-324", "smallest subnormal 5e-324")
+    t.check_eq("${1e21}", "1e21", "1e21")
+    t.check_eq("${-2.5e25}", "-2.5e25", "-2.5e25")
+    t.check_eq("${1.25e100}", "1.25e100", "1.25e100")
+    t.check_eq("${1.7976931348623157e308}", "1.7976931348623157e308", "DBL_MAX")
+    t.check_eq("${-1.7976931348623157e308}", "-1.7976931348623157e308", "-DBL_MAX")
+  })
+
+  t.test("float-fixed-band-and-specials", () {
+    // Whole numbers keep trailing .0; fixed band covers (-6, 21]
+    t.check_eq("${0.0}", "0.0", "0.0")
+    t.check_eq("${-0.0}", "-0.0", "-0.0")
+    t.check_eq("${1.0}", "1.0", "1.0")
+    t.check_eq("${-42.0}", "-42.0", "-42.0")
+    t.check_eq("${0.000001}", "0.000001", "1e-6 stays fixed")
+    t.check_eq("${0.00001}", "0.00001", "1e-5 stays fixed")
+    t.check_eq("${0.0001}", "0.0001", "1e-4 stays fixed")
+    t.check_eq("${1e15}", "1000000000000000.0", "1e15 stays fixed with .0")
+    t.check_eq("${1e16}", "10000000000000000.0", "1e16 stays fixed with .0")
+    t.check_eq("${1e20}", "100000000000000000000.0", "1e20 stays fixed with .0")
+    // Specials: NaN (positive and negative) -> nan; inf / -inf
+    nan_pos = 0.0 / 0.0
+    nan_neg = -nan_pos
+    inf_pos = 1.0 / 0.0
+    inf_neg = -1.0 / 0.0
+    t.check_eq("${nan_pos}", "nan", "NaN")
+    t.check_eq("${nan_neg}", "nan", "-NaN normalizes to nan")
+    t.check_eq("${inf_pos}", "inf", "Inf")
+    t.check_eq("${inf_neg}", "-inf", "-Inf")
+    // Fixed precision formatting (including zmij_write_fixed fallback for prec > 16 and large values)
+    t.check_eq(fmt_float(1.5, 0), "2", "1.5 prec 0 ties to even")
+    t.check_eq(fmt_float(2.5, 0), "2", "2.5 prec 0 ties to even")
+    t.check_eq(fmt_float(3.14159265, 4), "3.1416", "pi prec 4")
+    t.check_eq(fmt_float(1.5, 20), "1.50000000000000000000", "1.5 prec 20 via zmij_write_fixed")
+    t.check_eq(fmt_float(1e25, 2), "10000000000000000905969664.00", "1e25 prec 2 via zmij_write_fixed")
+    t.check_eq(fmt_float(inf_pos, 2), "inf", "Inf prec 2")
+    t.check_eq(fmt_float(inf_neg, 2), "-inf", "-Inf prec 2")
+    t.check_eq(fmt_float(nan_pos, 2), "nan", "NaN prec 2")
+    t.check_eq(fmt_float(nan_neg, 2), "nan", "-NaN prec 2 normalizes to nan")
+    t.check_eq(fmt_float(nan_neg, 20), "nan", "-NaN prec 20 normalizes to nan")
+    b = Buf.new()
+    b.push_fmt_f(nan_neg, 2)
+    t.check_eq(b.to_s(), "nan", "Buf.push_fmt_f -NaN normalizes to nan")
+  })
+
+  t.test("int-to-s-power-of-2-bases", () {
+    t.check_eq((0).to_s(2), "0", "0 base 2")
+    t.check_eq((0).to_s(8), "0", "0 base 8")
+    t.check_eq((0).to_s(16), "0", "0 base 16")
+    t.check_eq((0u64).to_s(2), "0", "0u64 base 2")
+    t.check_eq((0u64).to_s(8), "0", "0u64 base 8")
+    t.check_eq((0u64).to_s(16), "0", "0u64 base 16")
+
+    t.check_eq((1).to_s(2), "1", "1 base 2")
+    t.check_eq((255).to_s(2), "11111111", "255 base 2")
+    t.check_eq((255).to_s(8), "377", "255 base 8")
+    t.check_eq((255).to_s(16), "ff", "255 base 16")
+    t.check_eq((0xdeadbeef).to_s(16), "deadbeef", "0xdeadbeef base 16")
+    t.check_eq((-1).to_s(16), "-1", "-1 base 16")
+    t.check_eq((-255).to_s(2), "-11111111", "-255 base 2")
+    t.check_eq((-255).to_s(8), "-377", "-255 base 8")
+
+    // Boundary values: INT64_MAX, INT64_MIN, UINT64_MAX
+    i64_max = 9223372036854775807
+    i64_min = -9223372036854775807 - 1
+    u64_max = 18446744073709551615u64
+    t.check_eq(i64_max.to_s(16), "7fffffffffffffff", "INT64_MAX base 16")
+    t.check_eq(i64_min.to_s(16), "-8000000000000000", "INT64_MIN base 16")
+    t.check_eq(u64_max.to_s(16), "ffffffffffffffff", "UINT64_MAX base 16")
+    t.check_eq(u64_max.to_s(8), "1777777777777777777777", "UINT64_MAX base 8")
+    t.check_eq(u64_max.to_s(2), "1111111111111111111111111111111111111111111111111111111111111111", "UINT64_MAX base 2")
+
+    // Non-power-of-2 bases still work identically
+    t.check_eq((0).to_s(10), "0", "0 base 10")
+    t.check_eq((35).to_s(36), "z", "35 base 36")
+    t.check_eq((-1295).to_s(36), "-zz", "-1295 base 36")
+  })
+
+  t.test("int-uint-out-formatting", () {
+    // Exercise avant_fmt_u64 paths for 0, small, negative, INT64_MIN, UINT64_MAX
+    i64_min = -9223372036854775807 - 1
+    u64_max = 18446744073709551615u64
+    t.check_eq("${0}", "0", "0")
+    t.check_eq("${-1}", "-1", "-1")
+    t.check_eq("${i64_min}", "-9223372036854775808", "INT64_MIN")
+    t.check_eq("${u64_max}", "18446744073709551615", "UINT64_MAX")
+  })
+
+  t.finish()
+}

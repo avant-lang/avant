@@ -1,0 +1,927 @@
+// std.msgpack: Pure-Avant MessagePack encoder and decoder.
+//
+// Zero C dependencies, zero manual memory management, zero FFI boundary overhead:
+// - Packer: streaming encoder writing directly into an Avant Buf.
+// - Unpacker: zero-copy streaming decoder reading directly from Bytes.
+// - parse(data, max_bytes, max_nodes, max_depth): bounded GC-managed DOM (Node).
+
+pub enum MsgPackError: Error {
+  invalid_data
+  eof
+  too_deep
+  too_large
+  type_mismatch
+
+  pub fn message: String {
+    switch self {
+      case invalid_data { "invalid MessagePack data" }
+      case eof { "unexpected end of MessagePack input" }
+      case too_deep { "MessagePack nesting depth limit exceeded" }
+      case too_large { "MessagePack size or node limit exceeded" }
+      case type_mismatch { "MessagePack value type mismatch" }
+    }
+  }
+}
+
+pub enum MsgPackKind {
+  nil_val = 1
+  bool
+  int
+  uint
+  float
+  str
+  bin
+  array
+  map
+}
+
+// Convert IEEE-754 binary32 bit pattern (in low 32 bits) to exact Float64.
+fn f32_bits_to_f64(bits: Int): Float64 {
+  sign = ((bits >> 31) & 1).to_u64() << 63u64
+  exp = (bits >> 23) & 255
+  frac = bits & 8388607
+  if exp == 255 {
+    // Inf or NaN
+    f64_bits = sign | (2047u64 << 52u64) | (frac.to_u64() << 29u64)
+    return Float64.from_bits(f64_bits)
+  }
+  if exp == 0 {
+    if frac == 0 {
+      return Float64.from_bits(sign)
+    }
+    // Subnormal binary32 -> normalized binary64
+    m = frac
+    e = -126
+    while (m & 8388608) == 0 {
+      m = m << 1
+      e = e - 1
+    }
+    m = m & 8388607
+    f64_exp = (e + 1023).to_u64() << 52u64
+    return Float64.from_bits(sign | f64_exp | (m.to_u64() << 29u64))
+  }
+  f64_exp = (exp - 127 + 1023).to_u64() << 52u64
+  Float64.from_bits(sign | f64_exp | (frac.to_u64() << 29u64))
+}
+
+// =========================================================================
+// Packer (streaming encoder directly over Buf)
+// =========================================================================
+
+pub class Packer {
+  pub buf: Buf
+
+  fn initialize(self.buf) {
+  }
+
+  pub fn write_nil {
+    self.buf.push_byte(0xc0)
+  }
+
+  pub fn write_bool(v: Bool) {
+    self.buf.push_byte(if v { 0xc3 } else { 0xc2 })
+  }
+
+  pub fn write_int(v: Int) {
+    if v >= 0 {
+      if v <= 127 {
+        self.buf.push_byte(v)
+      } else if v <= 255 {
+        self.buf.push_byte(0xcc)
+        self.buf.push_byte(v)
+      } else if v <= 65535 {
+        self.buf.push_byte(0xcd)
+        self.buf.push_u16_be(v)
+      } else if v <= 4294967295 {
+        self.buf.push_byte(0xce)
+        self.buf.push_i32_be(v)
+      } else {
+        self.buf.push_byte(0xd3)
+        self.buf.push_i64_be(v)
+      }
+    } else {
+      if v >= -32 {
+        self.buf.push_byte(v & 255)
+      } else if v >= -128 {
+        self.buf.push_byte(0xd0)
+        self.buf.push_byte(v & 255)
+      } else if v >= -32768 {
+        self.buf.push_byte(0xd1)
+        self.buf.push_u16_be(v & 65535)
+      } else if v >= -2147483648 {
+        self.buf.push_byte(0xd2)
+        self.buf.push_i32_be(v)
+      } else {
+        self.buf.push_byte(0xd3)
+        self.buf.push_i64_be(v)
+      }
+    }
+  }
+
+  pub fn write_u64(v: UInt64) {
+    if v <= 127u64 {
+      self.buf.push_byte(v.to_i())
+    } else if v <= 255u64 {
+      self.buf.push_byte(0xcc)
+      self.buf.push_byte(v.to_i())
+    } else if v <= 65535u64 {
+      self.buf.push_byte(0xcd)
+      self.buf.push_u16_be(v.to_i())
+    } else if v <= 4294967295u64 {
+      self.buf.push_byte(0xce)
+      self.buf.push_i32_be(v.to_i())
+    } else {
+      self.buf.push_byte(0xcf)
+      self.buf.push_i64_be(v.wrap_i())
+    }
+  }
+
+  pub fn write_f64(v: Float64) {
+    self.buf.push_byte(0xcb)
+    self.buf.push_f64_be(v)
+  }
+
+  pub fn write_str(s: String) {
+    n = s.size
+    if n <= 31 {
+      self.buf.push_byte(0xa0 | n)
+    } else if n <= 255 {
+      self.buf.push_byte(0xd9)
+      self.buf.push_byte(n)
+    } else if n <= 65535 {
+      self.buf.push_byte(0xda)
+      self.buf.push_u16_be(n)
+    } else {
+      self.buf.push_byte(0xdb)
+      self.buf.push_i32_be(n)
+    }
+    self.buf.push_str(s)
+  }
+
+  pub fn write_bin(b: Bytes) {
+    n = b.size
+    if n <= 255 {
+      self.buf.push_byte(0xc4)
+      self.buf.push_byte(n)
+    } else if n <= 65535 {
+      self.buf.push_byte(0xc5)
+      self.buf.push_u16_be(n)
+    } else {
+      self.buf.push_byte(0xc6)
+      self.buf.push_i32_be(n)
+    }
+    self.buf.push_bytes(b)
+  }
+
+  pub fn start_array(count: Int): Void | MsgPackError {
+    if count < 0 || count > 4294967295 {
+      return MsgPackError.too_large
+    }
+    if count <= 15 {
+      self.buf.push_byte(0x90 | count)
+    } else if count <= 65535 {
+      self.buf.push_byte(0xdc)
+      self.buf.push_u16_be(count)
+    } else {
+      self.buf.push_byte(0xdd)
+      self.buf.push_i32_be(count)
+    }
+  }
+
+  pub fn start_map(count: Int): Void | MsgPackError {
+    if count < 0 || count > 4294967295 {
+      return MsgPackError.too_large
+    }
+    if count <= 15 {
+      self.buf.push_byte(0x80 | count)
+    } else if count <= 65535 {
+      self.buf.push_byte(0xde)
+      self.buf.push_u16_be(count)
+    } else {
+      self.buf.push_byte(0xdf)
+      self.buf.push_i32_be(count)
+    }
+  }
+
+  pub fn reset {
+    self.buf.clear()
+  }
+
+  pub fn to_bytes: Bytes {
+    self.buf.to_bytes()
+  }
+
+  pub fn finish: Bytes {
+    self.buf.to_bytes()
+  }
+}
+
+// =========================================================================
+// Unpacker (zero-copy streaming decoder directly over Bytes)
+// =========================================================================
+
+pub class Unpacker {
+  data: Bytes
+  pos: Int = 0
+
+  fn initialize(self.data) {
+  }
+
+  pub fn remaining: Int {
+    self.data.size - self.pos
+  }
+
+  fn need(n: Int): Void | MsgPackError {
+    if n < 0 || self.pos + n > self.data.size {
+      return MsgPackError.eof
+    }
+  }
+
+  fn read_u8: Int | MsgPackError {
+    self.need(1)?
+    b = self.data[self.pos]
+    self.pos = self.pos + 1
+    b
+  }
+
+  fn read_u16: Int | MsgPackError {
+    self.need(2)?
+    v = self.data.read_u16_be(self.pos)
+    self.pos = self.pos + 2
+    v
+  }
+
+  fn read_u32: Int | MsgPackError {
+    self.need(4)?
+    v = self.data.read_u32_be(self.pos)
+    self.pos = self.pos + 4
+    v
+  }
+
+  pub fn peek_kind: MsgPackKind | MsgPackError {
+    self.need(1)?
+    tag = self.data[self.pos]
+    if tag <= 0x7f {
+      return MsgPackKind.uint
+    }
+    if tag >= 0x80 && tag <= 0x8f {
+      return MsgPackKind.map
+    }
+    if tag >= 0x90 && tag <= 0x9f {
+      return MsgPackKind.array
+    }
+    if tag >= 0xa0 && tag <= 0xbf {
+      return MsgPackKind.str
+    }
+    if tag >= 0xe0 {
+      return MsgPackKind.int
+    }
+    switch tag {
+      case 0xc0 { MsgPackKind.nil_val }
+      case 0xc2 { MsgPackKind.bool }
+      case 0xc3 { MsgPackKind.bool }
+      case 0xc4 { MsgPackKind.bin }
+      case 0xc5 { MsgPackKind.bin }
+      case 0xc6 { MsgPackKind.bin }
+      case 0xca { MsgPackKind.float }
+      case 0xcb { MsgPackKind.float }
+      case 0xcc { MsgPackKind.uint }
+      case 0xcd { MsgPackKind.uint }
+      case 0xce { MsgPackKind.uint }
+      case 0xcf { MsgPackKind.uint }
+      case 0xd0 { MsgPackKind.int }
+      case 0xd1 { MsgPackKind.int }
+      case 0xd2 { MsgPackKind.int }
+      case 0xd3 { MsgPackKind.int }
+      case 0xd9 { MsgPackKind.str }
+      case 0xda { MsgPackKind.str }
+      case 0xdb { MsgPackKind.str }
+      case 0xdc { MsgPackKind.array }
+      case 0xdd { MsgPackKind.array }
+      case 0xde { MsgPackKind.map }
+      case 0xdf { MsgPackKind.map }
+      else { MsgPackError.invalid_data }
+    }
+  }
+
+  pub fn read_nil: Void | MsgPackError {
+    tag = self.read_u8()?
+    if tag != 0xc0 {
+      return MsgPackError.type_mismatch
+    }
+  }
+
+  pub fn read_bool: Bool | MsgPackError {
+    tag = self.read_u8()?
+    if tag == 0xc2 {
+      return false
+    }
+    if tag == 0xc3 {
+      return true
+    }
+    MsgPackError.type_mismatch
+  }
+
+  pub fn read_int: Int | MsgPackError {
+    tag = self.read_u8()?
+    if tag <= 0x7f {
+      return tag
+    }
+    if tag >= 0xe0 {
+      return tag - 256
+    }
+    switch tag {
+      case 0xcc {
+        return self.read_u8()?
+      }
+      case 0xcd {
+        return self.read_u16()?
+      }
+      case 0xce {
+        return self.read_u32()?
+      }
+      case 0xcf {
+        self.need(8)?
+        u = self.data.read_u64_be(self.pos)
+        self.pos = self.pos + 8
+        if u > 9223372036854775807u64 {
+          return MsgPackError.type_mismatch
+        }
+        return u.to_i()
+      }
+      case 0xd0 {
+        b = self.read_u8()?
+        return if b >= 128 { b - 256 } else { b }
+      }
+      case 0xd1 {
+        u = self.read_u16()?
+        return if u >= 32768 { u - 65536 } else { u }
+      }
+      case 0xd2 {
+        self.need(4)?
+        v = self.data.read_i32_be(self.pos)
+        self.pos = self.pos + 4
+        return v
+      }
+      case 0xd3 {
+        self.need(8)?
+        v = self.data.read_i64_be(self.pos)
+        self.pos = self.pos + 8
+        return v
+      }
+      else {
+        return MsgPackError.type_mismatch
+      }
+    }
+  }
+
+  pub fn read_u64: UInt64 | MsgPackError {
+    tag = self.read_u8()?
+    if tag <= 0x7f {
+      return tag.to_u64()
+    }
+    switch tag {
+      case 0xcc {
+        v = self.read_u8()?
+        return v.to_u64()
+      }
+      case 0xcd {
+        v = self.read_u16()?
+        return v.to_u64()
+      }
+      case 0xce {
+        v = self.read_u32()?
+        return v.to_u64()
+      }
+      case 0xcf {
+        self.need(8)?
+        v = self.data.read_u64_be(self.pos)
+        self.pos = self.pos + 8
+        return v
+      }
+      case 0xd0 {
+        b = self.read_u8()?
+        if b >= 128 {
+          return MsgPackError.type_mismatch
+        }
+        return b.to_u64()
+      }
+      case 0xd1 {
+        u = self.read_u16()?
+        if u >= 32768 {
+          return MsgPackError.type_mismatch
+        }
+        return u.to_u64()
+      }
+      case 0xd2 {
+        self.need(4)?
+        v = self.data.read_i32_be(self.pos)
+        self.pos = self.pos + 4
+        if v < 0 {
+          return MsgPackError.type_mismatch
+        }
+        return v.to_u64()
+      }
+      case 0xd3 {
+        self.need(8)?
+        v = self.data.read_i64_be(self.pos)
+        self.pos = self.pos + 8
+        if v < 0 {
+          return MsgPackError.type_mismatch
+        }
+        return v.to_u64()
+      }
+      else {
+        return MsgPackError.type_mismatch
+      }
+    }
+  }
+
+  pub fn read_f64: Float64 | MsgPackError {
+    tag = self.read_u8()?
+    if tag == 0xcb {
+      self.need(8)?
+      v = self.data.read_f64_be(self.pos)
+      self.pos = self.pos + 8
+      return v
+    }
+    if tag == 0xca {
+      bits = self.read_u32()?
+      return f32_bits_to_f64(bits)
+    }
+    MsgPackError.type_mismatch
+  }
+
+  fn read_str_len: Int | MsgPackError {
+    tag = self.read_u8()?
+    if tag >= 0xa0 && tag <= 0xbf {
+      return tag & 0x1f
+    }
+    if tag == 0xd9 {
+      return self.read_u8()?
+    }
+    if tag == 0xda {
+      return self.read_u16()?
+    }
+    if tag == 0xdb {
+      return self.read_u32()?
+    }
+    MsgPackError.type_mismatch
+  }
+
+  pub fn read_str(max_len: Int = 16777216): String | MsgPackError {
+    n = self.read_str_len()?
+    if max_len > 0 && n > max_len {
+      return MsgPackError.too_large
+    }
+    self.need(n)?
+    bs = self.data.slice(self.pos, self.pos + n)
+    self.pos = self.pos + n
+    if s = String.from_utf8(bs) {
+      return s
+    }
+    MsgPackError.invalid_data
+  }
+
+  pub fn read_bin(max_len: Int = 67108864): Bytes | MsgPackError {
+    tag = self.read_u8()?
+    n = if tag == 0xc4 {
+      self.read_u8()?
+    } else if tag == 0xc5 {
+      self.read_u16()?
+    } else if tag == 0xc6 {
+      self.read_u32()?
+    } else {
+      return MsgPackError.type_mismatch
+    }
+    if max_len > 0 && n > max_len {
+      return MsgPackError.too_large
+    }
+    self.need(n)?
+    bs = self.data.slice(self.pos, self.pos + n)
+    self.pos = self.pos + n
+    bs
+  }
+
+  pub fn read_array_len: Int | MsgPackError {
+    tag = self.read_u8()?
+    if tag >= 0x90 && tag <= 0x9f {
+      return tag & 0x0f
+    }
+    if tag == 0xdc {
+      return self.read_u16()?
+    }
+    if tag == 0xdd {
+      return self.read_u32()?
+    }
+    MsgPackError.type_mismatch
+  }
+
+  pub fn read_map_len: Int | MsgPackError {
+    tag = self.read_u8()?
+    if tag >= 0x80 && tag <= 0x8f {
+      return tag & 0x0f
+    }
+    if tag == 0xde {
+      return self.read_u16()?
+    }
+    if tag == 0xdf {
+      return self.read_u32()?
+    }
+    MsgPackError.type_mismatch
+  }
+
+  // Iterative depth-bounded skip: never recurses on the call stack.
+  pub fn skip(max_depth: Int = 128): Void | MsgPackError {
+    lim = if max_depth < 1 { 128 } else if max_depth > 4096 { 4096 } else { max_depth }
+    stack: Array(Int) = [1]
+    while stack.size > 0 {
+      top_idx = stack.size - 1
+      rem = stack[top_idx]
+      if rem == 0 {
+        _ = stack.pop()
+        continue
+      }
+      stack[top_idx] = rem - 1
+      tag = self.read_u8()?
+      if tag <= 0x7f || tag >= 0xe0 || tag == 0xc0 || tag == 0xc2 || tag == 0xc3 {
+        continue
+      }
+      if tag >= 0xa0 && tag <= 0xbf {
+        n = tag & 0x1f
+        self.need(n)?
+        self.pos = self.pos + n
+        continue
+      }
+      if tag >= 0x90 && tag <= 0x9f {
+        if stack.size > lim {
+          return MsgPackError.too_deep
+        }
+        n = tag & 0x0f
+        if n > 0 {
+          stack.push(n)
+        }
+        continue
+      }
+      if tag >= 0x80 && tag <= 0x8f {
+        if stack.size > lim {
+          return MsgPackError.too_deep
+        }
+        n = tag & 0x0f
+        if n > 0 {
+          stack.push(n * 2)
+        }
+        continue
+      }
+      switch tag {
+        case 0xcc {
+          self.need(1)?
+          self.pos = self.pos + 1
+        }
+        case 0xd0 {
+          self.need(1)?
+          self.pos = self.pos + 1
+        }
+        case 0xcd {
+          self.need(2)?
+          self.pos = self.pos + 2
+        }
+        case 0xd1 {
+          self.need(2)?
+          self.pos = self.pos + 2
+        }
+        case 0xca {
+          self.need(4)?
+          self.pos = self.pos + 4
+        }
+        case 0xce {
+          self.need(4)?
+          self.pos = self.pos + 4
+        }
+        case 0xd2 {
+          self.need(4)?
+          self.pos = self.pos + 4
+        }
+        case 0xcb {
+          self.need(8)?
+          self.pos = self.pos + 8
+        }
+        case 0xcf {
+          self.need(8)?
+          self.pos = self.pos + 8
+        }
+        case 0xd3 {
+          self.need(8)?
+          self.pos = self.pos + 8
+        }
+        case 0xc4 {
+          n = self.read_u8()?
+          self.need(n)?
+          self.pos = self.pos + n
+        }
+        case 0xd9 {
+          n = self.read_u8()?
+          self.need(n)?
+          self.pos = self.pos + n
+        }
+        case 0xc5 {
+          n = self.read_u16()?
+          self.need(n)?
+          self.pos = self.pos + n
+        }
+        case 0xda {
+          n = self.read_u16()?
+          self.need(n)?
+          self.pos = self.pos + n
+        }
+        case 0xc6 {
+          n = self.read_u32()?
+          self.need(n)?
+          self.pos = self.pos + n
+        }
+        case 0xdb {
+          n = self.read_u32()?
+          self.need(n)?
+          self.pos = self.pos + n
+        }
+        case 0xdc {
+          if stack.size > lim {
+            return MsgPackError.too_deep
+          }
+          n = self.read_u16()?
+          if n > 0 {
+            stack.push(n)
+          }
+        }
+        case 0xdd {
+          if stack.size > lim {
+            return MsgPackError.too_deep
+          }
+          n = self.read_u32()?
+          if n > 0 {
+            stack.push(n)
+          }
+        }
+        case 0xde {
+          if stack.size > lim {
+            return MsgPackError.too_deep
+          }
+          n = self.read_u16()?
+          if n > 0 {
+            stack.push(n * 2)
+          }
+        }
+        case 0xdf {
+          if stack.size > lim {
+            return MsgPackError.too_deep
+          }
+          n = self.read_u32()?
+          if n > 0 {
+            stack.push(n * 2)
+          }
+        }
+        else {
+          return MsgPackError.invalid_data
+        }
+      }
+    }
+  }
+}
+
+// =========================================================================
+// GC-managed DOM (Node) with strict byte, node-count, and nesting-depth caps
+// =========================================================================
+
+pub class Node {
+  kind_val: MsgPackKind
+  bool_val: Bool = false
+  int_val: Int = 0
+  u64_val: UInt64 = 0u64
+  f64_val: Float64 = 0.0
+  str_val: String = ""
+  bin_val: Bytes = "".bytes
+  arr_val: Array(Node) = []
+  map_keys: Array(Node) = []
+  map_vals: Array(Node) = []
+
+  fn initialize(self.kind_val) {
+  }
+
+  pub fn kind: MsgPackKind {
+    self.kind_val
+  }
+
+  pub fn is_nil: Bool {
+    self.kind_val == MsgPackKind.nil_val
+  }
+
+  pub fn as_bool: Bool? {
+    if self.kind_val == MsgPackKind.bool {
+      return self.bool_val
+    }
+    nil
+  }
+
+  pub fn as_int: Int? {
+    if self.kind_val == MsgPackKind.int {
+      return self.int_val
+    }
+    if self.kind_val == MsgPackKind.uint && self.u64_val <= 9223372036854775807u64 {
+      return self.u64_val.to_i()
+    }
+    nil
+  }
+
+  pub fn as_u64: UInt64? {
+    if self.kind_val == MsgPackKind.uint {
+      return self.u64_val
+    }
+    if self.kind_val == MsgPackKind.int && self.int_val >= 0 {
+      return self.int_val.to_u64()
+    }
+    nil
+  }
+
+  pub fn as_f64: Float64? {
+    switch self.kind_val {
+      case float { self.f64_val }
+      case int { self.int_val.to_f() }
+      case uint { self.u64_val.to_f() }
+      else { nil }
+    }
+  }
+
+  pub fn as_str: String? {
+    if self.kind_val == MsgPackKind.str {
+      return self.str_val
+    }
+    nil
+  }
+
+  pub fn as_bin: Bytes? {
+    if self.kind_val == MsgPackKind.bin {
+      return self.bin_val
+    }
+    nil
+  }
+
+  pub fn size: Int {
+    switch self.kind_val {
+      case array { self.arr_val.size }
+      case map { self.map_keys.size }
+      case str { self.str_val.size }
+      case bin { self.bin_val.size }
+      else { 0 }
+    }
+  }
+
+  pub fn at(idx: Int): Node? {
+    if self.kind_val == MsgPackKind.array && idx >= 0 && idx < self.arr_val.size {
+      return self.arr_val[idx]
+    }
+    nil
+  }
+
+  pub fn key_at(idx: Int): Node? {
+    if self.kind_val == MsgPackKind.map && idx >= 0 && idx < self.map_keys.size {
+      return self.map_keys[idx]
+    }
+    nil
+  }
+
+  pub fn val_at(idx: Int): Node? {
+    if self.kind_val == MsgPackKind.map && idx >= 0 && idx < self.map_vals.size {
+      return self.map_vals[idx]
+    }
+    nil
+  }
+
+  pub fn get(key: String): Node? {
+    if self.kind_val != MsgPackKind.map {
+      return nil
+    }
+    i = 0
+    while i < self.map_keys.size {
+      k = self.map_keys[i]
+      if k.kind_val == MsgPackKind.str && k.str_val == key {
+        return self.map_vals[i]
+      }
+      i = i + 1
+    }
+    nil
+  }
+}
+
+class ParseBudget {
+  rem_nodes: Int
+  max_depth: Int
+
+  fn initialize(self.rem_nodes, self.max_depth) {
+  }
+}
+
+fn parse_node(u: Unpacker, budget: ParseBudget, depth: Int): Node | MsgPackError {
+  if budget.rem_nodes <= 0 {
+    return MsgPackError.too_large
+  }
+  budget.rem_nodes = budget.rem_nodes - 1
+  k = u.peek_kind()?
+  switch k {
+    case nil_val {
+      u.read_nil()?
+      return Node.new(MsgPackKind.nil_val)
+    }
+    case bool {
+      n = Node.new(MsgPackKind.bool)
+      n.bool_val = u.read_bool()?
+      return n
+    }
+    case int {
+      n = Node.new(MsgPackKind.int)
+      n.int_val = u.read_int()?
+      return n
+    }
+    case uint {
+      n = Node.new(MsgPackKind.uint)
+      n.u64_val = u.read_u64()?
+      return n
+    }
+    case float {
+      n = Node.new(MsgPackKind.float)
+      n.f64_val = u.read_f64()?
+      return n
+    }
+    case str {
+      n = Node.new(MsgPackKind.str)
+      n.str_val = u.read_str()?
+      return n
+    }
+    case bin {
+      n = Node.new(MsgPackKind.bin)
+      n.bin_val = u.read_bin()?
+      return n
+    }
+    case array {
+      if depth + 1 > budget.max_depth {
+        return MsgPackError.too_deep
+      }
+      cnt = u.read_array_len()?
+      if cnt > budget.rem_nodes {
+        return MsgPackError.too_large
+      }
+      n = Node.new(MsgPackKind.array)
+      i = 0
+      while i < cnt {
+        n.arr_val.push(parse_node(u, budget, depth + 1)?)
+        i = i + 1
+      }
+      return n
+    }
+    case map {
+      if depth + 1 > budget.max_depth {
+        return MsgPackError.too_deep
+      }
+      cnt = u.read_map_len()?
+      if cnt > budget.rem_nodes / 2 {
+        return MsgPackError.too_large
+      }
+      n = Node.new(MsgPackKind.map)
+      i = 0
+      while i < cnt {
+        n.map_keys.push(parse_node(u, budget, depth + 1)?)
+        n.map_vals.push(parse_node(u, budget, depth + 1)?)
+        i = i + 1
+      }
+      return n
+    }
+  }
+}
+
+pub fn packer: Packer {
+  Packer.new(Buf.new())
+}
+
+pub fn packer_into(buf: Buf): Packer {
+  Packer.new(buf)
+}
+
+pub fn unpacker(data: Bytes): Unpacker {
+  Unpacker.new(data)
+}
+
+pub fn parse(data: Bytes, max_bytes: Int = 67108864, max_nodes: Int = 1048576, max_depth: Int = 128): Node | MsgPackError {
+  if max_bytes <= 0 || data.size > max_bytes {
+    return MsgPackError.too_large
+  }
+  if data.size == 0 {
+    return MsgPackError.eof
+  }
+  u = Unpacker.new(data)
+  dlim = if max_depth <= 0 { 128 } else if max_depth > 4096 { 4096 } else { max_depth }
+  budget = ParseBudget.new(if max_nodes <= 0 { 1048576 } else { max_nodes }, dlim)
+  root = parse_node(u, budget, 0)?
+  if u.remaining() != 0 {
+    return MsgPackError.invalid_data
+  }
+  root
+}

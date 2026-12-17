@@ -1,0 +1,255 @@
+// Regression and contract tests for pure-Avant std.msgpack (Packer, Unpacker, Node, limits).
+
+import std.msgpack
+import std.testing
+
+fn roundtrip(t: testing.Test): Void | msgpack.MsgPackError {
+  p = msgpack.packer()
+  p.start_map(6)?
+  p.write_str("nil")
+  p.write_nil()
+  p.write_str("bool")
+  p.write_bool(true)
+  p.write_str("int")
+  p.write_int(-9223372036854775807)
+  p.write_str("u64")
+  p.write_u64(18446744073709551615u64)
+  p.write_str("f64")
+  p.write_f64(3.141592653589793)
+  p.write_str("arr")
+  p.start_array(3)?
+  p.write_str("hello")
+  p.write_bin("raw\x00bytes".bytes)
+  p.write_int(42)
+
+  raw = p.finish()
+  t.check(raw.size > 0, "encoded bytes non-empty")
+
+  // Streaming Unpacker decode
+  u = msgpack.unpacker(raw)
+  t.check_eq(u.read_map_len()?, 6, "map len 6")
+  t.check_eq(u.read_str()?, "nil", "key nil")
+  u.read_nil()?
+  t.check_eq(u.read_str()?, "bool", "key bool")
+  t.check(u.read_bool()? == true, "val bool true")
+  t.check_eq(u.read_str()?, "int", "key int")
+  t.check_eq(u.read_int()?, -9223372036854775807, "val int min+1")
+  t.check_eq(u.read_str()?, "u64", "key u64")
+  t.check(u.read_u64()? == 18446744073709551615u64, "val u64 max")
+  t.check_eq(u.read_str()?, "f64", "key f64")
+  t.check(u.read_f64()? == 3.141592653589793, "val f64 pi")
+  t.check_eq(u.read_str()?, "arr", "key arr")
+  t.check_eq(u.read_array_len()?, 3, "array len 3")
+  t.check_eq(u.read_str()?, "hello", "arr[0] hello")
+  a1 = u.read_bin()?
+  t.check(a1.size == 9 && a1[3] == 0, "arr[1] bin with NUL")
+  t.check_eq(u.read_int()?, 42, "arr[2] 42")
+  t.check_eq(u.remaining(), 0, "0 bytes remaining")
+
+  // GC-managed DOM Node decode
+  root = msgpack.parse(raw)?
+  t.check_eq(root.size(), 6, "dom map size 6")
+  if n_nil = root.get("nil") {
+    t.check(n_nil.is_nil(), "dom nil")
+  } else {
+    t.fail("missing nil key")
+  }
+  if n_bool = root.get("bool") {
+    t.check((n_bool.as_bool() ?? false) == true, "dom bool")
+  } else {
+    t.fail("missing bool key")
+  }
+  if n_int = root.get("int") {
+    t.check((n_int.as_int() ?? 0) == -9223372036854775807, "dom int")
+  } else {
+    t.fail("missing int key")
+  }
+  if n_u64 = root.get("u64") {
+    t.check((n_u64.as_u64() ?? 0u64) == 18446744073709551615u64, "dom u64")
+  } else {
+    t.fail("missing u64 key")
+  }
+  if n_f64 = root.get("f64") {
+    t.check((n_f64.as_f64() ?? 0.0) == 3.141592653589793, "dom f64")
+  } else {
+    t.fail("missing f64 key")
+  }
+  if n_arr = root.get("arr") {
+    t.check_eq(n_arr.size(), 3, "dom arr size 3")
+    if e0 = n_arr.at(0) {
+      t.check((e0.as_str() ?? "") == "hello", "dom arr[0]")
+    }
+    if e1 = n_arr.at(1) {
+      if b1 = e1.as_bin() {
+        t.check(b1.size == 9 && b1[3] == 0, "dom arr[1] bin")
+      } else {
+        t.fail("dom arr[1] not bin")
+      }
+    }
+    if e2 = n_arr.at(2) {
+      t.check((e2.as_int() ?? 0) == 42, "dom arr[2]")
+    }
+  } else {
+    t.fail("missing arr key")
+  }
+  return
+}
+
+fn reuse_and_float32(t: testing.Test): Void | msgpack.MsgPackError {
+  buf = Buf.new()
+  p = msgpack.packer_into(buf)
+  p.write_int(123)
+  t.check(buf.size == 1 && buf.to_bytes()[0] == 123, "packer_into writes directly to caller Buf")
+  p.reset()
+  p.write_str("reused")
+  b2 = p.finish()
+  t.check_eq(b2.size, 7, "reused packer ok")
+
+  // IEEE-754 binary32 (0xca) decoding: 1.5f = 0x3fc00000
+  f32_buf = Buf.new()
+  f32_buf.push_byte(0xca)
+  f32_buf.push_i32_be(0x3fc00000)
+  n32 = msgpack.parse(f32_buf.to_bytes())?
+  t.check((n32.as_f64() ?? 0.0) == 1.5, "float32 1.5 decoded accurately")
+  return
+}
+
+fn limits_and_skip(t: testing.Test): Void | msgpack.MsgPackError {
+  p = msgpack.packer()
+  // Regression: start_array / start_map reject negative and > u32::MAX counts
+  switch p.start_array(-1) {
+    case e: msgpack.MsgPackError { t.check(e == msgpack.MsgPackError.too_large, "start_array(-1) rejected") }
+    else { t.fail("start_array(-1) should fail") }
+  }
+  switch p.start_map(-1) {
+    case e: msgpack.MsgPackError { t.check(e == msgpack.MsgPackError.too_large, "start_map(-1) rejected") }
+    else { t.fail("start_map(-1) should fail") }
+  }
+  switch p.start_array(4294967296) {
+    case e: msgpack.MsgPackError { t.check(e == msgpack.MsgPackError.too_large, "start_array(>u32::MAX) rejected") }
+    else { t.fail("start_array(>u32::MAX) should fail") }
+  }
+  t.check_eq(p.finish().size, 0, "rejected start_array/start_map wrote 0 bytes")
+
+  i = 0
+  while i < 10 {
+    p.start_array(1)?
+    i = i + 1
+  }
+  p.write_int(99)
+  nested = p.finish()
+
+  switch msgpack.parse(nested, 65536, 1000, 5) {
+    case e: msgpack.MsgPackError {
+      t.check(e == msgpack.MsgPackError.too_deep, "parse rejects depth > max_depth")
+    }
+    case msgpack.Node {
+      t.fail("parse should have rejected depth > max_depth")
+    }
+  }
+
+  switch msgpack.parse(nested, 65536, 1000, 10) {
+    case msgpack.Node {
+      t.check(true, "parse accepts depth == max_depth")
+    }
+    case msgpack.MsgPackError {
+      t.fail("parse should have accepted depth == max_depth")
+    }
+  }
+
+  switch msgpack.parse(nested, 4, 1000, 128) {
+    case e: msgpack.MsgPackError {
+      t.check(e == msgpack.MsgPackError.too_large, "parse rejects > max_bytes")
+    }
+    case msgpack.Node {
+      t.fail("parse should have rejected > max_bytes")
+    }
+  }
+
+  // Trailing bytes rejected
+  tb = Buf.new()
+  tb.push_byte(42)
+  tb.push_byte(0)
+  switch msgpack.parse(tb.to_bytes()) {
+    case e: msgpack.MsgPackError {
+      t.check(e == msgpack.MsgPackError.invalid_data, "parse rejects trailing bytes")
+    }
+    case msgpack.Node {
+      t.fail("parse should reject trailing bytes")
+    }
+  }
+
+  // Invalid UTF-8 string rejected
+  bad_utf8 = Buf.new()
+  bad_utf8.push_byte(0xa2)
+  bad_utf8.push_byte(0xff)
+  bad_utf8.push_byte(0xfe)
+  switch msgpack.parse(bad_utf8.to_bytes()) {
+    case e: msgpack.MsgPackError {
+      t.check(e == msgpack.MsgPackError.invalid_data, "parse rejects invalid UTF-8 string")
+    }
+    case msgpack.Node {
+      t.fail("parse should reject invalid UTF-8 string")
+    }
+  }
+
+  u1 = msgpack.unpacker(nested)
+  switch u1.skip(5) {
+    case e: msgpack.MsgPackError {
+      t.check(e == msgpack.MsgPackError.too_deep, "skip rejects depth > max_depth")
+    }
+    else {
+      t.fail("skip should have rejected depth > max_depth")
+    }
+  }
+
+  u2 = msgpack.unpacker(nested)
+  u2.skip(10)?
+  t.check_eq(u2.remaining(), 0, "skip consumed all bytes")
+
+  // Regression: skip rejects empty container at depth max_depth + 1 consistently with parse
+  empty_nested = "\x91\x90".bytes
+  u3 = msgpack.unpacker(empty_nested)
+  switch u3.skip(1) {
+    case e: msgpack.MsgPackError {
+      t.check(e == msgpack.MsgPackError.too_deep, "skip rejects empty container at depth > max_depth")
+    }
+    else {
+      t.fail("skip should reject empty container at depth > max_depth")
+    }
+  }
+
+  switch msgpack.parse("".bytes) {
+    case msgpack.MsgPackError { t.check(true, "empty input fails") }
+    case msgpack.Node { t.fail("empty input should fail") }
+  }
+  trunc = "\x92\x01".bytes
+  switch msgpack.parse(trunc) {
+    case msgpack.MsgPackError { t.check(true, "truncated array fails") }
+    case msgpack.Node { t.fail("truncated array should fail") }
+  }
+  return
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  t.test("packer-and-unpacker-roundtrip", () {
+    switch roundtrip(t) {
+      case e: msgpack.MsgPackError { t.fail(e.message()) }
+      else { t.check(true, "roundtrip ok") }
+    }
+  })
+  t.test("packer-reuse-and-float32", () {
+    switch reuse_and_float32(t) {
+      case e: msgpack.MsgPackError { t.fail(e.message()) }
+      else { t.check(true, "reuse_and_float32 ok") }
+    }
+  })
+  t.test("unpacker-skip-and-limits", () {
+    switch limits_and_skip(t) {
+      case e: msgpack.MsgPackError { t.fail(e.message()) }
+      else { t.check(true, "limits_and_skip ok") }
+    }
+  })
+  t.finish()
+}

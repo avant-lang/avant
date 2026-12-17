@@ -694,10 +694,14 @@ fn ll_function(e: LlEmit, f: MFunc) {
     }
   }
   ll_shadow_slots(e, f)
+  ll_buf_promo_plan(e, f)
   i = 1
   while i <= f.nparams {
     e.store_local(i, "%a${i}")
     i += 1
+  }
+  if e.buf_promo > 0 {
+    ll_buf_promo_load(e, "%a${e.buf_promo}")
   }
   e.line("br label %bb0")
   for b, blk in f.blocks {
@@ -1424,6 +1428,7 @@ fn ll_term(e: LlEmit, t: MTerm) {
       }
     }
     case mtk_return {
+      ll_buf_promo_flush(e)
       if e.f.has_ret() {
         ty = e.f.locals[0].ty
         x = e.load(ty, e.read_addr(0), e.slot_vol(0))

@@ -4,7 +4,7 @@
 #include "avant_rt.h"
 #include "avant_gc.h"
 #include "avant_fmt.h"
-#include "third_party/yyjson/f64_to_dec.h"
+#include "third_party/zmij/zmij-c.h"
 
 #include <math.h>
 #include <stdatomic.h>
@@ -528,81 +528,63 @@ char *avant_str_from_u64(uint64_t n) {
   return dup_bytes(o, (size_t)(buf + sizeof(buf) - o));
 }
 
-/* v (below 10^8) as exactly eight digits at p. */
-static void put8_digits(char *p, uint32_t v) {
-  uint32_t a = v / 10000;
-  uint32_t b = v % 10000;
-  memcpy(p, avant_fmt_d2 + 2 * (a / 100), 2);
-  memcpy(p + 2, avant_fmt_d2 + 2 * (a % 100), 2);
-  memcpy(p + 4, avant_fmt_d2 + 2 * (b / 100), 2);
-  memcpy(p + 6, avant_fmt_d2 + 2 * (b % 100), 2);
-}
-
 /* The one text of a Float64: the shortest
  * decimal that reads back as the same number, laid out as ECMAScript's
  * Number::toString with a decimal point kept on whole values and no '+'
  * in the exponent (the layout yyjson's writer gives Json.text, so a float
  * reads the same in puts, interpolation and JSON): `0.1`, `2.0`, `-0.0`,
  * `100000000000000000000.0`, `1e21`, `1.5e-7`, `5e-324`; NaN is `nan`, the
- * infinities `inf` and `-inf`. The digits are Schubfach's (yyjson's
- * f64_bin_to_dec, third_party/yyjson/f64_to_dec.h): the shortest decimal
- * inside the number's rounding interval, the closest one when several
- * are as short, as a search of %.15g, %.16g and %.17g with a read back
- * finds them, without printing or reading anything.
+ * infinities `inf` and `-inf`. The digits are formatted by zmij
+ * (third_party/zmij/zmij.c) and normalized to Avant's fixed-band [-6, 21]
+ * and exponent layout.
  * out holds at least 40 bytes; returns the length (out is NUL-terminated). */
 int avant_fmt_float_text(char *out, double v) {
-  char *o = out;
-  if (v != v) {
+  if (__builtin_expect(v != v, 0)) {
     memcpy(out, "nan", 4);
     return 3;
   }
-  if (signbit(v)) {
-    *o++ = '-';
-    v = -v;
+  char *end = zmij_detail_write(v, out);
+  char *s = out + (out[0] == '-');
+  if (__builtin_expect(s[0] == 'i', 0)) {
+    *end = 0;
+    return (int)(end - out);
   }
-  if (isinf(v)) {
-    memcpy(o, "inf", 4);
-    return (int)(o - out) + 3;
+  size_t len = (size_t)(end - s);
+  char *exp_p = NULL;
+  if (len >= 5 && end[-4] == 'e') {
+    exp_p = end - 4;
+  } else if (len >= 6 && end[-5] == 'e') {
+    exp_p = end - 5;
   }
-  if (v == 0.0) {
-    memcpy(o, "0.0", 4);
-    return (int)(o - out) + 3;
+  if (__builtin_expect(!exp_p, 1)) {
+    if (!memchr(s, '.', len)) {
+      end[0] = '.';
+      end[1] = '0';
+      end += 2;
+    }
+    *end = 0;
+    return (int)(end - out);
   }
-  uint64_t raw;
-  memcpy(&raw, &v, sizeof raw);
-  uint64_t sig_raw = raw & (((uint64_t)1 << 52) - 1);
-  uint32_t exp_raw = (uint32_t)(raw >> 52) & 0x7ff;
-  uint64_t sig_bin = sig_raw;
-  int32_t exp_bin = 1 - 1023 - 52;
-  if (exp_raw != 0) {
-    sig_bin = sig_raw | ((uint64_t)1 << 52);
-    exp_bin = (int32_t)exp_raw - 1023 - 52;
+  /* Scientific output from zmij: parse exponent (format: e[+-]dd or e[+-]ddd). */
+  int neg_e = (exp_p[1] == '-');
+  int exp = 0;
+  for (char *q = exp_p + 2; q < end; q++) {
+    exp = exp * 10 + (*q - '0');
   }
-  uint64_t sig_dec = 0;
-  int32_t exp_dec = 0;
-  f64_bin_to_dec(sig_raw, exp_raw, sig_bin, exp_bin, &sig_dec, &exp_dec);
-  /* Its digits (at most 17), two at a time from a table of pairs in
-   * two halves of eight (the pairs of avant_fmt.h), as yyjson's writer
-   * writes them: a digit a time was a chain of 17 dependent divisions. */
-  char all[17];
-  uint64_t top = sig_dec / 100000000;
-  all[0] = (char)('0' + (uint32_t)(top / 100000000));
-  put8_digits(all + 1, (uint32_t)(top % 100000000));
-  put8_digits(all + 9, (uint32_t)(sig_dec % 100000000));
-  int lead = 0;
-  while (lead < 16 && all[lead] == '0') {
-    lead++;
+  if (neg_e) {
+    exp = -exp;
   }
-  int n = 17 - lead;
-  char dig[24];
-  memcpy(dig, all + lead, (size_t)n);
-  int e10 = exp_dec + n - 1;
-  while (n > 1 && dig[n - 1] == '0') {
-    n--;
-  }
-  dig[n] = 0;
-  int dot = e10 + 1; /* the decimal point after this many digits */
+  int dot = exp + 1;
   if (dot > -6 && dot <= 21) {
+    /* Expand zmij's scientific form into Avant's fixed band (-6, 21]. */
+    char dig[24];
+    int n = 0;
+    for (char *p = s; p < exp_p; p++) {
+      if (*p != '.') {
+        dig[n++] = *p;
+      }
+    }
+    char *o = s;
     if (dot <= 0) {
       *o++ = '0';
       *o++ = '.';
@@ -623,14 +605,27 @@ int avant_fmt_float_text(char *out, double v) {
         *o++ = '0';
       }
     }
+    *o = 0;
+    return (int)(o - out);
+  }
+  /* True scientific: normalize e+dd -> edd, e-0d -> e-d. */
+  char *o = exp_p + 1;
+  if (exp < 0) {
+    *o++ = '-';
+    exp = -exp;
+  }
+  if (exp >= 100) {
+    *o++ = (char)('0' + exp / 100);
+    int r = exp % 100;
+    o[0] = avant_fmt_d2[2 * r];
+    o[1] = avant_fmt_d2[2 * r + 1];
+    o += 2;
+  } else if (exp >= 10) {
+    o[0] = avant_fmt_d2[2 * exp];
+    o[1] = avant_fmt_d2[2 * exp + 1];
+    o += 2;
   } else {
-    *o++ = dig[0];
-    if (n > 1) {
-      *o++ = '.';
-      memcpy(o, dig + 1, (size_t)(n - 1));
-      o += n - 1;
-    }
-    o += sprintf(o, "e%d", dot - 1);
+    *o++ = (char)('0' + exp);
   }
   *o = 0;
   return (int)(o - out);
@@ -989,12 +984,13 @@ char *avant_str_fmt_float(double v, avant_int prec) {
   if (prec < 0 || prec > 64) {
     avant_trap_precision(prec);
   }
+  if (v != v) {
+    return dup_bytes("nan", 3);
+  }
   int k = avant_fmt_fixed(buf, v, (int)prec);
   if (k < 0) {
-    k = snprintf(buf, sizeof(buf), "%.*f", (int)prec, v);
-  }
-  if (k < 0) {
-    k = 0;
+    char *end = zmij_write_fixed(buf, sizeof(buf) - 1, v, (int)prec);
+    k = (int)(end - buf);
   }
   return dup_bytes(buf, (size_t)k);
 }

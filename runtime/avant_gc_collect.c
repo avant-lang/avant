@@ -570,7 +570,11 @@ static int young_start_size(uint64_t used, uint64_t surv, uint64_t h, int budget
 static uint64_t young_cap(void) {
   uint64_t cap = TUNE(cap, YOUNG_BYTES_CAP);
   uint64_t small = TUNE(small_cap, YOUNG_SMALL_CAP);
-  return gc_heap.young_big || small == 0 || small >= cap ? cap : small;
+  uint64_t dflt = TUNE(dflt, YOUNG_BYTES_DEFAULT);
+  uint64_t res = gc_heap.young_big || small == 0 || small >= cap ? cap : small;
+  uint64_t mat = gc_heap.space[SPACE_MATURE].bytes;
+  uint64_t mat_cap = mat > dflt ? mat : dflt;
+  return mat_cap < res ? mat_cap : res;
 }
 
 /* After a full collection: what entered mature space since the last full
@@ -611,7 +615,8 @@ static void young_cap_settle(void) {
 static void young_size(uint64_t used, uint64_t surv, int budget) {
   uint64_t floor = TUNE(dflt, YOUNG_BYTES_DEFAULT);
   uint64_t cap = young_cap();
-  uint64_t h = (gc_heap.space[SPACE_MATURE].bytes + gc_heap.large_bytes) / TUNE(heap_div, YOUNG_HEAP_DIV);
+  uint64_t plain_l = gc_heap.plain_large_live < gc_heap.large_bytes ? gc_heap.plain_large_live : gc_heap.large_bytes;
+  uint64_t h = (gc_heap.space[SPACE_MATURE].bytes + (gc_heap.large_bytes - plain_l)) / TUNE(heap_div, YOUNG_HEAP_DIV);
   int high;
 #ifndef AVANT_GC_TUNE
   int grow;
@@ -1299,6 +1304,29 @@ void gc_maybe_collect(void) {
      * young_copy_fits, ran as a full collection; S+'s copy needs no room:
      * it stops at the limit and promotes the rest in place.) */
     gc_collect(GC_YOUNG, 1, GC_WHY_BUDGET);
+  }
+}
+
+/* Prospective pre-LOS collection: before committing a large object of NEED
+ * bytes while existing large objects are already resident, sweep dead LOS
+ * buffers if adding NEED would cross the full or young budget so gc_los_alloc
+ * can reuse their pages instead of doubling peak RSS. ALREADY_COLLECTED is
+ * non-zero when gc_maybe_collect() just ran in the same avant_alloc call,
+ * preventing a redundant back-to-back GC_YOUNG on live young LOS buffers. */
+void gc_maybe_collect_large(uint64_t need, int already_collected) {
+  if (gc_thread.collecting || gc_thread.nogc || gc_thread.hold || gc_heap.set.nursery_off) {
+    return;
+  }
+  if (need < avant_young_bytes || gc_heap.large_bytes == 0) {
+    return;
+  }
+  if (gc_heap.mature_since_full > 0 && gc_heap.mature_since_full + need >= gc_heap.full_trigger) {
+    gc_collect(GC_FULL, 1, GC_WHY_TRIGGER);
+  } else if (!already_collected && gc_heap.young_large > 0 && need >= avant_young_bytes) {
+    gc_collect(GC_YOUNG, 1, GC_WHY_BUDGET);
+    if (gc_heap.mature_since_full > 0 && gc_heap.mature_since_full + need >= gc_heap.full_trigger) {
+      gc_collect(GC_FULL, 1, GC_WHY_TRIGGER);
+    }
   }
 }
 

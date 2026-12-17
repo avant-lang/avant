@@ -109,6 +109,8 @@ cat > "$work/mix.av" <<'EOF_AV'
 import std.json
 import std.regex
 import std.zlib
+import std.lz4
+import std.msgpack
 import std.base64
 import std.http
 import std.digest
@@ -127,8 +129,18 @@ fn main {
   if packed = "z".bytes.compress(), back = packed.uncompress() {
     puts(back.size)
   }
+  if c = lz4.compress("lz4".bytes), d = lz4.decompress(c) {
+    puts(d.size)
+  }
+  pk = msgpack.packer()
+  pk.write_int(7)
+  if root = msgpack.parse(pk.finish()) {
+    puts(root.as_int() ?? 0)
+  }
   puts("a".bytes.to_base64())
   puts(digest.sha256_hex("abc".bytes))
+  puts(digest.xxh3_64("abc".bytes))
+  puts(digest.blake3_hex("abc".bytes))
   if server = http.listen(0) {
     server.close()
   }

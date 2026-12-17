@@ -1272,6 +1272,155 @@ pub fn ll_buf_size(e: LlEmit, args: Array(MOperand)): String {
   w
 }
 
+fn ll_is_buf_ty(e: LlEmit, ty: Int): Bool {
+  t = e.ts.get(ty)
+  e.ts.is_refkind(ty) && t.layout >= 0 && e.ts.layouts[t.layout].kind == mlk_buf
+}
+
+fn ll_op_is_bare_local(o: MOperand?, loc: Int): Bool {
+  if op = o {
+    if op.kind == mok_copy {
+      if pl = op.place {
+        return pl.local == loc && pl.proj.size == 0
+      }
+    }
+  }
+  false
+}
+
+fn ll_op_uses_local(o: MOperand?, loc: Int): Bool {
+  if op = o {
+    return ll_place_uses_local(op.place, loc)
+  }
+  false
+}
+
+fn ll_place_uses_local(p: MPlace?, loc: Int): Bool {
+  if pl = p {
+    if pl.local == loc {
+      return true
+    }
+    for pr in pl.proj {
+      if ll_op_uses_local(pr.index, loc) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn ll_rvalue_uses_local(rv: MRvalue?, loc: Int): Bool {
+  if r = rv {
+    if ll_op_uses_local(r.a, loc) || ll_op_uses_local(r.b, loc) || ll_place_uses_local(r.place, loc) {
+      return true
+    }
+    for item in r.ops {
+      if ll_op_uses_local(item, loc) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+// Promote a push_byte-only Buf parameter's (data, size, cap) fields into local
+// allocas (promoted to CPU registers by mem2reg) across the function. Sound
+// when no other local in the function has type Buf, no non-trap call other
+// than avant_buf_push_byte(cand, ...) runs, and cand is never otherwise read
+// or written in the function.
+pub fn ll_buf_promo_plan(e: LlEmit, f: MFunc) {
+  e.buf_promo = -1
+  if !e.shadows_on || !e.inline_fast {
+    return
+  }
+  cand = -1
+  i = 0
+  while i < f.locals.size {
+    if f.valid_local(i) && ll_is_buf_ty(e, f.locals[i].ty) {
+      if i >= 1 && i <= f.nparams && cand < 0 {
+        cand = i
+      } else {
+        return
+      }
+    }
+    i += 1
+  }
+  if cand < 0 {
+    return
+  }
+  pushes = 0
+  for blk in f.blocks {
+    for st in blk.stmts {
+      if st.kind == msk_gc_enter || st.kind == msk_gc_leave || st.kind == msk_gc_roots {
+        continue
+      }
+      if st.kind == msk_call {
+        if st.indirect.is_nil() && st.callee == "avant_buf_push_byte" && st.args.size == 2 && ll_op_is_bare_local(st.args[0], cand) && !ll_op_uses_local(st.args[1], cand) && st.dest != cand {
+          pushes += 1
+        } else if st.indirect.is_nil() && st.callee.starts_with("avant_trap_") {
+          for arg in st.args {
+            if ll_op_uses_local(arg, cand) {
+              return
+            }
+          }
+        } else {
+          return
+        }
+      } else {
+        if st.dest == cand || ll_place_uses_local(st.place, cand) || ll_rvalue_uses_local(st.rv, cand) {
+          return
+        }
+        for arg in st.args {
+          if ll_op_uses_local(arg, cand) {
+            return
+          }
+        }
+      }
+    }
+    if tm = blk.term {
+      if ll_op_uses_local(tm.cond, cand) {
+        return
+      }
+    }
+  }
+  if pushes < 2 {
+    return
+  }
+  e.buf_promo = cand
+  e.used_tbaa = true
+  e.line("%bp_data = alloca ptr, align 8")
+  e.line("%bp_sz = alloca i32, align 4")
+  e.line("%bp_cap = alloca i32, align 4")
+}
+
+pub fn ll_buf_promo_load(e: LlEmit, b: String) {
+  dp = e.tmp()
+  e.line("${dp} = load ptr, ptr ${b}, align 8, !tbaa !5")
+  e.line("store ptr ${dp}, ptr %bp_data, align 8")
+  sp = e.tmp()
+  e.line("${sp} = getelementptr inbounds i8, ptr ${b}, i64 8")
+  sz = e.tmp()
+  e.line("${sz} = load i32, ptr ${sp}, align 8, !tbaa !7, !range !12")
+  e.line("store i32 ${sz}, ptr %bp_sz, align 4")
+  cp = e.tmp()
+  e.line("${cp} = getelementptr inbounds i8, ptr ${b}, i64 12")
+  cap = e.tmp()
+  e.line("${cap} = load i32, ptr ${cp}, align 4, !tbaa !7")
+  e.line("store i32 ${cap}, ptr %bp_cap, align 4")
+}
+
+pub fn ll_buf_promo_flush(e: LlEmit) {
+  if e.buf_promo < 0 {
+    return
+  }
+  b = e.load(e.f.locals[e.buf_promo].ty, e.read_addr(e.buf_promo), false)
+  sz = e.tmp()
+  e.line("${sz} = load i32, ptr %bp_sz, align 4")
+  sp = e.tmp()
+  e.line("${sp} = getelementptr inbounds i8, ptr ${b}, i64 8")
+  e.line("store i32 ${sz}, ptr ${sp}, align 8, !tbaa !7")
+}
+
 // call avant_buf_push_byte(_b, _c): the runtime's fast path in place
 // (runtime/avant_buf.c): a Buf (AvantBuf: its data, its size, its
 // capacity) with room (size < cap, which implies cap > 0 and non-null
@@ -1285,6 +1434,48 @@ pub fn ll_buf_push_byte(e: LlEmit, args: Array(MOperand)): String {
   e.used_tbaa = true
   e.need("avant_buf_push_byte")
   e.need_intrinsic("declare i1 @llvm.expect.i1(i1, i1)")
+  if e.buf_promo > 0 && ll_op_is_bare_local(args[0], e.buf_promo) {
+    v = e.value(args[1])
+    fast = e.part("bufput")
+    slow = e.part("bufgrow")
+    done = e.part("bufpushed")
+    sz = e.tmp()
+    e.line("${sz} = load i32, ptr %bp_sz, align 4, !range !12")
+    cap = e.tmp()
+    e.line("${cap} = load i32, ptr %bp_cap, align 4")
+    room = e.tmp()
+    e.line("${room} = icmp slt i32 ${sz}, ${cap}")
+    x = e.tmp()
+    e.line("${x} = call i1 @llvm.expect.i1(i1 ${room}, i1 true)")
+    e.line("br i1 ${x}, label %${fast}, label %${slow}")
+    e.block(fast)
+    dp = e.tmp()
+    e.line("${dp} = load ptr, ptr %bp_data, align 8")
+    w = e.tmp()
+    e.line("${w} = zext i32 ${sz} to i64")
+    ep = e.tmp()
+    e.line("${ep} = getelementptr inbounds i8, ptr ${dp}, i64 ${w}")
+    t = e.tmp()
+    e.line("${t} = trunc i64 ${v} to i8")
+    e.line("store i8 ${t}, ptr ${ep}, align 1, !tbaa !3")
+    n = e.tmp()
+    e.line("${n} = add nsw i32 ${sz}, 1")
+    e.line("store i32 ${n}, ptr %bp_sz, align 4")
+    e.line("br label %${done}")
+    e.block(slow)
+    b = e.value(args[0])
+    sp = e.tmp()
+    e.line("${sp} = getelementptr inbounds i8, ptr ${b}, i64 8")
+    e.line("store i32 ${sz}, ptr ${sp}, align 8, !tbaa !7")
+    ll_gc_frame_ensure(e)
+    e.line("call void @avant_buf_push_byte(ptr ${b}, i64 ${v}) #2")
+    e.resync()
+    b2 = e.value(args[0])
+    ll_buf_promo_load(e, b2)
+    e.line("br label %${done}")
+    e.block(done)
+    return ""
+  }
   b = e.value(args[0])
   v = e.value(args[1])
   fast = e.part("bufput")

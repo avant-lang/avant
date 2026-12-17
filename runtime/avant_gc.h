@@ -45,7 +45,7 @@
  *     avant_barrier_slot(object, slot) when the slot is known: a mature large
  *     buffer of references (a pointer buffer or an element buffer of
  *     structs holding references: a carded object) is then
- *     scanned at a young collection only in the 256-byte cards a store
+ *     scanned at a young collection only in the 64-byte cards a store
  *     marked; avant_barrier on such a buffer counts every card.
  *   - avant_pin/avant_unpin keep an object at its address while C holds
  *     it (counted). avant_pin_field/avant_release_range are the pins of
