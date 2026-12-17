@@ -4,6 +4,29 @@ import harness
 // and Buf.write_u32_le(off, val), covering inline 16-byte wild-copy, bulk
 // memcpy, overlapping back-references, views, growth, and zero-length ops.
 
+// Promoted Bytes + dead-slot clear: data is used multiple times, then a
+// non-data allocating call runs before return so the dead-slot clearer zeroes
+// the data parameter slot.
+fn sum_promoted_words(data: Bytes, off2: Int, off4: Int, off8: Int): Int {
+  a = data.read_u16_le(off2)
+  b = data.read_u32_le(off4)
+  d = data.read_u64_le(off8)
+  _tmp = Buf.new(16)
+  _tmp.push_str("keep")
+  a + b + d.wrap_i()
+}
+
+// Promoted Buf + promoted Bytes + Array.fill_i32 in the same function.
+fn fill_and_copy_promoted(data: Bytes, out: Buf, ht: Array(Int32)) {
+  ht.fill(-1.wrap_i32())
+  out.push_byte(60)
+  out.push_slice(data, 0, 0)
+  out.push_slice(data, 0, 4)
+  out.append_within(1, 4)
+  out.push_byte(62)
+  _ = out.size
+}
+
 fn test_buf_within(c: Checks) {
   c.suite("tests/cases/test_buf_within.av")
 
@@ -123,6 +146,25 @@ fn test_buf_within(c: Checks) {
   c.eq_int(wb[7], 0x80, "write_u32_le 0x80000000 byte 3")
   c.eq_int(wb[8], 0xff, "write_u32_le -1 byte 0")
   c.eq_int(wb[11], 0xff, "write_u32_le -1 byte 3")
+
+  // Promoted Bytes with dead-slot clear (flat and AvantStrView, exact bounds)
+  pw = "\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10".bytes
+  c.eq_int(sum_promoted_words(pw, 0, 0, 8), 0x0201 + 0x04030201 + 0x100f0e0d0c0b0a09, "promoted words flat exact end")
+  pw_big = "0123456789\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x1001234567890123456789012345678901234567890123456789012345678901234567890123456789".bytes
+  pw_view = pw_big.slice(10, 90)
+  c.eq_int(sum_promoted_words(pw_view, 0, 0, 8), 0x0201 + 0x04030201 + 0x100f0e0d0c0b0a09, "promoted words view exact")
+
+  // Promoted Buf + promoted Bytes + Array.fill_i32 (flat, view, growth)
+  ht: Array(Int32) = [1.wrap_i32(), 2.wrap_i32(), 3.wrap_i32(), 4.wrap_i32()]
+  pf = Buf.new(32)
+  fill_and_copy_promoted("abcdef".bytes, pf, ht)
+  c.eq_str(pf.to_s(), "<abcdabcd>", "promoted fill + push_slice + append_within flat")
+  c.eq_int(ht[0].to_i(), -1, "promoted fill wrote element 0")
+  c.eq_int(ht[3].to_i(), -1, "promoted fill wrote element 3")
+
+  pv = Buf.new(2)
+  fill_and_copy_promoted(view, pv, ht)
+  c.eq_str(pv.to_s(), "<abcdabcd>", "promoted fill + push_slice + append_within view + grow")
 }
 
 fn main: Int {

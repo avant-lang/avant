@@ -1195,20 +1195,17 @@ pub fn ll_bytes_read_word(e: LlEmit, name: String, args: Array(MOperand)): Strin
   s = e.value(args[0])
   off = e.value(args[1])
   if e.str_promo > 0 && ll_op_is_bare_local(args[0], e.str_promo) {
-    flat = e.part("brflat")
     fast = e.part("brfast")
     slow = e.part("brslow")
     done = e.part("brdone")
-    e.line("br i1 %sp_isv, label %${slow}, label %${flat}")
-    e.block(flat)
-    ok1 = e.tmp()
-    e.line("${ok1} = icmp ule i64 ${width}, %sp_len")
+    has = e.tmp()
+    e.line("${has} = icmp ule i64 ${width}, %sp_flat_len")
+    lim0 = e.tmp()
+    e.line("${lim0} = sub i64 %sp_flat_len, ${width - 1}")
     lim = e.tmp()
-    e.line("${lim} = sub i64 %sp_len, ${width}")
-    ok2 = e.tmp()
-    e.line("${ok2} = icmp ule i64 ${off}, ${lim}")
+    e.line("${lim} = select i1 ${has}, i64 ${lim0}, i64 0")
     ok = e.tmp()
-    e.line("${ok} = and i1 ${ok1}, ${ok2}")
+    e.line("${ok} = icmp ult i64 ${off}, ${lim}")
     oke = e.tmp()
     e.line("${oke} = call i1 @llvm.expect.i1(i1 ${ok}, i1 true)")
     e.line("br i1 ${oke}, label %${fast}, label %${slow}")
@@ -1380,11 +1377,24 @@ fn ll_rvalue_uses_local(rv: MRvalue?, loc: Int): Bool {
   false
 }
 
-// Promote a push_byte-only Buf parameter's (data, size, cap) fields into local
+// Whether st is a dead-slot clear (_loc = zero) emitted for a non-nilable local
+// after its last use. Because msk_assign stores its target in st.place (leaving
+// st.dest == -1), match st.place with an empty projection list.
+fn ll_is_dead_clear(f: MFunc, st: MStmt, loc: Int): Bool {
+  if st.kind == msk_assign && st.dest < 0 && loc < f.nonnull.size && f.nonnull[loc] {
+    if pl = st.place, rv0 = st.rv {
+      return pl.local == loc && pl.proj.size == 0 && rv0.kind == mrk_zero
+    }
+  }
+  false
+}
+
+// Promote a push-only Buf parameter's (data, size, cap) fields into local
 // allocas (promoted to CPU registers by mem2reg) across the function. Sound
-// when no other local in the function has type Buf, no non-trap call other
-// than avant_buf_push_byte(cand, ...) runs, and cand is never otherwise read
-// or written in the function.
+// when no other local in the function has type Buf, only whitelisted Buf or
+// pure non-collecting runtime calls run, and cand is never otherwise read or
+// written (including dead-slot clears, because ll_buf_promo_flush reloads cand
+// on return).
 pub fn ll_buf_promo_plan(e: LlEmit, f: MFunc) {
   e.buf_promo = -1
   if !e.shadows_on || !e.inline_fast {
@@ -1394,7 +1404,7 @@ pub fn ll_buf_promo_plan(e: LlEmit, f: MFunc) {
   i = 0
   while i < f.locals.size {
     if f.valid_local(i) && ll_is_buf_ty(e, f.locals[i].ty) {
-      if i >= 1 && i <= f.nparams && cand < 0 {
+      if i >= 1 && i <= f.nparams && i < f.nonnull.size && f.nonnull[i] && cand < 0 {
         cand = i
       } else {
         return
@@ -1417,7 +1427,7 @@ pub fn ll_buf_promo_plan(e: LlEmit, f: MFunc) {
         (cn == "avant_buf_push_slice" && st.args.size == 4) ||
         (cn == "avant_buf_append_within" && st.args.size == 3) ||
         (cn == "avant_buf_size" && st.args.size == 1)
-        is_pure_rt = !st.collects && (cn.starts_with("avant_trap_") || cn.starts_with("avant_bytes_read_") || cn == "avant_str_size" || cn == "avant_str_data" || cn == "avant_str_view_test" || cn.starts_with("avant_bits_") || cn.starts_with("avant_simd_"))
+        is_pure_rt = !st.collects && (cn.starts_with("avant_trap_") || cn.starts_with("avant_bytes_read_") || cn == "avant_str_size" || cn == "avant_str_data" || cn == "avant_str_view_test" || cn.starts_with("avant_bits_") || cn.starts_with("avant_simd_") || cn.starts_with("avant_array_fill_"))
         if st.indirect.is_nil() && is_buf_op && ll_op_is_bare_local(st.args[0], cand) && st.dest != cand {
           ai = 1
           while ai < st.args.size {
@@ -1426,7 +1436,9 @@ pub fn ll_buf_promo_plan(e: LlEmit, f: MFunc) {
             }
             ai += 1
           }
-          pushes += 1
+          if cn != "avant_buf_size" {
+            pushes += 1
+          }
         } else if st.indirect.is_nil() && is_pure_rt && st.dest != cand {
           for arg in st.args {
             if ll_op_uses_local(arg, cand) {
@@ -1478,26 +1490,15 @@ pub fn ll_str_promo_plan(e: LlEmit, f: MFunc) {
     uses = 0
     for blk in f.blocks {
       for st in blk.stmts {
-        if st.dest == i {
-          is_dead_clear = false
-          if st.kind == msk_assign && i < f.nonnull.size && f.nonnull[i] {
-            if rv0 = st.rv {
-              if rv0.kind == mrk_zero {
-                is_dead_clear = true
-              }
-            }
-          }
-          if !is_dead_clear {
-            ok = false
-            break
-          }
+        if ll_is_dead_clear(f, st, i) {
+          continue
         }
-        if ll_place_uses_local(st.place, i) {
+        if st.dest == i || ll_place_uses_local(st.place, i) {
           ok = false
           break
         }
         if rv = st.rv {
-          if rv.kind == mrk_addr && ll_place_uses_local(rv.place, i) {
+          if (rv.kind == mrk_addr || rv.kind == mrk_addr_raw) && ll_place_uses_local(rv.place, i) {
             ok = false
             break
           }
@@ -1547,6 +1548,7 @@ pub fn ll_str_promo_load(e: LlEmit, s: String) {
   e.line("br label %sp_done")
   e.block("sp_done")
   e.line("%sp_len = phi i64 [ %sp_flen, %sp_flat ], [ %sp_vlen, %sp_view ]")
+  e.line("%sp_flat_len = select i1 %sp_isv, i64 0, i64 %sp_len")
 }
 
 pub fn ll_buf_promo_load(e: LlEmit, b: String) {
@@ -1687,25 +1689,39 @@ pub fn ll_buf_push_slice(e: LlEmit, args: Array(MOperand)): String {
   start = e.value(args[2])
   stop = e.value(args[3])
   promo = e.buf_promo > 0 && ll_op_is_bare_local(args[0], e.buf_promo)
-  bn = e.tmp()
-  e.line("${bn} = icmp ne ptr ${b}, null")
-  sn = e.tmp()
-  e.line("${sn} = icmp ne ptr ${s}, null")
-  nn = e.tmp()
-  e.line("${nn} = and i1 ${bn}, ${sn}")
-  chk1 = e.part("bps1")
-  chk2 = e.part("bps2")
+  spromo = e.str_promo > 0 && ll_op_is_bare_local(args[1], e.str_promo)
   fast = e.part("bpsok")
   slow = e.part("bpsslow")
   done = e.part("bpsdone")
-  e.line("br i1 ${nn}, label %${chk1}, label %${slow}")
-  e.block(chk1)
-  spromo = e.str_promo > 0 && ll_op_is_bare_local(args[1], e.str_promo)
-  isv = if spromo { "%sp_isv" } else { ll_str_is_view(e, s) }
-  e.line("br i1 ${isv}, label %${slow}, label %${chk2}")
-  e.block(chk2)
-  slen = "%sp_len"
-  if !spromo {
+  slen = "%sp_flat_len"
+  if spromo {
+    if !promo {
+      bn = e.tmp()
+      e.line("${bn} = icmp ne ptr ${b}, null")
+      chk2 = e.part("bps2")
+      e.line("br i1 ${bn}, label %${chk2}, label %${slow}")
+      e.block(chk2)
+    }
+  } else {
+    chk1 = e.part("bps1")
+    chk2 = e.part("bps2")
+    if promo {
+      sn = e.tmp()
+      e.line("${sn} = icmp ne ptr ${s}, null")
+      e.line("br i1 ${sn}, label %${chk1}, label %${slow}")
+    } else {
+      bn = e.tmp()
+      e.line("${bn} = icmp ne ptr ${b}, null")
+      sn = e.tmp()
+      e.line("${sn} = icmp ne ptr ${s}, null")
+      nn = e.tmp()
+      e.line("${nn} = and i1 ${bn}, ${sn}")
+      e.line("br i1 ${nn}, label %${chk1}, label %${slow}")
+    }
+    e.block(chk1)
+    isv = ll_str_is_view(e, s)
+    e.line("br i1 ${isv}, label %${slow}, label %${chk2}")
+    e.block(chk2)
     sh = e.tmp()
     e.line("${sh} = getelementptr inbounds i8, ptr ${s}, i64 -8")
     ssz = e.tmp()
@@ -1836,14 +1852,16 @@ pub fn ll_buf_append_within(e: LlEmit, args: Array(MOperand)): String {
   src = e.value(args[1])
   len = e.value(args[2])
   promo = e.buf_promo > 0 && ll_op_is_bare_local(args[0], e.buf_promo)
-  bn = e.tmp()
-  e.line("${bn} = icmp ne ptr ${b}, null")
-  chk = e.part("baw1")
   fast = e.part("bawok")
   slow = e.part("bawslow")
   done = e.part("bawdone")
-  e.line("br i1 ${bn}, label %${chk}, label %${slow}")
-  e.block(chk)
+  if !promo {
+    bn = e.tmp()
+    e.line("${bn} = icmp ne ptr ${b}, null")
+    chk = e.part("baw1")
+    e.line("br i1 ${bn}, label %${chk}, label %${slow}")
+    e.block(chk)
+  }
   sp = ""
   sz = e.tmp()
   cap = e.tmp()
