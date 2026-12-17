@@ -258,6 +258,20 @@ static void buf_copy_within_unchecked(AvantBuf *b, int32_t src, int32_t len) {
     memcpy(dst, p, (size_t)len);
   } else if (dist == 1) {
     memset(dst, p[0], (size_t)len);
+  } else if (dist >= 16) {
+    int32_t copied = 0;
+    int32_t span = dist;
+    while (copied < len) {
+      int32_t chunk = len - copied;
+      if (chunk > span) {
+        chunk = span;
+      }
+      memcpy(dst + copied, p, (size_t)chunk);
+      copied += chunk;
+      if (span <= INT32_MAX / 2) {
+        span += chunk;
+      }
+    }
   } else if (dist >= 8) {
     int32_t rem = len;
     while (rem >= 8) {

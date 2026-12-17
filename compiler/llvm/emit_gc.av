@@ -1256,6 +1256,13 @@ pub fn ll_bytes_read_word(e: LlEmit, name: String, args: Array(MOperand)): Strin
 // runtime reads as empty, reads the static zero header @buf.nil instead
 // (a select, no branch). The call form when inline fast paths are off.
 pub fn ll_buf_size(e: LlEmit, args: Array(MOperand)): String {
+  if e.buf_promo > 0 && ll_op_is_bare_local(args[0], e.buf_promo) {
+    sz = e.tmp()
+    e.line("${sz} = load i32, ptr %bp_sz, align 4, !range !12")
+    w = e.tmp()
+    e.line("${w} = zext i32 ${sz} to i64")
+    return w
+  }
   e.used_tbaa = true
   e.used_buf_nil = true
   b = e.value(args[0])
@@ -1355,9 +1362,22 @@ pub fn ll_buf_promo_plan(e: LlEmit, f: MFunc) {
         continue
       }
       if st.kind == msk_call {
-        if st.indirect.is_nil() && st.callee == "avant_buf_push_byte" && st.args.size == 2 && ll_op_is_bare_local(st.args[0], cand) && !ll_op_uses_local(st.args[1], cand) && st.dest != cand {
+        cn = st.callee
+        is_buf_op = (cn == "avant_buf_push_byte" && st.args.size == 2) ||
+        (cn == "avant_buf_push_slice" && st.args.size == 4) ||
+        (cn == "avant_buf_append_within" && st.args.size == 3) ||
+        (cn == "avant_buf_size" && st.args.size == 1)
+        is_pure_rt = !st.collects && (cn.starts_with("avant_trap_") || cn.starts_with("avant_bytes_read_") || cn == "avant_str_size" || cn == "avant_str_data" || cn == "avant_str_view_test" || cn.starts_with("avant_bits_") || cn.starts_with("avant_simd_"))
+        if st.indirect.is_nil() && is_buf_op && ll_op_is_bare_local(st.args[0], cand) && st.dest != cand {
+          ai = 1
+          while ai < st.args.size {
+            if ll_op_uses_local(st.args[ai], cand) {
+              return
+            }
+            ai += 1
+          }
           pushes += 1
-        } else if st.indirect.is_nil() && st.callee.starts_with("avant_trap_") {
+        } else if st.indirect.is_nil() && is_pure_rt && st.dest != cand {
           for arg in st.args {
             if ll_op_uses_local(arg, cand) {
               return
@@ -1530,6 +1550,7 @@ pub fn ll_buf_push_slice(e: LlEmit, args: Array(MOperand)): String {
   s = e.value(args[1])
   start = e.value(args[2])
   stop = e.value(args[3])
+  promo = e.buf_promo > 0 && ll_op_is_bare_local(args[0], e.buf_promo)
   bn = e.tmp()
   e.line("${bn} = icmp ne ptr ${b}, null")
   sn = e.tmp()
@@ -1560,16 +1581,22 @@ pub fn ll_buf_push_slice(e: LlEmit, args: Array(MOperand)): String {
   e.line("${ok_sr} = icmp ule i64 ${start}, ${stop}")
   len = e.tmp()
   e.line("${len} = sub i64 ${stop}, ${start}")
-  sp = e.tmp()
-  e.line("${sp} = getelementptr inbounds i8, ptr ${b}, i64 8")
+  sp = ""
   sz = e.tmp()
-  e.line("${sz} = load i32, ptr ${sp}, align 8, !tbaa !7, !range !12")
+  cap = e.tmp()
+  if promo {
+    e.line("${sz} = load i32, ptr %bp_sz, align 4, !range !12")
+    e.line("${cap} = load i32, ptr %bp_cap, align 4")
+  } else {
+    sp = e.tmp()
+    e.line("${sp} = getelementptr inbounds i8, ptr ${b}, i64 8")
+    e.line("${sz} = load i32, ptr ${sp}, align 8, !tbaa !7, !range !12")
+    cp = e.tmp()
+    e.line("${cp} = getelementptr inbounds i8, ptr ${b}, i64 12")
+    e.line("${cap} = load i32, ptr ${cp}, align 4, !tbaa !7")
+  }
   sz64 = e.tmp()
   e.line("${sz64} = zext i32 ${sz} to i64")
-  cp = e.tmp()
-  e.line("${cp} = getelementptr inbounds i8, ptr ${b}, i64 12")
-  cap = e.tmp()
-  e.line("${cap} = load i32, ptr ${cp}, align 4, !tbaa !7")
   cap64 = e.tmp()
   e.line("${cap64} = zext i32 ${cap} to i64")
   rem = e.tmp()
@@ -1593,7 +1620,11 @@ pub fn ll_buf_push_slice(e: LlEmit, args: Array(MOperand)): String {
   e.line("br i1 ${oke}, label %${fast}, label %${slow}")
   e.block(fast)
   dp = e.tmp()
-  e.line("${dp} = load ptr, ptr ${b}, align 8, !tbaa !5")
+  if promo {
+    e.line("${dp} = load ptr, ptr %bp_data, align 8")
+  } else {
+    e.line("${dp} = load ptr, ptr ${b}, align 8, !tbaa !5")
+  }
   dst = e.tmp()
   e.line("${dst} = getelementptr inbounds i8, ptr ${dp}, i64 ${sz64}")
   srcp = e.tmp()
@@ -1631,12 +1662,22 @@ pub fn ll_buf_push_slice(e: LlEmit, args: Array(MOperand)): String {
   e.line("${len32} = trunc i64 ${len} to i32")
   nsz = e.tmp()
   e.line("${nsz} = add nuw nsw i32 ${sz}, ${len32}")
-  e.line("store i32 ${nsz}, ptr ${sp}, align 8, !tbaa !7")
+  if promo {
+    e.line("store i32 ${nsz}, ptr %bp_sz, align 4")
+  } else {
+    e.line("store i32 ${nsz}, ptr ${sp}, align 8, !tbaa !7")
+  }
   e.line("br label %${done}")
   e.block(slow)
+  if promo {
+    ll_buf_promo_flush(e)
+  }
   ll_gc_frame_ensure(e)
   e.line("call void @avant_buf_push_slice(ptr ${b}, ptr ${s}, i64 ${start}, i64 ${stop}) #2")
   e.resync()
+  if promo {
+    ll_buf_promo_load(e, e.value(args[0]))
+  }
   e.line("br label %${done}")
   e.block(done)
   ""
@@ -1654,6 +1695,7 @@ pub fn ll_buf_append_within(e: LlEmit, args: Array(MOperand)): String {
   b = e.value(args[0])
   src = e.value(args[1])
   len = e.value(args[2])
+  promo = e.buf_promo > 0 && ll_op_is_bare_local(args[0], e.buf_promo)
   bn = e.tmp()
   e.line("${bn} = icmp ne ptr ${b}, null")
   chk = e.part("baw1")
@@ -1662,16 +1704,22 @@ pub fn ll_buf_append_within(e: LlEmit, args: Array(MOperand)): String {
   done = e.part("bawdone")
   e.line("br i1 ${bn}, label %${chk}, label %${slow}")
   e.block(chk)
-  sp = e.tmp()
-  e.line("${sp} = getelementptr inbounds i8, ptr ${b}, i64 8")
+  sp = ""
   sz = e.tmp()
-  e.line("${sz} = load i32, ptr ${sp}, align 8, !tbaa !7, !range !12")
+  cap = e.tmp()
+  if promo {
+    e.line("${sz} = load i32, ptr %bp_sz, align 4, !range !12")
+    e.line("${cap} = load i32, ptr %bp_cap, align 4")
+  } else {
+    sp = e.tmp()
+    e.line("${sp} = getelementptr inbounds i8, ptr ${b}, i64 8")
+    e.line("${sz} = load i32, ptr ${sp}, align 8, !tbaa !7, !range !12")
+    cp = e.tmp()
+    e.line("${cp} = getelementptr inbounds i8, ptr ${b}, i64 12")
+    e.line("${cap} = load i32, ptr ${cp}, align 4, !tbaa !7")
+  }
   sz64 = e.tmp()
   e.line("${sz64} = zext i32 ${sz} to i64")
-  cp = e.tmp()
-  e.line("${cp} = getelementptr inbounds i8, ptr ${b}, i64 12")
-  cap = e.tmp()
-  e.line("${cap} = load i32, ptr ${cp}, align 4, !tbaa !7")
   cap64 = e.tmp()
   e.line("${cap64} = zext i32 ${cap} to i64")
   ok_src = e.tmp()
@@ -1701,7 +1749,11 @@ pub fn ll_buf_append_within(e: LlEmit, args: Array(MOperand)): String {
   e.line("br i1 ${oke}, label %${fast}, label %${slow}")
   e.block(fast)
   dp = e.tmp()
-  e.line("${dp} = load ptr, ptr ${b}, align 8, !tbaa !5")
+  if promo {
+    e.line("${dp} = load ptr, ptr %bp_data, align 8")
+  } else {
+    e.line("${dp} = load ptr, ptr ${b}, align 8, !tbaa !5")
+  }
   dst = e.tmp()
   e.line("${dst} = getelementptr inbounds i8, ptr ${dp}, i64 ${sz64}")
   srcp = e.tmp()
@@ -1737,12 +1789,22 @@ pub fn ll_buf_append_within(e: LlEmit, args: Array(MOperand)): String {
   e.line("${len32} = trunc i64 ${len} to i32")
   nsz = e.tmp()
   e.line("${nsz} = add nuw nsw i32 ${sz}, ${len32}")
-  e.line("store i32 ${nsz}, ptr ${sp}, align 8, !tbaa !7")
+  if promo {
+    e.line("store i32 ${nsz}, ptr %bp_sz, align 4")
+  } else {
+    e.line("store i32 ${nsz}, ptr ${sp}, align 8, !tbaa !7")
+  }
   e.line("br label %${done}")
   e.block(slow)
+  if promo {
+    ll_buf_promo_flush(e)
+  }
   ll_gc_frame_ensure(e)
   e.line("call void @avant_buf_append_within(ptr ${b}, i64 ${src}, i64 ${len}) #2")
   e.resync()
+  if promo {
+    ll_buf_promo_load(e, e.value(args[0]))
+  }
   e.line("br label %${done}")
   e.block(done)
   ""

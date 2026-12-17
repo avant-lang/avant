@@ -84,6 +84,14 @@ fn test_buf_within(c: Checks) {
   rb15.append_within(0, 15)
   c.eq_str(rb15.to_s(), "0123456789abcde0123456789abcde", "append_within dist 15 rem 15 exact")
 
+  // append_within: overlapping dist >= 16 (doubling memcpy)
+  rd = Buf.new(600)
+  pat = "0123456789abcdefghij"
+  rd.push_str(pat)
+  rd.append_within(0, 500)
+  c.eq_int(rd.size, 520, "append_within dist 20 doubling size")
+  c.expect(rd.to_s().starts_with("0123456789abcdefghij0123456789abcdefghij") && rd.to_s().ends_with("0123456789abcdefghij"), "append_within dist 20 doubling content")
+
   // Dynamic zero-length push_slice into empty Buf (cap 0)
   be_dyn = Buf.new()
   zi = 0

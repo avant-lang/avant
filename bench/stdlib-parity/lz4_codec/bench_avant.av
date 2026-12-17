@@ -134,6 +134,28 @@ fn bench_case(name: String, src: Bytes, c_iters: Int, d_iters: Int) {
   }
   fratio = 100.0 * fcmp.size.to_f() / n.to_f()
   puts("${name} std.lz4(C) comp=${mb_c / t_cc} MB/s decomp=${mb_d / t_cd} MB/s | pure frame=${fcmp.size} (${fratio}%) fcomp=${mb_c / tfc} MB/s")
+
+  // Reusable Buf + reusable 16 KB hash table (apples-to-apples vs raw C LZ4_compress_default)
+  ht = lz4_pure.make_hash_table()
+  rbuf = Buf.new(n + (n / 255) + 16)
+  tr0 = now_us()
+  i = 0
+  while i < c_iters {
+    rbuf.clear()
+    _ = lz4_pure.compress_block_into(src, 0, n, rbuf, ht)
+    i = i + 1
+  }
+  trc = (now_us() - tr0).to_f() / 1000000.0
+  dbuf = Buf.new(n)
+  tdr0 = now_us()
+  i = 0
+  while i < d_iters {
+    dbuf.clear()
+    _ = lz4_pure.decompress_block_into(cmp, 0, cmp.size, dbuf, n)
+    i = i + 1
+  }
+  trd = (now_us() - tdr0).to_f() / 1000000.0
+  puts("${name} pure(reuse) comp=${mb_c / trc} MB/s decomp=${mb_d / trd} MB/s")
 }
 
 fn main {

@@ -221,17 +221,20 @@ pub fn parse_headers_at(data: Bytes, start: Int, headers: Array(HeaderSpan), max
       return -2
     }
     first = data[pos]
-    if first == 13 {
-      if pos + 1 >= len {
-        return -2
+    if first <= 13 {
+      if first == 13 {
+        if pos + 1 >= len {
+          return -2
+        }
+        if data[pos + 1] != 10 {
+          return -1
+        }
+        return pos + 2
       }
-      if data[pos + 1] != 10 {
-        return -1
+      if first == 10 {
+        return pos + 1
       }
-      return pos + 2
-    }
-    if first == 10 {
-      return pos + 1
+      return -1
     }
     if headers.size >= max_headers {
       return -1
@@ -248,7 +251,7 @@ pub fn parse_headers_at(data: Bytes, start: Int, headers: Array(HeaderSpan), max
     // Skip leading OWS (SP or HTAB).
     while pos < len {
       ws = data[pos]
-      if ws != 32 && ws != 9 {
+      if ws > 32 || (ws != 32 && ws != 9) {
         break
       }
       pos = pos + 1
@@ -265,7 +268,7 @@ pub fn parse_headers_at(data: Bytes, start: Int, headers: Array(HeaderSpan), max
     // Trim trailing OWS (SP or HTAB).
     while val_end > val_start {
       tw = data[val_end - 1]
-      if tw != 32 && tw != 9 {
+      if tw > 32 || (tw != 32 && tw != 9) {
         break
       }
       val_end = val_end - 1
