@@ -1,0 +1,353 @@
+// Pure-Avant LZ4 block and frame codec (shadow candidate for std.lz4).
+// 100% interoperable with lz4/lz4 v1.11.1 and the lz4 CLI.
+
+pub enum Lz4Error: Error {
+  invalid_data
+  too_large
+  oom
+
+  pub fn message: String {
+    switch self {
+      case invalid_data { "invalid LZ4 data" }
+      case too_large { "LZ4 payload exceeds size limit" }
+      case oom { "LZ4 out of memory" }
+    }
+  }
+}
+
+// ---- XXH32 (seed = 0, used by LZ4 Frame header and content checksums) ----
+
+fn rotl32(x: UInt64, r: Int): UInt64 {
+  ((x << r.wrap_u64()) | (x >> (32 - r).wrap_u64())) & 0xffffffffu64
+}
+
+fn xxh32_round(acc: UInt64, lane: Int): UInt64 {
+  p1 = 2654435761u64
+  p2 = 2246822519u64
+  a = (acc &+ (lane.wrap_u64() &* p2)) & 0xffffffffu64
+  a = rotl32(a, 13)
+  (a &* p1) & 0xffffffffu64
+}
+
+pub fn xxh32(data: Bytes): UInt64 {
+  xxh32_range(data, 0, data.size)
+}
+
+fn xxh32_range(data: Bytes, start: Int, len: Int): UInt64 {
+  p1 = 2654435761u64
+  p2 = 2246822519u64
+  p3 = 3266489917u64
+  p4 = 668265263u64
+  p5 = 374761393u64
+  end = start + len
+  pos = start
+  h = 0u64
+  if len >= 16 {
+    v1 = (p1 &+ p2) & 0xffffffffu64
+    v2 = p2
+    v3 = 0u64
+    v4 = (0u64 &- p1) & 0xffffffffu64
+    limit = end - 16
+    while pos <= limit {
+      v1 = xxh32_round(v1, data.read_u32_le(pos))
+      v2 = xxh32_round(v2, data.read_u32_le(pos + 4))
+      v3 = xxh32_round(v3, data.read_u32_le(pos + 8))
+      v4 = xxh32_round(v4, data.read_u32_le(pos + 12))
+      pos = pos + 16
+    }
+    h = (rotl32(v1, 1) &+ rotl32(v2, 7) &+ rotl32(v3, 12) &+ rotl32(v4, 18)) & 0xffffffffu64
+  } else {
+    h = p5
+  }
+  h = (h &+ len.wrap_u64()) & 0xffffffffu64
+  while pos + 4 <= end {
+    lane = data.read_u32_le(pos).wrap_u64()
+    h = (h &+ (lane &* p3)) & 0xffffffffu64
+    h = (rotl32(h, 17) &* p4) & 0xffffffffu64
+    pos = pos + 4
+  }
+  while pos < end {
+    h = (h &+ (data[pos].wrap_u64() &* p5)) & 0xffffffffu64
+    h = (rotl32(h, 11) &* p1) & 0xffffffffu64
+    pos = pos + 1
+  }
+  h = (h ^ (h >> 15u64)) & 0xffffffffu64
+  h = (h &* p2) & 0xffffffffu64
+  h = (h ^ (h >> 13u64)) & 0xffffffffu64
+  h = (h &* p3) & 0xffffffffu64
+  (h ^ (h >> 16u64)) & 0xffffffffu64
+}
+
+// ---- LZ4 Raw Block ----
+
+fn write_ext_len(out: Buf, rem: Int) {
+  n = rem
+  while n >= 255 {
+    out.push_byte(255)
+    n = n - 255
+  }
+  out.push_byte(n)
+}
+
+fn hash4(v: Int): Int {
+  (((v.wrap_u64() &* 2654435761u64) & 0xffffffffu64) >> 20u64).wrap_i()
+}
+
+pub fn compress_block_into(data: Bytes, start: Int, len: Int, out: Buf): Void | Lz4Error {
+  if len == 0 {
+    out.push_byte(0)
+    return
+  }
+  if len > 0x7e000000 {
+    return Lz4Error.too_large
+  }
+  end = start + len
+  // 4096-entry hash table of 32-bit offsets (16 KB, fits in L1D cache).
+  ht: Array(Int32) = []
+  ht.reserve(4096)
+  hi = 0
+  while hi < 4096 {
+    ht.push(-1.wrap_i32())
+    hi = hi + 1
+  }
+  anchor = start
+  if len >= 13 {
+    mflimit = end - 12
+    matchlimit = end - 5
+    ht[hash4(data.read_u32_le(start))] = start.wrap_i32()
+    ip = start + 1
+    while ip < mflimit {
+      forward_ip = ip
+      step = 1
+      search_match_nb = 64
+      found = false
+      ref = -1
+      while true {
+        ip = forward_ip
+        forward_ip = ip + step
+        if forward_ip > mflimit {
+          break
+        }
+        search_match_nb = search_match_nb + 1
+        step = search_match_nb >> 6
+        cur_val = data.read_u32_le(ip)
+        h = hash4(cur_val)
+        ref = ht[h].to_i()
+        ht[h] = ip.wrap_i32()
+        if ref >= start && (ip - ref) <= 65535 && data.read_u32_le(ref) == cur_val {
+          found = true
+          break
+        }
+      }
+      if !found {
+        break
+      }
+      // Catch up backwards.
+      while ip > anchor && ref > start && data[ip - 1] == data[ref - 1] {
+        ip = ip - 1
+        ref = ref - 1
+      }
+      // Emit token + literal length + literals.
+      lit_len = ip - anchor
+      offset = ip - ref
+      // Count match length beyond first 4 bytes (8 bytes at a time).
+      ip_m = ip + 4
+      ref_m = ref + 4
+      while ip_m + 8 <= matchlimit {
+        diff = data.read_u64_le(ip_m) ^ data.read_u64_le(ref_m)
+        if diff != 0u64 {
+          ip_m = ip_m + (diff.trailing_zeros() >> 3)
+          break
+        }
+        ip_m = ip_m + 8
+        ref_m = ref_m + 8
+      }
+      if ip_m + 8 > matchlimit {
+        while ip_m < matchlimit && data[ip_m] == data[ref_m] {
+          ip_m = ip_m + 1
+          ref_m = ref_m + 1
+        }
+      }
+      match_code = ip_m - (ip + 4)
+      lit_tok = if lit_len >= 15 { 15 } else { lit_len }
+      mat_tok = if match_code >= 15 { 15 } else { match_code }
+      out.push_byte((lit_tok << 4) | mat_tok)
+      if lit_len >= 15 {
+        write_ext_len(out, lit_len - 15)
+      }
+      if lit_len > 0 {
+        out.push_slice(data, anchor, ip)
+      }
+      out.push_byte(offset & 0xff)
+      out.push_byte((offset >> 8) & 0xff)
+      if match_code >= 15 {
+        write_ext_len(out, match_code - 15)
+      }
+      ip = ip_m
+      anchor = ip
+      if ip >= mflimit {
+        break
+      }
+      ht[hash4(data.read_u32_le(ip - 2))] = (ip - 2).wrap_i32()
+    }
+  }
+  // Emit last literals.
+  last_lit = end - anchor
+  last_tok = if last_lit >= 15 { 15 } else { last_lit }
+  out.push_byte(last_tok << 4)
+  if last_lit >= 15 {
+    write_ext_len(out, last_lit - 15)
+  }
+  if last_lit > 0 {
+    out.push_slice(data, anchor, end)
+  }
+  return
+}
+
+pub fn compress_block(data: Bytes): Bytes | Lz4Error {
+  if data.size == 0 {
+    b0 = Buf.new(1)
+    b0.push_byte(0)
+    return b0.to_bytes()
+  }
+  bound = data.size + (data.size / 255) + 16
+  init_cap = if bound < 4096 { bound } else { 4096 }
+  out = Buf.new(init_cap)
+  compress_block_into(data, 0, data.size, out)?
+  out.to_bytes()
+}
+
+pub fn decompress_block_into(data: Bytes, start: Int, len: Int, out: Buf, max_size: Int): Void | Lz4Error {
+  if max_size < 0 {
+    return Lz4Error.too_large
+  }
+  if len == 0 {
+    return Lz4Error.invalid_data
+  }
+  end = start + len
+  ip = start
+  while ip < end {
+    token = data[ip]
+    ip = ip + 1
+    lit_len = token >> 4
+    if lit_len == 15 {
+      while true {
+        if ip >= end {
+          return Lz4Error.invalid_data
+        }
+        s = data[ip]
+        ip = ip + 1
+        if lit_len > 0x7fffffff - s {
+          return Lz4Error.too_large
+        }
+        lit_len = lit_len + s
+        if s != 255 {
+          break
+        }
+      }
+    }
+    if lit_len > end - ip {
+      return Lz4Error.invalid_data
+    }
+    if lit_len > max_size - out.size {
+      return Lz4Error.too_large
+    }
+    if lit_len > 0 {
+      out.push_slice(data, ip, ip + lit_len)
+      ip = ip + lit_len
+    }
+    if ip >= end {
+      break
+    }
+    if ip + 2 > end {
+      return Lz4Error.invalid_data
+    }
+    offset = data.read_u16_le(ip)
+    ip = ip + 2
+    if offset == 0 || offset > out.size {
+      return Lz4Error.invalid_data
+    }
+    match_len = (token & 15) + 4
+    if (token & 15) == 15 {
+      while true {
+        if ip >= end {
+          return Lz4Error.invalid_data
+        }
+        s = data[ip]
+        ip = ip + 1
+        if match_len > 0x7fffffff - s {
+          return Lz4Error.too_large
+        }
+        match_len = match_len + s
+        if s != 255 {
+          break
+        }
+      }
+    }
+    if match_len > max_size - out.size {
+      return Lz4Error.too_large
+    }
+    out.append_within(out.size - offset, match_len)
+  }
+  return
+}
+
+pub fn decompress_block(data: Bytes, max_size: Int): Bytes | Lz4Error {
+  if max_size < 0 {
+    return Lz4Error.too_large
+  }
+  if data.size == 0 {
+    return Lz4Error.invalid_data
+  }
+  init_cap = if max_size == 0 { 1 } else if max_size <= 4194304 { max_size } else { 4194304 }
+  out = Buf.new(init_cap)
+  decompress_block_into(data, 0, data.size, out, max_size)?
+  out.to_bytes()
+}
+
+// ---- LZ4 Frame (standard magic 0x184D2204, 4 MiB independent blocks) ----
+
+pub fn compress(data: Bytes): Bytes | Lz4Error {
+  n = data.size
+  bound = n + (n / 255) + 64
+  init_cap = if bound < 4096 { bound } else { 4096 }
+  out = Buf.new(init_cap)
+  // Magic: 0x184D2204
+  out.push_i32_le(0x184d2204)
+  // FLG: version=01, B.Indep=1, B.Checksum=0, C.Size=1, C.Checksum=1 -> 0x6c
+  // BD:  block max size 4 MiB (7 << 4) -> 0x70
+  hdr = Buf.new(10)
+  hdr.push_byte(0x6c)
+  hdr.push_byte(0x70)
+  hdr.push_i64_le(n)
+  hdr_bytes = hdr.to_bytes()
+  out.push_bytes(hdr_bytes)
+  hc = ((xxh32(hdr_bytes) >> 8u64) & 0xffu64).wrap_i()
+  out.push_byte(hc)
+  // Blocks (up to 4 MiB each)
+  pos = 0
+  block_max = 4194304
+  while pos < n {
+    rem = n - pos
+    blen = if rem < block_max { rem } else { block_max }
+    bbound = blen + (blen / 255) + 16
+    bcap = if bbound < 4096 { bbound } else { 4096 }
+    blk = Buf.new(bcap)
+    compress_block_into(data, pos, blen, blk)?
+    clen = blk.size
+    if clen < blen {
+      out.push_i32_le(clen)
+      out.push_bytes(blk)
+    } else {
+      // Uncompressed block (high bit set)
+      out.push_i32_le(blen | 0x80000000)
+      out.push_slice(data, pos, pos + blen)
+    }
+    pos = pos + blen
+  }
+  // EndMark + Content Checksum (XXH32)
+  out.push_i32_le(0)
+  csum = xxh32(data)
+  out.push_i32_le(csum.wrap_i())
+  out.to_bytes()
+}

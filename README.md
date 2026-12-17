@@ -1724,7 +1724,9 @@ fn main {
 | `Buf.new(n, byte)` | `n` bytes, each `byte` (`Buf.new(n, 0)` is `n` zero bytes, writable by `buf[i] = x`; a negative `n` or a `byte` outside `0..255` traps) |
 | `push_str(s)`, `push_bytes(b)`, `push_byte(n)` | append a `String`, `Bytes` or another `Buf` (either name takes each), or one byte (`0..255`, else a trap) |
 | `push_int(n)`, `push_float(f)` | format an `Int` or `Float64` directly into the `Buf` without allocating an intermediate `String` |
-| `push_slice(s, start, stop)` | append part of a string without building the substring |
+| `push_slice(s, start, stop)` | append part of a `String` or `Bytes` without building a substring |
+| `append_within(src, len)` | append `len` bytes starting at `src` inside the same buffer (supports overlapping back-references) |
+| `write_u32_le(off, v)` | overwrite 4 bytes at `off` in little-endian order; traps if out of bounds |
 | `push_str("${n}")`, `push_fmt_f(x, digits)` | append an integer's text (an interpolation is written straight into the buffer), or a float with `digits` decimals |
 | `buf.size`, `buf[i]`, `buf.get(i)`, `buf[i] = n` | read and overwrite bytes |
 | `buf[a..b]`, `buf[a..]`, `buf.slice(...)`, `buf.try_slice(...)` | a new `Buf` holding a copy of those bytes ([Slices](#slices)) |

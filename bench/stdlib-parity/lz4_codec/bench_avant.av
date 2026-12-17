@@ -1,0 +1,144 @@
+import lz4_pure
+import std.lz4
+
+fn gen_repetitive(n: Int): Bytes {
+  pat = "Avant LZ4 compression benchmark payload with repeated structure! 0123456789 ".bytes
+  b = Buf.new(n)
+  i = 0
+  while i < n {
+    b.push_byte(pat[i % pat.size])
+    i = i + 1
+  }
+  b.to_bytes()
+}
+
+fn gen_json(n: Int): Bytes {
+  b = Buf.new(n)
+  s = 123456789u64
+  id = 1
+  while b.size < n {
+    s = ((s &* 1664525u64) &+ 1013904223u64) & 0xffffffffu64
+    u = s & 1023u64
+    act = if (s & 1u64) != 0u64 { "true" } else { "false" }
+    sc = (s >> 10u64) & 65535u64
+    line = "{\"id\":${id},\"user\":\"user_${u}\",\"active\":${act},\"score\":${sc},\"region\":\"eu-central-1\",\"tags\":[\"fast\",\"safe\",\"native\"]}\n".bytes
+    rem = n - b.size
+    take = if line.size < rem { line.size } else { rem }
+    b.push_slice(line, 0, take)
+    id = id + 1
+  }
+  b.to_bytes()
+}
+
+fn gen_random(n: Int): Bytes {
+  b = Buf.new(n)
+  s = 0x9e3779b97f4a7c15u64
+  i = 0
+  while i < n {
+    s = s ^ (s >> 12u64)
+    s = s ^ (s << 25u64)
+    s = s ^ (s >> 27u64)
+    b.push_byte((((s &* 0x2545f4914f6cdd1du64) >> 56u64) & 0xffu64).wrap_i())
+    i = i + 1
+  }
+  b.to_bytes()
+}
+
+fn bench_case(name: String, src: Bytes, c_iters: Int, d_iters: Int) {
+  n = src.size
+  cmp = "".bytes
+  t0 = now_us()
+  i = 0
+  while i < c_iters {
+    if r = lz4_pure.compress_block(src) {
+      cmp = r
+    }
+    i = i + 1
+  }
+  tc = (now_us() - t0).to_f() / 1000000.0
+
+  dec = "".bytes
+  t1 = now_us()
+  i = 0
+  while i < d_iters {
+    if r = lz4_pure.decompress_block(cmp, n) {
+      dec = r
+    }
+    i = i + 1
+  }
+  td = (now_us() - t1).to_f() / 1000000.0
+
+  if dec != src {
+    panic("MISMATCH on ${name}!")
+  }
+  mb_c = (n.to_f() * c_iters.to_f()) / (1024.0 * 1024.0)
+  mb_d = (n.to_f() * d_iters.to_f()) / (1024.0 * 1024.0)
+  ratio = 100.0 * cmp.size.to_f() / n.to_f()
+  puts("${name} raw=${n} cmp=${cmp.size} (${ratio}%) comp=${mb_c / tc} MB/s decomp=${mb_d / td} MB/s")
+
+  // Cross-interop check: pure Avant <-> C std.lz4
+  if c_from_p = lz4.decompress_block(cmp, n) {
+    if c_from_p != src {
+      panic("INTEROP pure->C MISMATCH on ${name}!")
+    }
+  } else {
+    panic("INTEROP pure->C ERROR on ${name}!")
+  }
+  if c_cmp = lz4.compress_block(src) {
+    if p_from_c = lz4_pure.decompress_block(c_cmp, n) {
+      if p_from_c != src {
+        panic("INTEROP C->pure MISMATCH on ${name}!")
+      }
+    } else {
+      panic("INTEROP C->pure ERROR on ${name}!")
+    }
+  }
+
+  // Real C std.lz4 wrapper (includes malloc + memcpy + free)
+  t_c0 = now_us()
+  i = 0
+  c_out = "".bytes
+  while i < c_iters {
+    if r = lz4.compress_block(src) {
+      c_out = r
+    }
+    i = i + 1
+  }
+  t_cc = (now_us() - t_c0).to_f() / 1000000.0
+  t_cd0 = now_us()
+  i = 0
+  while i < d_iters {
+    _ = lz4.decompress_block(c_out, n)
+    i = i + 1
+  }
+  t_cd = (now_us() - t_cd0).to_f() / 1000000.0
+
+  // Pure Avant frame compress
+  fcmp = "".bytes
+  tf0 = now_us()
+  i = 0
+  while i < c_iters {
+    if r = lz4_pure.compress(src) {
+      fcmp = r
+    }
+    i = i + 1
+  }
+  tfc = (now_us() - tf0).to_f() / 1000000.0
+  // Verify pure Avant frame is decoded cleanly by C std.lz4.decompress!
+  if f_back = lz4.decompress(fcmp, n) {
+    if f_back != src {
+      panic("INTEROP frame pure->C MISMATCH on ${name}!")
+    }
+  } else {
+    panic("INTEROP frame pure->C ERROR on ${name}!")
+  }
+  fratio = 100.0 * fcmp.size.to_f() / n.to_f()
+  puts("${name} std.lz4(C) comp=${mb_c / t_cc} MB/s decomp=${mb_d / t_cd} MB/s | pure frame=${fcmp.size} (${fratio}%) fcomp=${mb_c / tfc} MB/s")
+}
+
+fn main {
+  n = 256 * 1024
+  bench_case("repetitive", gen_repetitive(n), 400, 1500)
+  bench_case("json-256k", gen_json(n), 250, 1000)
+  bench_case("random", gen_random(n), 400, 1500)
+}

@@ -33,8 +33,27 @@ run_http_parse() {
   "$tmp/avant_v3"
 }
 
+run_lz4_codec() {
+  echo "=== Stdlib Parity: lz4_codec (pure Avant lz4 vs vendored lz4 v1.11.1) ==="
+  cc -O3 -o "$tmp/lz4_base" \
+    "$root/bench/stdlib-parity/lz4_codec/baseline_lz4.c" \
+    "$root/runtime/third_party/lz4/lz4.c" \
+    "$root/runtime/third_party/lz4/lz4hc.c" \
+    "$root/runtime/third_party/lz4/lz4frame.c" \
+    "$root/runtime/third_party/lz4/xxhash.c"
+  "$avant" compile "$root/bench/stdlib-parity/lz4_codec/bench_avant.av" "$tmp/avant_lz4_base" --release --cpu=baseline
+  "$avant" compile "$root/bench/stdlib-parity/lz4_codec/bench_avant.av" "$tmp/avant_lz4_v3" --release --cpu=v3
+  echo "--- Baseline x86-64: C lz4 v1.11.1 ---"
+  "$tmp/lz4_base"
+  echo "--- Baseline x86-64: Pure Avant lz4 ---"
+  "$tmp/avant_lz4_base"
+  echo "--- x86-64-v3: Pure Avant lz4 ---"
+  "$tmp/avant_lz4_v3"
+}
+
 case "$task" in
-  all) run_http_parse ;;
+  all) run_http_parse; run_lz4_codec ;;
   http_parse) run_http_parse ;;
+  lz4_codec) run_lz4_codec ;;
   *) echo "unknown task: $task" >&2; exit 2 ;;
 esac

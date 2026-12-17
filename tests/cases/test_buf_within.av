@@ -1,0 +1,128 @@
+import harness
+
+// Regression tests for Buf.push_slice(Bytes), Buf.append_within(src, len),
+// and Buf.write_u32_le(off, val), covering inline 16-byte wild-copy, bulk
+// memcpy, overlapping back-references, views, growth, and zero-length ops.
+
+fn test_buf_within(c: Checks) {
+  c.suite("tests/cases/test_buf_within.av")
+
+  // push_slice on Bytes: tiny (<= 16 wild-copy), bulk (> 16), tail (< 16 remaining), empty
+  src = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".bytes
+  b = Buf.new(64)
+  b.push_slice(src, 0, 5)
+  c.eq_str(b.to_s(), "01234", "push_slice tiny 5 bytes (wild-copy)")
+  b.push_slice(src, 5, 5)
+  c.eq_str(b.to_s(), "01234", "push_slice empty slice")
+  b.push_slice(src, 10, 30)
+  c.eq_str(b.to_s(), "01234abcdefghijklmnopqrst", "push_slice 20 bytes (bulk)")
+  b.push_slice(src, src.size - 3, src.size)
+  c.eq_str(b.to_s(), "01234abcdefghijklmnopqrstXYZ", "push_slice tail 3 bytes (< 16 remaining)")
+
+  // push_slice on real AvantStrView (>= 64 bytes)
+  big = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".bytes
+  view = big.slice(10, 90)
+  bv = Buf.new(32)
+  bv.push_slice(view, 0, 4)
+  bv.push_slice(view, 26, 30)
+  c.eq_str(bv.to_s(), "abcdABCD", "push_slice on sliced Bytes view")
+
+  // push_slice forcing growth across initial capacity
+  bg = Buf.new(4)
+  bg.push_slice(src, 0, 26)
+  c.eq_str(bg.to_s(), "0123456789abcdefghijklmnop", "push_slice grows Buf")
+
+  // push_slice on empty Buf (cap 0) with len 0
+  be = Buf.new()
+  be.push_slice(src, 0, 0)
+  c.eq_int(be.size, 0, "push_slice empty into empty Buf")
+
+  // append_within: non-overlapping (<= 16 wild-copy and > 16 bulk)
+  a = Buf.new(128)
+  a.push_str("0123456789abcdef")
+  a.append_within(0, 6)
+  c.eq_str(a.to_s(), "0123456789abcdef012345", "append_within non-overlap 6 bytes")
+  a.append_within(0, 20)
+  c.eq_str(a.to_s(), "0123456789abcdef0123450123456789abcdef0123", "append_within non-overlap 20 bytes")
+
+  // append_within: zero length
+  a.append_within(0, 0)
+  a.append_within(a.size, 0)
+  c.eq_int(a.size, 42, "append_within len 0 is no-op")
+
+  // append_within: overlapping dist == 1 (RLE fill)
+  r1 = Buf.new(32)
+  r1.push_byte(65)
+  r1.append_within(0, 10)
+  c.eq_str(r1.to_s(), "AAAAAAAAAAA", "append_within dist 1 RLE")
+
+  // append_within: overlapping dist == 2, 3, 4
+  r2 = Buf.new(32)
+  r2.push_str("ab")
+  r2.append_within(0, 7)
+  c.eq_str(r2.to_s(), "ababababa", "append_within dist 2")
+
+  r3 = Buf.new(32)
+  r3.push_str("xyz")
+  r3.append_within(0, 8)
+  c.eq_str(r3.to_s(), "xyzxyzxyzxy", "append_within dist 3")
+
+  // append_within: overlapping dist == 8 and dist == 10 (8-byte loop)
+  r8 = Buf.new(64)
+  r8.push_str("12345678")
+  r8.append_within(0, 18)
+  c.eq_str(r8.to_s(), "12345678123456781234567812", "append_within dist 8")
+
+  r10 = Buf.new(64)
+  r10.push_str("0123456789")
+  r10.append_within(0, 15)
+  c.eq_str(r10.to_s(), "0123456789012345678901234", "append_within dist 10")
+
+  // Wild-copy exact boundary (dist == 15/16, rem == 15/16)
+  rb15 = Buf.new(30)
+  rb15.push_str("0123456789abcde")
+  rb15.append_within(0, 15)
+  c.eq_str(rb15.to_s(), "0123456789abcde0123456789abcde", "append_within dist 15 rem 15 exact")
+
+  // Dynamic zero-length push_slice into empty Buf (cap 0)
+  be_dyn = Buf.new()
+  zi = 0
+  while zi < 1 {
+    be_dyn.push_slice(src, zi, zi)
+    zi = zi + 1
+  }
+  c.eq_int(be_dyn.size, 0, "push_slice dynamic empty into empty Buf")
+
+  // append_within: growth across initial capacity (GC-rooted slow path)
+  rg = Buf.new(4)
+  rg.push_str("hi!")
+  rg.append_within(0, 100)
+  c.eq_int(rg.size, 103, "append_within grows across capacity")
+  c.expect(rg.to_s().starts_with("hi!hi!hi!") && rg.to_s().ends_with("hi!h"), "append_within grown content exact")
+
+  // write_u32_le: offset 0, middle, size - 4, max u32, negative -1
+  w = Buf.new(12)
+  w.push_str("000000000000")
+  w.write_u32_le(0, 0x04030201)
+  w.write_u32_le(4, 0x80000000)
+  w.write_u32_le(8, -1)
+  wb = w.to_bytes()
+  c.eq_int(wb[0], 1, "write_u32_le byte 0")
+  c.eq_int(wb[1], 2, "write_u32_le byte 1")
+  c.eq_int(wb[2], 3, "write_u32_le byte 2")
+  c.eq_int(wb[3], 4, "write_u32_le byte 3")
+  c.eq_int(wb[4], 0, "write_u32_le 0x80000000 byte 0")
+  c.eq_int(wb[7], 0x80, "write_u32_le 0x80000000 byte 3")
+  c.eq_int(wb[8], 0xff, "write_u32_le -1 byte 0")
+  c.eq_int(wb[11], 0xff, "write_u32_le -1 byte 3")
+}
+
+fn main: Int {
+  if list_only() {
+    return 0
+  }
+  c = Checks.new()
+  c.started = now_ms()
+  test_buf_within(c)
+  c.finish()
+}

@@ -249,6 +249,87 @@ void avant_buf_push_slice(void *buf, const char *s, avant_int start, avant_int s
   buf_append_slow(b, s + i, len);
 }
 
+static void buf_copy_within_unchecked(AvantBuf *b, int32_t src, int32_t len) {
+  int32_t old_size = b->size;
+  uint8_t *dst = (uint8_t *)b->data + old_size;
+  const uint8_t *p = (const uint8_t *)b->data + src;
+  int32_t dist = old_size - src;
+  if (dist >= len) {
+    memcpy(dst, p, (size_t)len);
+  } else if (dist == 1) {
+    memset(dst, p[0], (size_t)len);
+  } else if (dist >= 8) {
+    int32_t rem = len;
+    while (rem >= 8) {
+      memcpy(dst, p, 8);
+      dst += 8;
+      p += 8;
+      rem -= 8;
+    }
+    while (rem > 0) {
+      *dst++ = *p++;
+      rem--;
+    }
+  } else {
+    int32_t rem = len;
+    while (rem > 0) {
+      *dst++ = *p++;
+      rem--;
+    }
+  }
+  b->size = old_size + len;
+}
+
+static void buf_append_within_slow(AvantBuf *b, int32_t src, int32_t len) {
+  AVANT_GC_SCOPE(1);
+  AVANT_GC_ROOT(0, &b);
+  buf_reserve(b, (int64_t)len);
+  if (b->data && len > 0) {
+    buf_copy_within_unchecked(b, src, len);
+  }
+}
+
+/* Append len bytes starting at src within buf itself, supporting overlapping
+ * LZ77/LZ4/deflate back-references (src + len > buf->size).
+ * gc-lint: holds nothing (the slow path is the last statement and roots b). */
+void avant_buf_append_within(void *buf, avant_int src, avant_int len) {
+  AvantBuf *b = (AvantBuf *)buf;
+  int32_t old_size = b ? b->size : 0;
+  if (src < 0 || len < 0 || src > old_size || (len > 0 && src == old_size)) {
+    avant_trap_text("append_within: out of bounds");
+  }
+  if (!b || len == 0) {
+    return;
+  }
+  if (len > INT32_MAX - old_size) {
+    avant_trap_text("append_within: buffer size overflow");
+  }
+  int32_t need = old_size + (int32_t)len;
+  if (b->data && need <= b->cap) {
+    buf_copy_within_unchecked(b, (int32_t)src, (int32_t)len);
+    return;
+  }
+  buf_append_within_slow(b, (int32_t)src, (int32_t)len);
+}
+
+/* Overwrite 4 bytes at off in little-endian order; traps if out of bounds. */
+void avant_buf_write_u32_le(void *buf, avant_int off, avant_int v) {
+  AvantBuf *b = (AvantBuf *)buf;
+  int32_t sz = b ? b->size : 0;
+  if (off < 0 || sz < 4 || off > sz - 4) {
+    avant_trap_text("write_u32_le: out of bounds");
+  }
+  if (v < -2147483648LL || v > 4294967295LL) {
+    avant_trap_text("write_u32_le value out of 32-bit range");
+  }
+  uint32_t u = (uint32_t)v;
+  uint8_t *p = (uint8_t *)b->data + off;
+  p[0] = (uint8_t)(u & 0xffu);
+  p[1] = (uint8_t)((u >> 8) & 0xffu);
+  p[2] = (uint8_t)((u >> 16) & 0xffu);
+  p[3] = (uint8_t)((u >> 24) & 0xffu);
+}
+
 /* gc-lint: holds nothing (tmp is C memory; the append is the last statement). */
 void avant_buf_push_fmt_f(void *buf, double v, avant_int prec) {
   /* 400: the longest %.64f (a sign, 309 digits, the point, 64); 64 let

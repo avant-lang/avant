@@ -401,13 +401,13 @@ pub fn (checker_self: Checker) check_buf_method(expr: Expr): Ty {
   }
   if expr.callee == "push_slice" {
     if expr.args.size != 3 {
-      checker_self.fail(expr.loc, "push_slice takes a String, a start and a stop: push_slice(s, start, stop)")
+      checker_self.fail(expr.loc, "push_slice takes a String or Bytes, a start and a stop: push_slice(s, start, stop)")
       return checker_self.t_void()
     }
-    s = checker_self.check_expr_as(expr.args[0], checker_self.t_string())
+    s = checker_self.check_expr(expr.args[0])
     checker_self.register_spawn_pending_expr(expr.args[0], "")
-    if !ty_assignable(s, checker_self.t_string()) {
-      checker_self.fail(expr.args[0].loc, "push_slice expects a String, got ${s.show()}")
+    if !ty_assignable(s, checker_self.t_string()) && !s.is_bytes() {
+      checker_self.fail(expr.args[0].loc, "push_slice expects a String or Bytes, got ${s.show()}")
     }
     start = checker_self.check_expr_as(expr.args[1], checker_self.t_int())
     checker_self.register_spawn_pending_expr(expr.args[1], "")
@@ -416,6 +416,19 @@ pub fn (checker_self: Checker) check_buf_method(expr: Expr): Ty {
       checker_self.fail(expr.args[1].loc, "the start of ${expr.callee} must be Int, got ${start.show()}")
     } else if !stop.is_int() {
       checker_self.fail(expr.args[2].loc, "the stop of ${expr.callee} must be Int, got ${stop.show()}")
+    }
+    return checker_self.t_void()
+  }
+  if expr.callee == "append_within" || expr.callee == "write_u32_le" {
+    if expr.args.size != 2 {
+      checker_self.fail(expr.loc, "${expr.callee} takes two Int arguments")
+      return checker_self.t_void()
+    }
+    a0 = checker_self.check_expr_as(expr.args[0], checker_self.t_int())
+    checker_self.register_spawn_pending_expr(expr.args[0], "")
+    a1 = checker_self.check_expr_as(expr.args[1], checker_self.t_int())
+    if !a0.is_int() || !a1.is_int() {
+      checker_self.fail(expr.loc, "${expr.callee} expects Int arguments")
     }
     return checker_self.t_void()
   }

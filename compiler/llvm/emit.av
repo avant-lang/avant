@@ -992,7 +992,7 @@ fn ll_call(e: LlEmit, st: MStmt) {
       if x = e.m.ext(st.callee) {
         if x.name == "avant_gc_poll" || (x.alloc && ll_alloc_inline(e, st.args)) {
           deferred = true
-        } else if e.inline_fast && (x.name == "avant_buf_push_byte" || x.name == "avant_array_push_i32" || x.name == "avant_array_push_i64" || x.name == "avant_array_push_ptr" || x.name == "avant_array_push_slot" || x.name == "avant_array_pop_ptr" || x.name == "avant_array_pop_slot" || x.name == "avant_str_flat" || x.name == "avant_str_c_arg") {
+        } else if e.inline_fast && (x.name == "avant_buf_push_byte" || x.name == "avant_buf_push_slice" || x.name == "avant_buf_append_within" || x.name == "avant_array_push_i32" || x.name == "avant_array_push_i64" || x.name == "avant_array_push_ptr" || x.name == "avant_array_push_slot" || x.name == "avant_array_pop_ptr" || x.name == "avant_array_pop_slot" || x.name == "avant_str_flat" || x.name == "avant_str_c_arg") {
           deferred = true
         }
       }
@@ -1071,6 +1071,10 @@ fn ll_call(e: LlEmit, st: MStmt) {
       result = ll_buf_size(e, st.args)
     } else if x.name == "avant_buf_push_byte" && e.inline_fast {
       result = ll_buf_push_byte(e, st.args)
+    } else if x.name == "avant_buf_push_slice" && e.inline_fast {
+      result = ll_buf_push_slice(e, st.args)
+    } else if x.name == "avant_buf_append_within" && e.inline_fast {
+      result = ll_buf_append_within(e, st.args)
     } else if (x.name == "avant_array_push_i32" || x.name == "avant_array_push_i64" || x.name == "avant_array_push_ptr" || x.name == "avant_array_push_slot") && e.inline_fast {
       result = ll_array_push(e, x.name, st.args)
     } else if (x.name == "avant_array_pop_ptr" || x.name == "avant_array_pop_slot") && e.inline_fast {
