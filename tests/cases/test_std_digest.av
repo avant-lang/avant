@@ -75,18 +75,34 @@ fn test_std_digest(c: Checks) {
   }
   data = buf.to_bytes()
   bad = 0
+  bad_range = 0
   for off in 0..16 {
     for n in 0..301 {
       piece = data[off..off + n]
-      if digest.crc32(piece) != bitwise_crc32(piece) {
+      want_crc = bitwise_crc32(piece)
+      if digest.crc32(piece) != want_crc {
         bad += 1
+      }
+      if digest.crc32_range(data, off, off + n) != want_crc {
+        bad_range += 1
       }
     }
   }
   c.eq_int(bad, 0, "crc32 equals the bitwise CRC on every length 0..300 at 16 offsets")
+  c.eq_int(bad_range, 0, "crc32_range equals the bitwise CRC on every length 0..300 at 16 offsets")
   whole = digest.crc32(data)
   c.expect(whole == bitwise_crc32(data), "crc32 of 1100 bytes")
+  c.expect(digest.crc32_range(data, 0, data.size) == whole, "crc32_range matches full buffer")
+  c.expect(digest.crc32_range(data, 517, 517) == 0, "crc32_range of empty slice is 0")
   c.expect(digest.crc32_update(digest.crc32(data[..517]), data[517..]) == whole, "crc32_update continues a CRC")
+  c.expect(digest.crc32_update_range(digest.crc32_range(data, 0, 517), data, 517, data.size) == whole, "crc32_update_range continues a CRC")
+  // Out-of-bounds traps match Bytes.slice.
+  t_neg = spawn { digest.crc32_range(data, -1, 4) }
+  c.expect(if _ = t_neg.join() { false } else _ { true }, "crc32_range traps on negative start")
+  t_rev = spawn { digest.crc32_range(data, 10, 5) }
+  c.expect(if _ = t_rev.join() { false } else _ { true }, "crc32_range traps on stop < start")
+  t_end = spawn { digest.crc32_range(data, 0, data.size + 1) }
+  c.expect(if _ = t_end.join() { false } else _ { true }, "crc32_range traps on stop > size")
   c.eq_str(digest.sha256_hex("".bytes), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "sha256 of nothing")
   c.eq_str(digest.sha256_hex("abc".bytes), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "sha256 of abc")
   c.eq_str(digest.sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".bytes), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1", "sha256 of the 56-byte vector")

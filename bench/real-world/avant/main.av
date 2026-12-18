@@ -195,9 +195,8 @@ fn run_log_etl(dir: String) {
 fn crc_chunk(data: Bytes, start: Int, stop: Int): UInt64 {
   acc = 0u64
   i = start
-  while i < stop {
-    rec = data.slice(i, i + 256)
-    c = digest.crc32(rec).to_i().wrap_u64() & 0xffffffffu64
+  while i + 256 <= stop {
+    c = digest.crc32_range(data, i, i + 256).to_i().wrap_u64() & 0xffffffffu64
     acc = acc ^ c
     i += 256
   }

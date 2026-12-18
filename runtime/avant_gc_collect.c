@@ -535,6 +535,11 @@ void gc_young_start_large(uint64_t bytes) {
  * the phase. */
 static int young_start_size(uint64_t used, uint64_t surv, uint64_t h, int budget) {
   uint64_t dflt = TUNE(dflt, YOUNG_BYTES_DEFAULT);
+  uint64_t prev = avant_young_bytes;
+  uint64_t nt = 0;
+  uint64_t per_t = 2ull * BLOCK_SIZE;
+  uint64_t tfloor;
+  ThreadReg *t;
   if (avant_young_bytes >= dflt) {
     return 0;
   }
@@ -552,12 +557,29 @@ static int young_start_size(uint64_t used, uint64_t surv, uint64_t h, int budget
     young_start_end();
     return 0;
   }
+  /* Scale the start-phase floor with registered mutator threads (2 blocks
+   * each, capped at the default) so many-thread workloads such as HTTP servers
+   * do not thrash stop-the-world collections against a 256 KiB nursery. */
+  for (t = gc_heap.threads; t; t = t->next) {
+    nt++;
+  }
+  tfloor = nt > dflt / per_t ? dflt : nt * per_t;
+  if (tfloor > avant_young_bytes) {
+    avant_young_bytes = tfloor;
+  }
   if (budget && surv * 8 > used) {
     uint64_t want = surv * 2 > used ? dflt : surv * 8;
     if (want < avant_young_bytes * 2) {
       want = avant_young_bytes * 2;
     }
-    avant_young_bytes = want > dflt ? dflt : want;
+    if (want > dflt) {
+      want = dflt;
+    }
+    if (want > avant_young_bytes) {
+      avant_young_bytes = want;
+    }
+  }
+  if (avant_young_bytes > prev) {
     gc_heap.ctr.size.grows++;
   }
   if (h > avant_young_bytes) {

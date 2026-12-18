@@ -10,7 +10,7 @@ fn main {
   if server = http.listen(port) {
     server.get("/health", (req) {
       _ = req
-      http.Response.text("{\"status\":\"ok\"}").header("Content-Type", "application/json")
+      http.Response.json("{\"status\":\"ok\"}")
     })
     server.fallback((req) {
       if req.path.starts_with("/users/") {
@@ -22,7 +22,7 @@ fn main {
         _ = jb.key("active").value(true)
         _ = jb.key("score").value(985)
         _ = jb.end()
-        return http.Response.text(b.to_s()).header("Content-Type", "application/json")
+        return http.Response.json(b.to_s())
       }
       http.Response.text("not found", 404)
     })
@@ -34,7 +34,7 @@ fn main {
         a = doc.int("a") ?? 0
         bv = doc.int("b") ?? 0
       }
-      http.Response.text("{\"sum\":${a + bv}}").header("Content-Type", "application/json")
+      http.Response.json("{\"sum\":${a + bv}}")
     })
     server.get("/quit", (req) {
       _ = req
