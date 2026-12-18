@@ -32,43 +32,42 @@ struct phr_chunked_decoder {
   uint64_t _total_overhead;
 };
 
-/* RFC 9110 section 5.6.2 token character (tchar) predicate. */
-static inline int ahp_is_tchar(unsigned char c) {
-  if (c < 64) {
-    return (int)((0x03ff6cfa00000000ULL >> c) & 1ULL);
-  }
-  if (c < 128) {
-    return (int)((0x57ffffffc7fffffeULL >> (c - 64)) & 1ULL);
-  }
-  return 0;
-}
+/* RFC 9110 section 5.6.2 token character (tchar) lookup table. */
+static const unsigned char ahp_tchar_tbl[256] = {
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 1, 0, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 1, 1, 0,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0,
+  0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0,
+};
 
 /* Printable ASCII or obs-text, plus HTAB (rejects CTLs 0x00..0x08, 0x0a..0x1f, 0x7f). */
 static inline int ahp_is_vchar_or_obs(unsigned char c) {
   return (c >= 0x20 && c != 0x7f) || c == '\t';
 }
 
-/* Scan a tchar token until next_char (returns pointer to next_char) or NULL (*ret = -1/-2). */
+/* Scan a tchar token until next_char (must not be a tchar). */
 static inline const char *ahp_scan_token(const char *p, const char *end,
                                          const char **tok, size_t *tok_len,
                                          char next_char, int *ret) {
   const char *start = p;
-  for (;;) {
-    if (p == end) {
-      *ret = -2;
-      return NULL;
-    }
-    if (*p == next_char) {
-      *tok = start;
-      *tok_len = (size_t)(p - start);
-      return p;
-    }
-    if (!ahp_is_tchar((unsigned char)*p)) {
-      *ret = -1;
-      return NULL;
-    }
+  while (p < end && ahp_tchar_tbl[(unsigned char)*p]) {
     p++;
   }
+  if (p == end) {
+    *ret = -2;
+    return NULL;
+  }
+  if (*p != next_char) {
+    *ret = -1;
+    return NULL;
+  }
+  *tok = start;
+  *tok_len = (size_t)(p - start);
+  return p;
 }
 
 /* Scan a header value or reason phrase up to CRLF/LF using SSE2 when available. */
@@ -308,15 +307,34 @@ static inline int phr_parse_request(const char *buf_start, size_t len,
   /* Target: printable ASCII and obs-text (0x21..0x7e, >= 0x80) until SP. */
   {
     const char *tstart = p;
+#if defined(__SSE2__)
+    const __m128i bias = _mm_set1_epi8((char)0x80);
+    const __m128i ex_b = _mm_set1_epi8((char)0xa1);
+    const __m128i del_c = _mm_set1_epi8(0x7f);
+    while (end - p >= 16) {
+      __m128i v = _mm_loadu_si128((const __m128i *)p);
+      __m128i vb = _mm_xor_si128(v, bias);
+      unsigned mask = (unsigned)_mm_movemask_epi8(
+          _mm_or_si128(_mm_cmplt_epi8(vb, ex_b), _mm_cmpeq_epi8(v, del_c)));
+      if (mask != 0) {
+        p += __builtin_ctz(mask);
+        break;
+      }
+      p += 16;
+    }
+#endif
     for (;;) {
       if (p == end) {
         return -2;
       }
-      if (*p == ' ') {
-        break;
-      }
       unsigned char c = (unsigned char)*p;
-      if (c < 0x20 || c == 0x7f) {
+      if (c <= 0x20) {
+        if (c == ' ') {
+          break;
+        }
+        return -1;
+      }
+      if (c == 0x7f) {
         return -1;
       }
       p++;
