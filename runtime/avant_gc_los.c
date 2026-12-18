@@ -462,6 +462,7 @@ static void promote_young_large(AvantHeader *h) {
 void gc_reclaim_young_large(void) {
   LargeIter it;
   AvantHeader *h;
+  gc_heap.young_large_new = 0;
   note_live_sample(gc_heap.young_large_live);
   if (gc_heap.young_large_n == 0) {
     return;
@@ -496,6 +497,7 @@ void gc_sweep_large(void) {
   uint64_t live = 0;
   uint64_t plain = 0;
   gc_heap.young_large = 0;
+  gc_heap.young_large_new = 0;
   gc_heap.young_large_n = 0;
   gc_large_iter_init(&it);
   while ((h = gc_large_next(&it))) {
@@ -619,6 +621,7 @@ void *gc_los_alloc(size_t payload, uint32_t type_id) {
                                                      ? avant_nursery_held - gc_heap.young_carried
                                                      : 0);
     gc_heap.young_large += bytes;
+    gc_heap.young_large_new += bytes;
     gc_heap.young_large_n++;
     /* The one young budget. */
     avant_nursery_held += bytes;
@@ -827,6 +830,7 @@ static int extend_run(AvantHeader *h, size_t new_size, int nozero) {
   gc_note_cycle_peak();
   gc_heap.large_bytes += added;
   gc_heap.young_large += added;
+  gc_heap.young_large_new += added;
   /* The young budget, as an allocation of the added bytes. */
   avant_nursery_held += added;
   gc_note_peak();

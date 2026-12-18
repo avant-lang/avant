@@ -1347,8 +1347,9 @@ void gc_maybe_collect_large(uint64_t need, int already_collected) {
   if (gc_thread.collecting || gc_thread.nogc || gc_thread.hold || gc_heap.set.nursery_off) {
     return;
   }
+  uint64_t yl_new = gc_heap.young_large_new;
   int yl_over = gc_heap.young_large >= (1024ull * 1024ull) &&
-                (gc_heap.young_large >= avant_young_bytes || need >= avant_young_bytes - gc_heap.young_large);
+                (yl_new >= avant_young_bytes || need >= avant_young_bytes - yl_new);
   if (gc_heap.large_bytes == 0 || (need < avant_young_bytes && !yl_over)) {
     return;
   }

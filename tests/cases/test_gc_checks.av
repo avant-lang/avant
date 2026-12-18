@@ -900,6 +900,34 @@ fn main {
   c.expect(mt_yng >= 1048576, "young_threads.av 16-thread: scales start budget to >= 1 MiB (got ${mt_yng})")
 }
 
+// Live young large objects exceeding avant_young_bytes must not re-trigger a
+// young collection on every subsequent small-LOS allocation (regression guard
+// for Matrix/LZWDecode workloads allocating many 7-8 KiB rows).
+fn test_young_large_no_thrash(c: Checks, compiler: String, dir: String) {
+  src = "${dir}/yl_thrash.av"
+  prog = """fn main {
+  rows: Array(Array(Int)) = []
+  i = 0
+  while i < 1200 {
+    r = Array(Int).new(900, i)
+    rows.push(r)
+    i += 1
+  }
+  puts(rows.size)
+}
+"""
+  c.wrote(fs.write(src, prog), "yl_thrash.av: wrote")
+  jobs: Array(HJob) = []
+  jobs.push(compile_job("", compiler, src, "${dir}/yl_thrash", "${dir}/yl_thrash.log"))
+  run_waves(jobs)
+  c.eq_int(jobs[0].code, 0, "yl_thrash.av: compiles")
+  out = "${dir}/yl_thrash.log.out"
+  code = run_out("/usr/bin/env", ["-u", "AVANT_YOUNG_MB", "-u", "AVANT_NURSERY", "-u", "AVANT_GC_STRESS", "-u", "AVANT_GC_STRESS_AGE", "-u", "AVANT_GC_VERIFY", "-u", "AVANT_HEAP_MAX_MB", "-u", "AVANT_HEAP_RESERVE_GB", "AVANT_GC_STATS=1", "${dir}/yl_thrash"], out) ?? -1
+  c.eq_int(code, 0, "yl_thrash.av: exit 0")
+  cols = stat_value(log_text(out), "collections")
+  c.expect(cols >= 0 && cols < 30, "yl_thrash.av: no young-LOS collection thrash (collections=${cols})")
+}
+
 fn test_main(c: Checks) {
   c.suite("tests/cases/test_gc_checks.av")
   if compiler = process.env("AVANT_COMPILER") {
@@ -922,6 +950,7 @@ fn test_main(c: Checks) {
     test_held_read(c, compiler, avant_test_root(), scratch_dir())
     test_reserve_limit(c, compiler, avant_test_root(), scratch_dir())
     test_young_thread_floor(c, compiler, scratch_dir())
+    test_young_large_no_thrash(c, compiler, scratch_dir())
   } else {
     c.expect(false, "AVANT_COMPILER")
   }

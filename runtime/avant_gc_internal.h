@@ -1658,6 +1658,10 @@ typedef struct GcHeap {
    * collection frees the ones the mark does not reach. Their bytes are
    * also counted in avant_nursery_held, the one young budget. */
   uint64_t young_large;
+  /* Young large bytes allocated or extended since the last young/full
+   * collection, so live young-large survivors cannot re-trigger a collection
+   * on every subsequent small-LOS allocation. */
+  uint64_t young_large_new;
   int young_large_n;
   /* The young-allocation clock: young bytes
    * allocated before the last collection (young_clock), and the young
