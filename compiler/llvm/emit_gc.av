@@ -2137,6 +2137,64 @@ pub fn ll_buf_promo_flush(e: LlEmit) {
 // MIR's call is a collecting one, so what is live across it is in a slot
 // either way). The byte is in 0..255 already (the lowering checks one
 // that is not a literal). The call form when inline fast paths are off.
+pub fn ll_buf_ensure(e: LlEmit, name: String, args: Array(MOperand)): String {
+  e.used_tbaa = true
+  e.need_intrinsic("declare i1 @llvm.expect.i1(i1, i1)")
+  need = e.value(args[1])
+  slow = e.part("bufens_slow")
+  done = e.part("bufens_done")
+  if e.buf_promo > 0 && ll_op_is_bare_local(args[0], e.buf_promo) {
+    cap = e.tmp()
+    e.line("${cap} = load i32, ptr %bp_cap, align 4")
+    cap64 = e.tmp()
+    e.line("${cap64} = sext i32 ${cap} to i64")
+    ok = e.tmp()
+    e.line("${ok} = icmp sle i64 ${need}, ${cap64}")
+    oke = e.tmp()
+    e.line("${oke} = call i1 @llvm.expect.i1(i1 ${ok}, i1 true)")
+    e.line("br i1 ${oke}, label %${done}, label %${slow}")
+    e.block(slow)
+    b = e.value(args[0])
+    sz = e.tmp()
+    e.line("${sz} = load i32, ptr %bp_sz, align 4, !range !12")
+    sp = e.tmp()
+    e.line("${sp} = getelementptr inbounds i8, ptr ${b}, i64 8")
+    e.line("store i32 ${sz}, ptr ${sp}, align 8, !tbaa !7")
+    ll_gc_frame_ensure(e)
+    e.line("call void @${name}(ptr ${b}, i64 ${need}) #2")
+    e.resync()
+    b2 = e.value(args[0])
+    ll_buf_promo_load(e, b2)
+    e.line("br label %${done}")
+    e.block(done)
+    return ""
+  }
+  b = e.value(args[0])
+  nn = e.tmp()
+  e.line("${nn} = icmp ne ptr ${b}, null")
+  chk = e.part("bufens_chk")
+  e.line("br i1 ${nn}, label %${chk}, label %${done}")
+  e.block(chk)
+  cp = e.tmp()
+  e.line("${cp} = getelementptr inbounds i8, ptr ${b}, i64 12")
+  cap = e.tmp()
+  e.line("${cap} = load i32, ptr ${cp}, align 4, !tbaa !7")
+  cap64 = e.tmp()
+  e.line("${cap64} = sext i32 ${cap} to i64")
+  ok = e.tmp()
+  e.line("${ok} = icmp sle i64 ${need}, ${cap64}")
+  oke = e.tmp()
+  e.line("${oke} = call i1 @llvm.expect.i1(i1 ${ok}, i1 true)")
+  e.line("br i1 ${oke}, label %${done}, label %${slow}")
+  e.block(slow)
+  ll_gc_frame_ensure(e)
+  e.line("call void @${name}(ptr ${b}, i64 ${need}) #2")
+  e.resync()
+  e.line("br label %${done}")
+  e.block(done)
+  ""
+}
+
 pub fn ll_buf_push_byte(e: LlEmit, args: Array(MOperand)): String {
   e.used_tbaa = true
   e.need("avant_buf_push_byte")

@@ -4809,6 +4809,7 @@ Each module is imported on its own and links only its own C library: a program t
 | [`std.lz4`](#stdlz4) | LZ4 frame and raw block `compress`/`decompress` | pure Avant (LZ4 frame spec v1.6.4 + XXH32) |
 | [`std.base64`](#stdbase64) | `Bytes.to_base64`, `Bytes.from_base64`, and the URL-safe `to_base64_url`, `from_base64_url` | the aklomp Base64 codec |
 | `std.hex` | `hex.encode(b)`, `hex.encode_upper(b)`, `hex.decode(s)` (`Bytes \| HexError`) | pure Avant hexadecimal codec |
+| `std.float_fmt` | `float_fmt.format(v)`, `float_fmt.format_into(dst, v)` | pure Avant shortest-roundtrip `Float64` formatter (Zmij algorithm) |
 | `std.io` | `io.flush_stdout()`, `io.flush_stderr()` | standard stream flushing (for piped/line-delimited IPC) |
 | `std.ffi` | `ffi.with_c_argv(args, (argv) { ... })`, `ffi.CArgv` (`count`, `ptrs`, `lens`), `ffi.with_buf_bytes(buf, (ptr, len) { ... })`, `ffi.c_str_len`, `ffi.c_str_eq`, `ffi.c_str_eq_n`, `ffi.c_str_starts_with` | GC-safe scoped C argv projection, zero-copy pinned `Buf` byte-pointer passing, and zero-allocation C string views |
 | [`std.net`](#stdnet) | `TcpConn`, `TcpListener`, `UnixConn`, `UnixListener` | blocking TCP and Unix sockets, zero OpenSSL |
