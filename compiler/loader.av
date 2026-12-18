@@ -424,6 +424,7 @@ pub class Loader {
   pub err: CompileError? = nil
   pub errors: DiagBag = DiagBag.new()
   dep_dirs: Array(String) = []
+  dep_names: Array(String) = []
   project_dir: String = ""
   pub manifest_dir: String = ""
   mod_paths: Hash(String, String) = Hash(String, String).new()
@@ -478,6 +479,7 @@ pub class Loader {
     }
     for p in set.pkgs {
       self.dep_dirs.push(p.dir)
+      self.dep_names.push(p.name)
     }
   }
 
@@ -500,10 +502,24 @@ pub class Loader {
     ""
   }
 
+  pub fn dep_name_of(dep_dir: String): String {
+    for i, d in self.dep_dirs {
+      if d == dep_dir && i < self.dep_names.size {
+        return self.dep_names[i]
+      }
+    }
+    ""
+  }
+
   pub fn logical_name(path: String): String {
     dep = dep_root_of(path)
     if dep.size > 0 {
-      return rel_module_name(dep, path)
+      rel = rel_module_name(dep, path)
+      pkg = dep_name_of(dep)
+      if pkg.size > 0 && rel != pkg && !rel.starts_with("${pkg}.") {
+        return "${pkg}.${rel}"
+      }
+      return rel
     }
     if path_under(self.project_dir, path) {
       return rel_module_name(self.project_dir, path)
@@ -615,6 +631,35 @@ pub class Loader {
     ""
   }
 
+  pub fn consider_dep_pkg_exact(hits: Array(String), name: String, skip_dir: String) {
+    for i, dep_dir in self.dep_dirs {
+      if dep_dir == skip_dir {
+        continue
+      }
+      if i < self.dep_names.size {
+        pkg = self.dep_names[i]
+        if name == pkg {
+          consider_hit(hits, join_dir(dep_dir, "${pkg}.av"))
+        } else if name.starts_with("${pkg}.") {
+          sub_rel = import_rel(name[pkg.size + 1..])
+          consider_hit(hits, join_dir(dep_dir, sub_rel))
+          consider_hit(hits, join_dir(dep_dir, import_rel(name)))
+        }
+      }
+    }
+  }
+
+  pub fn consider_dep_pkg_hit(hits: Array(String), name: String, rel: String, skip_dir: String) {
+    consider_dep_pkg_exact(hits, name, skip_dir)
+    if hits.size == 0 {
+      for dep_dir in self.dep_dirs {
+        if dep_dir != skip_dir {
+          consider_hit(hits, join_dir(dep_dir, rel))
+        }
+      }
+    }
+  }
+
   pub fn resolve_import(importer: String, name: String, loc: Location): String {
     if std_import(name) {
       return resolve_std(name, loc)
@@ -628,12 +673,13 @@ pub class Loader {
       // looked for only when the package has none.
       consider_hit(hits, join_dir(path_dirname(importer), rel))
       consider_hit(hits, join_dir(dep, rel))
+      pkg = dep_name_of(dep)
+      if pkg.size > 0 && name.starts_with("${pkg}.") {
+        sub_rel = import_rel(name[pkg.size + 1..])
+        consider_hit(hits, join_dir(dep, sub_rel))
+      }
       if hits.size == 0 {
-        for dep_dir in self.dep_dirs {
-          if dep_dir != dep {
-            consider_hit(hits, join_dir(dep_dir, rel))
-          }
-        }
+        consider_dep_pkg_hit(hits, name, rel, dep)
       }
     } else {
       consider_hit(hits, join_dir(path_dirname(importer), rel))
@@ -641,8 +687,11 @@ pub class Loader {
       if self.manifest_dir.size > 0 {
         consider_hit(hits, join_dir(self.manifest_dir, rel))
       }
-      for dep_dir in self.dep_dirs {
-        consider_hit(hits, join_dir(dep_dir, rel))
+      consider_dep_pkg_exact(hits, name, "")
+      if hits.size == 0 {
+        for dep_dir in self.dep_dirs {
+          consider_hit(hits, join_dir(dep_dir, rel))
+        }
       }
     }
     if hits.size == 0 {
@@ -826,7 +875,10 @@ pub class Loader {
       seen = Hash(String, Int).new()
       seen_path = Hash(String, String).new()
       imports: Array(String) = []
+      whole_imports: Array(String) = []
       selected: Array(SelectImport) = []
+      reexports: Array(String) = []
+      reexport_selected: Array(SelectImport) = []
       for imp in program.imports {
         if prev = seen.get(imp.name) {
           fail(imp.loc, "already imported ${imp.name}")
@@ -846,13 +898,28 @@ pub class Loader {
         load_file(child)
         target = module_label(child_canon)
         imports.push(target)
+        if imp.items.size == 0 {
+          whole_imports.push(target)
+        }
         for si in 0..imp.items.size {
           selected.push(SelectImport.new(imp.item_locs[si], target, imp.items[si]))
+        }
+        if imp.vis {
+          if imp.items.size == 0 {
+            reexports.push(target)
+          } else {
+            for si in 0..imp.items.size {
+              reexport_selected.push(SelectImport.new(imp.item_locs[si], target, imp.items[si]))
+            }
+          }
         }
       }
       info = ModInfo.new(name, path)
       info.imports = imports
+      info.whole_imports = whole_imports
       info.selected = selected
+      info.reexports = reexports
+      info.reexport_selected = reexport_selected
       self.mods.push(info)
       self.order.push(canon)
       self.stack.pop()
@@ -863,7 +930,105 @@ pub class Loader {
     nil
   }
 
+  fn find_mod_info(name: String): ModInfo? {
+    for m in self.mods {
+      if m.name == name {
+        return m
+      }
+    }
+    nil
+  }
+
+  fn push_unique_str(list: Array(String), val: String) {
+    for x in list {
+      if x == val {
+        return
+      }
+    }
+    list.push(val)
+  }
+
+  fn push_unique_sel(list: Array(SelectImport), loc: Location, mod_name: String, name: String) {
+    for s in list {
+      if s.mod_name == mod_name && s.name == name {
+        return
+      }
+    }
+    list.push(SelectImport.new(loc, mod_name, name))
+  }
+
+  // Expands `pub import` re-exports in topological (post-order) module order:
+  // each child is already flattened before its importer is visited.
+  pub fn expand_reexports {
+    for info in self.mods {
+      // 1. Flatten transitive re-exports on this module itself.
+      flat_re: Array(String) = []
+      for r in info.reexports {
+        push_unique_str(flat_re, r)
+        if child = find_mod_info(r) {
+          for cr in child.reexports {
+            push_unique_str(flat_re, cr)
+          }
+          for crs in child.reexport_selected {
+            push_unique_sel(info.reexport_selected, crs.loc, crs.mod_name, crs.name)
+          }
+        }
+      }
+      info.reexports = flat_re
+      for rs in info.reexport_selected {
+        if child = find_mod_info(rs.mod_name) {
+          for crs in child.reexport_selected {
+            if crs.name == rs.name {
+              rs.mod_name = crs.mod_name
+              break
+            }
+          }
+        }
+      }
+
+      // 2. Propagate re-exports from whole-module imports, and only the matched
+      // target modules for selective imports.
+      for imp in info.whole_imports {
+        if child = find_mod_info(imp) {
+          for r in child.reexports {
+            push_unique_str(info.imports, r)
+          }
+          for rs in child.reexport_selected {
+            push_unique_str(info.imports, rs.mod_name)
+            if rs.mod_name.starts_with("std.") {
+              push_unique_sel(info.selected, rs.loc, rs.mod_name, rs.name)
+            }
+          }
+        }
+      }
+      for sel in info.selected {
+        if child = find_mod_info(sel.mod_name) {
+          matched = false
+          for rs in child.reexport_selected {
+            if rs.name == sel.name {
+              sel.mod_name = rs.mod_name
+              push_unique_str(info.imports, rs.mod_name)
+              if rc = find_mod_info(rs.mod_name) {
+                for rr in rc.reexports {
+                  push_unique_str(info.imports, rr)
+                }
+              }
+              matched = true
+              break
+            }
+          }
+          if !matched {
+            for r in child.reexports {
+              push_unique_str(info.imports, r)
+            }
+          }
+        }
+      }
+    }
+  }
+
   pub fn merge(root_path: String): Program? {
+    expand_reexports()
     if id = self.loaded.get(canonical_file_path(root_path)) {
       root = self.programs[id]
       merged = Program.new(root.loc)

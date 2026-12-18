@@ -331,6 +331,8 @@ pub class Expr {
   // the compiler builds itself. The checker reads it to tell a method
   // call written without parentheses from a field read.
   pub bare_name: Location? = nil
+  // Call had a trailing lambda written after `)` (`f(a) (x) { ... }`).
+  pub trailing_lambda: Bool = false
 
   fn initialize(self.kind, self.loc) {
   }
@@ -427,6 +429,8 @@ pub class Field {
   pub default: Expr? = nil
   // `pub`: visible outside the type's module.
   pub vis: Bool = false
+  // `pub get`: readable outside the type's module, writable only inside it.
+  pub read_only: Bool = false
   // Initialize sets this field on every path before anything can read it
   // (checker/init.av), so the constructor does not store its zero first.
   pub set_by_init: Bool = false
@@ -665,6 +669,7 @@ pub class SelectImport {
 pub class ImportDecl {
   pub loc: Location
   pub name: String = ""
+  pub vis: Bool = false
   pub items: Array(String) = []
   pub item_locs: Array(Location) = []
 
@@ -676,7 +681,10 @@ pub class ModInfo {
   pub name: String = ""
   pub path: String = ""
   pub imports: Array(String) = []
+  pub whole_imports: Array(String) = []
   pub selected: Array(SelectImport) = []
+  pub reexports: Array(String) = []
+  pub reexport_selected: Array(SelectImport) = []
 
   fn initialize(self.name, self.path) {
   }

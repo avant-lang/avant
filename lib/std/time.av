@@ -189,7 +189,163 @@ pub struct Time {
     }
     ds * 1000 + dns / 1000000
   }
+
+  // A new Time offset by Duration d (positive or negative).
+  pub fn add(d: Duration): Time {
+    s = self.sec + d.ns / 1000000000
+    total_ns = self.nsec + d.ns % 1000000000
+    if total_ns >= 1000000000 {
+      s += 1
+      total_ns -= 1000000000
+    } else if total_ns < 0 {
+      s -= 1
+      total_ns += 1000000000
+    }
+    Time { sec: s, nsec: total_ns }
+  }
+
+  // A new Time shifted back by Duration d.
+  pub fn sub(d: Duration): Time {
+    s = self.sec - d.ns / 1000000000
+    total_ns = self.nsec - d.ns % 1000000000
+    if total_ns >= 1000000000 {
+      s += 1
+      total_ns -= 1000000000
+    } else if total_ns < 0 {
+      s -= 1
+      total_ns += 1000000000
+    }
+    Time { sec: s, nsec: total_ns }
+  }
+
+  // Elapsed Duration from other to self (self - other).
+  pub fn diff(other: Time): Duration {
+    ds = self.sec - other.sec
+    dns = self.nsec - other.nsec
+    if ds > 0 && dns < 0 {
+      ds -= 1
+      dns += 1000000000
+    } else if ds < 0 && dns > 0 {
+      ds += 1
+      dns -= 1000000000
+    }
+    Duration { ns: ds * 1000000000 + dns }
+  }
 }
+
+// A signed span of time stored as 64-bit nanoseconds (range +/- ~292 years).
+pub struct Duration {
+  pub ns: Int
+
+  pub fn self.zero: Duration {
+    Duration { ns: 0 }
+  }
+
+  pub fn self.nanos(n: Int): Duration {
+    Duration { ns: n }
+  }
+
+  pub fn self.micros(n: Int): Duration {
+    Duration { ns: n * 1000 }
+  }
+
+  pub fn self.millis(n: Int): Duration {
+    Duration { ns: n * 1000000 }
+  }
+
+  pub fn self.seconds(n: Int): Duration {
+    Duration { ns: n * 1000000000 }
+  }
+
+  pub fn self.minutes(n: Int): Duration {
+    Duration { ns: n * 60000000000 }
+  }
+
+  pub fn self.hours(n: Int): Duration {
+    Duration { ns: n * 3600000000000 }
+  }
+
+  pub fn self.days(n: Int): Duration {
+    Duration { ns: n * 86400000000000 }
+  }
+
+  pub fn in_ns: Int { self.ns }
+  pub fn in_us: Int { self.ns / 1000 }
+  pub fn in_ms: Int { self.ns / 1000000 }
+  pub fn in_sec: Int { self.ns / 1000000000 }
+  pub fn in_min: Int { self.ns / 60000000000 }
+  pub fn in_hours: Int { self.ns / 3600000000000 }
+  pub fn in_days: Int { self.ns / 86400000000000 }
+
+  pub fn is_zero: Bool { self.ns == 0 }
+  pub fn is_positive: Bool { self.ns > 0 }
+  pub fn is_negative: Bool { self.ns < 0 }
+
+  pub fn abs: Duration {
+    if self.ns < 0 {
+      return Duration { ns: 0 - self.ns }
+    }
+    self
+  }
+
+  pub fn add(other: Duration): Duration {
+    Duration { ns: self.ns + other.ns }
+  }
+
+  pub fn sub(other: Duration): Duration {
+    Duration { ns: self.ns - other.ns }
+  }
+
+  pub fn scale(factor: Int): Duration {
+    Duration { ns: self.ns * factor }
+  }
+
+  pub fn compare(other: Duration): Int {
+    if self.ns < other.ns {
+      return -1
+    }
+    if self.ns > other.ns {
+      return 1
+    }
+    0
+  }
+
+  pub fn to_s: String {
+    if self.ns == 0 {
+      return "0s"
+    }
+    if self.ns == -9223372036854775807 - 1 {
+      return "-9223372036854775808ns"
+    }
+    neg = self.ns < 0
+    v = if neg { 0 - self.ns } else { self.ns }
+    sign = if neg { "-" } else { "" }
+    if v % 3600000000000 == 0 {
+      return "${sign}${v / 3600000000000}h"
+    }
+    if v % 60000000000 == 0 {
+      return "${sign}${v / 60000000000}m"
+    }
+    if v % 1000000000 == 0 {
+      return "${sign}${v / 1000000000}s"
+    }
+    if v % 1000000 == 0 {
+      return "${sign}${v / 1000000}ms"
+    }
+    if v % 1000 == 0 {
+      return "${sign}${v / 1000}us"
+    }
+    "${sign}${v}ns"
+  }
+}
+
+pub fn nanos(n: Int): Duration { Duration.nanos(n) }
+pub fn micros(n: Int): Duration { Duration.micros(n) }
+pub fn millis(n: Int): Duration { Duration.millis(n) }
+pub fn seconds(n: Int): Duration { Duration.seconds(n) }
+pub fn minutes(n: Int): Duration { Duration.minutes(n) }
+pub fn hours(n: Int): Duration { Duration.hours(n) }
+pub fn days(n: Int): Duration { Duration.days(n) }
 
 // Constructs a Time from whole Unix seconds.
 pub fn from_unix(sec: Int): Time {
@@ -224,6 +380,22 @@ pub fn sleep_ms(ms: Int) {
   if ms < 0 {
     panic("time.sleep_ms(ms) needs ms >= 0, got ${ms}")
     return
+  }
+  time_os.avant_os_sleep_ms(ms)
+}
+
+// Sleeps for Duration d (non-negative); sub-millisecond non-zero durations sleep 1 ms.
+pub fn sleep(d: Duration) {
+  if d.ns < 0 {
+    panic("time.sleep(d) needs d >= 0, got ${d.to_s()}")
+    return
+  }
+  if d.ns == 0 {
+    return
+  }
+  ms = d.ns / 1000000
+  if ms == 0 {
+    ms = 1
   }
   time_os.avant_os_sleep_ms(ms)
 }

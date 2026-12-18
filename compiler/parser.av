@@ -117,6 +117,7 @@ pub class Parser {
   // ("" for a positional one), or empty when none is named: the call
   // that list belongs to takes them (take_arg_names).
   arg_names: Array(String) = []
+  trailing_lambda: Bool = false
   // The bounds the last type parameter list wrote (`class Top(T: Ranked)`).
   tparam_bounds: Array(TypeBound) = []
   // The modules this file imports, as written, so a type's qualifier may
@@ -608,11 +609,9 @@ pub class Parser {
         fail(attr_loc, "@target_feature is only allowed on functions")
       }
       if k == tk_import {
-        if vis {
-          fail(self.current().loc, "import cannot be pub")
-        } else {
-          program.imports.push(self.parse_import())
-        }
+        imp = self.parse_import()
+        imp.vis = vis
+        program.imports.push(imp)
       } else if k == tk_struct {
         program.structs.push(parse_struct(vis))
       } else if k == tk_enum {
@@ -1769,10 +1768,16 @@ pub class Parser {
         break
       }
       vis = false
+      pub_get = false
       if self.current().kind == tk_pub {
         vis = true
         self.bump()
         self.skip_newlines()
+        if self.current().kind == tk_ident && self.current().value == "get" && self.index + 1 < self.tokens.size && self.tokens[self.index + 1].kind != tk_colon {
+          pub_get = true
+          self.bump()
+          self.skip_newlines()
+        }
         if self.current().kind != tk_fn && self.current().kind != tk_ident {
           if kw = self.keyword_field_name() {
             // parse_field says so and reads the field on.
@@ -1783,6 +1788,10 @@ pub class Parser {
         }
       }
       if self.current().kind == tk_fn {
+        if pub_get {
+          fail(self.current().loc, "pub get applies to a field, not fn")
+          break
+        }
         body.methods.push(parse_fn(owner, vis))
       } else if self.current().kind == tk_quote {
         if vis {
@@ -1799,6 +1808,7 @@ pub class Parser {
       } else {
         field = self.parse_field()
         field.vis = vis
+        field.read_only = pub_get
         body.fields.push(field)
       }
       self.skip_newlines()
@@ -4507,6 +4517,7 @@ pub class Parser {
   // directly in the head of an `if`, `while`, `for` or `switch`, where
   // the `{` begins the statement's body, and never for a type's name.
   pub fn parse_call_args(callee: String): Array(Expr) {
+    self.trailing_lambda = false
     if self.allow_struct_lit && callee.size > 0 && !(callee[0] >= 65 && callee[0] <= 90) && self.lambda_head_at(self.index) >= 0 {
       lam: Array(Expr) = [self.parse_paren_lambda()]
       self.arg_names = []
@@ -4526,7 +4537,18 @@ pub class Parser {
         return lam2
       }
     }
-    self.parse_arg_list()
+    args = self.parse_arg_list()
+    if self.allow_struct_lit && callee.size > 0 && !(callee[0] >= 65 && callee[0] <= 90) && self.current().kind == tk_l_paren && self.lambda_head_at(self.index) >= 0 {
+      saved_names = self.arg_names
+      lam = self.parse_paren_lambda()
+      args.push(lam)
+      if saved_names.size > 0 {
+        saved_names.push("")
+      }
+      self.arg_names = saved_names
+      self.trailing_lambda = true
+    }
+    args
   }
 
   // In a statement's head, whether the `(` at index i0 begins the lambda
@@ -4886,6 +4908,10 @@ pub class Parser {
     if self.arg_names.size > 0 {
       call.field_names = self.arg_names
       self.arg_names = []
+    }
+    if self.trailing_lambda {
+      call.trailing_lambda = true
+      self.trailing_lambda = false
     }
   }
 }

@@ -1414,6 +1414,12 @@ pub fn (checker_self: Checker) split_named_args(expr: Expr) {
       pos.push(a)
     }
   }
+  if expr.trailing_lambda && names.size > 0 && pos.size > 0 {
+    if tlam = pos.pop() {
+      names.push("__trailing_lambda__")
+      vals.push(tlam)
+    }
+  }
   expr.args = pos
   if names.size == 0 {
     expr.field_names = []
@@ -1441,7 +1447,22 @@ pub fn (checker_self: Checker) split_named_args(expr: Expr) {
 pub fn (checker_self: Checker) place_named_args(expr: Expr, fnn: Function): Array(Array(Expr)) {
   given: Array(Array(Expr)) = []
   if expr.field_exprs.size == 0 {
-    return given
+    if expr.trailing_lambda && expr.args.size > 0 && expr.args.size < fnn.params.size {
+      last_idx = fnn.params.size - 1
+      last_p = fnn.params[last_idx]
+      pos_p = fnn.params[expr.args.size - 1]
+      last_is_fn = last_p.type.fn_type
+      pos_is_fn = pos_p.type.fn_type
+      if last_p.default.is_some() && last_is_fn && !pos_is_fn {
+        if tlam = expr.args.pop() {
+          expr.field_names = ["__trailing_lambda__"]
+          expr.field_exprs = [tlam]
+        }
+      }
+    }
+    if expr.field_exprs.size == 0 {
+      return given
+    }
   }
   npos = expr.args.size
   for i in 0..fnn.params.size {
@@ -1452,9 +1473,16 @@ pub fn (checker_self: Checker) place_named_args(expr: Expr, fnn: Function): Arra
   for k, v in expr.field_exprs {
     name = expr.field_names[k]
     p = -1
-    for j, param in fnn.params {
-      if param.name == name {
-        p = j
+    if name == "__trailing_lambda__" {
+      if fnn.params.size > 0 {
+        p = fnn.params.size - 1
+        name = fnn.params[p].name
+      }
+    } else {
+      for j, param in fnn.params {
+        if param.name == name {
+          p = j
+        }
       }
     }
     shown = fnn.name
@@ -3018,6 +3046,7 @@ pub fn (checker_self: Checker) check_type_call(expr: Expr, ty: Ty): Ty {
     checker_self.fail(expr.loc, checker_self.stray_block_text(expr))
     return checker_self.t_int()
   }
+  checker_self.maybe_relocate_method_trailing(expr, owner, ty.mod_name, true)
   pre_checked: Array(Bool) = []
   pre_tys: Array(Ty) = []
   if checker_self.expr_has_deferred(expr) {
@@ -3173,6 +3202,7 @@ pub fn (checker_self: Checker) dispatch_call(expr: Expr, expected: Ty?): Ty {
     checker_self.fail(expr.loc, checker_self.stray_block_text(expr))
     return checker_self.t_int()
   }
+  checker_self.maybe_relocate_fn_trailing(expr)
   if got = checker_self.dispatch_deferred(expr, expected) {
     return got
   }
@@ -3302,6 +3332,78 @@ pub fn (checker_self: Checker) absorb_method_block(expr: Expr, object: Ty, owner
       expr.block = nil
     }
   }
+}
+
+pub fn (checker_self: Checker) maybe_relocate_trailing_lambda_for(expr: Expr, cands: Array(FuncSig)) {
+  if !expr.trailing_lambda || expr.field_exprs.size > 0 || expr.args.size == 0 {
+    return
+  }
+  pos_idx = expr.args.size - 1
+  should_move = false
+  for sig in cands {
+    fnn = sig.node
+    if fnn.params.size <= expr.args.size {
+      return
+    }
+    if !arity_ok(fnn, pos_idx) {
+      return
+    }
+    last_p = fnn.params[fnn.params.size - 1]
+    pos_p = fnn.params[pos_idx]
+    if last_p.default.is_some() && last_p.type.fn_type && !pos_p.type.fn_type {
+      should_move = true
+    } else {
+      return
+    }
+  }
+  if should_move {
+    if tlam = expr.args.pop() {
+      expr.field_names = ["__trailing_lambda__"]
+      expr.field_exprs = [tlam]
+    }
+  }
+}
+
+pub fn (checker_self: Checker) maybe_relocate_method_trailing(expr: Expr, owner: String, owner_mod: String, type_method: Bool) {
+  if !expr.trailing_lambda || expr.field_exprs.size > 0 || expr.args.size == 0 {
+    return
+  }
+  cands: Array(FuncSig) = []
+  for sig in checker_self.methods {
+    if sig.node.type_method != type_method {
+      continue
+    }
+    if sig.name == expr.callee && sig.node.owner == owner && (owner_mod.size == 0 || sig.node.mod_name == owner_mod) && checker_self.method_is_visible(sig.node, checker_self.current_module) {
+      cands.push(sig)
+    }
+  }
+  checker_self.maybe_relocate_trailing_lambda_for(expr, cands)
+}
+
+pub fn (checker_self: Checker) maybe_relocate_fn_trailing(expr: Expr) {
+  if !expr.trailing_lambda || expr.field_exprs.size > 0 || expr.args.size == 0 {
+    return
+  }
+  cands: Array(FuncSig) = []
+  for sig in checker_self.functions {
+    if sig.name == expr.callee && checker_self.fn_is_visible(sig.node, checker_self.current_module) {
+      cands.push(sig)
+    }
+  }
+  checker_self.maybe_relocate_trailing_lambda_for(expr, cands)
+}
+
+pub fn (checker_self: Checker) maybe_relocate_fn_trailing_q(expr: Expr, mod: String) {
+  if !expr.trailing_lambda || expr.field_exprs.size > 0 || expr.args.size == 0 {
+    return
+  }
+  cands: Array(FuncSig) = []
+  for sig in checker_self.functions {
+    if sig.name == expr.callee && sig.node.mod_name == mod && (mod == checker_self.current_module || sig.node.vis) {
+      cands.push(sig)
+    }
+  }
+  checker_self.maybe_relocate_trailing_lambda_for(expr, cands)
 }
 
 pub fn (checker_self: Checker) expr_has_deferred(expr: Expr): Bool {
@@ -3955,6 +4057,7 @@ pub fn (checker_self: Checker) dispatch_method_of(expr: Expr, object: Ty, expect
     checker_self.fail(expr.loc, checker_self.stray_block_text(expr))
     return checker_self.t_int()
   }
+  checker_self.maybe_relocate_method_trailing(expr, owner, object.mod_name, false)
   pre_checked: Array(Bool) = []
   pre_tys: Array(Ty) = []
   if checker_self.expr_has_deferred(expr) {

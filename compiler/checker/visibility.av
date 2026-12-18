@@ -87,6 +87,63 @@ pub fn (checker_self: Checker) check_field_visible(owner: Ty, name: String, loc:
   true
 }
 
+// `pub get`: readable outside the type's module, writable only inside it.
+pub fn (checker_self: Checker) field_read_only(owner: Ty, name: String): Bool {
+  from = checker_self.current_module
+  if owner.mod_name.size == 0 || from.size == 0 || owner.mod_name == from {
+    return false
+  }
+  for f in owner.fields {
+    if f.name == name {
+      return f.read_only
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) check_field_writable(owner: Ty, name: String, loc: Location): Bool {
+  if checker_self.field_read_only(owner, name) {
+    checker_self.fail_alone(loc, "field ${name} of ${owner.show()} is read-only outside module ${owner.mod_name} (pub get)")
+    return false
+  }
+  true
+}
+
+// Walks a field-assignment target (including nested value-struct sub-fields
+// like `a.ro_struct.x = 1`) and refuses writes through any `pub get` field
+// from outside its declaring module.
+pub fn (checker_self: Checker) refuse_readonly_field_write(target: Expr, loc: Location): Bool {
+  cur = target
+  first = true
+  while true {
+    if cur.kind == ex_field {
+      o = cur.object ?? return false
+      if ot = o.ty {
+        if !checker_self.check_field_writable(ot, cur.ident, loc) {
+          return true
+        }
+        if !ot.is_struct() {
+          return false
+        }
+      }
+      cur = o
+      first = false
+      continue
+    }
+    if cur.kind == ex_index {
+      l = cur.left ?? return false
+      if lt = l.ty, !lt.is_carray() {
+        return false
+      }
+      cur = l
+      first = false
+      continue
+    }
+    break
+  }
+  false
+}
+
 pub fn type_slot(mod_name: String, name: String): String {
   "${mod_name}@@${name}"
 }
@@ -159,6 +216,94 @@ pub fn (checker_self: Checker) selected_from(from_mod: String, target: String, n
   false
 }
 
+pub fn (checker_self: Checker) has_pub_item_in(mod_name: String, name: String): Bool {
+  slot = type_slot(mod_name, name)
+  if _ = checker_self.type_mod.get(slot) {
+    if v = checker_self.type_vis.get(slot), v == 1 {
+      return true
+    }
+  }
+  for al in checker_self.program.aliases {
+    if al.mod_name == mod_name && al.name == name && al.vis {
+      return true
+    }
+  }
+  for fnn in checker_self.program.functions {
+    if fnn.mod_name == mod_name && fnn.name == name && !fn_is_method(fnn) && fnn.vis {
+      return true
+    }
+  }
+  for cd in checker_self.program.consts {
+    if cd.mod_name == mod_name && cd.name == name && cd.vis {
+      return true
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) has_pub_type_or_alias_in(mod_name: String, name: String): Bool {
+  slot = type_slot(mod_name, name)
+  if _ = checker_self.type_mod.get(slot) {
+    if v = checker_self.type_vis.get(slot), v == 1 {
+      return true
+    }
+  }
+  for al in checker_self.program.aliases {
+    if al.mod_name == mod_name && al.name == name && al.vis {
+      return true
+    }
+  }
+  false
+}
+
+pub fn (checker_self: Checker) reexport_target_for_type(qual: String, name: String, from_mod: String): String {
+  for info in checker_self.program.mods {
+    if info.name == qual {
+      for rs in info.reexport_selected {
+        if rs.name == name {
+          if checker_self.has_pub_type_or_alias_in(rs.mod_name, name) && checker_self.imported_by(from_mod, rs.mod_name) {
+            return rs.mod_name
+          }
+        }
+      }
+      for r in info.reexports {
+        if checker_self.has_pub_type_or_alias_in(r, name) && checker_self.imported_by(from_mod, r) {
+          return r
+        }
+      }
+      return ""
+    }
+  }
+  ""
+}
+
+pub fn (checker_self: Checker) reexport_target_for_fn(qual: String, name: String, from_mod: String): String {
+  for info in checker_self.program.mods {
+    if info.name == qual {
+      for rs in info.reexport_selected {
+        if rs.name == name && checker_self.imported_by(from_mod, rs.mod_name) {
+          for fnn in checker_self.program.functions {
+            if fnn.mod_name == rs.mod_name && fnn.name == name && !fn_is_method(fnn) && fnn.vis {
+              return rs.mod_name
+            }
+          }
+        }
+      }
+      for r in info.reexports {
+        if checker_self.imported_by(from_mod, r) {
+          for fnn in checker_self.program.functions {
+            if fnn.mod_name == r && fnn.name == name && !fn_is_method(fnn) && fnn.vis {
+              return r
+            }
+          }
+        }
+      }
+      return ""
+    }
+  }
+  ""
+}
+
 pub fn (checker_self: Checker) check_selective_imports {
   for info in checker_self.program.mods {
     if info.selected.size == 0 {
@@ -211,6 +356,20 @@ pub fn (checker_self: Checker) check_selective_imports {
             } else {
               found_priv = true
             }
+          }
+        }
+      }
+      if !found_pub {
+        for m in checker_self.program.mods {
+          if m.name == sel.mod_name {
+            for r in m.reexports {
+              if checker_self.has_pub_item_in(r, sel.name) {
+                found_pub = true
+                sel.mod_name = r
+                break
+              }
+            }
+            break
           }
         }
       }
@@ -277,6 +436,12 @@ pub fn (checker_self: Checker) visible_type_mod(name: String, from_mod: String, 
   if qual.size > 0 {
     if o = checker_self.type_mod.get(type_slot(qual, name)), checker_self.qualifier_ok(qual, from_mod) && checker_self.type_slot_visible_q(name, qual, from_mod) {
       return qual
+    }
+    if checker_self.qualifier_ok(qual, from_mod) {
+      re = checker_self.reexport_target_for_type(qual, name, from_mod)
+      if re.size > 0 {
+        return re
+      }
     }
     return ""
   }
@@ -1511,6 +1676,15 @@ pub fn (checker_self: Checker) lookup_module_type(mod: String, name: String, loc
   if ty = checker_self.alias_value_target_in(mod, name, loc) {
     return ty
   }
+  re = checker_self.reexport_target_for_type(mod, name, checker_self.current_module)
+  if re.size > 0 {
+    if ty = checker_self.resolver.get_named_in(re, name) {
+      return ty
+    }
+    if ty = checker_self.alias_value_target_in(re, name, loc) {
+      return ty
+    }
+  }
   checker_self.fail(loc, checker_self.qualified_type_text(mod, name))
   nil
 }
@@ -1557,11 +1731,18 @@ pub fn (checker_self: Checker) dispatch_qualified_call_as(expr: Expr, mod: Strin
   }
   // A block or lambda argument: `m.f (x) { ... }` picks m's f as
   // `f { ... }` would, its body checked in the calling module.
+  if !checker_self.mod_has_fn(mod, expr.callee) {
+    re_mod = checker_self.reexport_target_for_fn(mod, expr.callee, checker_self.current_module)
+    if re_mod.size > 0 {
+      mod = re_mod
+    }
+  }
   checker_self.absorb_fn_block_q(expr, mod)
   if expr.block.is_some() {
     checker_self.fail(expr.loc, checker_self.stray_block_text(expr))
     return checker_self.t_int()
   }
+  checker_self.maybe_relocate_fn_trailing_q(expr, mod)
   if got = checker_self.dispatch_deferred_q(expr, expected, mod) {
     expr.receiver = nil
     return got
@@ -1705,7 +1886,7 @@ pub fn (checker_self: Checker) last_name_module(q: String, from_mod: String, loc
   // a program in http.av that imports std.http means std.http by
   // `http.listen`, since a module has no need to qualify its own names.
   if q != from_mod {
-    if k = checker_self.known_mods.get(q) {
+    if checker_self.qualifier_ok(q, from_mod) {
       return ""
     }
   }
@@ -1765,7 +1946,7 @@ pub fn (checker_self: Checker) qualify_last_name(expr: Expr) {
     return
   }
   if q != checker_self.current_module {
-    if k2 = checker_self.known_mods.get(q) {
+    if checker_self.qualifier_ok(q, checker_self.current_module) {
       return
     }
   }

@@ -1,0 +1,128 @@
+// Tests for `pub get` read-only public fields on classes, structs, and generics.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  t.test("pub get allows external reads and internal writes, and pub get: Int still works", () {
+    sub = "${dir}/ok_case"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/m.av", """
+pub struct Inner {
+  pub x: Int
+}
+
+pub struct ReadOnlyStruct {
+  pub get tag: String
+  pub val: Int
+
+  pub fn self.make(tag: String, val: Int): ReadOnlyStruct {
+    ReadOnlyStruct { tag: tag, val: val }
+  }
+}
+
+pub class Ctx {
+  pub get id: String
+  pub get count: Int = 0
+  pub get inner: Inner = Inner { x: 1 }
+  pub get: Int = 7
+
+  pub fn initialize(self.id) {
+  }
+
+  pub fn bump {
+    self.count += 1
+    self.inner.x += 10
+  }
+}
+
+pub class Box(T) {
+  pub get value: T
+
+  pub fn initialize(self.value) {
+  }
+
+  pub fn replace(v: T) {
+    self.value = v
+  }
+}
+""")
+    p_main = "${sub}/main.av"
+    _ = fs.write(p_main, """
+import m
+
+fn main {
+  c = m.Ctx.new("abc")
+  c.bump()
+  c.get = 99
+  s = m.ReadOnlyStruct.make("ok", 5)
+  b = m.Box(Int).new(10)
+  b.replace(20)
+  puts("\${c.id}:\${c.count}:\${c.inner.x}:\${c.get}:\${s.tag}:\${s.val}:\${b.value}")
+}
+""")
+    if res = process.output(compiler, ["run", p_main]) {
+      t.check_eq(res.status, 0, "pub get positive case runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "abc:1:11:99:ok:5:20", "pub get values match")
+    } else _ {
+      t.fail("failed to run ok_case")
+    }
+    if fmt = process.output(compiler, ["format", "${sub}/m.av", "--check"]) {
+      t.check_eq(fmt.status, 0, "format --check accepts pub get: ${fmt.stderr}")
+    } else _ {
+      t.fail("failed to run format --check")
+    }
+    nil
+  })
+
+  t.test("pub get refuses external direct, compound, nested-struct, and struct-literal writes", () {
+    sub = "${dir}/err_cases"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/m.av", """
+pub struct Inner {
+  pub x: Int
+}
+
+pub struct RoStruct {
+  pub get tag: String
+  pub val: Int
+}
+
+pub class Ctx {
+  pub get id: String
+  pub get count: Int = 0
+  pub get inner: Inner = Inner { x: 1 }
+
+  pub fn initialize(self.id) {
+  }
+}
+""")
+    cases: Array((String, String, String)) = [
+      ("direct.av", "import m\nfn main {\n  c = m.Ctx.new(\"a\")\n  c.id = \"b\"\n}\n", "read-only outside module"),
+      ("compound.av", "import m\nfn main {\n  c = m.Ctx.new(\"a\")\n  c.count += 1\n}\n", "read-only outside module"),
+      ("nested.av", "import m\nfn main {\n  c = m.Ctx.new(\"a\")\n  c.inner.x = 5\n}\n", "read-only outside module"),
+      ("lit_set.av", "import m\nfn main {\n  s = m.RoStruct { tag: \"a\", val: 1 }\n  _ = s\n}\n", "read-only outside module"),
+      ("lit_omit.av", "import m\nfn main {\n  s = m.RoStruct { val: 1 }\n  _ = s\n}\n", "read-only fields"),
+      ("bad_fn.av", "class Bad {\n  pub get fn foo {}\n}\nfn main {}\n", "pub get applies to a field"),
+      ("json_dec.av", "import std.json\nimport m\nfn main {\n  _ = json.decode(\"{\\\"tag\\\":\\\"a\\\",\\\"val\\\":1}\", m.RoStruct)\n}\n", "pub get (read-only)"),
+    ]
+    for (fname, src, want_err) in cases {
+      p = "${sub}/${fname}"
+      _ = fs.write(p, src)
+      if res = process.output(compiler, ["check", p]) {
+        t.check(res.status != 0, "${fname} must fail check")
+        t.check(res.stderr.contains(want_err), "${fname} diagnostic contains '${want_err}': ${res.stderr}")
+      } else _ {
+        t.fail("failed to run check on ${fname}")
+      }
+    }
+    nil
+  })
+
+  t.finish()
+}

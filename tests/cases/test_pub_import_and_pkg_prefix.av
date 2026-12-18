@@ -1,0 +1,187 @@
+// Tests for `pub import` re-exports (selective, whole-module, transitive,
+// private rejection) and package-prefixed dependency imports.
+
+import std.fs
+import std.process
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+  dir = t.temp_dir()
+
+  // 1. Selective and whole-module `pub import` + transitive re-export + qualified access
+  t.test("pub import selective, whole-module, and transitive re-exports", () {
+    sub = "${dir}/reexport_ok"
+    _ = fs.make_dir(sub)
+    _ = fs.write("${sub}/leaf_a.av", """
+pub struct Alpha {
+  pub x: Int
+}
+
+pub fn make_alpha(x: Int): Alpha {
+  Alpha { x: x }
+}
+
+fn secret: Int { 99 }
+""")
+    _ = fs.write("${sub}/leaf_b.av", """
+pub class Beta {
+  pub y: Int
+
+  pub fn initialize(self.y) {
+  }
+}
+
+pub const magic = 42
+""")
+    _ = fs.write("${sub}/mid.av", """
+pub import leaf_a { Alpha, make_alpha }
+""")
+    _ = fs.write("${sub}/facade.av", """
+pub import mid { Alpha, make_alpha }
+pub import leaf_b
+""")
+    p_sel = "${sub}/main_sel.av"
+    _ = fs.write(p_sel, """
+import facade { Alpha, make_alpha, Beta, magic }
+
+fn main {
+  a: Alpha = make_alpha(7)
+  b = Beta.new(magic)
+  puts("\${a.x}:\${b.y}")
+}
+""")
+    if res = process.output(compiler, ["run", p_sel]) {
+      t.check_eq(res.status, 0, "selective import from facade runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "7:42", "selective facade output matches")
+    } else _ {
+      t.fail("failed to run main_sel.av")
+    }
+
+    p_full = "${sub}/main_full.av"
+    _ = fs.write(p_full, """
+import facade
+
+fn main {
+  a = facade.make_alpha(3)
+  b = facade.Beta.new(5)
+  puts("\${a.x}:\${b.y}:\${facade.magic}")
+}
+""")
+    if res = process.output(compiler, ["run", p_full]) {
+      t.check_eq(res.status, 0, "full import from facade runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "3:5:42", "full facade output matches")
+    } else _ {
+      t.fail("failed to run main_full.av")
+    }
+
+    // Re-exporting a private item must fail
+    p_priv = "${sub}/bad_reexport.av"
+    _ = fs.write(p_priv, """
+pub import leaf_a { secret }
+
+fn main {}
+""")
+    if res = process.output(compiler, ["check", p_priv]) {
+      t.check(res.status != 0, "pub import of private item must fail")
+      t.check(res.stderr.contains("private"), "diagnostic mentions private: ${res.stderr}")
+    } else _ {
+      t.fail("failed to check bad_reexport.av")
+    }
+
+    // Formatter preserves `pub import`
+    if fmt = process.output(compiler, ["format", "${sub}/facade.av", "--check"]) {
+      t.check_eq(fmt.status, 0, "format --check accepts pub import: ${fmt.stderr}")
+    } else _ {
+      t.fail("failed to format facade.av")
+    }
+    nil
+  })
+
+  // 2. Package-prefixed dependency imports avoid collisions with local `app.av`
+  t.test("package-prefixed dependency imports avoid module name collisions", () {
+    sub = "${dir}/pkg_prefix"
+    repo = "${dir}/mylib_repo"
+    _ = fs.make_dir(sub)
+    _ = fs.make_dir(repo)
+    _ = fs.write("${repo}/avant.toml", """
+[package]
+name = "mylib"
+version = "0.1.0"
+""")
+    _ = fs.write("${repo}/app.av", """
+pub fn lib_greeting: String {
+  "from-mylib-app"
+}
+""")
+    _ = fs.write("${repo}/mylib.av", """
+pub import app { lib_greeting }
+
+pub fn wrapped_greeting: String {
+  app.lib_greeting()
+}
+""")
+    _ = process.output("git", ["-C", repo, "init", "-q"])
+    _ = process.output("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "add", "."])
+    _ = process.output("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "init"])
+    rev = ""
+    if r = process.output("git", ["-C", repo, "rev-parse", "HEAD"]) {
+      rev = r.stdout.strip()
+    }
+    _ = fs.write("${sub}/avant.toml", """
+[package]
+name = "demo"
+version = "0.1.0"
+
+[dependencies]
+mylib = { git = "${repo}", rev = "${rev}" }
+""")
+    _ = fs.write("${sub}/app.av", """
+pub fn local_greeting: String {
+  "from-local-app"
+}
+""")
+    p_main = "${sub}/main.av"
+    _ = fs.write(p_main, """
+import app { local_greeting }
+import mylib { lib_greeting, wrapped_greeting }
+
+fn main {
+  puts("\${local_greeting()}|\${lib_greeting()}|\${wrapped_greeting()}")
+}
+""")
+    // Run `avant fetch` first to generate avant.lock for path dep (or test direct)
+    if fres = process.output(compiler, ["fetch", sub]) {
+      t.check_eq(fres.status, 0, "avant fetch succeeds: ${fres.stderr}")
+    } else _ {
+      t.fail("failed to run avant fetch")
+    }
+    if res = process.output(compiler, ["run", p_main]) {
+      t.check_eq(res.status, 0, "local app.av + mylib/app.av coexist cleanly: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "from-local-app|from-mylib-app|from-mylib-app", "both greetings match")
+    } else _ {
+      t.fail("failed to run pkg_prefix/main.av")
+    }
+
+    // Also test direct prefixed import `import mylib.app` alongside local `import app`
+    p_pref = "${sub}/main_pref.av"
+    _ = fs.write(p_pref, """
+import app { local_greeting }
+import mylib.app { lib_greeting }
+
+fn main {
+  puts("\${local_greeting()}|\${lib_greeting()}")
+}
+""")
+    if res = process.output(compiler, ["run", p_pref]) {
+      t.check_eq(res.status, 0, "direct `import mylib.app` beside local `import app` runs: ${res.stderr}")
+      t.check_eq(res.stdout.strip(), "from-local-app|from-mylib-app", "prefixed import output matches")
+    } else _ {
+      t.fail("failed to run pkg_prefix/main_pref.av")
+    }
+    nil
+  })
+
+  t.finish()
+}
