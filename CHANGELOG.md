@@ -1,5 +1,36 @@
 # Avant Language changelog
 
+## 0.80.0 - 2026-12-18
+
+### Added
+
+* Pure-Avant `std.lz4` (`lib/std/lz4.av`): replaced vendored `lz4` v1.11.1 (`runtime/third_party/lz4/`) and `runtime/avant_lz4.c` with a pure-Avant implementation covering fast block, HC levels 1–12 (hash chain + lazy matching), and full LZ4 frame format v1.6.4 (independent/linked blocks, block/content checksums, content size, skippable frames, dictionary-ID rejection, and `UInt32` XXH32), verified byte-for-byte across 288 interop cases against C `lz4` v1.11.1 (`−12,095` net lines; `tests/cases/test_std_lz4.av`, 48 checks).
+* Pure-Avant `std.float_fmt` (`lib/std/float_fmt.av`): added a pure-Avant Zmij shortest-roundtrip `Float64` formatter with a 649-entry 128-bit power-of-10 cache via `std.bits.mul`, zero-allocation register digit extraction, a branchless 8-digit fast path, and direct `(-6, 21]` fixed-band/exponent formatting (verified 0 diffs across all edge cases, 4,092 powers of 2, subnormals, and 1,000,000 random IEEE-754 doubles; 60.6 ns/float vs. 49.6 ns/float SSE4.1 C `zmij`; `runtime/third_party/zmij/` stays temporarily for remaining C runtime callers).
+* Built-in HTTP/1.x parser (`runtime/http/http_parse.c`): replaced vendored `picohttpparser` (`runtime/third_party/picohttpparser/`) with a self-contained `static inline` request, response, and chunked transfer-coding parser folded directly into `runtime/avant_http.c`, using a 256-byte RFC 9110 `tchar` lookup table and baseline SSE2 (`<emmintrin.h>`) 16-byte scanning with a portable scalar fallback (`0` non-SSE2 instructions; `1.41×–2.20×` faster than baseline-SSE2 `picohttpparser` on micro-benchmarks while keeping `avant_http.o` `.text` 483 bytes smaller at 126,404 B before subsequent WebSocket additions).
+* Scoped zero-copy WebSocket views (`std.http`, `runtime/http/ws_server.c`): added `WsView`, `Server.websocket_view`, `Server.websocket_view_fallback`, and `WsConn.send_view` so handlers can inspect, echo, or forward incoming WebSocket payloads directly from the receive buffer with zero GC allocation and zero payload copy (leaving `Server.websocket` and owned `WsMessage` unchanged). `WsView` carries a private `Ptr(Void)` (preventing escape across `spawn`) and a per-dispatch `uint64_t` generation token; expired reads return `nil`/empty and expired `send_view` calls return `WsSendError.closed` (`tests/cases/test_ws_view.av`, 17 checks).
+* RFC 7692 WebSocket `permessage-deflate` & raw DEFLATE / `SYNC_FLUSH` (`lib/std/zlib.av`, `lib/std/http.av`, `runtime/http/ws_server.c`): added `deflate_raw`, `deflate_raw_sync`, `inflate_raw`, and `inflate_raw_sync` (`window_bits` 8–15, optional preset sliding-window dictionary, and `max_size` decompression cap) to pure-Avant `std.zlib`, and wired strict RFC 7692 `permessage-deflate` negotiation (`server_no_context_takeover`, `client_no_context_takeover`, `server_max_window_bits`, `client_max_window_bits`, `RSV1` validation, per-connection owner-thread inflate dictionary, quote-aware extension header parsing, and proportional compressed-frame slack restricted to `RSV1` frames) into `std.http` with zero overhead on uncompressed connections (`tests/cases/test_ws_deflate.av`, 31 checks).
+* Full Autobahn|Testsuite conformance (`tools/autobahn.sh`): passes **517/517** cases on Autobahn|Testsuite v25.10.1 (`OK=512`, `NON-STRICT=2`, `INFORMATIONAL=3`, `FAILED=0`, including `216/216 OK` across all `permessage-deflate` sections `12.1.*–13.7.*`). `AUTOBAHN_ALL=1` runs sections `12.*` and `13.*` in per-group batches so PyPy report memory stays bounded.
+
+### Performance
+
+* `std.json` parsing & lookup (`lib/std/json.av`): added SWAR 8-digit fractional-digit chunk parsing, `mant.wrap_i().to_f()`, pure `switch`-based `j_pow10_fast`, and split `j_get` / `j_get_slow` with inline 1-byte key comparison in `j_ord_get`. On `--release --cpu=v3`, `Json::ParseDom` improved `0.375 s → 0.26 s` (−30.7%, faster than v0.77.0 `yyjson` `0.270 s`) and `Json::ParseMapping` improved `0.855 s → 0.64 s` (−25.1%, faster than v0.77.0 `yyjson` `0.691 s`; `−206M` instructions, `−58.5%` branch misses).
+* LLVM codegen (`compiler/llvm/emit.av`, `compiler/llvm/emit_gc.av`): simplified the `ll_simd_load` (`str_promo_ptr`) bounds check for SCEV elimination (`Base64::Encode` `−187.6M` instructions / `−6.3%`, `−62.5M` branches / `−19.0%`; `Base64::Decode` `−100.0M` instructions / `−3.5%`), and added an inline `ll_buf_ensure` fast path for `avant_buf_ensure` / `avant_bytes_ensure`.
+* WebSocket zero-copy `WsView` scaling (`denoland/fastwebsockets` `load_test`, `ulimit -n 65536`, `bench/http/avant_ws.av`): peak RSS dropped by `1.05–1.35 MB` (`−20%` to `−30%`) across all 25 measured cells (`1 / 4 / 8 / 16 / 32` threads × 5 profiles); at `threads=1`, throughput rose `+7.5%` to `+13.2%` on every profile (`100×20B` `81,970 → 88,126 msg/s` at `2.89 MB`, `10×16384B` `48,069 → 53,392 msg/s` at `2.85 MB`, `200×16384B` `46,392 → 52,507 msg/s` at `2.96 MB`, `500×16384B` `46,274 → 52,037 msg/s` at `3.20 MB`), peaking at `54,952 msg/s` (`+17.5%`, `3.02 MB`) on `10×16384B` at `threads=4`.
+* `std.zlib` raw DEFLATE `SYNC_FLUSH` (`--release --cpu=v3`, 16,240 B JSON-like payload → 243 B): `deflate_raw_sync` at `721 MB/s`, `inflate_raw_sync` at `1,546 MB/s`.
+
+### Fixed
+
+* Tracked runtime freezes (`g_task_frozen` via `avant_value_freeze` vs. `avant_value_freeze_const` in `runtime/avant_rt_traps.c`, `runtime/avant_hash.c`, `runtime/avant_gc_roots.c`, and `runtime/avant_rt.exports`) so single-threaded HTTP servers (`loops = 1`) that also import modules with `const` lookup arrays report `"a constant holds or a running task reads"` instead of `"a constant holds"` when mutating a handler-captured `Array` or `Hash`.
+* Applied defensive hardening across `http_parse.c` (`last_len > len`, `INT_MAX` offset truncation, `NULL` buffer guard, zero-length `memmove` skip), `ws_server.c` (`RSV1`-only proportional `max_message` slack, OOM → `1011` on `inflate_dict` updates, quote-aware `,`/`;` scanning and trailing-semicolon rejection in `Sec-WebSocket-Extensions`, `snprintf` upper-bound checks, control-frame `RSV1` stripping), and `std.lz4`.
+
+### Changed
+
+* Removed retired empty runtime stubs (`runtime/avant_codec.c`, `runtime/avant_wide.c`) and the legacy `avant_digest_sha256_hex` bootstrap shim (`runtime/avant_digest.c`).
+* Removed 2 more vendored C trees (`lz4` and `picohttpparser`); only 3 vendored trees remain in `runtime/third_party/` (`pcre2`, `sqlite`, `zmij`).
+* Published `README.md` / `BENCHMARKS.md` cross-language benchmark tables are retained from v0.79.0; a full cross-language re-benchmark is scheduled after the upcoming core-runtime migration release.
+* Verification summary: 284 Avant test suites, 31,697 tests, verified with byte-identical bootstrap fixed point (`C' = D'`), `tools/no-ledger-refs.sh`, `tools/format-check.sh`, `tools/http-seam.sh check` + `diff 100000`, `tests/tools/ci-local.sh` (17/17), `tools/package.sh` + `smoke.sh` + `isa-check.sh`, ASan/UBSan/TSan (0 reports at 0 sites), and Autobahn|Testsuite v25.10.1 (517/517, 0 failures).
+* The compiler is built from v0.79.0.
+
 ## 0.79.0 - 2026-12-17
 
 ### Added
