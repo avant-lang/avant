@@ -229,13 +229,19 @@ static const char *frozen_op(int32_t op) {
 }
 
 /* Whether a constant computed before main froze an array or a hash
- * (avant_const_ready, avant_gc_roots.c): a freeze is then a constant's
- * when no second thread ever ran (no task could have taken one), and
- * either one's otherwise. */
+ * (avant_const_ready, avant_gc_roots.c), and whether any runtime freeze
+ * (HTTP handler registration, spawn, or .parallel) occurred outside
+ * constant initialization (including on a single-threaded server where
+ * g_avant_shared stays 0). */
 static int g_const_frozen;
+static _Atomic int g_task_frozen;
 
 void avant_trap_note_const_frozen(void) {
   g_const_frozen = 1;
+}
+
+__attribute__((visibility("hidden"))) void avant_trap_note_task_frozen(void) {
+  atomic_store_explicit(&g_task_frozen, 1, memory_order_relaxed);
 }
 
 /* 0: a task's freeze, 1: a constant's, 2: either. */
@@ -243,7 +249,8 @@ static int frozen_by(void) {
   if (!g_const_frozen) {
     return 0;
   }
-  return atomic_load(&g_avant_shared) ? 2 : 1;
+  return (atomic_load(&g_avant_shared) ||
+          atomic_load_explicit(&g_task_frozen, memory_order_relaxed)) ? 2 : 1;
 }
 
 void avant_trap_frozen(int32_t op) {

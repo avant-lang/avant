@@ -1,13 +1,23 @@
-// std.lz4: LZ4 frame and raw block compression/decompression backed by
-// vendored lz4/lz4 (v1.11.1, BSD-2-Clause).
+// std.lz4: pure-Avant LZ4 frame and raw block compression/decompression
+// (interoperable with the LZ4 frame specification v1.6.4 and the lz4 CLI).
 
-lib lz4_rt {
-  fun avant_lz4_take_status: Int
-  fun avant_lz4_compress(data: Bytes, level: Int): Bytes
-  fun avant_lz4_decompress(data: Bytes, max_size: Int): Bytes
-  fun avant_lz4_compress_block(data: Bytes, hc_level: Int): Bytes
-  fun avant_lz4_decompress_block(data: Bytes, max_size: Int): Bytes
+import std.simd
+
+lib lz4buf {
+  fun avant_bytes_ensure(dst: Buf, need: Int)
 }
+
+const lz4_max_input = 0x7e000000
+const lz4_int32_max = 0x7fffffff
+const lz4_hash_bits = 12
+const lz4_hash_size = 4096
+const lz4_hc_hash_bits = 15
+const lz4_hc_hash_size = 32768
+const lz4_hc_dict_size = 65536
+const lz4_hc_dict_mask = 65535
+const lz4_frame_magic = 0x184d2204
+const lz4_skip_magic_lo = 0x184d2a50
+const lz4_skip_magic_hi = 0x184d2a5f
 
 pub enum Lz4Error: Error {
   invalid_data
@@ -23,62 +33,775 @@ pub enum Lz4Error: Error {
   }
 }
 
-fn lz4_error(code: Int): Lz4Error {
-  switch code {
-    case 2 { Lz4Error.too_large }
-    case 3 { Lz4Error.oom }
-    else { Lz4Error.invalid_data }
+// ---- XXH32 (seed = 0, used by LZ4 frame header, block, and content checksums) ----
+
+fn rotl32(x: UInt32, r: UInt32): UInt32 {
+  (x << r) | (x >> (32 &- r))
+}
+
+fn xxh32_round(acc: UInt32, lane: Int): UInt32 {
+  p1: UInt32 = 2654435761
+  p2: UInt32 = 2246822519
+  a = acc &+ (lane.wrap_u32() &* p2)
+  rotl32(a, 13) &* p1
+}
+
+fn xxh32_range(data: Bytes, start: Int, len: Int): UInt32 {
+  p1: UInt32 = 2654435761
+  p2: UInt32 = 2246822519
+  p3: UInt32 = 3266489917
+  p4: UInt32 = 668265263
+  p5: UInt32 = 374761393
+  end = start &+ len
+  pos = start
+  h: UInt32 = p5
+  if len >= 16 {
+    v1: UInt32 = p1 &+ p2
+    v2: UInt32 = p2
+    v3: UInt32 = 0
+    v4: UInt32 = v3 &- p1
+    limit = end &- 16
+    while pos <= limit {
+      v1 = xxh32_round(v1, data.read_u32_le(pos))
+      v2 = xxh32_round(v2, data.read_u32_le(pos &+ 4))
+      v3 = xxh32_round(v3, data.read_u32_le(pos &+ 8))
+      v4 = xxh32_round(v4, data.read_u32_le(pos &+ 12))
+      pos = pos &+ 16
+    }
+    h = rotl32(v1, 1) &+ rotl32(v2, 7) &+ rotl32(v3, 12) &+ rotl32(v4, 18)
+  }
+  h = h &+ len.wrap_u32()
+  while pos &+ 4 <= end {
+    h = h &+ (data.read_u32_le(pos).wrap_u32() &* p3)
+    h = rotl32(h, 17) &* p4
+    pos = pos &+ 4
+  }
+  while pos < end {
+    h = h &+ (data[pos].wrap_u32() &* p5)
+    h = rotl32(h, 11) &* p1
+    pos = pos &+ 1
+  }
+  h = (h ^ (h >> 15)) &* p2
+  h = (h ^ (h >> 13)) &* p3
+  h ^ (h >> 16)
+}
+
+fn xxh32(data: Bytes): UInt32 {
+  xxh32_range(data, 0, data.size)
+}
+
+// ---- Shared block helpers ----
+
+fn write_ext_len(out: Buf, rem: Int) {
+  n = rem
+  while n >= 255 {
+    out.push_byte(255)
+    n = n &- 255
+  }
+  out.push_byte(n)
+}
+
+fn hash4(v: Int): Int {
+  (((v.wrap_u32() &* 2654435761) >> 20)).to_i()
+}
+
+fn hash4_hc(v: Int): Int {
+  (((v.wrap_u32() &* 2654435761) >> 17)).to_i()
+}
+
+fn count_match(data: Bytes, ip_start: Int, ref_start: Int, matchlimit: Int): Int {
+  ip_m = ip_start
+  ref_m = ref_start
+  while ip_m &+ 8 <= matchlimit {
+    diff = data.read_u64_le(ip_m) ^ data.read_u64_le(ref_m)
+    if diff != 0u64 {
+      return ip_m &+ (diff.trailing_zeros().wrap_i() >> 3)
+    }
+    ip_m = ip_m &+ 8
+    ref_m = ref_m &+ 8
+  }
+  while ip_m < matchlimit && data[ip_m] == data[ref_m] {
+    ip_m = ip_m &+ 1
+    ref_m = ref_m &+ 1
+  }
+  ip_m
+}
+
+fn lz4_compress_bound(len: Int): Int {
+  if len > lz4_max_input {
+    return -1
+  }
+  len + (len / 255) + 16
+}
+
+// Emit one LZ4 sequence. Caller ensures out has enough capacity + 32 bytes slack.
+fn emit_seq(data: Bytes, anchor: Int, ip: Int, offset: Int, match_code: Int, end: Int, out: Buf, has_slack: Bool) {
+  lit_len = ip &- anchor
+  lit_tok = if lit_len >= 15 { 15 } else { lit_len }
+  mat_tok = if match_code >= 15 { 15 } else { match_code }
+  out.push_byte((lit_tok << 4) | mat_tok)
+  if lit_len >= 15 {
+    write_ext_len(out, lit_len &- 15)
+  }
+  if lit_len > 0 {
+    if has_slack && lit_len <= 16 && anchor &+ 16 <= end {
+      simd.buf_store_u8x16(out, simd.u8x16_load(data, anchor), lit_len)
+    } else {
+      out.push_slice(data, anchor, ip)
+    }
+  }
+  out.push_byte(offset & 0xff)
+  out.push_byte((offset >> 8) & 0xff)
+  if match_code >= 15 {
+    rem_m = match_code &- 15
+    if rem_m < 255 {
+      out.push_byte(rem_m)
+    } else {
+      write_ext_len(out, rem_m)
+    }
   }
 }
 
-// Compress data into a standard LZ4 frame (with content checksum).
+fn emit_last_literals(data: Bytes, anchor: Int, end: Int, out: Buf) {
+  last_lit = end &- anchor
+  last_tok = if last_lit >= 15 { 15 } else { last_lit }
+  out.push_byte(last_tok << 4)
+  if last_lit >= 15 {
+    write_ext_len(out, last_lit &- 15)
+  }
+  if last_lit > 0 {
+    out.push_slice(data, anchor, end)
+  }
+}
+
+// ---- LZ4 Fast Raw Block ----
+// Hash table stores (pos - start + 1) so 0 means empty (no sentinel fill loop on fresh tables).
+
+fn compress_block_fast_into(data: Bytes, start: Int, len: Int, out: Buf, ht: Array(Int32), need_clear: Bool): Void | Lz4Error {
+  if len == 0 {
+    out.push_byte(0)
+    return
+  }
+  bound = lz4_compress_bound(len)
+  if bound < 0 || bound > lz4_int32_max - out.size {
+    return Lz4Error.too_large
+  }
+  has_slack = bound <= lz4_int32_max - out.size - 32
+  lz4buf.avant_bytes_ensure(out, out.size + bound + (if has_slack { 32 } else { 0 }))
+  if need_clear {
+    ht.fill(0)
+  }
+  end = start &+ len
+  anchor = start
+  if len >= 13 {
+    mflimit = end &- 12
+    matchlimit = end &- 5
+    ht[hash4(data.read_u32_le(start))] = 1
+    ip = start &+ 1
+    while ip < mflimit {
+      forward_ip = ip
+      step = 1
+      search_match_nb = 64
+      found = false
+      ref = start
+      while true {
+        ip = forward_ip
+        forward_ip = ip &+ step
+        if forward_ip > mflimit {
+          break
+        }
+        search_match_nb = search_match_nb &+ 1
+        step = search_match_nb >> 6
+        cur_val = data.read_u32_le(ip)
+        h = hash4(cur_val)
+        slot = ht[h].to_i()
+        ht[h] = (ip &- start &+ 1).wrap_i32()
+        if slot > 0 {
+          ref = start &+ slot &- 1
+          if (ip &- ref) <= 65535 && data.read_u32_le(ref) == cur_val {
+            found = true
+            break
+          }
+        }
+      }
+      if !found {
+        break
+      }
+      while ip > anchor && ref > start && data[ip &- 1] == data[ref &- 1] {
+        ip = ip &- 1
+        ref = ref &- 1
+      }
+      ip_m = ip &+ 4
+      ref_m = ref &+ 4
+      while ip_m &+ 8 <= matchlimit {
+        diff = data.read_u64_le(ip_m) ^ data.read_u64_le(ref_m)
+        if diff != 0u64 {
+          ip_m = ip_m &+ (diff.trailing_zeros().wrap_i() >> 3)
+          break
+        }
+        ip_m = ip_m &+ 8
+        ref_m = ref_m &+ 8
+      }
+      if ip_m &+ 8 > matchlimit {
+        while ip_m < matchlimit && data[ip_m] == data[ref_m] {
+          ip_m = ip_m &+ 1
+          ref_m = ref_m &+ 1
+        }
+      }
+      lit_len = ip &- anchor
+      match_code = ip_m &- (ip &+ 4)
+      offset = ip &- ref
+      if lit_len < 15 {
+        if match_code < 15 {
+          out.push_byte((lit_len << 4) | match_code)
+          if has_slack && lit_len > 0 && anchor &+ 16 <= end {
+            simd.buf_store_u8x16(out, simd.u8x16_load(data, anchor), lit_len)
+          } else if lit_len > 0 {
+            out.push_slice(data, anchor, ip)
+          }
+          out.push_byte(offset & 0xff)
+          out.push_byte((offset >> 8) & 0xff)
+        } else {
+          out.push_byte((lit_len << 4) | 15)
+          if has_slack && lit_len > 0 && anchor &+ 16 <= end {
+            simd.buf_store_u8x16(out, simd.u8x16_load(data, anchor), lit_len)
+          } else if lit_len > 0 {
+            out.push_slice(data, anchor, ip)
+          }
+          out.push_byte(offset & 0xff)
+          out.push_byte((offset >> 8) & 0xff)
+          rem_m = match_code &- 15
+          if rem_m < 255 {
+            out.push_byte(rem_m)
+          } else {
+            write_ext_len(out, rem_m)
+          }
+        }
+      } else {
+        emit_seq(data, anchor, ip, offset, match_code, end, out, has_slack)
+      }
+      ip = ip_m
+      anchor = ip
+      if ip >= mflimit {
+        break
+      }
+      ht[hash4(data.read_u32_le(ip &- 2))] = (ip &- 2 &- start &+ 1).wrap_i32()
+    }
+  }
+  emit_last_literals(data, anchor, end, out)
+  return
+}
+
+// ---- LZ4-HC Raw Block (levels 1..12, hash chain + lazy matching) ----
+// head[] and chain[] store (pos - start + 1) so 0 means empty.
+
+fn hc_max_attempts(level: Int): Int {
+  lvl = if level < 1 { 1 } else if level > 12 { 12 } else { level }
+  1 << (if lvl <= 10 { lvl + 2 } else { 12 })
+}
+
+fn hc_insert_up_to(data: Bytes, start: Int, from: Int, to: Int, head: Array(Int32), chain: Array(Int32)) {
+  p = from
+  while p <= to {
+    rel = p &- start &+ 1
+    h = hash4_hc(data.read_u32_le(p))
+    chain[(p &- start) & lz4_hc_dict_mask] = head[h]
+    head[h] = rel.wrap_i32()
+    p = p &+ 1
+  }
+}
+
+fn compress_block_hc_into(data: Bytes, start: Int, len: Int, out: Buf, level: Int, head: Array(Int32), chain: Array(Int32), need_clear: Bool): Void | Lz4Error {
+  if len == 0 {
+    out.push_byte(0)
+    return
+  }
+  bound = lz4_compress_bound(len)
+  if bound < 0 || bound > lz4_int32_max - out.size {
+    return Lz4Error.too_large
+  }
+  has_slack = bound <= lz4_int32_max - out.size - 32
+  lz4buf.avant_bytes_ensure(out, out.size + bound + (if has_slack { 32 } else { 0 }))
+  if need_clear {
+    head.fill(0)
+  }
+  end = start &+ len
+  anchor = start
+  if len >= 13 {
+    mflimit = end &- 12
+    matchlimit = end &- 5
+    max_attempts = hc_max_attempts(level)
+    nice_len = if level >= 10 { 256 } else if level >= 6 { 128 } else { 64 }
+    next_to_insert = start
+    ip = start
+    while ip < mflimit {
+      if next_to_insert <= ip {
+        hc_insert_up_to(data, start, next_to_insert, ip, head, chain)
+        next_to_insert = ip &+ 1
+      }
+      cur_val = data.read_u32_le(ip)
+      h = hash4_hc(cur_val)
+      // head[h] is ip itself; start searching at its predecessor in chain[].
+      slot = chain[(ip &- start) & lz4_hc_dict_mask].to_i()
+      best_len = 3
+      best_ref = -1
+      attempts = max_attempts
+      while slot > 0 && attempts > 0 {
+        ref = start &+ slot &- 1
+        if ip &- ref > 65535 {
+          break
+        }
+        if data.read_u32_le(ref) == cur_val {
+          ml = count_match(data, ip &+ 4, ref &+ 4, matchlimit) &- ip
+          if ml > best_len {
+            best_len = ml
+            best_ref = ref
+            if ml >= nice_len {
+              break
+            }
+          }
+        }
+        slot = chain[(ref &- start) & lz4_hc_dict_mask].to_i()
+        attempts = attempts &- 1
+      }
+      if best_ref < 0 {
+        ip = ip &+ 1
+        continue
+      }
+      // 1-step lazy match check at ip + 1 when the match is not already long.
+      if best_len < nice_len && ip &+ 1 < mflimit {
+        ip1 = ip &+ 1
+        if next_to_insert <= ip1 {
+          hc_insert_up_to(data, start, next_to_insert, ip1, head, chain)
+          next_to_insert = ip1 &+ 1
+        }
+        val1 = data.read_u32_le(ip1)
+        slot1 = chain[(ip1 &- start) & lz4_hc_dict_mask].to_i()
+        att1 = max_attempts >> 1
+        if att1 < 1 { att1 = 1 }
+        while slot1 > 0 && att1 > 0 {
+          ref1 = start &+ slot1 &- 1
+          if ip1 &- ref1 > 65535 {
+            break
+          }
+          if data.read_u32_le(ref1) == val1 {
+            ml1 = count_match(data, ip1 &+ 4, ref1 &+ 4, matchlimit) &- ip1
+            if ml1 > best_len &+ 1 {
+              ip = ip1
+              best_len = ml1
+              best_ref = ref1
+              break
+            }
+          }
+          slot1 = chain[(ref1 &- start) & lz4_hc_dict_mask].to_i()
+          att1 = att1 &- 1
+        }
+      }
+      emit_seq(data, anchor, ip, ip &- best_ref, best_len &- 4, end, out, has_slack)
+      ip = ip &+ best_len
+      anchor = ip
+    }
+  }
+  emit_last_literals(data, anchor, end, out)
+  return
+}
+
+// ---- LZ4 Raw Block Decompression ----
+
+fn decompress_block_into(data: Bytes, start: Int, len: Int, out: Buf, dict_base: Int, out_limit: Int, safe_cap: Int, has_slack: Bool): Void | Lz4Error {
+  if len == 0 {
+    return Lz4Error.invalid_data
+  }
+  end = start &+ len
+  ip = start
+  while ip < end {
+    token = data[ip]
+    ip = ip &+ 1
+    lit_len = token >> 4
+    if lit_len == 15 {
+      while true {
+        if ip >= end {
+          return Lz4Error.invalid_data
+        }
+        s = data[ip]
+        ip = ip &+ 1
+        if lit_len > lz4_int32_max &- s {
+          return Lz4Error.too_large
+        }
+        lit_len = lit_len &+ s
+        if s != 255 {
+          break
+        }
+      }
+    }
+    if lit_len > end &- ip {
+      return Lz4Error.invalid_data
+    }
+    cur_sz = out.size
+    if lit_len > out_limit &- cur_sz {
+      return Lz4Error.too_large
+    }
+    if lit_len > 0 {
+      if has_slack && lit_len <= 16 && ip &+ 16 <= end && cur_sz &+ 16 <= safe_cap {
+        simd.buf_store_u8x16(out, simd.u8x16_load(data, ip), lit_len)
+      } else {
+        out.push_slice(data, ip, ip &+ lit_len)
+      }
+      ip = ip &+ lit_len
+    }
+    if ip >= end {
+      break
+    }
+    if ip &+ 2 > end {
+      return Lz4Error.invalid_data
+    }
+    offset = data.read_u16_le(ip)
+    ip = ip &+ 2
+    cur_sz = out.size
+    if offset == 0 || offset > cur_sz &- dict_base {
+      return Lz4Error.invalid_data
+    }
+    mat_low = token & 15
+    match_len = mat_low &+ 4
+    if mat_low == 15 {
+      while true {
+        if ip >= end {
+          return Lz4Error.invalid_data
+        }
+        s = data[ip]
+        ip = ip &+ 1
+        if match_len > lz4_int32_max &- s {
+          return Lz4Error.too_large
+        }
+        match_len = match_len &+ s
+        if s != 255 {
+          break
+        }
+      }
+    }
+    if match_len > out_limit &- cur_sz {
+      return Lz4Error.too_large
+    }
+    if has_slack && offset >= 16 && match_len <= 512 && cur_sz &+ match_len <= safe_cap {
+      sp = cur_sz &- offset
+      rem = match_len
+      while rem > 16 {
+        simd.buf_store_u8x16(out, simd.buf_load_u8x16(out, sp), 16)
+        sp = sp &+ 16
+        rem = rem &- 16
+      }
+      simd.buf_store_u8x16(out, simd.buf_load_u8x16(out, sp), rem)
+    } else {
+      out.append_within(cur_sz &- offset, match_len)
+    }
+    if ip >= end {
+      return Lz4Error.invalid_data
+    }
+  }
+  return
+}
+
+// ---- Public API ----
+
+// Compress data into a standard LZ4 frame (with content size and content checksum).
 // level 0 uses fast default LZ4; levels 1..12 use LZ4-HC.
 pub fn compress(data: Bytes, level: Int = 0): Bytes | Lz4Error {
-  out = lz4_rt.avant_lz4_compress(data, level)
-  code = lz4_rt.avant_lz4_take_status()
-  if code != 0 {
-    return lz4_error(code)
+  n = data.size
+  if n > lz4_max_input {
+    return Lz4Error.too_large
   }
-  out
+  bound = n + (n / 255) + 64
+  if bound > lz4_int32_max {
+    return Lz4Error.too_large
+  }
+  out = Buf.new(bound)
+  // Magic: 0x184D2204
+  out.push_i32_le(lz4_frame_magic)
+  // FLG: version=01, B.Indep=1, B.Checksum=0, C.Size=1, C.Checksum=1 -> 0x6c
+  // BD:  block max size 4 MiB (7 << 4) -> 0x70
+  hdr = Buf.new(10)
+  hdr.push_byte(0x6c)
+  hdr.push_byte(0x70)
+  hdr.push_i64_le(n)
+  hdr_bytes = hdr.to_bytes()
+  out.push_bytes(hdr_bytes)
+  hc = ((xxh32(hdr_bytes) >> 8) & 0xff).to_i()
+  out.push_byte(hc)
+  pos = 0
+  block_max = 4194304
+  first_blen = if n < block_max { n } else { block_max }
+  first_bbound = first_blen + (first_blen / 255) + 48
+  blk = Buf.new(if first_bbound < 64 { 64 } else { first_bbound })
+  if level >= 1 {
+    lvl = if level > 12 { 12 } else { level }
+    head = Array(Int32).new(lz4_hc_hash_size)
+    chain = Array(Int32).new(lz4_hc_dict_size)
+    need_clear = false
+    while pos < n {
+      rem = n - pos
+      blen = if rem < block_max { rem } else { block_max }
+      blk.clear()
+      compress_block_hc_into(data, pos, blen, blk, lvl, head, chain, need_clear)?
+      need_clear = true
+      clen = blk.size
+      if clen < blen {
+        out.push_i32_le(clen)
+        out.push_bytes(blk)
+      } else {
+        out.push_i32_le((blen | 0x80000000))
+        out.push_slice(data, pos, pos + blen)
+      }
+      pos = pos + blen
+    }
+  } else {
+    ht = Array(Int32).new(lz4_hash_size)
+    need_clear = false
+    while pos < n {
+      rem = n - pos
+      blen = if rem < block_max { rem } else { block_max }
+      blk.clear()
+      compress_block_fast_into(data, pos, blen, blk, ht, need_clear)?
+      need_clear = true
+      clen = blk.size
+      if clen < blen {
+        out.push_i32_le(clen)
+        out.push_bytes(blk)
+      } else {
+        out.push_i32_le((blen | 0x80000000))
+        out.push_slice(data, pos, pos + blen)
+      }
+      pos = pos + blen
+    }
+  }
+  // EndMark + Content Checksum (XXH32)
+  out.push_i32_le(0)
+  out.push_i32_le(xxh32(data).wrap_i())
+  out.to_bytes()
 }
 
 // Decompress a standard LZ4 frame, rejecting outputs exceeding max_size bytes.
 pub fn decompress(data: Bytes, max_size: Int = 67108864): Bytes | Lz4Error {
-  out = lz4_rt.avant_lz4_decompress(data, max_size)
-  code = lz4_rt.avant_lz4_take_status()
-  if code != 0 {
-    return lz4_error(code)
+  if max_size < 0 {
+    return Lz4Error.too_large
   }
-  out
+  limit = if max_size > lz4_int32_max { lz4_int32_max } else { max_size }
+  n = data.size
+  pos = 0
+  // Skip any leading LZ4 skippable frames (0x184D2A50..0x184D2A5F).
+  while pos + 4 <= n {
+    magic = data.read_u32_le(pos)
+    if magic >= lz4_skip_magic_lo && magic <= lz4_skip_magic_hi {
+      if pos + 8 > n {
+        return Lz4Error.invalid_data
+      }
+      skip_sz = data.read_u32_le(pos + 4)
+      if skip_sz < 0 || skip_sz > n - (pos + 8) {
+        return Lz4Error.invalid_data
+      }
+      pos = pos + 8 + skip_sz
+    } else {
+      break
+    }
+  }
+  if pos + 7 > n {
+    return Lz4Error.invalid_data
+  }
+  if data.read_u32_le(pos) != lz4_frame_magic {
+    return Lz4Error.invalid_data
+  }
+  hdr_start = pos + 4
+  flg = data[hdr_start]
+  bd = data[hdr_start + 1]
+  // Version must be 01; reserved FLG bit 1 must be 0.
+  if ((flg >> 6) & 3) != 1 || (flg & 0x02) != 0 {
+    return Lz4Error.invalid_data
+  }
+  b_indep = (flg & 0x20) != 0
+  b_checksum = (flg & 0x10) != 0
+  has_csize = (flg & 0x08) != 0
+  has_ccsum = (flg & 0x04) != 0
+  has_dict = (flg & 0x01) != 0
+  // Reserved BD bits (0..3 and 7) must be 0.
+  if (bd & 0x8f) != 0 {
+    return Lz4Error.invalid_data
+  }
+  block_max = switch (bd >> 4) & 7 {
+    case 4 { 65536 }
+    case 5 { 262144 }
+    case 6 { 1048576 }
+    case 7 { 4194304 }
+    else { 0 }
+  }
+  if block_max == 0 {
+    return Lz4Error.invalid_data
+  }
+  pos = hdr_start + 2
+  cs_u64 = 0u64
+  content_size = 0
+  if has_csize {
+    if pos + 8 > n {
+      return Lz4Error.invalid_data
+    }
+    cs_u64 = data.read_u64_le(pos)
+    content_size = cs_u64.wrap_i()
+    pos = pos + 8
+  }
+  if has_dict {
+    if pos + 4 > n {
+      return Lz4Error.invalid_data
+    }
+    pos = pos + 4
+  }
+  hdr_len = pos - hdr_start
+  if pos >= n {
+    return Lz4Error.invalid_data
+  }
+  want_hc = ((xxh32_range(data, hdr_start, hdr_len) >> 8) & 0xff).to_i()
+  if data[pos] != want_hc {
+    return Lz4Error.invalid_data
+  }
+  if has_dict {
+    return Lz4Error.invalid_data
+  }
+  if has_csize && cs_u64 > limit.wrap_u64() {
+    return Lz4Error.too_large
+  }
+  pos = pos + 1
+  // Cap initial allocation relative to input size so a small crafted frame with
+  // a huge unverified contentSize cannot force a large upfront allocation.
+  max_init = 65536
+  if n <= lz4_int32_max / 16 && n * 16 > max_init {
+    max_init = n * 16
+  }
+  init_cap = if limit == 0 { 1 } else if has_csize && content_size > 0 && content_size < max_init { content_size } else if n > 1024 && n <= lz4_int32_max / 4 && n * 4 < max_init { n * 4 } else { 4096 }
+  if limit > 0 && init_cap > limit {
+    init_cap = limit
+  }
+  if init_cap < 1 {
+    init_cap = 1
+  }
+  has_slack = init_cap <= lz4_int32_max - 32
+  out = Buf.new(init_cap + (if has_slack { 32 } else { 0 }))
+  while true {
+    if pos + 4 > n {
+      return Lz4Error.invalid_data
+    }
+    blk_hdr = data.read_u32_le(pos)
+    pos = pos + 4
+    if blk_hdr == 0 {
+      break
+    }
+    is_uncomp = (blk_hdr & 0x80000000) != 0
+    raw_sz = blk_hdr & 0x7fffffff
+    if raw_sz > block_max || raw_sz > n - pos {
+      return Lz4Error.invalid_data
+    }
+    if b_checksum {
+      if raw_sz + 4 > n - pos {
+        return Lz4Error.invalid_data
+      }
+      if xxh32_range(data, pos, raw_sz) != data.read_u32_le(pos + raw_sz).wrap_u32() {
+        return Lz4Error.invalid_data
+      }
+    }
+    if is_uncomp {
+      if raw_sz > limit - out.size {
+        return Lz4Error.too_large
+      }
+      if raw_sz > 0 {
+        out.push_slice(data, pos, pos + raw_sz)
+      }
+    } else {
+      blk_start_out = out.size
+      dict_base = if b_indep {
+        blk_start_out
+      } else if blk_start_out > 65536 {
+        blk_start_out - 65536
+      } else {
+        0
+      }
+      blk_capped = limit - blk_start_out > block_max
+      blk_limit = if blk_capped { blk_start_out + block_max } else { limit }
+      switch decompress_block_into(data, pos, raw_sz, out, dict_base, blk_limit, init_cap, has_slack) {
+        case e: Lz4Error {
+          if blk_capped && e == Lz4Error.too_large {
+            return Lz4Error.invalid_data
+          }
+          return e
+        }
+        else { }
+      }
+    }
+    pos = pos + raw_sz + (if b_checksum { 4 } else { 0 })
+  }
+  res = out.to_bytes()
+  if has_ccsum {
+    if pos + 4 > n {
+      return Lz4Error.invalid_data
+    }
+    if xxh32(res) != data.read_u32_le(pos).wrap_u32() {
+      return Lz4Error.invalid_data
+    }
+    pos = pos + 4
+  }
+  if pos != n {
+    return Lz4Error.invalid_data
+  }
+  if has_csize && res.size != content_size {
+    return Lz4Error.invalid_data
+  }
+  res
 }
 
 // Compress data into a raw LZ4 block (no frame header).
 pub fn compress_block(data: Bytes): Bytes | Lz4Error {
-  out = lz4_rt.avant_lz4_compress_block(data, 0)
-  code = lz4_rt.avant_lz4_take_status()
-  if code != 0 {
-    return lz4_error(code)
+  if data.size == 0 {
+    b0 = Buf.new(1)
+    b0.push_byte(0)
+    return b0.to_bytes()
   }
-  out
+  bound = lz4_compress_bound(data.size)
+  if bound < 0 || bound > lz4_int32_max {
+    return Lz4Error.too_large
+  }
+  slack = if bound <= lz4_int32_max - 32 { 32 } else { 0 }
+  out = Buf.new(bound + slack)
+  ht = Array(Int32).new(lz4_hash_size)
+  compress_block_fast_into(data, 0, data.size, out, ht, false)?
+  out.to_bytes()
 }
 
 // Compress data into a raw LZ4-HC block (levels 1..12).
 pub fn compress_block_hc(data: Bytes, level: Int = 9): Bytes | Lz4Error {
-  lvl = if level < 1 { 1 } else { level }
-  out = lz4_rt.avant_lz4_compress_block(data, lvl)
-  code = lz4_rt.avant_lz4_take_status()
-  if code != 0 {
-    return lz4_error(code)
+  if data.size == 0 {
+    b0 = Buf.new(1)
+    b0.push_byte(0)
+    return b0.to_bytes()
   }
-  out
+  lvl = if level < 1 { 1 } else if level > 12 { 12 } else { level }
+  bound = lz4_compress_bound(data.size)
+  if bound < 0 || bound > lz4_int32_max {
+    return Lz4Error.too_large
+  }
+  slack = if bound <= lz4_int32_max - 32 { 32 } else { 0 }
+  out = Buf.new(bound + slack)
+  head = Array(Int32).new(lz4_hc_hash_size)
+  chain = Array(Int32).new(lz4_hc_dict_size)
+  compress_block_hc_into(data, 0, data.size, out, lvl, head, chain, false)?
+  out.to_bytes()
 }
 
 // Decompress a raw LZ4 block into at most max_size bytes.
 pub fn decompress_block(data: Bytes, max_size: Int): Bytes | Lz4Error {
-  out = lz4_rt.avant_lz4_decompress_block(data, max_size)
-  code = lz4_rt.avant_lz4_take_status()
-  if code != 0 {
-    return lz4_error(code)
+  if max_size < 0 || max_size > lz4_int32_max || data.size > lz4_int32_max {
+    return Lz4Error.too_large
   }
-  out
+  if data.size == 0 {
+    return Lz4Error.invalid_data
+  }
+  init_cap = if max_size == 0 { 1 } else if max_size <= 4194304 { max_size } else { 4194304 }
+  has_slack = init_cap <= lz4_int32_max - 32
+  out = Buf.new(init_cap + (if has_slack { 32 } else { 0 }))
+  decompress_block_into(data, 0, data.size, out, 0, max_size, init_cap, has_slack)?
+  out.to_bytes()
 }

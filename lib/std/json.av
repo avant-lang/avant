@@ -59,10 +59,25 @@ pub class JsonValue {
 //       slot 0: tag | (is_obj << 3) | (end_idx << 4)
 //       slot 1: count (element or member count)
 
-const j_pow10 = [
-  1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
-  1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
-]
+fn j_pow10_fast(k: Int): Float64 {
+  switch k {
+    case 1 { 1e1 }
+    case 2 { 1e2 }
+    case 3 { 1e3 }
+    case 4 { 1e4 }
+    case 5 { 1e5 }
+    case 6 { 1e6 }
+    case 7 { 1e7 }
+    case 8 { 1e8 }
+    case 9 { 1e9 }
+    case 10 { 1e10 }
+    case 11 { 1e11 }
+    case 12 { 1e12 }
+    case 13 { 1e13 }
+    case 14 { 1e14 }
+    else { 1e0 }
+  }
+}
 const j_hex_digits = "0123456789abcdef".bytes
 const j_short_str_max = 134217727
 
@@ -224,25 +239,46 @@ fn j_read_str(src: String, tape: Array(Int), idx: Int): String {
   j_unescape(src.bytes, off, len)
 }
 
-fn j_key_eq(src: String, b: Bytes, tape: Array(Int), kidx: Int, kb: Bytes): Bool {
-  w = tape[kidx]
-  off = j_str_off(tape, kidx)
-  len = j_str_len(tape, kidx)
-  if (w & 8) == 0 {
-    kn = kb.size
-    if len != kn { return false }
-    i = 0
-    while i &+ 8 <= kn {
-      if b.read_u64_le(off &+ i) != kb.read_u64_le(i) { return false }
-      i = i &+ 8
-    }
-    while i < kn {
-      if b[off &+ i] != kb[i] { return false }
-      i = i &+ 1
-    }
-    return true
+fn j_key_eq_slow(b: Bytes, tape: Array(Int), kidx: Int, kb: Bytes): Bool {
+  j_unescape(b, j_str_off(tape, kidx), j_str_len(tape, kidx)).bytes == kb
+}
+
+fn j_key_bytes_eq(b: Bytes, off: Int, kb: Bytes, kn: Int): Bool {
+  if kn == 1 { return b[off] == kb[0] }
+  i = 0
+  while i &+ 8 <= kn {
+    if b.read_u64_le(off &+ i) != kb.read_u64_le(i) { return false }
+    i = i &+ 8
   }
-  j_unescape(b, off, len).bytes == kb
+  while i < kn {
+    if b[off &+ i] != kb[i] { return false }
+    i = i &+ 1
+  }
+  true
+}
+
+fn j_get_slow(b: Bytes, tape: Array(Int), start_k: Int, end_idx: Int, kb: Bytes): Int {
+  kn = kb.size
+  k = start_k
+  while k < end_idx {
+    kw = tape[k]
+    if (kw & 24) == 0 {
+      v = k &+ 1
+      if ((kw >> 5) & 0x7ffffff) == kn && j_key_bytes_eq(b, (kw >> 32) & 0xffffffff, kb, kn) {
+        return v
+      }
+      k = j_next(tape, v)
+    } else {
+      v = j_next(tape, k)
+      if (kw & 8) != 0 {
+        if j_key_eq_slow(b, tape, k, kb) { return v }
+      } else if ((kw >> 5) & 0x7fffffff) == kn && j_key_bytes_eq(b, tape[k &+ 1], kb, kn) {
+        return v
+      }
+      k = j_next(tape, v)
+    }
+  }
+  -1
 }
 
 fn j_get(src: String, tape: Array(Int), obj_idx: Int, key: String): Int {
@@ -251,11 +287,21 @@ fn j_get(src: String, tape: Array(Int), obj_idx: Int, key: String): Int {
   end_idx = w >> 4
   b = src.bytes
   kb = key.bytes
+  kn = kb.size
   k = obj_idx &+ 2
   while k < end_idx {
-    v = j_next(tape, k)
-    if j_key_eq(src, b, tape, k, kb) {
-      return v
+    kw = tape[k]
+    if (kw & 24) != 0 {
+      return j_get_slow(b, tape, k, end_idx, kb)
+    }
+    v = k &+ 1
+    if ((kw >> 5) & 0x7ffffff) == kn {
+      off = (kw >> 32) & 0xffffffff
+      if kn == 1 {
+        if b[off] == kb[0] { return v }
+      } else if j_key_bytes_eq(b, off, kb, kn) {
+        return v
+      }
     }
     k = j_next(tape, v)
   }
@@ -334,14 +380,21 @@ fn j_ord_new(tape: Array(Int), obj_idx: Int): JsonOrd {
 }
 
 fn j_ord_get(src: String, tape: Array(Int), ord: JsonOrd, key: String): Int {
-  b = src.bytes
-  kb = key.bytes
-  if ord.cur < ord.end {
-    k = ord.cur
-    if j_key_eq(src, b, tape, k, kb) {
-      v = j_next(tape, k)
-      ord.cur = j_next(tape, v)
-      return v
+  k = ord.cur
+  if k < ord.end {
+    kw = tape[k]
+    if (kw & 24) == 0 {
+      kb = key.bytes
+      kn = kb.size
+      if ((kw >> 5) & 0x7ffffff) == kn {
+        off = (kw >> 32) & 0xffffffff
+        b = src.bytes
+        if (kn == 1 && b[off] == kb[0]) || (kn != 1 && j_key_bytes_eq(b, off, kb, kn)) {
+          v = k &+ 1
+          ord.cur = j_next(tape, v)
+          return v
+        }
+      }
     }
   }
   j_get(src, tape, ord.obj, key)
@@ -676,7 +729,6 @@ fn j_parse_core_avx2(src: String, b: Bytes, max_depth: Int, tape: Array(Int)): I
   bs32 = simd.u8x32_splat(92)
   sp32 = simd.u8x32_splat(32)
   hi_lim = simd.u8x32_splat(96)
-  n32 = n &- 32
   p = 0
   in_obj = false
   depth = 0
@@ -693,7 +745,7 @@ fn j_parse_core_avx2(src: String, b: Bytes, max_depth: Int, tape: Array(Int)): I
         return j_err(2, p)
       }
       s_start = p &+ 1
-      if s_start <= n32 {
+      if s_start &+ 32 <= n {
         sv = simd.u8x32_load(b, s_start)
         qm = sv.eq(q32)
         xm = sv.eq(bs32) | sv.sub_u8(sp32).ge(hi_lim)
@@ -736,7 +788,7 @@ fn j_parse_core_avx2(src: String, b: Bytes, max_depth: Int, tape: Array(Int)): I
 
     if c == 34 {
       s_start = p &+ 1
-      if s_start <= n32 {
+      if s_start &+ 32 <= n {
         sv = simd.u8x32_load(b, s_start)
         qm = sv.eq(q32)
         xm = sv.eq(bs32) | sv.sub_u8(sp32).ge(hi_lim)
@@ -821,27 +873,38 @@ fn j_parse_core_avx2(src: String, b: Bytes, max_depth: Int, tape: Array(Int)): I
         }
       }
       nc = if p < n { b[p] } else { 0 }
-      if p < n && (nc == 44 || nc == 125 || nc == 93) && p &- num_start <= 17 {
+      if (nc == 44 || nc == 125 || nc == 93) && p &- num_start <= 17 {
         tape.push(4 | (mant.wrap_i() << 4))
         if nc == 44 && depth > 0 {
           p = p &+ 1
           if p < n && b[p] <= 32 { p = j_skip_ws(b, p, n) }
           continue
         }
-      } else if p < n && nc == 46 {
+      } else if nc == 46 {
         p = p &+ 1
         fstart = p
+        while p &+ 8 <= n {
+          d8 = b.read_u64_le(p) &- 0x3030303030303030u64
+          if (((d8 &+ 0x7676767676767676u64) | d8) & 0x8080808080808080u64) != 0u64 { break }
+          d8 = (d8 &* 10u64) &+ (d8 >> 8)
+          d8 = ((d8 & 0x000000ff000000ffu64) &* 100u64) &+ ((d8 >> 16) & 0x000000ff000000ffu64)
+          mant = mant &* 100000000u64 &+ ((d8 & 0xffffu64) &* 10000u64) &+ (d8 >> 32)
+          p = p &+ 8
+        }
+        end_c = 0
         while p < n {
-          d = b[p] &- 48
+          end_c = b[p]
+          d = end_c &- 48
           if d < 0 || d > 9 { break }
           mant = mant &* 10u64 &+ d.wrap_u64()
           p = p &+ 1
+          end_c = 0
         }
         flen = p &- fstart
-        if flen > 0 && flen <= 22 && p &- num_start <= 16 && (p >= n || (b[p] != 101 && b[p] != 69)) {
+        if flen > 0 && p &- num_start <= 16 && end_c != 101 && end_c != 69 {
           tape.push(5)
-          tape.push((mant.to_f() / j_pow10[flen]).to_bits().wrap_i())
-          if p < n && b[p] == 44 && depth > 0 {
+          tape.push((mant.wrap_i().to_f() / j_pow10_fast(flen)).to_bits().wrap_i())
+          if end_c == 44 && depth > 0 {
             p = p &+ 1
             if p < n && b[p] <= 32 { p = j_skip_ws(b, p, n) }
             continue

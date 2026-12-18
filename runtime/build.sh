@@ -107,7 +107,7 @@ fi
 # ones can be placed apart from the rest (place_hot below); the linker
 # keeps the others in the order they had in one .text.
 place="-falign-functions=64 -falign-loops=32 -ffunction-sections"
-# A source path in an object (`__FILE__` of an `assert`, as picohttpparser's)
+# A source path in an object (such as `__FILE__` of an `assert`)
 # is written relative to the checkout (runtime/...), so a program built in
 # one checkout is byte for byte the one built from the same commit in
 # another.
@@ -121,7 +121,7 @@ prefix="-ffile-prefix-map=$root=runtime"
 # An instrumented build (--sanitize) adds its instrumentation here, so the
 # vendored libraries take it too.
 harden="-fstack-protector-strong -fstack-clash-protection -fcf-protection=full -D_FORTIFY_SOURCE=3 -Wformat -Wformat-security${san_cflags:+ $san_cflags}"
-cflags="-O3 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix -I$root -I$root/third_party/zmij -I$root/third_party/picohttpparser"
+cflags="-O3 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix -I$root -I$root/third_party/zmij"
 
 # The translation units compile at once: par starts a command in the
 # background, par_wait waits for every one started and stops the build when
@@ -208,10 +208,11 @@ build_core() {
   # object left here (they were 28 KB of dead weight in the release).
   rm -f "$@"
   mv "$out/avant_rt_merged.o" "$out/avant_rt.o"
-  for name in avant_buf avant_hash avant_array avant_task avant_wide avant_codec avant_io avant_cov; do
+  for name in avant_buf avant_hash avant_array avant_task avant_io avant_cov; do
     # shellcheck disable=SC2086
     par "$cc" -c $cflags -o "$out/$name.o" "$root/$name.c"
   done
+  rm -f "$out/avant_wide.o" "$out/avant_codec.o"
   # avant_str.o folds in third_party/zmij/zmij.c (pure-C11 shortest and fixed
   # float-to-string), keeping only avant_* symbols global.
   # shellcheck disable=SC2086
@@ -251,8 +252,8 @@ for name in avant_http.c avant_base64.c avant_sys.c avant_os.c avant_net.c; do
   compile "$root/$name" "$out/${name%.c}.o"
 done
 
-# Digest/crypto runtime (CPUID path reporting, HMAC-SHA256, PBKDF2, and the
-# bootstrap SHA-256 hex shim); CRC-32, SHA-256, XXH3, and BLAKE3 are pure Avant.
+# Digest/crypto runtime (CPUID path reporting, HMAC-SHA256, PBKDF2, and
+# constant-time comparison); CRC-32, SHA-256, XXH3, and BLAKE3 are pure Avant.
 compile "$root/avant_digest.c" "$out/avant_digest.o"
 
 # std.zlib (RFC 1950/1951/1952 DEFLATE/zlib/gzip) is implemented in pure Avant.
@@ -276,24 +277,8 @@ fi
 "$cc" -c $cflags -I"$sq" -o "$out/avant_sqlite_own.o" "$root/avant_sqlite.c"
 ld -r -o "$out/avant_sqlite.o" "$out/avant_sqlite_own.o" "$sq_obj"
 objcopy -w --keep-global-symbol='avant_*' "$out/avant_sqlite.o"
-rm -f "$out/avant_sqlite_own.o"
-
-# LZ4 (lib/ only), vendored at the pin in third_party/lz4/PIN:
-# folded into avant_lz4.o with only avant_* symbols global.
-lz4="$root/third_party/lz4"
-lz4_out="$out/lz4"
-rm -rf "$lz4_out"
-mkdir -p "$lz4_out"
-for f in lz4 lz4hc lz4frame xxhash; do
-  # shellcheck disable=SC2086
-  par "$cc" -c -O3 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix \
-    -DXXH_NAMESPACE=AVANT_LZ4_ -I"$lz4" -o "$lz4_out/$f.o" "$lz4/$f.c"
-done
-par "$cc" -c $cflags -I"$lz4" -o "$out/avant_lz4_own.o" "$root/avant_lz4.c"
-par_wait
-ld -r -o "$out/avant_lz4.o" "$out/avant_lz4_own.o" "$lz4_out"/*.o
-objcopy -w --keep-global-symbol='avant_*' "$out/avant_lz4.o"
-rm -rf "$lz4_out" "$out/avant_lz4_own.o"
+rm -f "$out/avant_sqlite_own.o" "$out/avant_lz4.o"
+rm -rf "$out/lz4"
 
 # OpenSSL TLS runtime for std.tls: linked on demand with -lssl -lcrypto only
 # when a program imports std.tls.
@@ -325,27 +310,16 @@ do
     -DHEAP_LIMIT=262144 -I"$pcre/src" -o "$pcre_out/pcre2_$f.o" "$pcre/src/pcre2_$f.c"
 done
 par "$cc" -c $cflags -DPCRE2_STATIC -I"$pcre/src" -o "$out/avant_re_own.o" "$root/avant_re.c"
-# picohttpparser compiles beside PCRE2;
-# avant_http.o's merge below reads them.
 # std.json is implemented in pure Avant; remove any stale object files.
-rm -f "$out/avant_json.o" "$out/yyjson.o"
-compile "$root/third_party/picohttpparser/picohttpparser.c" "$out/picohttpparser.o"
+rm -f "$out/avant_json.o" "$out/yyjson.o" "$out/picohttpparser.o" "$out/libbase64.o"
 par_wait
 ld -r -o "$out/avant_re.o" "$out/avant_re_own.o" "$pcre_out"/*.o
 objcopy -w --localize-symbol='pcre2_*' --localize-symbol='_pcre2_*' "$out/avant_re.o"
 rm -rf "$pcre_out" "$out/avant_re_own.o"
 
 
-# picohttpparser folds into avant_http.o: the seed's link table names
-# avant_http.o only, so a new object could not be linked by the old
-# seed. The compiler's std.http row names avant_http.o for the pair.
-par_wait
-ld -r -o "$out/avant_http_merged.o" "$out/avant_http.o" "$out/picohttpparser.o"
-mv "$out/avant_http_merged.o" "$out/avant_http.o"
-rm -f "$out/picohttpparser.o" "$out/libbase64.o"
-
-# The HTTP/WebSocket transport lives in runtime/http/http_transport.c (folded
-# into avant_http.o); remove any stale uSockets objects.
+# The HTTP/1 parser and transport live in runtime/http/{http_parse,http_transport}.c
+# (folded into avant_http.o); remove any stale objects.
 rm -f "$out"/us_*.o
 
 # The hot functions' own place. A function of runtime/hot.txt (the

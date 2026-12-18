@@ -1030,7 +1030,7 @@ fn ll_call(e: LlEmit, st: MStmt) {
       if x = e.m.ext(st.callee) {
         if x.name == "avant_gc_poll" || (x.alloc && ll_alloc_inline(e, st.args)) {
           deferred = true
-        } else if e.inline_fast && (x.name == "avant_buf_push_byte" || x.name == "avant_buf_push_slice" || x.name == "avant_buf_append_within" || x.name == "avant_array_push_i32" || x.name == "avant_array_push_i64" || x.name == "avant_array_push_ptr" || x.name == "avant_array_push_slot" || x.name == "avant_array_pop_ptr" || x.name == "avant_array_pop_slot" || x.name == "avant_str_flat" || x.name == "avant_str_c_arg") {
+        } else if e.inline_fast && (x.name == "avant_buf_push_byte" || x.name == "avant_buf_push_slice" || x.name == "avant_buf_append_within" || ((x.name == "avant_buf_ensure" || x.name == "avant_bytes_ensure") && st.args.size == 2 && (e.buf_promo <= 0 || ll_op_is_bare_local(st.args[0], e.buf_promo))) || x.name == "avant_array_push_i32" || x.name == "avant_array_push_i64" || x.name == "avant_array_push_ptr" || x.name == "avant_array_push_slot" || x.name == "avant_array_pop_ptr" || x.name == "avant_array_pop_slot" || x.name == "avant_str_flat" || x.name == "avant_str_c_arg") {
           deferred = true
         }
       }
@@ -1153,6 +1153,11 @@ fn ll_call(e: LlEmit, st: MStmt) {
       result = ll_buf_size(e, st.args)
     } else if x.name == "avant_buf_push_byte" && e.inline_fast {
       result = ll_buf_push_byte(e, st.args)
+    } else if (x.name == "avant_buf_ensure" || x.name == "avant_bytes_ensure") && e.inline_fast && st.args.size == 2 && (e.buf_promo <= 0 || ll_op_is_bare_local(st.args[0], e.buf_promo)) {
+      if !e.called_externs.has(x.name) {
+        e.called_externs[x.name] = sig
+      }
+      result = ll_buf_ensure(e, x.name, st.args)
     } else if x.name == "avant_buf_push_slice" && e.inline_fast {
       result = ll_buf_push_slice(e, st.args)
     } else if x.name == "avant_buf_append_within" && e.inline_fast {
@@ -1369,14 +1374,14 @@ fn ll_simd_load(e: LlEmit, st: MStmt, words: Int) {
     if e.str_promo_ptr {
       fast = e.part("sfst")
       oob = e.part("soob")
-      has = e.tmp()
-      e.line("${has} = icmp ule i64 ${width}, %sp_len")
-      lim0 = e.tmp()
-      e.line("${lim0} = sub i64 %sp_len, ${width - 1}")
-      lim = e.tmp()
-      e.line("${lim} = select i1 ${has}, i64 ${lim0}, i64 0")
+      ok_lo = e.tmp()
+      e.line("${ok_lo} = icmp sge i64 ${off}, 0")
+      end = e.tmp()
+      e.line("${end} = add i64 ${off}, ${width}")
+      ok_hi = e.tmp()
+      e.line("${ok_hi} = icmp ule i64 ${end}, %sp_len")
       ok = e.tmp()
-      e.line("${ok} = icmp ult i64 ${off}, ${lim}")
+      e.line("${ok} = and i1 ${ok_lo}, ${ok_hi}")
       oke = e.tmp()
       e.line("${oke} = call i1 @llvm.expect.i1(i1 ${ok}, i1 true)")
       e.line("br i1 ${oke}, label %${fast}, label %${oob}")

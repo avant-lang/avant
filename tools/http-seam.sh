@@ -28,7 +28,7 @@
 # and UndefinedBehaviorSanitizer (the runtime's other objects are not
 # instrumented), so a read out of bounds or an overflow in the parsing is
 # a failure of every mode. llhttp (tests/third_party/llhttp, a second
-# HTTP/1 parser sharing no code with picohttpparser) is compiled here
+# HTTP/1 parser sharing no code with Avant's parser) is compiled here
 # only: it is never linked into the runtime and never packaged.
 #
 # The differential (diff) reads each request with both parsers: whether it
@@ -79,7 +79,7 @@ if ! "$cc" $san -o "$out/probe" "$out/probe.c" > "$out/probe.log" 2>&1; then
   echo "http-seam.sh: $cc cannot link with $san: the drivers are built without sanitizers" >&2
   san=
 fi
-inc="-I$rt -I$rt/third_party/picohttpparser"
+inc="-I$rt"
 cflags="-O1 -g -std=c11 -pthread -fno-omit-frame-pointer"
 
 for o in avant_rt.o avant_tls.o; do
@@ -93,7 +93,6 @@ build_common() {
   rm -f "$out/rt.a"
   ar rcs "$out/rt.a" $(ls "$rt"/build/*.o | grep -v -e '/avant_http\.o$' -e '/avant_llvm\.o$')
   "$cc" $cflags $san $inc -c -o "$out/seam.o" "$src/seam.c"
-  "$cc" $cflags $san $inc -c -o "$out/pico.o" "$rt/third_party/picohttpparser/picohttpparser.c"
 }
 
 build_diff() {
@@ -101,7 +100,7 @@ build_diff() {
     "$cc" $cflags $san -I"$ll/include" -c -o "$out/llhttp_$f.o" "$ll/src/$f.c"
   done
   "$cc" $cflags $san -I"$ll/include" -I"$src" -c -o "$out/diff.o" "$src/diff.c"
-  "$cc" $san -pthread -o "$out/diff" "$out/diff.o" "$out"/llhttp_*.o "$out/seam.o" "$out/pico.o" "$out/rt.a" -lm
+  "$cc" $san -pthread -o "$out/diff" "$out/diff.o" "$out"/llhttp_*.o "$out/seam.o" "$out/rt.a" -lm
 }
 
 targets="request stream ws response"
@@ -110,16 +109,15 @@ build_replay() {
   "$cc" $cflags -c -o "$out/replay.o" "$src/replay.c"
   for t in $targets; do
     "$cc" $cflags $san -I"$src" -c -o "$out/fuzz_$t.o" "$src/fuzz_$t.c"
-    "$cc" $san -pthread -o "$out/replay_$t" "$out/fuzz_$t.o" "$out/replay.o" "$out/seam.o" "$out/pico.o" "$out/rt.a" -lm
+    "$cc" $san -pthread -o "$out/replay_$t" "$out/fuzz_$t.o" "$out/replay.o" "$out/seam.o" "$out/rt.a" -lm
   done
 }
 
 build_fuzz() {
   t=$1
   "$cc" $cflags -fsanitize=address,undefined,fuzzer-no-link -fno-sanitize-recover=undefined $inc -c -o "$out/seam_fz.o" "$src/seam.c"
-  "$cc" $cflags -fsanitize=address,undefined,fuzzer-no-link -fno-sanitize-recover=undefined $inc -c -o "$out/pico_fz.o" "$rt/third_party/picohttpparser/picohttpparser.c"
   "$cc" $cflags -fsanitize=address,undefined,fuzzer-no-link -fno-sanitize-recover=undefined -I"$src" -c -o "$out/fuzz_${t}_fz.o" "$src/fuzz_$t.c"
-  "$cc" -fsanitize=address,undefined,fuzzer -pthread -o "$out/fuzz_$t" "$out/fuzz_${t}_fz.o" "$out/seam_fz.o" "$out/pico_fz.o" "$out/rt.a" -lm
+  "$cc" -fsanitize=address,undefined,fuzzer -pthread -o "$out/fuzz_$t" "$out/fuzz_${t}_fz.o" "$out/seam_fz.o" "$out/rt.a" -lm
 }
 
 replay_all() {

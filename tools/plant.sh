@@ -97,7 +97,7 @@
 # runtime/build.sh made of that object (a collector unit: the ld -r of the
 # 14 units, objcopy --keep-global-symbols=runtime/avant_rt.exports, the hot
 # functions' renames, the text merge; avant_stack.c into avant_cov.o,
-# avant_http.c with picohttpparser, avant_zlib.c with zlib, avant_re.c with
+# avant_http.c with runtime/http/, avant_re.c with
 # PCRE2), then runtime/link-check.sh. The build's flags are runtime/build.sh's
 # own, as logged, never a copy. It prints built (and the objects that
 # changed), noop (no byte of any object changed: never run) or build-failed,

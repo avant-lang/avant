@@ -1,0 +1,367 @@
+// Regression tests for RFC 7692 permessage-deflate negotiation, streaming raw
+// DEFLATE / SYNC_FLUSH (`std.zlib`), context takeover, window_bits, and error handling.
+import std.http
+import std.net
+import std.sync
+import std.zlib
+
+class Counter {
+  failed: Int = 0
+  passed: Int = 0
+
+  fn check(cond: Bool, label: String) {
+    if cond {
+      self.passed = self.passed + 1
+    } else {
+      self.failed = self.failed + 1
+      eprint("FAIL: ${label}\n")
+    }
+  }
+
+  fn check_eq(got: String, want: String, label: String) {
+    if got == want {
+      self.passed = self.passed + 1
+    } else {
+      self.failed = self.failed + 1
+      eprint("FAIL: ${label}: got [${got}], want [${want}]\n")
+    }
+  }
+}
+
+fn send_masked_frame(sock: net.TcpConn, first_byte: Int, payload: Bytes) {
+  buf = Buf.new(payload.size + 14)
+  buf.push_byte(first_byte)
+  n = payload.size
+  if n < 126 {
+    buf.push_byte(0x80 | n)
+  } else if n <= 65535 {
+    buf.push_byte(0x80 | 126)
+    buf.push_byte((n >> 8) & 255)
+    buf.push_byte(n & 255)
+  } else {
+    buf.push_byte(0x80 | 127)
+    buf.push_byte(0)
+    buf.push_byte(0)
+    buf.push_byte(0)
+    buf.push_byte(0)
+    buf.push_byte((n >> 24) & 255)
+    buf.push_byte((n >> 16) & 255)
+    buf.push_byte((n >> 8) & 255)
+    buf.push_byte(n & 255)
+  }
+  buf.push_byte(0x12)
+  buf.push_byte(0x34)
+  buf.push_byte(0x56)
+  buf.push_byte(0x78)
+  i = 0
+  while i < n {
+    mk = switch i & 3 {
+      case 0 { 0x12 }
+      case 1 { 0x34 }
+      case 2 { 0x56 }
+      else { 0x78 }
+    }
+    buf.push_byte(payload[i] ^ mk)
+    i += 1
+  }
+  _ = sock.write(buf.to_bytes())
+}
+
+fn read_exact(sock: net.TcpConn, n: Int): Bytes {
+  out = Buf.new(n)
+  while out.size < n {
+    if chunk = sock.read(n - out.size) {
+      if chunk.size == 0 { break }
+      out.push_bytes(chunk)
+    } else _ {
+      break
+    }
+  }
+  out.to_bytes()
+}
+
+fn read_http_head(sock: net.TcpConn): String {
+  out = Buf.new(256)
+  while out.size < 4096 {
+    if chunk = sock.read(1) {
+      if chunk.size == 0 { break }
+      out.push_bytes(chunk)
+      s = out.to_s()
+      if s.ends_with("\r\n\r\n") {
+        return s
+      }
+    } else _ {
+      break
+    }
+  }
+  out.to_s()
+}
+
+fn main: Int {
+  t = Counter.new()
+
+  // 1. std.zlib raw DEFLATE / SYNC_FLUSH unit checks
+  if r = "hello raw deflate".bytes.deflate_raw() {
+    if back = r.inflate_raw() {
+      t.check_eq(back.to_s(), "hello raw deflate", "deflate_raw / inflate_raw roundtrip")
+    } else _ {
+      t.check(false, "inflate_raw failed")
+    }
+  } else _ {
+    t.check(false, "deflate_raw failed")
+  }
+
+  if empty_s = "".bytes.deflate_raw_sync() {
+    t.check(empty_s.size == 5 && empty_s[0] == 0 && empty_s[1] == 0 && empty_s[2] == 0 && empty_s[3] == 255 && empty_s[4] == 255, "empty deflate_raw_sync emits 00 00 00 ff ff")
+    if back = empty_s[..1].inflate_raw_sync() {
+      t.check(back.size == 0, "empty inflate_raw_sync roundtrip")
+    } else _ {
+      t.check(false, "empty inflate_raw_sync failed")
+    }
+  } else _ {
+    t.check(false, "empty deflate_raw_sync failed")
+  }
+
+  // Test window_bits 8..15
+  sample = "the quick brown fox jumps over the lazy dog! ".repeat(20).bytes
+  wb = 8
+  while wb <= 15 {
+    if cs = sample.deflate_raw_sync(wb) {
+      stripped = cs[..cs.size - 4]
+      if back = stripped.inflate_raw_sync("".bytes, 4096, wb) {
+        t.check(back == sample, "deflate_raw_sync roundtrip wbits=${wb}")
+      } else _ {
+        t.check(false, "inflate_raw_sync failed wbits=${wb}")
+      }
+    } else _ {
+      t.check(false, "deflate_raw_sync failed wbits=${wb}")
+    }
+    wb += 1
+  }
+
+  // Test decompression-bomb max_size cap
+  big = "A".repeat(4096).bytes
+  if cs = big.deflate_raw_sync() {
+    stripped = cs[..cs.size - 4]
+    err_kind = switch stripped.inflate_raw_sync("".bytes, 1024, 15) {
+      case Bytes { "ok" }
+      case e: zlib.ZlibError { if e == zlib.ZlibError.too_large { "too_large" } else { "invalid" } }
+    }
+    t.check_eq(err_kind, "too_large", "inflate_raw_sync enforces max_size")
+  } else _ {
+    t.check(false, "deflate big failed")
+  }
+
+  // Test invalid window_bits
+  bad_wb = switch "hi".bytes.deflate_raw(7) {
+    case Bytes { "ok" }
+    case zlib.ZlibError { "err" }
+  }
+  t.check_eq(bad_wb, "err", "deflate_raw rejects wbits=7")
+
+  // 2. WebSocket permessage-deflate negotiation & framing over TCP
+  port_ch = sync.Channel(Int).new(1)
+  closer_ch = sync.Channel(http.ServerCloser).new(1)
+  h = spawn {
+    if srv = http.listen(0, "127.0.0.1", 1048576, 1, 2048) {
+      srv.websocket("/echo", (conn, msg) {
+        _ = conn.send_message(msg)
+      })
+      srv.websocket_view("/view", (conn, view) {
+        _ = conn.send_view(view)
+      })
+      _ = port_ch.send(srv.port())
+      _ = closer_ch.send(srv.closer())
+      srv.serve()
+    } else _ {
+      _ = port_ch.send(0)
+    }
+  }
+  port = port_ch.recv(5000) ?? 0
+  t.check(port > 0, "ws deflate server bound")
+
+  // 2a. Negotiate with params (skipping invalid offer first)
+  if sock = net.TcpConn.connect("127.0.0.1", port) {
+    req = "GET /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: permessage-deflate; bogus_param=1, permessage-deflate; server_no_context_takeover; client_max_window_bits=10; server_max_window_bits=9\r\n\r\n"
+    _ = sock.write(req.bytes)
+    head = read_http_head(sock)
+    t.check(head.contains("101 Switching Protocols"), "101 upgrade with permessage-deflate")
+    t.check(head.contains("Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; server_max_window_bits=9; client_max_window_bits=10"), "negotiated params echoed")
+
+    // Send compressed text frame (FIN=1, RSV1=1, opcode=1 -> 0xc1)
+    if cs = "hello compressed websocket!".bytes.deflate_raw_sync(10) {
+      send_masked_frame(sock, 0xc1, cs[..cs.size - 4])
+      hdr = read_exact(sock, 2)
+      t.check(hdr.size == 2 && hdr[0] == 0xc1, "reply has FIN=1 RSV1=1 opcode=1")
+      if hdr.size == 2 {
+        plen = hdr[1] & 0x7f
+        pay = read_exact(sock, plen)
+        if back = pay.inflate_raw_sync("".bytes, 2048, 9) {
+          t.check_eq(back.to_s(), "hello compressed websocket!", "compressed echo payload matches")
+        } else _ {
+          t.check(false, "reply inflate failed")
+        }
+      }
+    }
+
+    // Send uncompressed text frame on negotiated connection (RSV1=0 -> 0x81)
+    send_masked_frame(sock, 0x81, "plain on deflate conn".bytes)
+    hdr2 = read_exact(sock, 2)
+    t.check(hdr2.size == 2 && hdr2[0] == 0xc1, "reply to plain message is compressed")
+    if hdr2.size == 2 {
+      pay2 = read_exact(sock, hdr2[1] & 0x7f)
+      if back2 = pay2.inflate_raw_sync("".bytes, 2048, 9) {
+        t.check_eq(back2.to_s(), "plain on deflate conn", "plain-to-compressed echo matches")
+      } else _ {
+        t.check(false, "reply2 inflate failed")
+      }
+    }
+    sock.close()
+  } else _ {
+    t.check(false, "connect /echo failed")
+  }
+
+  // 2b. websocket_view with permessage-deflate
+  if sock = net.TcpConn.connect("127.0.0.1", port) {
+    req = "GET /view HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\r\n"
+    _ = sock.write(req.bytes)
+    head = read_http_head(sock)
+    t.check(head.contains("Sec-WebSocket-Extensions: permessage-deflate\r\n"), "view endpoint negotiated deflate")
+    if cs = "view compressed!".bytes.deflate_raw_sync(15) {
+      send_masked_frame(sock, 0xc1, cs[..cs.size - 4])
+      hdr = read_exact(sock, 2)
+      if hdr.size == 2 {
+        pay = read_exact(sock, hdr[1] & 0x7f)
+        if back = pay.inflate_raw_sync("".bytes, 2048, 15) {
+          t.check_eq(back.to_s(), "view compressed!", "view compressed echo matches")
+        } else _ {
+          t.check(false, "view reply inflate failed")
+        }
+      }
+    }
+    sock.close()
+  } else _ {
+    t.check(false, "connect /view failed")
+  }
+
+  // 2c. Decompression bomb closes with 1009 (max_message = 2048)
+  if sock = net.TcpConn.connect("127.0.0.1", port) {
+    req = "GET /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
+    _ = sock.write(req.bytes)
+    _ = read_http_head(sock)
+    if cs = "Z".repeat(4096).bytes.deflate_raw_sync(15) {
+      send_masked_frame(sock, 0xc1, cs[..cs.size - 4])
+      hdr = read_exact(sock, 4)
+      t.check(hdr.size == 4 && hdr[0] == 0x88 && hdr[1] == 2 && ((hdr[2] << 8) | hdr[3]) == 1009, "decompression bomb closes with 1009")
+    }
+    sock.close()
+  } else _ {
+    t.check(false, "connect bomb failed")
+  }
+
+  // 2d. RSV1 on control frame (ping 0xc9) closes with 1002 even when deflate negotiated
+  if sock = net.TcpConn.connect("127.0.0.1", port) {
+    req = "GET /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
+    _ = sock.write(req.bytes)
+    _ = read_http_head(sock)
+    send_masked_frame(sock, 0xc9, "".bytes)
+    hdr = read_exact(sock, 4)
+    t.check(hdr.size == 4 && hdr[0] == 0x88 && hdr[1] == 2 && ((hdr[2] << 8) | hdr[3]) == 1002, "RSV1 on ping closes with 1002")
+    sock.close()
+  } else _ {
+    t.check(false, "connect rsv1-ping failed")
+  }
+
+  // 2e. Corrupt deflate payload closes with 1007
+  if sock = net.TcpConn.connect("127.0.0.1", port) {
+    req = "GET /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
+    _ = sock.write(req.bytes)
+    _ = read_http_head(sock)
+    send_masked_frame(sock, 0xc1, "\xff\xff".bytes)
+    hdr = read_exact(sock, 4)
+    t.check(hdr.size == 4 && hdr[0] == 0x88 && hdr[1] == 2 && ((hdr[2] << 8) | hdr[3]) == 1007, "corrupt deflate closes with 1007")
+    sock.close()
+  } else _ {
+    t.check(false, "connect corrupt failed")
+  }
+
+  // 2f. Uncompressed message of max_message + 1 on deflate connection closes with 1009
+  if sock = net.TcpConn.connect("127.0.0.1", port) {
+    req = "GET /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
+    _ = sock.write(req.bytes)
+    _ = read_http_head(sock)
+    send_masked_frame(sock, 0x82, "X".repeat(2049).bytes)
+    hdr = read_exact(sock, 4)
+    t.check(hdr.size == 4 && hdr[0] == 0x88 && hdr[1] == 2 && ((hdr[2] << 8) | hdr[3]) == 1009, "uncompressed max_message+1 closes with 1009")
+    sock.close()
+  } else _ {
+    t.check(false, "connect over-limit plain failed")
+  }
+
+  // 2g. Fragmented compressed message succeeds; RSV1 on continuation closes with 1002
+  if sock = net.TcpConn.connect("127.0.0.1", port) {
+    req = "GET /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
+    _ = sock.write(req.bytes)
+    _ = read_http_head(sock)
+    if cs = "fragmented compressed message".bytes.deflate_raw_sync(15) {
+      stripped = cs[..cs.size - 4]
+      mid = stripped.size / 2
+      // First fragment: FIN=0, RSV1=1, opcode=1 -> 0x41
+      send_masked_frame(sock, 0x41, stripped[..mid])
+      // Final continuation: FIN=1, RSV1=0, opcode=0 -> 0x80
+      send_masked_frame(sock, 0x80, stripped[mid..])
+      hdr = read_exact(sock, 2)
+      t.check(hdr.size == 2 && hdr[0] == 0xc1, "fragmented compressed reply header ok")
+      if hdr.size == 2 {
+        pay = read_exact(sock, hdr[1] & 0x7f)
+        if back = pay.inflate_raw_sync("".bytes, 2048, 15) {
+          t.check_eq(back.to_s(), "fragmented compressed message", "fragmented compressed echo matches")
+        } else _ {
+          t.check(false, "fragmented reply inflate failed")
+        }
+      }
+    }
+    // RSV1=1 on continuation frame (0xc0) closes with 1002
+    send_masked_frame(sock, 0x41, "".bytes)
+    send_masked_frame(sock, 0xc0, "".bytes)
+    hdr_bad = read_exact(sock, 4)
+    t.check(hdr_bad.size == 4 && hdr_bad[0] == 0x88 && hdr_bad[1] == 2 && ((hdr_bad[2] << 8) | hdr_bad[3]) == 1002, "RSV1 on continuation closes with 1002")
+    sock.close()
+  } else _ {
+    t.check(false, "connect frag failed")
+  }
+
+  // 2h. Invalid UTF-8 inside compressed text frame closes with 1007
+  if sock = net.TcpConn.connect("127.0.0.1", port) {
+    req = "GET /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
+    _ = sock.write(req.bytes)
+    _ = read_http_head(sock)
+    if cs = "\xff\xfe\xfd".bytes.deflate_raw_sync(15) {
+      send_masked_frame(sock, 0xc1, cs[..cs.size - 4])
+      hdr = read_exact(sock, 4)
+      t.check(hdr.size == 4 && hdr[0] == 0x88 && hdr[1] == 2 && ((hdr[2] << 8) | hdr[3]) == 1007, "invalid UTF-8 in compressed text closes with 1007")
+    }
+    sock.close()
+  } else _ {
+    t.check(false, "connect bad-utf8 failed")
+  }
+
+  // 2i. Trailing semicolon and quoted-string comma are NOT negotiated
+  if sock = net.TcpConn.connect("127.0.0.1", port) {
+    req = "GET /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: other-ext; foo=\"a, permessage-deflate, b\", permessage-deflate;\r\n\r\n"
+    _ = sock.write(req.bytes)
+    head = read_http_head(sock)
+    t.check(head.contains("101 Switching Protocols") && !head.contains("Sec-WebSocket-Extensions:"), "quoted comma and trailing semicolon rejected")
+    sock.close()
+  } else _ {
+    t.check(false, "connect quoted-ext failed")
+  }
+
+  if closer = closer_ch.recv(3000) {
+    closer.close()
+  }
+  _ = h.join()
+
+  puts("${t.failed} failed, ${t.passed} passed")
+  if t.failed > 0 { 1 } else { 0 }
+}

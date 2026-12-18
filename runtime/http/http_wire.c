@@ -4,7 +4,7 @@
 #include "avant_rt.h"
 #include "avant_gc.h"
 #include "http_transport.c"
-#include "picohttpparser.h"
+#include "http_parse.c"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -45,7 +45,7 @@ extern const char *avant_inet_ntop(int af, const void *restrict src, char *restr
                                    socklen_t size) __asm__("inet_ntop");
 
 /* std.http backing: a cleartext HTTP/1.1 server and a blocking fetch
- * primitive on uSockets, with picohttpparser for request and response
+ * primitive on the built-in epoll transport, with `http_parse.c` for request and response
  * parsing. The Avant side owns routing and handler values; this file
  * owns sockets, buffers, and the wire format. No request state lives in
  * globals: a parsed request is a stack value handed to the Avant

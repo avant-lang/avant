@@ -68,6 +68,14 @@ typedef struct AvantWsConn {
   uint8_t corking;
   uint8_t owner_out_pending;
   uint8_t owner_close_queued;
+  uint8_t deflate_on;
+  uint8_t deflate_client_no_ctx;
+  uint8_t deflate_client_wbits;
+  uint8_t deflate_server_no_ctx;
+  uint8_t deflate_server_wbits;
+  uint8_t frag_rsv1;
+  char *inflate_dict;
+  size_t inflate_dict_len;
   /* Set atomically to 1 once any non-owner thread touches this connection's
    * send/close queue; while 0, the owner thread skips qmu when idle. */
   int shared;
@@ -228,6 +236,7 @@ struct AvantHttpServer {
   int port;
   int32_t max_body;
   int32_t max_message;
+  int ws_deflate_enabled;
   /* The idle timeout in uSockets' clocks (idle_limit): idle_secs for its
    * 4-second ticks, or idle_mins for its minutes; both 0: none. */
   uint32_t idle_secs;
@@ -1380,7 +1389,7 @@ static int resp_ows(char c) {
 }
 
 /* A response's folded lines joined to the field each continues (obs-fold:
- * a line that begins with a space or a tab; picohttpparser gives it as a
+ * a line that begins with a space or a tab; the parser gives it as a
  * line with no name, its value with its leading whitespace). RFC 9112 5.2
  * has a user agent replace each fold with spaces before it reads the
  * value: the field's value now runs from its own first byte to the

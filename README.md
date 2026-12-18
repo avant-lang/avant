@@ -4442,7 +4442,7 @@ avant run app.av --lib z
 
 A project's own C, and the C a package wraps, can be named once in `avant.toml` instead ([C in a package](#c-in-a-package)).
 
-The C and math libraries need no flag; the standard library's C libraries (PCRE2, picohttpparser) are compiled into the runtime shipped with `avant`, while SQLite (vendored) and OpenSSL (`std.tls`) are linked on demand.
+The C and math libraries need no flag; PCRE2 (for computed `std.regex` patterns) is compiled into the runtime shipped with `avant`, while SQLite (vendored) and OpenSSL (`std.tls`) are linked on demand.
 
 ### avant bind
 
@@ -4800,15 +4800,16 @@ Each module is imported on its own and links only its own C library: a program t
 | --- | --- | --- |
 | [`std.json`](#stdjson) | `json.Json.parse`, a document to walk, `JsonBuilder` | pure Avant |
 | [`std.regex`](#stdregex) | `regex.Regex.compile`, `Match` values, replace and split | PCRE2, and built-in DFA/PikeVM scanners for literal patterns |
-| [`std.http`](#stdhttp) | HTTP server and client (`http.listen`, `http.listen_unix`, `http.get`, `http.serve_workers`), WebSocket server | built-in epoll transport and picohttpparser |
+| [`std.http`](#stdhttp) | HTTP server and client (`http.listen`, `http.listen_unix`, `http.get`, `http.serve_workers`), WebSocket server | built-in epoll transport and HTTP/1 parser |
 | [`std.ws`](#websocket-client) | the WebSocket client, `ws.connect(url)` | `std.http` |
 | [`std.tls`](#stdtls) | TLS client and server (`tls.connect`, `tls.listen`), TCP + STARTTLS, HTTPS, and WSS | system OpenSSL (`-lssl -lcrypto`), linked on demand |
 | [`std.sqlite`](#stdsqlite) | embedded SQLite database (`sqlite.open`, prepared statements, transactions) | vendored SQLite 3.54.1 amalgamation, linked on demand |
 | [`std.msgpack`](#stdmsgpack) | pure-Avant MessagePack streaming `Packer`/`Unpacker` and bounded DOM `parse` | pure Avant (zero C dependencies) |
 | [`std.zlib`](#stdzlib) | `Bytes.compress`, `Bytes.uncompress` | zlib |
-| [`std.lz4`](#stdlz4) | LZ4 frame and raw block `compress`/`decompress` | vendored LZ4 v1.11.1 (`lib/` only), linked on demand |
+| [`std.lz4`](#stdlz4) | LZ4 frame and raw block `compress`/`decompress` | pure Avant (LZ4 frame spec v1.6.4 + XXH32) |
 | [`std.base64`](#stdbase64) | `Bytes.to_base64`, `Bytes.from_base64`, and the URL-safe `to_base64_url`, `from_base64_url` | the aklomp Base64 codec |
 | `std.hex` | `hex.encode(b)`, `hex.encode_upper(b)`, `hex.decode(s)` (`Bytes \| HexError`) | pure Avant hexadecimal codec |
+| `std.float_fmt` | `float_fmt.format(v)`, `float_fmt.format_into(dst, v)` | pure Avant shortest-roundtrip `Float64` formatter (Zmij algorithm) |
 | `std.io` | `io.flush_stdout()`, `io.flush_stderr()` | standard stream flushing (for piped/line-delimited IPC) |
 | `std.ffi` | `ffi.with_c_argv(args, (argv) { ... })`, `ffi.CArgv` (`count`, `ptrs`, `lens`), `ffi.with_buf_bytes(buf, (ptr, len) { ... })`, `ffi.c_str_len`, `ffi.c_str_eq`, `ffi.c_str_eq_n`, `ffi.c_str_starts_with` | GC-safe scoped C argv projection, zero-copy pinned `Buf` byte-pointer passing, and zero-allocation C string views |
 | [`std.net`](#stdnet) | `TcpConn`, `TcpListener`, `UnixConn`, `UnixListener` | blocking TCP and Unix sockets, zero OpenSSL |
@@ -5258,7 +5259,8 @@ fn main {
 
 | Call | Parameters | Result | Errors | Note |
 | --- | --- | --- | --- | --- |
-| `websocket(path, (conn, msg) { ... })` | `path: String`, a lambda | the `Server` | a message over `max_message` (1 MiB by default) closes the connection with code 1009 and never reaches the handler | runs once per complete message |
+| `websocket(path, (conn, msg) { ... })` | `path: String`, a lambda | the `Server` | a message over `max_message` (1 MiB by default) closes the connection with code 1009 and never reaches the handler | runs once per complete message with an owned `WsMessage` |
+| `websocket_view(path, (conn, view) { ... })`, `websocket_view_fallback((conn, view) { ... })` | `path: String`, a lambda | the `Server` | same `max_message` 1009 limit | runs once per complete message with a borrowed `WsView` valid until the current message dispatch finishes on the loop thread (cannot cross `spawn`; guarded by a per-dispatch generation token). `view.is_text`, `view.is_binary()`, and `view.size` are captured at dispatch; `view.byte_at(i)`, `view.body()`, `view.text()`, and `view.to_message()` read or copy the payload (returning `nil`/empty after expiry); `conn.send_view(view)` echoes or forwards directly from the receive buffer with zero GC allocation and zero payload copy (returning `WsSendError.closed` if expired or closed) |
 | `websocket_open(path, (conn, req) { ... })`, `websocket_close(path, (conn, code, reason) { ... })` | `path: String`, a lambda | the `Server` | — | run once per connection: `req` is the handshake request (its headers, a cookie or an `Authorization`, its query, its peer), which the handler may check and `conn.close` on; `code` is 1006 when the connection dropped without a close frame |
 | `websocket_fallback((conn, msg) { ... })`, `websocket_open_fallback((conn, req) { ... })`, `websocket_close_fallback((conn, code, reason) { ... })` | a lambda | the `Server` | — | fallback WebSocket handlers matching any upgrade path that no exact `websocket(path, ...)` route claims, enabling framework-level routing over WebSockets |
 | `conn.id()`, `sender.id()` | — | `Int` | — | stable per-connection identifier for tracking sessions across open, message, and close handlers |
@@ -5267,7 +5269,7 @@ fn main {
 | `send_text`, `send_bytes`, `send_message`, `close(code = 1000, reason = "")` | the text, `Bytes` or message; `code: Int`, `reason: String` | `Void \| WsSendError` | `WsSendError.closed` when the connection is closed (or closing), `WsSendError.full` when its send queue is full | a message that cannot go out at once and would leave more than 1 MiB waiting is refused whole (`full`: a slow reader; `_ = conn.send_text(x)` where such a message may be dropped); one the socket has begun to take is always sent whole, or, when no memory is left to hold its rest, the connection is closed. The result cannot be dropped silently ([Errors cannot be dropped](#errors-cannot-be-dropped)) |
 | `conn.sender` | — | a sender with the same four calls | — | a connection stays on its loop thread: to answer from a `spawn` block, capture `conn.sender` and send through it |
 
-A `WsConn` kept after its connection closed, or after `serve` returned, answers `WsSendError.closed` to all four. Ping, the close handshake and fragmentation are handled for you, and a silent connection is pinged after the server's `websocket_idle_timeout` and closed if it stays silent (see the limits under [HTTP server](#http-server)). `server.close()` sends code 1001 to open connections.
+A `WsConn` kept after its connection closed, or after `serve` returned, answers `WsSendError.closed` to all four. Ping, the close handshake, fragmentation, and RFC 7692 `permessage-deflate` negotiation (`server_no_context_takeover`, `client_no_context_takeover`, `server_max_window_bits`, `client_max_window_bits` 8–15, backed by pure-Avant `std.zlib` when requested by the client) are handled for you, and a silent connection is pinged after the server's `websocket_idle_timeout` and closed if it stays silent (see the limits under [HTTP server](#http-server)). `server.close()` sends code 1001 to open connections.
 
 #### WebSocket client
 
@@ -5608,6 +5610,8 @@ fn main {
 | `bytes.compress` | — | `Bytes \| ZlibError` | `ZlibError` | |
 | `bytes.gzip_compress` | — | `Bytes \| ZlibError` | `ZlibError` | RFC 1952 gzip |
 | `bytes.gzip_uncompress` | — | `Bytes \| ZlibError` | `ZlibError` | RFC 1952 gzip |
+| `bytes.deflate_raw(window_bits = 15)`, `bytes.deflate_raw_sync(window_bits = 15)` | `window_bits: Int` (`8..15`) | `Bytes \| ZlibError` | `ZlibError` | raw DEFLATE (RFC 1951); `deflate_raw_sync` terminates with a non-final `SYNC_FLUSH` empty stored block ending in `0x00, 0x00, 0xff, 0xff` (RFC 7692) |
+| `bytes.inflate_raw(max_size = 16777216, window_bits = 15)`, `bytes.inflate_raw_sync(dict = "".bytes, max_size = 16777216, window_bits = 15)` | optional `dict: Bytes`, `max_size: Int`, `window_bits: Int` (`8..15`) | `Bytes \| ZlibError` | `ZlibError` (`too_large` / `invalid_data`) | raw DEFLATE decompression; `inflate_raw_sync` decodes a stripped `SYNC_FLUSH` message with an optional preset sliding-window dictionary |
 | `bytes.uncompress` | — | `Bytes \| ZlibError` | a `ZlibError` | |
 | `compress_into(buf)`, `uncompress_into(buf)` | `buf: Buf` | `Void \| ZlibError` | a `ZlibError` | write into a `Buf` |
 
@@ -5615,7 +5619,7 @@ fn main {
 
 ### std.lz4
 
-`std.lz4` provides standard LZ4 frame compression (`lz4.compress` / `lz4.decompress`, interoperable with the `lz4` CLI, Kafka, and ClickHouse) and raw LZ4 block compression (`lz4.compress_block`, `lz4.compress_block_hc`, `lz4.decompress_block`), backed by vendored `lz4/lz4` v1.11.1 (`lib/` only) and linked on demand.
+`std.lz4` provides standard LZ4 frame compression (`lz4.compress` / `lz4.decompress`, interoperable with the `lz4` CLI, Kafka, and ClickHouse) and raw LZ4 block compression (`lz4.compress_block`, `lz4.compress_block_hc`, `lz4.decompress_block`), implemented in pure Avant with no external C dependency.
 
 #### LZ4 frames and raw blocks
 

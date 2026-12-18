@@ -135,19 +135,6 @@ static void sha256_blocks_c(uint32_t st[8], const uint8_t *p, size_t n) {
   }
 }
 
-/* gc-lint: holds nothing (d is C stack memory; no Avant ref held across alloc). */
-static char *digest_hex_alloc(const uint8_t *d, size_t n) {
-  static const char HEX[] = "0123456789abcdef";
-  char *out = avant_str_alloc(n * 2);
-  for (size_t i = 0; i < n; i++) {
-    out[2 * i] = HEX[d[i] >> 4];
-    out[2 * i + 1] = HEX[d[i] & 15];
-  }
-  out[n * 2] = 0;
-  avant_str_tag(out);
-  return out;
-}
-
 static void crypto_wipe(void *ptr, size_t n) {
   volatile uint8_t *p = (volatile uint8_t *)ptr;
   size_t i;
@@ -191,16 +178,6 @@ static void sha256_of_parts(const uint8_t *prefix64, const uint8_t *p, size_t n,
     out[4 * i + 2] = (uint8_t)(st[i] >> 8);
     out[4 * i + 3] = (uint8_t)st[i];
   }
-}
-
-/* Bootstrap shim retained while the previous seed's bundled std.digest still
- * calls avant_digest_sha256_hex when compiling the next compiler stage. */
-char *avant_digest_sha256_hex(const char *s) {
-  uint8_t d[32];
-  size_t n = 0;
-  const uint8_t *p = (const uint8_t *)avant_str_bytes(s, &n);
-  sha256_of_parts(NULL, p, n, d);
-  return digest_hex_alloc(d, 32);
 }
 
 /* RFC 2104 HMAC-SHA256 of data under key, 32 bytes into out. */

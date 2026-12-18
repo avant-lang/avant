@@ -76,25 +76,25 @@ fn bench_case(name: String, src: Bytes, c_iters: Int, d_iters: Int) {
   ratio = 100.0 * cmp.size.to_f() / n.to_f()
   puts("${name} raw=${n} cmp=${cmp.size} (${ratio}%) comp=${mb_c / tc} MB/s decomp=${mb_d / td} MB/s")
 
-  // Cross-interop check: pure Avant <-> C std.lz4
+  // Cross-interop check: pure Avant <-> std.lz4
   if c_from_p = lz4.decompress_block(cmp, n) {
     if c_from_p != src {
-      panic("INTEROP pure->C MISMATCH on ${name}!")
+      panic("INTEROP shadow->std.lz4 MISMATCH on ${name}!")
     }
   } else {
-    panic("INTEROP pure->C ERROR on ${name}!")
+    panic("INTEROP shadow->std.lz4 ERROR on ${name}!")
   }
   if c_cmp = lz4.compress_block(src) {
     if p_from_c = lz4_pure.decompress_block(c_cmp, n) {
       if p_from_c != src {
-        panic("INTEROP C->pure MISMATCH on ${name}!")
+        panic("INTEROP std.lz4->shadow MISMATCH on ${name}!")
       }
     } else {
-      panic("INTEROP C->pure ERROR on ${name}!")
+      panic("INTEROP std.lz4->shadow ERROR on ${name}!")
     }
   }
 
-  // Real C std.lz4 wrapper (includes malloc + memcpy + free)
+  // Real std.lz4 wrapper (includes malloc + memcpy + free)
   t_c0 = now_us()
   i = 0
   c_out = "".bytes
@@ -124,16 +124,16 @@ fn bench_case(name: String, src: Bytes, c_iters: Int, d_iters: Int) {
     i = i + 1
   }
   tfc = (now_us() - tf0).to_f() / 1000000.0
-  // Verify pure Avant frame is decoded cleanly by C std.lz4.decompress!
+  // Verify pure Avant frame is decoded cleanly by std.lz4.decompress!
   if f_back = lz4.decompress(fcmp, n) {
     if f_back != src {
-      panic("INTEROP frame pure->C MISMATCH on ${name}!")
+      panic("INTEROP frame shadow->std.lz4 MISMATCH on ${name}!")
     }
   } else {
-    panic("INTEROP frame pure->C ERROR on ${name}!")
+    panic("INTEROP frame shadow->std.lz4 ERROR on ${name}!")
   }
   fratio = 100.0 * fcmp.size.to_f() / n.to_f()
-  puts("${name} std.lz4(C) comp=${mb_c / t_cc} MB/s decomp=${mb_d / t_cd} MB/s | pure frame=${fcmp.size} (${fratio}%) fcomp=${mb_c / tfc} MB/s")
+  puts("${name} std.lz4 comp=${mb_c / t_cc} MB/s decomp=${mb_d / t_cd} MB/s | pure frame=${fcmp.size} (${fratio}%) fcomp=${mb_c / tfc} MB/s")
 
   // Reusable Buf + reusable 16 KB hash table (apples-to-apples vs raw C LZ4_compress_default)
   ht = lz4_pure.make_hash_table()

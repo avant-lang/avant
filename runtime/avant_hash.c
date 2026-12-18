@@ -3098,7 +3098,9 @@ static void each_inner(void *v, int32_t depth, uint32_t hashes, int thaw, uint64
   }
 }
 
-void avant_value_freeze(void *v, int32_t depth, uint32_t hashes) {
+void avant_trap_note_task_frozen(void);
+
+void avant_value_freeze_const(void *v, int32_t depth, uint32_t hashes) {
   if (!v) {
     return;
   }
@@ -3110,6 +3112,14 @@ void avant_value_freeze(void *v, int32_t depth, uint32_t hashes) {
   if (depth > 1) {
     each_inner(v, depth, hashes, 0, 0);
   }
+}
+
+void avant_value_freeze(void *v, int32_t depth, uint32_t hashes) {
+  if (!v) {
+    return;
+  }
+  avant_trap_note_task_frozen();
+  avant_value_freeze_const(v, depth, hashes);
 }
 
 void avant_value_thaw(void *v, int32_t depth, uint32_t hashes, uint64_t elem_size) {
