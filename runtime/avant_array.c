@@ -515,43 +515,52 @@ __attribute__((noinline, cold)) static int32_t array_grow_last(int32_t ncap, int
 
 /* min_cap is checked against the ceiling here, before anything is
  * allocated: every growth comes through this one. */
-static void array_grow(AvantArray *a, int64_t min_cap, uint64_t elem_size, uint32_t buf_type_id) {
+static void array_grow(AvantArray *a, int64_t min_cap, uint64_t elem_size, uint32_t buf_type_id);
+static void array_grow_cap(AvantArray *a, int64_t min_cap, uint64_t elem_size, uint32_t buf_type_id, int exact) {
   if (__builtin_expect((uint64_t)min_cap > (uint64_t)AVANT_SIZE_MAX, 0)) {
     avant_trap_array_size(elem_size);
   }
-  int32_t ncap = a->cap ? a->cap : 4;
-  if (!a->cap && __builtin_expect(elem_size > UINT32_MAX / 4u, 0)) {
-    uint64_t max_n = avant_array_max(elem_size);
-    if ((uint64_t)min_cap > max_n) {
+  int32_t ncap;
+  if (exact) {
+    if ((uint64_t)min_cap > avant_array_max(elem_size)) {
       avant_trap_array_size(elem_size);
     }
-    if ((uint64_t)ncap > max_n) {
-      ncap = (int32_t)max_n;
-    }
-    if (ncap < min_cap) {
-      ncap = (int32_t)min_cap;
-    }
-  }
-  while (ncap < min_cap) {
-    /* Past 2^30 elements a doubling leaves int32_t (one-byte elements,
-     * whose room is still under ARRAY_GROW_FAST_BYTES there). */
-    if (ncap >= (INT32_C(1) << 30) || (uint64_t)ncap * elem_size >= ARRAY_GROW_FAST_BYTES) {
-      ncap = array_grow_last(ncap, min_cap, elem_size);
-      break;
-    }
-    uint64_t cur_bytes = (uint64_t)ncap * elem_size;
-    if ((cur_bytes >= 64ull && cur_bytes < 512ull) || cur_bytes >= 4194304ull) {
-      int32_t step = ncap >> 1;
-      if (step == 0) {
-        step = 1;
+    ncap = (int32_t)min_cap;
+  } else {
+    ncap = a->cap ? a->cap : 4;
+    if (!a->cap && __builtin_expect(elem_size > UINT32_MAX / 4u, 0)) {
+      uint64_t max_n = avant_array_max(elem_size);
+      if ((uint64_t)min_cap > max_n) {
+        avant_trap_array_size(elem_size);
       }
-      if (ncap > INT32_MAX - step) {
+      if ((uint64_t)ncap > max_n) {
+        ncap = (int32_t)max_n;
+      }
+      if (ncap < min_cap) {
+        ncap = (int32_t)min_cap;
+      }
+    }
+    while (ncap < min_cap) {
+      /* Past 2^30 elements a doubling leaves int32_t (one-byte elements,
+       * whose room is still under ARRAY_GROW_FAST_BYTES there). */
+      if (ncap >= (INT32_C(1) << 30) || (uint64_t)ncap * elem_size >= ARRAY_GROW_FAST_BYTES) {
         ncap = array_grow_last(ncap, min_cap, elem_size);
         break;
       }
-      ncap += step;
-    } else {
-      ncap *= 2;
+      uint64_t cur_bytes = (uint64_t)ncap * elem_size;
+      if ((cur_bytes >= 64ull && cur_bytes < 512ull) || cur_bytes >= 262144ull) {
+        int32_t step = ncap >> 1;
+        if (step == 0) {
+          step = 1;
+        }
+        if (ncap > INT32_MAX - step) {
+          ncap = array_grow_last(ncap, min_cap, elem_size);
+          break;
+        }
+        ncap += step;
+      } else {
+        ncap *= 2;
+      }
     }
   }
   uint64_t bytes = (uint64_t)ncap * elem_size;
@@ -791,7 +800,12 @@ void avant_array_zero_range(void *arr, avant_int lo, avant_int hi, uint64_t elem
   memset((uint8_t *)a->buf + (size_t)lo * (size_t)elem_size, 0, (size_t)(hi - lo) * (size_t)elem_size);
 }
 
-/* gc-lint: holds nothing (the growth is its last statement; array_grow roots the array). */
+/* gc-lint: holds nothing (the growth is its last statement; array_grow_cap roots the array). */
+static void array_grow(AvantArray *a, int64_t min_cap, uint64_t elem_size, uint32_t buf_type_id) {
+  array_grow_cap(a, min_cap, elem_size, buf_type_id, 0);
+}
+
+/* gc-lint: holds nothing (the growth is its last statement; array_grow_cap roots the array). */
 void avant_array_reserve(void *arr, avant_int n, uint64_t elem_size, uint32_t buf_type_id) {
   AvantArray *a = (AvantArray *)arr;
   if (!a) {
@@ -801,7 +815,7 @@ void avant_array_reserve(void *arr, avant_int n, uint64_t elem_size, uint32_t bu
   if (n <= a->cap) {
     return;
   }
-  array_grow(a, n, elem_size, buf_type_id);
+  array_grow_cap(a, n, elem_size, buf_type_id, 1);
 }
 
 void *avant_array_pop_slot(void *arr, uint64_t elem_size) {
@@ -1236,6 +1250,34 @@ static int str_cmp_raw(const char *a, const char *b) {
  * overlap only narrowed elements at or after i, already widened);
  * otherwise the stable merge sort. The same order, with no memory beyond
  * sort_i32's. */
+static void reverse_u64(void *buf, int32_t n) {
+  uint8_t *p = (uint8_t *)buf;
+  int32_t i = 0;
+  int32_t j = n - 1;
+#if defined(__SSE2__)
+  while (i + 3 <= j) {
+    __m128i lo = _mm_loadu_si128((const __m128i *)(p + (size_t)i * 8));
+    __m128i hi = _mm_loadu_si128((const __m128i *)(p + (size_t)(j - 1) * 8));
+    lo = _mm_shuffle_epi32(lo, _MM_SHUFFLE(1, 0, 3, 2));
+    hi = _mm_shuffle_epi32(hi, _MM_SHUFFLE(1, 0, 3, 2));
+    _mm_storeu_si128((__m128i *)(p + (size_t)i * 8), hi);
+    _mm_storeu_si128((__m128i *)(p + (size_t)(j - 1) * 8), lo);
+    i += 2;
+    j -= 2;
+  }
+#endif
+  while (i < j) {
+    uint64_t a;
+    uint64_t b;
+    memcpy(&a, p + (size_t)i * 8, 8);
+    memcpy(&b, p + (size_t)j * 8, 8);
+    memcpy(p + (size_t)i * 8, &b, 8);
+    memcpy(p + (size_t)j * 8, &a, 8);
+    i++;
+    j--;
+  }
+}
+
 void avant_array_sort_i64(void *arr) {
   AvantArray *a = (AvantArray *)arr;
   int64_t *w;
@@ -1250,6 +1292,25 @@ void avant_array_sort_i64(void *arr) {
   }
   w = (int64_t *)a->buf;
   n = a->size;
+  for (i = 1; i < n; i++) {
+    if (w[i] < w[i - 1]) {
+      break;
+    }
+  }
+  if (i == n) {
+    return;
+  }
+  if (i == 1 || w[i - 1] == w[0]) {
+    for (; i < n; i++) {
+      if (w[i] > w[i - 1]) {
+        break;
+      }
+    }
+    if (i == n) {
+      reverse_u64(w, n);
+      return;
+    }
+  }
   for (i = 0; i < n; i++) {
     if (w[i] < INT32_MIN || w[i] > INT32_MAX) {
       stable_sort_i64(w, n);
@@ -1362,6 +1423,68 @@ void avant_array_reverse(void *arr, uint64_t elem_size) {
    * references marked. */
   avant_gc_overwrite(a->buf);
   avant_gc_moved(a->buf);
+  if (elem_size == 8) {
+    reverse_u64(a->buf, a->size);
+    return;
+  }
+  if (elem_size == 4) {
+    uint8_t *p = (uint8_t *)a->buf;
+    i = 0;
+    j = a->size - 1;
+    while (i < j) {
+      uint32_t x;
+      uint32_t y;
+      memcpy(&x, p + (size_t)i * 4, 4);
+      memcpy(&y, p + (size_t)j * 4, 4);
+      memcpy(p + (size_t)i * 4, &y, 4);
+      memcpy(p + (size_t)j * 4, &x, 4);
+      i++;
+      j--;
+    }
+    return;
+  }
+  if (elem_size == 1) {
+    uint8_t *p = (uint8_t *)a->buf;
+    i = 0;
+    j = a->size - 1;
+    while (i < j) {
+      uint8_t t = p[i];
+      p[i] = p[j];
+      p[j] = t;
+      i++;
+      j--;
+    }
+    return;
+  }
+  if (elem_size == 2) {
+    uint8_t *p = (uint8_t *)a->buf;
+    i = 0;
+    j = a->size - 1;
+    while (i < j) {
+      uint16_t x;
+      uint16_t y;
+      memcpy(&x, p + (size_t)i * 2, 2);
+      memcpy(&y, p + (size_t)j * 2, 2);
+      memcpy(p + (size_t)i * 2, &y, 2);
+      memcpy(p + (size_t)j * 2, &x, 2);
+      i++;
+      j--;
+    }
+    return;
+  }
+  if (elem_size == 16) {
+    uint8_t *p = (uint8_t *)a->buf;
+    i = 0;
+    j = a->size - 1;
+    while (i < j) {
+      memcpy(tmp, p + (size_t)i * 16, 16);
+      memcpy(p + (size_t)i * 16, p + (size_t)j * 16, 16);
+      memcpy(p + (size_t)j * 16, tmp, 16);
+      i++;
+      j--;
+    }
+    return;
+  }
   if (elem_size > sizeof(tmp)) {
     uint8_t *big = (uint8_t *)malloc((size_t)elem_size);
     if (!big) {

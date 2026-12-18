@@ -53,7 +53,7 @@ fn rx_sh(cmd: String): Int {
 }
 
 // A child program with a literal pattern: compiled, then run, then
-// run again by `avant run`. The compiler's re2c notes are
+// run again by `avant run`. The compiler's DFA scanner notes are
 // diagnostics, on stderr (they were printed on stdout, where `avant
 // run` put them ahead of the program's output): `compile_has` must be
 // on the compile's stderr and on `avant run`'s, `compile_lacks` on
@@ -84,7 +84,7 @@ fn regex_child(c: Checks, compiler: String, stamp: Int, tag: String, body: Strin
       c.expect(false, "${tag} compile log")
     }
   }
-  c.expect(!cstdout.contains("re2c:"), "${tag} compile prints no re2c note on stdout")
+  c.expect(!cstdout.contains("dfa:"), "${tag} compile prints no dfa note on stdout")
   chmod_x(bin)
   run_code = run_av_bin(bin, rlog)
   c.eq_int(run_code, 0, "run ${tag}")
@@ -665,7 +665,7 @@ fn test_std_regex(c: Checks) {
     regex_trap_run(c, bbin, stamp, "bad-depth-limit", one_arg("depth"), "start\n", "avant runtime: regex.Regex.compile: depth_limit must be at least 1 (got -3) at regex-${stamp}-badlimits.av:10:20")
     regex_trap_run(c, bbin, stamp, "bad-heap-limit", one_arg("heap"), "start\n", "avant runtime: regex.Regex.compile: heap_limit must be at least 1 (got 0) at regex-${stamp}-badlimits.av:13:20")
 
-    // A literal pattern with limits, named or not, is still re2c's
+    // A literal pattern with limits, named or not, is still handled by the DFA
     // scanner (no note that it stays on PCRE2), and runs as without them.
     lit_limits = "import std.regex\nfn main {\n  if re = regex.Regex.compile(\"a+\", match_limit: 1000) {\n    if m = re.find(\"xxaa\") {\n      puts(m.start)\n      puts(m.end)\n    }\n    puts(re.count(\"aa b aaa\"))\n    re.close()\n  }\n  if re = regex.Regex.compile(\"b+\", true, 100, 100, 4096) {\n    puts(re.count(\"aBb b\"))\n    re.close()\n  }\n}\n"
     regex_child(c, compiler, stamp, "regex-literal-limits", lit_limits, "", "stays on PCRE2", "2\n4\n2\n2\n")
@@ -687,10 +687,10 @@ fn test_std_regex(c: Checks) {
     // to that byte, gives PCRE2's answers (a NUL byte in the text included).
     tr_src = fs.read("tests/fixtures/strings/regex_translate.av") ?? ""
     c.expect(tr_src.size > 0, "regex_translate.av read")
-    regex_child(c, compiler, stamp, "regex-translate", tr_src, "re2c: pattern stays on PCRE2 (anchor): ^ab", "", "2376 cases, 0 differ\n")
+    regex_child(c, compiler, stamp, "regex-translate", tr_src, "dfa: pattern stays on PCRE2 (anchor): ^ab", "", "2376 cases, 0 differ\n")
     // A scanner takes the longest match, PCRE2 its first choice: the
     // patterns where a choice could make them differ stay on PCRE2, each
-    // with the choice named, and the others stay on re2c.
+    // with the choice named, and the others stay on the DFA scanner.
     if tl = fs.read("${scratch()}/regex-${stamp}-regex-translate.log") {
       c.expect(tl.contains("(an alternation whose shorter branch comes first): a|ab"), "regex-translate: a|ab stays on PCRE2")
       c.expect(tl.contains("(an alternation whose shorter branch comes first): crawl|crawler"), "regex-translate: crawl|crawler stays on PCRE2")
@@ -699,23 +699,23 @@ fn test_std_regex(c: Checks) {
       c.expect(tl.contains("(a lazy loop inside a group or loop): (a.*?b)c"), "regex-translate: (a.*?b)c stays on PCRE2")
       c.expect(tl.contains("(non-greedy): .*?c(?:c)"), "regex-translate: a lazy end followed by more stays on PCRE2")
       for kept in ["): a.*?bc", "): (a|b)*c", "): (?:(a)b)*c", "): x?(a.*?bc)", "): crawler|crawl", "): [ab]*ab", "): a.*?bb", "): (.*?)}}"] {
-        c.expect(!tl.contains(kept), "regex-translate: the pattern of '${kept}' stays on re2c")
+        c.expect(!tl.contains(kept), "regex-translate: the pattern of '${kept}' stays on the DFA scanner")
       }
     } else {
       c.expect(false, "regex-translate compile log")
     }
 
     // The scanner generator runs with its warnings: a pattern whose scanner
-    // re2c warns about stays on PCRE2 with re2c's message on stderr, and
+    // the DFA scanner warns about stays on PCRE2 with its message on stderr, and
     // the program's other literal patterns are generated again without it
-    // and stay on re2c. x* matches the empty string, which shadows every
-    // scanner's end-of-input rule (an error re2c gives only with its
+    // and stay on the DFA scanner. x* matches the empty string, which shadows every
+    // scanner's end-of-input rule (an error the DFA scanner gives only with its
     // warnings on); a+ is an ordinary scanner.
     warned = "import std.regex\nfn main {\n  if re = regex.Regex.compile(\"x*\") {\n    if m = re.find(\"abxx\") {\n      puts(\"\${m.start} \${m.end}\")\n    }\n    puts(re.count(\"axxb\"))\n    re.close()\n  }\n  if re = regex.Regex.compile(\"a+\") {\n    if m = re.find(\"xxaa\") {\n      puts(\"\${m.start} \${m.end}\")\n    }\n    re.close()\n  }\n}\n"
-    regex_child(c, compiler, stamp, "regex-warned", warned, "re2c: pattern stays on PCRE2 (re2c error: unreachable end-of-input rule", "", "0 0\n4\n2 4\n")
+    regex_child(c, compiler, stamp, "regex-warned", warned, "dfa: pattern stays on PCRE2 (dfa error: unreachable end-of-input rule", "", "0 0\n4\n2 4\n")
     if wl = fs.read("${scratch()}/regex-${stamp}-regex-warned.log") {
       c.expect(wl.contains("unreachable end-of-input rule): x*"), "regex-warned: the note names x*")
-      c.expect(!wl.contains("): a+"), "regex-warned: a+ stays on re2c")
+      c.expect(!wl.contains("): a+"), "regex-warned: a+ stays on the DFA scanner")
     }
     // Literal alternation with >= 10 distinct first bytes (exceeds SSE2 8-byte prefilter table).
     if r10 = regex.Regex.compile("a|b|c|d|e|f|g|h|i|j") {

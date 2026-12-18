@@ -46,8 +46,8 @@ fn crc32_scalar_range(crc_inv: UInt64, data: Bytes, start: Int, stop: Int): UInt
 }
 
 @target_feature("pclmul,avx")
-fn crc32_pclmul_avx_blocks(crc_inv: UInt64, data: Bytes, blocks_len: Int): UInt64 {
-  if blocks_len < 64 || blocks_len > data.size {
+fn crc32_pclmul_avx_blocks(crc_inv: UInt64, data: Bytes, start: Int, blocks_len: Int): UInt64 {
+  if start < 0 || blocks_len < 64 || start > data.size - blocks_len {
     return crc_inv & 0xffffffffu64
   }
   k1k2 = simd.u8x16_from_words(0x0154442bd4u64, 0x01c6e41596u64)
@@ -56,13 +56,14 @@ fn crc32_pclmul_avx_blocks(crc_inv: UInt64, data: Bytes, blocks_len: Int): UInt6
   poly = simd.u8x16_from_words(0x01db710641u64, 0x01f7011641u64)
   mask32 = simd.u8x16_from_words(0xffffffffu64, 0xffffffffu64)
 
-  x1 = simd.u8x16_load(data, 0).bit_xor(simd.u8x16_from_words(crc_inv & 0xffffffffu64, 0u64))
-  x2 = simd.u8x16_load(data, 16)
-  x3 = simd.u8x16_load(data, 32)
-  x4 = simd.u8x16_load(data, 48)
+  x1 = simd.u8x16_load(data, start).bit_xor(simd.u8x16_from_words(crc_inv & 0xffffffffu64, 0u64))
+  x2 = simd.u8x16_load(data, start + 16)
+  x3 = simd.u8x16_load(data, start + 32)
+  x4 = simd.u8x16_load(data, start + 48)
 
-  off = 64
-  while off + 64 <= blocks_len {
+  stop = start + blocks_len
+  off = start + 64
+  while off <= stop - 64 {
     x5 = simd.clmul_00(x1, k1k2)
     x6 = simd.clmul_00(x2, k1k2)
     x7 = simd.clmul_00(x3, k1k2)
@@ -80,7 +81,7 @@ fn crc32_pclmul_avx_blocks(crc_inv: UInt64, data: Bytes, blocks_len: Int): UInt6
   x1 = simd.clmul_11(x1, k3k4).bit_xor(simd.clmul_00(x1, k3k4)).bit_xor(x3)
   x1 = simd.clmul_11(x1, k3k4).bit_xor(simd.clmul_00(x1, k3k4)).bit_xor(x4)
 
-  while off + 16 <= blocks_len {
+  while off <= stop - 16 {
     y = simd.u8x16_load(data, off)
     x1 = simd.clmul_11(x1, k3k4).bit_xor(simd.clmul_00(x1, k3k4)).bit_xor(y)
     off += 16
@@ -99,8 +100,8 @@ fn crc32_pclmul_avx_blocks(crc_inv: UInt64, data: Bytes, blocks_len: Int): UInt6
 }
 
 @target_feature("pclmul,sse4.2")
-fn crc32_pclmul_blocks(crc_inv: UInt64, data: Bytes, blocks_len: Int): UInt64 {
-  if blocks_len < 64 || blocks_len > data.size {
+fn crc32_pclmul_blocks(crc_inv: UInt64, data: Bytes, start: Int, blocks_len: Int): UInt64 {
+  if start < 0 || blocks_len < 64 || start > data.size - blocks_len {
     return crc_inv & 0xffffffffu64
   }
   k1k2 = simd.u8x16_from_words(0x0154442bd4u64, 0x01c6e41596u64)
@@ -109,13 +110,14 @@ fn crc32_pclmul_blocks(crc_inv: UInt64, data: Bytes, blocks_len: Int): UInt64 {
   poly = simd.u8x16_from_words(0x01db710641u64, 0x01f7011641u64)
   mask32 = simd.u8x16_from_words(0xffffffffu64, 0xffffffffu64)
 
-  x1 = simd.u8x16_load(data, 0).bit_xor(simd.u8x16_from_words(crc_inv & 0xffffffffu64, 0u64))
-  x2 = simd.u8x16_load(data, 16)
-  x3 = simd.u8x16_load(data, 32)
-  x4 = simd.u8x16_load(data, 48)
+  x1 = simd.u8x16_load(data, start).bit_xor(simd.u8x16_from_words(crc_inv & 0xffffffffu64, 0u64))
+  x2 = simd.u8x16_load(data, start + 16)
+  x3 = simd.u8x16_load(data, start + 32)
+  x4 = simd.u8x16_load(data, start + 48)
 
-  off = 64
-  while off + 64 <= blocks_len {
+  stop = start + blocks_len
+  off = start + 64
+  while off <= stop - 64 {
     x5 = simd.clmul_00(x1, k1k2)
     x6 = simd.clmul_00(x2, k1k2)
     x7 = simd.clmul_00(x3, k1k2)
@@ -133,7 +135,7 @@ fn crc32_pclmul_blocks(crc_inv: UInt64, data: Bytes, blocks_len: Int): UInt64 {
   x1 = simd.clmul_11(x1, k3k4).bit_xor(simd.clmul_00(x1, k3k4)).bit_xor(x3)
   x1 = simd.clmul_11(x1, k3k4).bit_xor(simd.clmul_00(x1, k3k4)).bit_xor(x4)
 
-  while off + 16 <= blocks_len {
+  while off <= stop - 16 {
     y = simd.u8x16_load(data, off)
     x1 = simd.clmul_11(x1, k3k4).bit_xor(simd.clmul_00(x1, k3k4)).bit_xor(y)
     off += 16
@@ -153,25 +155,41 @@ fn crc32_pclmul_blocks(crc_inv: UInt64, data: Bytes, blocks_len: Int): UInt64 {
   (x1.lo >> 32u64) & 0xffffffffu64
 }
 
-pub fn crc32_update(crc: UInt32, data: Bytes): UInt32 {
-  n = data.size
+// Continues a CRC-32 over the half-open byte range `data[start..stop]` without
+// copying or allocating. Traps when `start < 0`, `stop < start`, or
+// `stop > data.size`.
+pub fn crc32_update_range(crc: UInt32, data: Bytes, start: Int, stop: Int): UInt32 {
+  if start < 0 || stop < start || stop > data.size {
+    panic("digest.crc32_update_range: range ${start}..${stop} out of bounds for size ${data.size}")
+  }
+  n = stop - start
   c = crc.to_i().wrap_u64() ^ 0xffffffffu64
   if n >= 64 && (digestc.avant_digest_paths() & 2) != 0 && simd.cpu_has_pclmul() && simd.cpu_has_avx() {
     blocks = n & -16
-    c = crc32_pclmul_avx_blocks(c, data, blocks)
+    c = crc32_pclmul_avx_blocks(c, data, start, blocks)
     if blocks < n {
-      c = crc32_scalar_range(c, data, blocks, n)
+      c = crc32_scalar_range(c, data, start + blocks, stop)
     }
   } else if n >= 64 && (digestc.avant_digest_paths() & 2) != 0 && simd.cpu_has_pclmul() && simd.cpu_has_sse42() {
     blocks = n & -16
-    c = crc32_pclmul_blocks(c, data, blocks)
+    c = crc32_pclmul_blocks(c, data, start, blocks)
     if blocks < n {
-      c = crc32_scalar_range(c, data, blocks, n)
+      c = crc32_scalar_range(c, data, start + blocks, stop)
     }
   } else if n > 0 {
-    c = crc32_scalar_range(c, data, 0, n)
+    c = crc32_scalar_range(c, data, start, stop)
   }
   ((c ^ 0xffffffffu64) & 0xffffffffu64).wrap_i().wrap_u32()
+}
+
+// Computes CRC-32 over the half-open byte range `data[start..stop]` without
+// copying or allocating. Traps on out-of-bounds indices.
+pub fn crc32_range(data: Bytes, start: Int, stop: Int): UInt32 {
+  crc32_update_range(0.wrap_u32(), data, start, stop)
+}
+
+pub fn crc32_update(crc: UInt32, data: Bytes): UInt32 {
+  crc32_update_range(crc, data, 0, data.size)
 }
 
 pub fn crc32(data: Bytes): UInt32 {

@@ -1721,7 +1721,7 @@ avant_int avant_job_maxrss_kb(void) {
   return g_job_maxrss_kb;
 }
 
-/* A blocking run of a tool the compiler starts (myc-llvm, cc, re2c, the
+/* A blocking run of a tool the compiler starts (myc-llvm, cc, the
  * bind helper, git): like process_run, with stdout (and stderr, unless
  * err_path names its own file) to out_path when given, and stdin from
  * /dev/null. Internal (no prelude name). */
@@ -2119,7 +2119,7 @@ void *avant_sys_list(const char *path) {
  * under $TMPDIR (else /tmp) and named avant-XXXXXX. Every temporary path
  * the compiler, the test runner, and std.testing produce lives inside it.
  * TMPDIR is then exported, so every child (nested Avant processes and
- * third-party tools alike: myc-llvm, cc, re2c, git) nests inside it, and
+ * third-party tools alike: myc-llvm, cc, git) nests inside it, and
  * one removal at the top cleans the whole tree. An empty .avant-scratch
  * marker in each directory tells a child that it is nested.
  *

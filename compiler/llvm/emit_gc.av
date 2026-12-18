@@ -132,7 +132,7 @@ pub fn ll_gc_frame_check_lazy(e: LlEmit, f: MFunc) {
         if x = e.m.ext(st.callee) {
           if x.name == "avant_gc_poll" || (x.alloc && ll_alloc_inline(e, st.args)) {
             deferred = true
-          } else if e.inline_fast && (x.name == "avant_buf_push_byte" || x.name == "avant_buf_push_slice" || x.name == "avant_buf_append_within" || x.name == "avant_array_push_i32" || x.name == "avant_array_push_i64" || x.name == "avant_array_push_ptr" || x.name == "avant_array_push_slot" || x.name == "avant_array_pop_ptr" || x.name == "avant_array_pop_slot" || x.name == "avant_str_flat" || x.name == "avant_str_c_arg") {
+          } else if e.inline_fast && (x.name == "avant_buf_push_byte" || (x.name == "avant_buf_push_str" && st.args.size == 2) || x.name == "avant_buf_push_slice" || x.name == "avant_buf_append_within" || ((x.name == "avant_buf_ensure" || x.name == "avant_bytes_ensure") && st.args.size == 2 && (e.buf_promo <= 0 || ll_op_is_bare_local(st.args[0], e.buf_promo))) || x.name == "avant_array_push_i32" || x.name == "avant_array_push_i64" || x.name == "avant_array_push_ptr" || x.name == "avant_array_push_slot" || x.name == "avant_array_pop_ptr" || x.name == "avant_array_pop_slot" || x.name == "avant_str_flat" || x.name == "avant_str_c_arg") {
             deferred = true
           }
         }
@@ -223,7 +223,7 @@ pub fn ll_sh_inline(e: LlEmit, st: MStmt): Bool {
     if !e.inline_fast {
       return false
     }
-    return n == "avant_buf_push_byte" || n == "avant_buf_push_slice" || n == "avant_buf_append_within" || n == "avant_array_push_i32" || n == "avant_array_push_i64" || n == "avant_array_push_ptr" || n == "avant_array_push_slot" || n == "avant_array_pop_ptr" || n == "avant_array_pop_slot" || n == "avant_str_flat" || n == "avant_str_c_arg"
+    return n == "avant_buf_push_byte" || (n == "avant_buf_push_str" && st.args.size == 2) || n == "avant_buf_push_slice" || n == "avant_buf_append_within" || ((n == "avant_buf_ensure" || n == "avant_bytes_ensure") && st.args.size == 2 && (e.buf_promo <= 0 || ll_op_is_bare_local(st.args[0], e.buf_promo))) || n == "avant_array_push_i32" || n == "avant_array_push_i64" || n == "avant_array_push_ptr" || n == "avant_array_push_slot" || n == "avant_array_pop_ptr" || n == "avant_array_pop_slot" || n == "avant_str_flat" || n == "avant_str_c_arg"
   }
   false
 }
@@ -1493,8 +1493,8 @@ fn ll_is_dead_clear(f: MFunc, st: MStmt, loc: Int): Bool {
   false
 }
 
-// Promote a push-only Buf parameter's (data, size, cap) fields into local
-// allocas (promoted to CPU registers by mem2reg) across the function. Sound
+// Promote a push-only Buf parameter's (or single unescaped local Buf's)
+// (data, size, cap) fields into local allocas (promoted to CPU registers by
 // when no other local in the function has type Buf, only whitelisted Buf or
 // pure non-collecting runtime calls run, and cand is never otherwise read or
 // written (including dead-slot clears, because ll_buf_promo_flush reloads cand
@@ -1505,20 +1505,63 @@ pub fn ll_buf_promo_plan(e: LlEmit, f: MFunc) {
     return
   }
   cand = -1
+  buf_tmp = -1
+  b0 = -1
+  b1 = -1
   i = 0
   while i < f.locals.size {
     if f.valid_local(i) && ll_is_buf_ty(e, f.locals[i].ty) {
-      if i >= 1 && i <= f.nparams && i < f.nonnull.size && f.nonnull[i] && cand < 0 {
-        cand = i
+      if b0 < 0 {
+        b0 = i
+      } else if b1 < 0 {
+        b1 = i
       } else {
         return
       }
     }
     i += 1
   }
-  if cand < 0 {
+  if b0 <= 0 {
     return
   }
+  if b1 < 0 {
+    if b0 >= 1 && b0 <= f.nparams {
+      if b0 >= f.nonnull.size || !f.nonnull[b0] {
+        return
+      }
+    }
+    cand = b0
+  } else {
+    // Allow a single local Buf initialized via a single-def, single-use temp
+    // from avant_buf_new (the MIR shape for `b = Buf.new(n)`).
+    if b0 <= f.nparams || b1 <= f.nparams {
+      return
+    }
+    // Identify which of b0/b1 is written by avant_buf_new.
+    b0_new = false
+    b1_new = false
+    for blk in f.blocks {
+      for st in blk.stmts {
+        if st.kind == msk_call && st.indirect.is_nil() && st.callee == "avant_buf_new" && st.args.size == 1 {
+          if st.dest == b0 { b0_new = true }
+          if st.dest == b1 { b1_new = true }
+        }
+      }
+    }
+    if b0_new && !b1_new {
+      buf_tmp = b0
+      cand = b1
+    } else if b1_new && !b0_new {
+      buf_tmp = b1
+      cand = b0
+    } else {
+      return
+    }
+  }
+  is_param = cand >= 1 && cand <= f.nparams
+  inits = 0
+  tmp_writes = 0
+  tmp_reads = 0
   pushes = 0
   has_collect = false
   for blk in f.blocks {
@@ -1532,8 +1575,10 @@ pub fn ll_buf_promo_plan(e: LlEmit, f: MFunc) {
         }
         cn = st.callee
         is_buf_op = (cn == "avant_buf_push_byte" && st.args.size == 2) ||
+        (cn == "avant_buf_push_str" && st.args.size == 2) ||
         (cn == "avant_buf_push_slice" && st.args.size == 4) ||
         (cn == "avant_buf_append_within" && st.args.size == 3) ||
+        ((cn == "avant_buf_ensure" || cn == "avant_bytes_ensure") && st.args.size == 2) ||
         (cn == "avant_buf_size" && st.args.size == 1) ||
         ((cn == "av.std.simd/buf_store_u8x16" || cn == "av.std.simd/buf_store_u8x32") && st.args.size == 3) ||
         (cn == "avant_simd_buf_store_u8x16" && st.args.size == 4) ||
@@ -1542,7 +1587,11 @@ pub fn ll_buf_promo_plan(e: LlEmit, f: MFunc) {
         ((cn == "avant_simd_buf_load_u8x16" || cn == "avant_simd_buf_load_u8x32") && st.args.size == 2)
         is_simd_buf = cn.starts_with("avant_simd_buf_") || cn.starts_with("av.std.simd/buf_")
         is_pure_rt = !st.collects && !is_simd_buf && (cn.starts_with("avant_trap_") || cn.starts_with("avant_bytes_read_") || cn == "avant_str_size" || cn == "avant_str_data" || cn == "avant_str_view_test" || cn.starts_with("avant_bits_") || cn.starts_with("avant_simd_") || cn.starts_with("av.std.simd/") || cn.starts_with("avant_array_fill_"))
-        if st.indirect.is_nil() && is_buf_op && ll_op_is_bare_local(st.args[0], cand) && st.dest != cand {
+        if buf_tmp > 0 && st.indirect.is_nil() && cn == "avant_buf_new" && st.args.size == 1 && st.dest == buf_tmp && !ll_args_use_local(st.args, cand) && !ll_args_use_local(st.args, buf_tmp) {
+          tmp_writes += 1
+        } else if st.indirect.is_nil() && !is_param && buf_tmp < 0 && cn == "avant_buf_new" && st.args.size == 1 && st.dest == cand && !ll_args_use_local(st.args, cand) {
+          inits += 1
+        } else if st.indirect.is_nil() && is_buf_op && ll_op_is_bare_local(st.args[0], cand) && st.dest != cand && (buf_tmp < 0 || (st.dest != buf_tmp && !ll_args_use_local(st.args, buf_tmp))) {
           ai = 1
           while ai < st.args.size {
             if ll_op_uses_local(st.args[ai], cand) {
@@ -1550,15 +1599,15 @@ pub fn ll_buf_promo_plan(e: LlEmit, f: MFunc) {
             }
             ai += 1
           }
-          if cn != "avant_buf_size" && !cn.starts_with("avant_simd_buf_load_") && !cn.starts_with("av.std.simd/buf_load_") {
+          if cn != "avant_buf_size" && cn != "avant_buf_ensure" && cn != "avant_bytes_ensure" && !cn.starts_with("avant_simd_buf_load_") && !cn.starts_with("av.std.simd/buf_load_") {
             pushes += 1
           }
-        } else if st.indirect.is_nil() && is_pure_rt && st.dest != cand {
-          if ll_args_use_local(st.args, cand) {
+        } else if st.indirect.is_nil() && is_pure_rt && st.dest != cand && (buf_tmp < 0 || st.dest != buf_tmp) {
+          if ll_args_use_local(st.args, cand) || (buf_tmp > 0 && ll_args_use_local(st.args, buf_tmp)) {
             return
           }
-        } else if st.indirect.is_nil() && st.dest != cand {
-          if g = e.m.func(cn), ll_is_pure_leaf(e, g) && !ll_args_use_local(st.args, cand) {
+        } else if st.indirect.is_nil() && st.dest != cand && (buf_tmp < 0 || st.dest != buf_tmp) {
+          if g = e.m.func(cn), ll_is_pure_leaf(e, g) && !ll_args_use_local(st.args, cand) && (buf_tmp < 0 || !ll_args_use_local(st.args, buf_tmp)) {
             continue
           }
           return
@@ -1566,26 +1615,46 @@ pub fn ll_buf_promo_plan(e: LlEmit, f: MFunc) {
           return
         }
       } else {
+        if !is_param && st.kind == msk_assign {
+          if p = st.place, rv = st.rv, p.local == cand && p.proj.size == 0 {
+            if rv.kind == mrk_zero {
+              continue
+            }
+            if buf_tmp > 0 && rv.kind == mrk_use {
+              if a = rv.a, ll_op_is_bare_local(a, buf_tmp) {
+                inits += 1
+                tmp_reads += 1
+                continue
+              }
+            }
+          }
+        }
         if st.dest == cand || ll_place_uses_local(st.place, cand) || ll_rvalue_uses_local(st.rv, cand) {
           return
         }
+        if buf_tmp > 0 && (st.dest == buf_tmp || ll_place_uses_local(st.place, buf_tmp) || ll_rvalue_uses_local(st.rv, buf_tmp)) {
+          return
+        }
         for arg in st.args {
-          if ll_op_uses_local(arg, cand) {
+          if ll_op_uses_local(arg, cand) || (buf_tmp > 0 && ll_op_uses_local(arg, buf_tmp)) {
             return
           }
         }
       }
     }
     if tm = blk.term {
-      if ll_op_uses_local(tm.cond, cand) {
+      if ll_op_uses_local(tm.cond, cand) || (buf_tmp > 0 && ll_op_uses_local(tm.cond, buf_tmp)) {
         return
       }
     }
   }
-  if has_collect && (!e.shadows_on || !f.locals[cand].slot) {
+  if (!is_param || has_collect) && (!e.shadows_on || !f.locals[cand].slot) {
     return
   }
-  if pushes < 2 && !(f.target_features.size > 0 && pushes >= 1) {
+  if !is_param && (inits == 0 || (buf_tmp > 0 && (tmp_writes != 1 || tmp_reads != 1))) {
+    return
+  }
+  if pushes < 1 || (pushes == 1 && f.blocks.size <= 2 && f.target_features.size == 0) {
     return
   }
   e.buf_promo = cand
@@ -2128,15 +2197,8 @@ pub fn ll_buf_promo_flush(e: LlEmit) {
   e.line("store i32 ${sz}, ptr ${sp}, align 8, !tbaa !7")
 }
 
-// call avant_buf_push_byte(_b, _c): the runtime's fast path in place
-// (runtime/avant_buf.c): a Buf (AvantBuf: its data, its size, its
-// capacity) with room (size < cap, which implies cap > 0 and non-null
-// data since runtime/avant_buf.c sets cap > 0 only when data != NULL)
-// stores the byte at its size and counts it; one that is full or has no
-// storage yet calls the runtime, which grows it (and may collect: the
-// MIR's call is a collecting one, so what is live across it is in a slot
-// either way). The byte is in 0..255 already (the lowering checks one
-// that is not a literal). The call form when inline fast paths are off.
+// Inline fast path for avant_buf_ensure / avant_bytes_ensure(b, need):
+// skips the runtime call when b is non-null and need <= b->cap.
 pub fn ll_buf_ensure(e: LlEmit, name: String, args: Array(MOperand)): String {
   e.used_tbaa = true
   e.need_intrinsic("declare i1 @llvm.expect.i1(i1, i1)")
@@ -2195,6 +2257,15 @@ pub fn ll_buf_ensure(e: LlEmit, name: String, args: Array(MOperand)): String {
   ""
 }
 
+// call avant_buf_push_byte(_b, _c): the runtime's fast path in place
+// (runtime/avant_buf.c): a Buf (AvantBuf: its data, its size, its
+// capacity) with room (size < cap, which implies cap > 0 and non-null
+// data since runtime/avant_buf.c sets cap > 0 only when data != NULL)
+// stores the byte at its size and counts it; one that is full or has no
+// storage yet calls the runtime, which grows it (and may collect: the
+// MIR's call is a collecting one, so what is live across it is in a slot
+// either way). The byte is in 0..255 already (the lowering checks one
+// that is not a literal). The call form when inline fast paths are off.
 pub fn ll_buf_push_byte(e: LlEmit, args: Array(MOperand)): String {
   e.used_tbaa = true
   e.need("avant_buf_push_byte")
@@ -2280,6 +2351,457 @@ pub fn ll_buf_push_byte(e: LlEmit, args: Array(MOperand)): String {
   e.line("br label %${done}")
   e.block(done)
   ""
+}
+
+// Inline fast path for avant_buf_push_str(b, s): copies flat non-empty s
+// directly when b has room, falling back to the runtime for views, empty
+// strings, null pointers, or growth.
+pub fn ll_buf_push_str(e: LlEmit, args: Array(MOperand)): String {
+  e.used_tbaa = true
+  e.need("avant_buf_push_str")
+  e.need_intrinsic("declare i1 @llvm.expect.i1(i1, i1)")
+  e.need_intrinsic("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)")
+  b = e.value(args[0])
+  s = e.value(args[1])
+  promo = e.buf_promo > 0 && ll_op_is_bare_local(args[0], e.buf_promo)
+  chk1 = e.part("bpstr1")
+  chk2 = e.part("bpstr2")
+  fast = e.part("bpstrok")
+  slow = e.part("bpstrslow")
+  done = e.part("bpstrdone")
+  if promo {
+    sn = e.tmp()
+    e.line("${sn} = icmp ne ptr ${s}, null")
+    e.line("br i1 ${sn}, label %${chk1}, label %${slow}")
+  } else {
+    bn = e.tmp()
+    e.line("${bn} = icmp ne ptr ${b}, null")
+    sn = e.tmp()
+    e.line("${sn} = icmp ne ptr ${s}, null")
+    nn = e.tmp()
+    e.line("${nn} = and i1 ${bn}, ${sn}")
+    e.line("br i1 ${nn}, label %${chk1}, label %${slow}")
+  }
+  e.block(chk1)
+  isv = ll_str_is_view(e, s)
+  e.line("br i1 ${isv}, label %${slow}, label %${chk2}")
+  e.block(chk2)
+  sh = e.tmp()
+  e.line("${sh} = getelementptr inbounds i8, ptr ${s}, i64 -8")
+  ssz = e.tmp()
+  e.line("${ssz} = load i32, ptr ${sh}, align 8, !invariant.load !13, !range !14")
+  sw = e.tmp()
+  e.line("${sw} = zext i32 ${ssz} to i64")
+  slen = e.tmp()
+  e.line("${slen} = sub nuw nsw i64 ${sw}, 1")
+  sp = ""
+  sz = e.tmp()
+  cap = e.tmp()
+  if promo {
+    e.line("${sz} = load i32, ptr %bp_sz, align 4, !range !12")
+    e.line("${cap} = load i32, ptr %bp_cap, align 4")
+  } else {
+    sp = e.tmp()
+    e.line("${sp} = getelementptr inbounds i8, ptr ${b}, i64 8")
+    e.line("${sz} = load i32, ptr ${sp}, align 8, !tbaa !7, !range !12")
+    cp = e.tmp()
+    e.line("${cp} = getelementptr inbounds i8, ptr ${b}, i64 12")
+    e.line("${cap} = load i32, ptr ${cp}, align 4, !tbaa !7")
+  }
+  sz64 = e.tmp()
+  e.line("${sz64} = zext i32 ${sz} to i64")
+  cap64 = e.tmp()
+  e.line("${cap64} = zext i32 ${cap} to i64")
+  rem = e.tmp()
+  e.line("${rem} = sub i64 ${cap64}, ${sz64}")
+  ok_rm = e.tmp()
+  e.line("${ok_rm} = icmp ule i64 ${slen}, ${rem}")
+  ok_pos = e.tmp()
+  e.line("${ok_pos} = icmp ugt i64 ${slen}, 0")
+  ok_cap = e.tmp()
+  e.line("${ok_cap} = icmp sge i32 ${cap}, ${sz}")
+  o1 = e.tmp()
+  e.line("${o1} = and i1 ${ok_rm}, ${ok_cap}")
+  ok = e.tmp()
+  e.line("${ok} = and i1 ${o1}, ${ok_pos}")
+  oke = e.tmp()
+  e.line("${oke} = call i1 @llvm.expect.i1(i1 ${ok}, i1 true)")
+  e.line("br i1 ${oke}, label %${fast}, label %${slow}")
+  e.block(fast)
+  dp = e.tmp()
+  if promo {
+    e.line("${dp} = load ptr, ptr %bp_data, align 8")
+  } else {
+    e.line("${dp} = load ptr, ptr ${b}, align 8, !tbaa !5")
+  }
+  dst = e.tmp()
+  e.line("${dst} = getelementptr inbounds i8, ptr ${dp}, i64 ${sz64}")
+  e.line("call void @llvm.memcpy.p0.p0.i64(ptr align 1 ${dst}, ptr align 1 ${s}, i64 ${slen}, i1 false)")
+  len32 = e.tmp()
+  e.line("${len32} = trunc i64 ${slen} to i32")
+  nsz = e.tmp()
+  e.line("${nsz} = add nuw nsw i32 ${sz}, ${len32}")
+  if promo {
+    e.line("store i32 ${nsz}, ptr %bp_sz, align 4")
+  } else {
+    e.line("store i32 ${nsz}, ptr ${sp}, align 8, !tbaa !7")
+  }
+  e.line("br label %${done}")
+  e.block(slow)
+  if promo {
+    ll_buf_promo_flush(e)
+  }
+  ll_gc_frame_ensure(e)
+  e.line("call void @avant_buf_push_str(ptr ${b}, ptr ${s}) #2")
+  e.resync()
+  if promo {
+    b2 = e.value(args[0])
+    ll_buf_promo_load(e, b2)
+  }
+  e.line("br label %${done}")
+  e.block(done)
+  ""
+}
+
+// Inline fast path for String.starts_with (is_end = false) and
+// String.ends_with (is_end = true) lowered to avant_seq_find(..., 2|3).
+pub fn ll_str_affix(e: LlEmit, args: Array(MOperand), is_end: Bool): String {
+  e.need("avant_seq_find")
+  e.need("memcmp")
+  hay = e.value(args[0])
+  needle = e.value(args[2])
+  from = e.value(args[4])
+  mode = if is_end { "3" } else { "2" }
+  chk1 = e.part("saff1")
+  chk2 = e.part("saff2")
+  chk3 = e.part("saff3")
+  chk4 = e.part("saff4")
+  cmpb = e.part("saffc")
+  ret0 = e.part("saff0")
+  ret1 = e.part("saff1r")
+  slow = e.part("saffs")
+  done = e.part("saffd")
+  hn = e.tmp()
+  e.line("${hn} = icmp ne ptr ${hay}, null")
+  nn = e.tmp()
+  e.line("${nn} = icmp ne ptr ${needle}, null")
+  both = e.tmp()
+  e.line("${both} = and i1 ${hn}, ${nn}")
+  e.line("br i1 ${both}, label %${chk1}, label %${slow}")
+  e.block(chk1)
+  hv = ll_str_is_view(e, hay)
+  e.line("br i1 ${hv}, label %${slow}, label %${chk2}")
+  e.block(chk2)
+  nv = ll_str_is_view(e, needle)
+  e.line("br i1 ${nv}, label %${slow}, label %${chk3}")
+  e.block(chk3)
+  hh = e.tmp()
+  e.line("${hh} = getelementptr inbounds i8, ptr ${hay}, i64 -8")
+  hsz = e.tmp()
+  e.line("${hsz} = load i32, ptr ${hh}, align 8, !invariant.load !13, !range !14")
+  hw = e.tmp()
+  e.line("${hw} = zext i32 ${hsz} to i64")
+  hlen = e.tmp()
+  e.line("${hlen} = sub nuw nsw i64 ${hw}, 1")
+  nh = e.tmp()
+  e.line("${nh} = getelementptr inbounds i8, ptr ${needle}, i64 -8")
+  nsz = e.tmp()
+  e.line("${nsz} = load i32, ptr ${nh}, align 8, !invariant.load !13, !range !14")
+  nw = e.tmp()
+  e.line("${nw} = zext i32 ${nsz} to i64")
+  nlen = e.tmp()
+  e.line("${nlen} = sub nuw nsw i64 ${nw}, 1")
+  too_big = e.tmp()
+  e.line("${too_big} = icmp ugt i64 ${nlen}, ${hlen}")
+  e.line("br i1 ${too_big}, label %${ret0}, label %${chk4}")
+  e.block(chk4)
+  is_z = e.tmp()
+  e.line("${is_z} = icmp eq i64 ${nlen}, 0")
+  e.line("br i1 ${is_z}, label %${ret1}, label %${cmpb}")
+  e.block(cmpb)
+  hp = hay
+  if is_end {
+    off = e.tmp()
+    e.line("${off} = sub nuw nsw i64 ${hlen}, ${nlen}")
+    hp = e.tmp()
+    e.line("${hp} = getelementptr inbounds i8, ptr ${hay}, i64 ${off}")
+  }
+  mc = e.tmp()
+  e.line("${mc} = call i32 @memcmp(ptr ${hp}, ptr ${needle}, i64 ${nlen})")
+  eq = e.tmp()
+  e.line("${eq} = icmp eq i32 ${mc}, 0")
+  cv = e.tmp()
+  e.line("${cv} = zext i1 ${eq} to i64")
+  e.line("br label %${done}")
+  e.block(ret0)
+  e.line("br label %${done}")
+  e.block(ret1)
+  e.line("br label %${done}")
+  e.block(slow)
+  sr = e.tmp()
+  e.line("${sr} = call i64 @avant_seq_find(ptr ${hay}, i32 0, ptr ${needle}, i32 0, i64 ${from}, i32 ${mode}) nounwind willreturn nofree nosync memory(read)")
+  e.line("br label %${done}")
+  e.block(done)
+  res = e.tmp()
+  e.line("${res} = phi i64 [ ${cv}, %${cmpb} ], [ 0, %${ret0} ], [ 1, %${ret1} ], [ ${sr}, %${slow} ]")
+  res
+}
+
+// Inline helper returning the physical slot index (i32) for entry ent of
+// non-null AvantHash h (matches walk_slot in runtime/avant_hash.c).
+fn ll_hash_walk_slot(e: LlEmit, h: String, ent: String): String {
+  cp = e.tmp()
+  e.line("${cp} = getelementptr inbounds i8, ptr ${h}, i64 47")
+  comp = e.tmp()
+  e.line("${comp} = load i8, ptr ${cp}, align 1")
+  isc = e.tmp()
+  e.line("${isc} = icmp ne i8 ${comp}, 0")
+  bc = e.part("hwsc")
+  bo = e.part("hwso")
+  bd = e.part("hwsd")
+  e.line("br i1 ${isc}, label %${bc}, label %${bo}")
+  e.block(bc)
+  e.line("br label %${bd}")
+  e.block(bo)
+  capp = e.tmp()
+  e.line("${capp} = getelementptr inbounds i8, ptr ${h}, i64 28")
+  cap = e.tmp()
+  e.line("${cap} = load i32, ptr ${capp}, align 4")
+  cap64 = e.tmp()
+  e.line("${cap64} = zext i32 ${cap} to i64")
+  c3 = e.tmp()
+  e.line("${c3} = add nuw nsw i64 ${cap64}, 3")
+  ooff = e.tmp()
+  e.line("${ooff} = and i64 ${c3}, -4")
+  mp = e.tmp()
+  e.line("${mp} = getelementptr inbounds i8, ptr ${h}, i64 16")
+  meta = e.tmp()
+  e.line("${meta} = load ptr, ptr ${mp}, align 8")
+  ord = e.tmp()
+  e.line("${ord} = getelementptr inbounds i8, ptr ${meta}, i64 ${ooff}")
+  e64 = e.tmp()
+  e.line("${e64} = zext i32 ${ent} to i64")
+  ep = e.tmp()
+  e.line("${ep} = getelementptr inbounds i32, ptr ${ord}, i64 ${e64}")
+  os = e.tmp()
+  e.line("${os} = load i32, ptr ${ep}, align 4")
+  e.line("br label %${bd}")
+  e.block(bd)
+  slot = e.tmp()
+  e.line("${slot} = phi i32 [ ${ent}, %${bc} ], [ ${os}, %${bo} ]")
+  slot
+}
+
+// Inline fast path for avant_hash_walk(h, n) (runtime/avant_hash.c).
+// Preserves insertion order; when size == used (no tombstones), returns n
+// directly without touching the state array.
+pub fn ll_hash_walk(e: LlEmit, args: Array(MOperand)): String {
+  e.need_intrinsic("declare i1 @llvm.expect.i1(i1, i1)")
+  h = e.value(args[0])
+  n = e.value(args[1])
+  chk = e.part("hwchk")
+  chk_d = e.part("hwchkd")
+  dense = e.part("hwdense")
+  scan = e.part("hwscan")
+  c_pre = e.part("hwcp")
+  c_hdr = e.part("hwch")
+  c_hit = e.part("hwcf")
+  c_step = e.part("hwcs")
+  o_pre = e.part("hwop")
+  o_hdr = e.part("hwoh")
+  o_hit = e.part("hwof")
+  o_step = e.part("hwos")
+  none = e.part("hwnone")
+  done = e.part("hwdone")
+  hn = e.tmp()
+  e.line("${hn} = icmp ne ptr ${h}, null")
+  e.line("br i1 ${hn}, label %${chk}, label %${none}")
+  e.block(chk)
+  up = e.tmp()
+  e.line("${up} = getelementptr inbounds i8, ptr ${h}, i64 40")
+  used = e.tmp()
+  e.line("${used} = load i32, ptr ${up}, align 8")
+  capp = e.tmp()
+  e.line("${capp} = getelementptr inbounds i8, ptr ${h}, i64 28")
+  cap = e.tmp()
+  e.line("${cap} = load i32, ptr ${capp}, align 4")
+  ok_cap = e.tmp()
+  e.line("${ok_cap} = icmp ne i32 ${cap}, 0")
+  ok_ge = e.tmp()
+  e.line("${ok_ge} = icmp sge i32 ${n}, 0")
+  ok_lt = e.tmp()
+  e.line("${ok_lt} = icmp slt i32 ${n}, ${used}")
+  o1 = e.tmp()
+  e.line("${o1} = and i1 ${ok_cap}, ${ok_ge}")
+  ok = e.tmp()
+  e.line("${ok} = and i1 ${o1}, ${ok_lt}")
+  e.line("br i1 ${ok}, label %${chk_d}, label %${none}")
+  e.block(chk_d)
+  szp = e.tmp()
+  e.line("${szp} = getelementptr inbounds i8, ptr ${h}, i64 24")
+  sz = e.tmp()
+  e.line("${sz} = load i32, ptr ${szp}, align 8")
+  is_dense = e.tmp()
+  e.line("${is_dense} = icmp eq i32 ${sz}, ${used}")
+  de = e.tmp()
+  e.line("${de} = call i1 @llvm.expect.i1(i1 ${is_dense}, i1 true)")
+  e.line("br i1 ${de}, label %${dense}, label %${scan}")
+  e.block(dense)
+  e.line("br label %${done}")
+  e.block(scan)
+  mp = e.tmp()
+  e.line("${mp} = getelementptr inbounds i8, ptr ${h}, i64 16")
+  meta = e.tmp()
+  e.line("${meta} = load ptr, ptr ${mp}, align 8")
+  cp = e.tmp()
+  e.line("${cp} = getelementptr inbounds i8, ptr ${h}, i64 47")
+  comp = e.tmp()
+  e.line("${comp} = load i8, ptr ${cp}, align 1")
+  isc = e.tmp()
+  e.line("${isc} = icmp ne i8 ${comp}, 0")
+  e.line("br i1 ${isc}, label %${c_pre}, label %${o_pre}")
+  e.block(c_pre)
+  cc64 = e.tmp()
+  e.line("${cc64} = zext i32 ${cap} to i64")
+  cst = e.tmp()
+  e.line("${cst} = getelementptr inbounds i64, ptr ${meta}, i64 ${cc64}")
+  e.line("br label %${c_hdr}")
+  e.block(c_hdr)
+  ci = e.tmp()
+  cnext = e.tmp()
+  e.line("${ci} = phi i32 [ ${n}, %${c_pre} ], [ ${cnext}, %${c_step} ]")
+  ci64 = e.tmp()
+  e.line("${ci64} = zext i32 ${ci} to i64")
+  csp = e.tmp()
+  e.line("${csp} = getelementptr inbounds i8, ptr ${cst}, i64 ${ci64}")
+  csb = e.tmp()
+  e.line("${csb} = load i8, ptr ${csp}, align 1")
+  csm = e.tmp()
+  e.line("${csm} = and i8 ${csb}, 127")
+  clive = e.tmp()
+  e.line("${clive} = icmp eq i8 ${csm}, 1")
+  e.line("br i1 ${clive}, label %${c_hit}, label %${c_step}")
+  e.block(c_hit)
+  e.line("br label %${done}")
+  e.block(c_step)
+  e.line("${cnext} = add nsw i32 ${ci}, 1")
+  cmore = e.tmp()
+  e.line("${cmore} = icmp slt i32 ${cnext}, ${used}")
+  e.line("br i1 ${cmore}, label %${c_hdr}, label %${none}")
+  e.block(o_pre)
+  oc64 = e.tmp()
+  e.line("${oc64} = zext i32 ${cap} to i64")
+  oc3 = e.tmp()
+  e.line("${oc3} = add nuw nsw i64 ${oc64}, 3")
+  ooff = e.tmp()
+  e.line("${ooff} = and i64 ${oc3}, -4")
+  ord = e.tmp()
+  e.line("${ord} = getelementptr inbounds i8, ptr ${meta}, i64 ${ooff}")
+  e.line("br label %${o_hdr}")
+  e.block(o_hdr)
+  oi = e.tmp()
+  onext = e.tmp()
+  e.line("${oi} = phi i32 [ ${n}, %${o_pre} ], [ ${onext}, %${o_step} ]")
+  oi64 = e.tmp()
+  e.line("${oi64} = zext i32 ${oi} to i64")
+  op = e.tmp()
+  e.line("${op} = getelementptr inbounds i32, ptr ${ord}, i64 ${oi64}")
+  oslot = e.tmp()
+  e.line("${oslot} = load i32, ptr ${op}, align 4")
+  os64 = e.tmp()
+  e.line("${os64} = zext i32 ${oslot} to i64")
+  osp = e.tmp()
+  e.line("${osp} = getelementptr inbounds i8, ptr ${meta}, i64 ${os64}")
+  osb = e.tmp()
+  e.line("${osb} = load i8, ptr ${osp}, align 1")
+  olive = e.tmp()
+  e.line("${olive} = icmp slt i8 ${osb}, 0")
+  e.line("br i1 ${olive}, label %${o_hit}, label %${o_step}")
+  e.block(o_hit)
+  e.line("br label %${done}")
+  e.block(o_step)
+  e.line("${onext} = add nsw i32 ${oi}, 1")
+  omore = e.tmp()
+  e.line("${omore} = icmp slt i32 ${onext}, ${used}")
+  e.line("br i1 ${omore}, label %${o_hdr}, label %${none}")
+  e.block(none)
+  e.line("br label %${done}")
+  e.block(done)
+  res = e.tmp()
+  e.line("${res} = phi i32 [ -1, %${none} ], [ ${n}, %${dense} ], [ ${ci}, %${c_hit} ], [ ${oi}, %${o_hit} ]")
+  res
+}
+
+// Inline fast path for avant_hash_walk_key(h, e) (runtime/avant_hash.c).
+// Struct keys (AVANT_HASH_K_STRUCT = 0x40) delegate to the runtime.
+pub fn ll_hash_walk_key(e: LlEmit, args: Array(MOperand)): String {
+  e.need("avant_hash_walk_key")
+  h = e.value(args[0])
+  ent = e.value(args[1])
+  dp = e.tmp()
+  e.line("${dp} = getelementptr inbounds i8, ptr ${h}, i64 32")
+  desc = e.tmp()
+  e.line("${desc} = load i32, ptr ${dp}, align 8")
+  sb = e.tmp()
+  e.line("${sb} = and i32 ${desc}, 64")
+  iss = e.tmp()
+  e.line("${iss} = icmp ne i32 ${sb}, 0")
+  fast = e.part("hwkf")
+  slow = e.part("hwks")
+  done = e.part("hwkd")
+  e.line("br i1 ${iss}, label %${slow}, label %${fast}")
+  e.block(fast)
+  slot = ll_hash_walk_slot(e, h, ent)
+  kp = e.tmp()
+  e.line("${kp} = load ptr, ptr ${h}, align 8")
+  kwp = e.tmp()
+  e.line("${kwp} = getelementptr inbounds i8, ptr ${h}, i64 44")
+  kw = e.tmp()
+  e.line("${kw} = load i8, ptr ${kwp}, align 4")
+  kw64 = e.tmp()
+  e.line("${kw64} = zext i8 ${kw} to i64")
+  s64 = e.tmp()
+  e.line("${s64} = zext i32 ${slot} to i64")
+  off = e.tmp()
+  e.line("${off} = mul nuw nsw i64 ${s64}, ${kw64}")
+  fr = e.tmp()
+  e.line("${fr} = getelementptr inbounds i8, ptr ${kp}, i64 ${off}")
+  fend = e.part("hwkfe")
+  e.line("br label %${fend}")
+  e.block(fend)
+  e.line("br label %${done}")
+  e.block(slow)
+  sr = e.tmp()
+  e.line("${sr} = call ptr @avant_hash_walk_key(ptr ${h}, i32 ${ent})")
+  e.line("br label %${done}")
+  e.block(done)
+  res = e.tmp()
+  e.line("${res} = phi ptr [ ${fr}, %${fend} ], [ ${sr}, %${slow} ]")
+  res
+}
+
+// Inline fast path for avant_hash_walk_val(h, e) (runtime/avant_hash.c).
+pub fn ll_hash_walk_val(e: LlEmit, args: Array(MOperand)): String {
+  h = e.value(args[0])
+  ent = e.value(args[1])
+  slot = ll_hash_walk_slot(e, h, ent)
+  vp = e.tmp()
+  e.line("${vp} = getelementptr inbounds i8, ptr ${h}, i64 8")
+  vals = e.tmp()
+  e.line("${vals} = load ptr, ptr ${vp}, align 8")
+  vsp = e.tmp()
+  e.line("${vsp} = getelementptr inbounds i8, ptr ${h}, i64 46")
+  vs = e.tmp()
+  e.line("${vs} = load i8, ptr ${vsp}, align 2")
+  vs64 = e.tmp()
+  e.line("${vs64} = zext i8 ${vs} to i64")
+  s64 = e.tmp()
+  e.line("${s64} = zext i32 ${slot} to i64")
+  off = e.tmp()
+  e.line("${off} = shl i64 ${s64}, ${vs64}")
+  res = e.tmp()
+  e.line("${res} = getelementptr inbounds i8, ptr ${vals}, i64 ${off}")
+  res
 }
 
 // Inline fast path for avant_buf_push_slice(b, s, start, stop): when b and s

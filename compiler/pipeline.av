@@ -13,7 +13,7 @@ import prelude_src
 import expand
 import checker
 import typed_ir
-import re2c_pat
+import regex_pat
 import regex_dfa
 import mir.ir
 import mir.lower
@@ -39,7 +39,7 @@ import std.process
 
 pub class IrBox {
   pub ok: Bool = false
-  pub re2c_obj: String = ""
+  pub dfa_obj: String = ""
   std_objects: Array(String) = []
   std_flags: Array(String) = []
   // The C the project's manifests ask for (its own and its dependencies'),
@@ -106,7 +106,7 @@ pub fn process_run_split(path: String, args: Array(String), out: String, err: St
   fs_rt.avant_process_run_split(path, args, out, err)
 }
 
-// A tool the compiler runs (cc, re2c, the bind helper, git): stdin is
+// A tool the compiler runs (cc, the bind helper, git): stdin is
 // /dev/null, never the compiler's own (a tool that reads a
 // non-terminal stdin would take the user's input or hang on a socket).
 pub fn tool_run(path: String, args: Array(String)): Int {
@@ -453,12 +453,12 @@ pub fn compile_program(src: Source, program: Program, cov_map: String, cpu: Int)
     diag_puts(err)
     return IrBox.new(false)
   }
-  // The literal regex patterns re2c can match. A pattern whose scanner
-  // re2c warns about stays on PCRE2 (compile_re2c), and the others are
+  // The literal regex patterns the DFA scanner can match. A pattern whose scanner
+  // the DFA scanner warns about stays on PCRE2 (compile_dfa), and the others are
   // generated again without it, once.
-  plan = re2c_plan(program)
+  plan = dfa_plan(program)
   if plan.count > 0 {
-    built = compile_re2c(plan)
+    built = compile_dfa(plan)
     if built.bad.size > 0 {
       skip = Hash(String, String).new()
       for id, why in built.bad {
@@ -466,20 +466,20 @@ pub fn compile_program(src: Source, program: Program, cov_map: String, cpu: Int)
           skip[plan.keys[id - 1]] = why
         }
       }
-      plan = re2c_plan(program, skip)
-      built = Re2cBuild.new()
+      plan = dfa_plan(program, skip)
+      built = DfaBuild.new()
       if plan.count > 0 {
-        built = compile_re2c(plan)
+        built = compile_dfa(plan)
         if built.bad.size > 0 {
-          diag_puts("re2c: the scanners warned again without the patterns re2c warned about: every literal pattern stays on PCRE2")
+          diag_puts("dfa: the scanners warned again without the patterns the DFA scanner warned about: every literal pattern stays on PCRE2")
           built.obj = ""
         }
       }
     }
     if built.obj.size > 0 {
-      program.re2c_ids = plan.ids
-      program.re2c_groups = plan.groups
-      program.re2c_obj = built.obj
+      program.dfa_ids = plan.ids
+      program.dfa_groups = plan.groups
+      program.dfa_obj = built.obj
     }
   }
   for note in plan.notes {
@@ -572,7 +572,7 @@ pub fn compile_program_llvm(src: Source, program: Program, symbols: SymbolTable,
   }
   box = IrBox.new(true)
   box.mir = low.module
-  box.re2c_obj = program.re2c_obj
+  box.dfa_obj = program.dfa_obj
   fill_std_link(program, box)
   box
 }
@@ -1106,21 +1106,22 @@ pub fn run_cc(args: Array(String)): Int {
   tool_run("/usr/bin/env", wrapped)
 }
 
-// What compile_re2c made: the scanners' object ("" when there is none),
-// and the scanners re2c warned about, by id, with its first message.
-pub class Re2cBuild {
+// What compile_dfa made: the scanners' object ("" when there is none),
+// and the scanners the DFA scanner warned about, by id, with its first message.
+pub class DfaBuild {
   pub obj: String = ""
   pub bad: Hash(Int, String) = Hash(Int, String).new()
 }
 
-// The scanner id (avant_re2c_find_ID) whose lines hold each line of the
+// The scanner id (avant_dfa_find_ID) whose lines hold each line of the
 // generated source, 0 for a line outside every scanner: by 1-based line.
-pub fn re2c_line_owners(src: String): Array(Int) {
+pub fn dfa_line_owners(src: String): Array(Int) {
+  hdr = "static int32_t avant_dfa_find_"
   owners: Array(Int) = [0]
   cur = 0
   for line in src.split("\n") {
-    if line.starts_with("static int32_t avant_re2c_find_") {
-      rest = line[31..]
+    if line.starts_with(hdr) {
+      rest = line[hdr.size..]
       k = 0
       while k < rest.size && rest[k] >= 48 && rest[k] <= 57 {
         k += 1
@@ -1136,10 +1137,10 @@ pub fn re2c_line_owners(src: String): Array(Int) {
   owners
 }
 
-// Reads re2c's messages (PATH:LINE:COL: warning: ... or error: ...) into
+// Reads the DFA scanner's messages (PATH:LINE:COL: warning: ... or error: ...) into
 // build.bad by the scanner each line falls in; false when a message names
-// no scanner (then no pattern can be kept on re2c).
-pub fn re2c_read_warnings(text: String, re_path: String, owners: Array(Int), build: Re2cBuild): Bool {
+// no scanner (then no pattern can be kept on the DFA scanner).
+pub fn dfa_read_warnings(text: String, re_path: String, owners: Array(Int), build: DfaBuild): Bool {
   prefix = "${re_path}:"
   for line in text.split("\n") {
     if !(line.contains(": warning: ") || line.contains(": error: ")) {
@@ -1163,39 +1164,39 @@ pub fn re2c_read_warnings(text: String, re_path: String, owners: Array(Int), bui
     }
     at = line.index_of(": warning: ") ?? (line.index_of(": error: ") ?? 0)
     why = line[at + 2..]
-    build.bad[id] = "re2c ${why}"
+    build.bad[id] = "dfa ${why}"
   }
   true
 }
 
-pub fn compile_re2c(plan: Re2cPlan): Re2cBuild {
-  build = Re2cBuild.new()
+pub fn compile_dfa(plan: DfaPlan): DfaBuild {
+  build = DfaBuild.new()
   src = plan.src
   base = "${tmp_new_dir()}/regex_scan"
   re_path = "${base}.in"
   c_path = "${base}.c"
   _ = fs.write(re_path, src) else e {
-    diag_puts("re2c: ${e.message()}")
+    diag_puts("dfa: ${e.message()}")
     return build
   }
   err_buf = Buf.new()
   c_src = regex_dfa_generate(src, re_path, err_buf)
   text = err_buf.to_s()
   if text.contains(": warning: ") || text.contains(": error: ") {
-    if re2c_read_warnings(text, re_path, re2c_line_owners(src), build) && build.bad.size > 0 {
+    if dfa_read_warnings(text, re_path, dfa_line_owners(src), build) && build.bad.size > 0 {
       return build
     }
-    diag_puts("re2c: generator warned outside a pattern's scanner, every literal pattern stays on PCRE2")
+    diag_puts("dfa: generator warned outside a pattern's scanner, every literal pattern stays on PCRE2")
     diag_puts(text)
     build.bad.clear()
     return build
   }
   if c_src.size == 0 {
-    diag_puts("re2c: generator failed, pattern stays on PCRE2")
+    diag_puts("dfa: generator failed, pattern stays on PCRE2")
     return build
   }
   _ = fs.write(c_path, c_src) else e {
-    diag_puts("re2c: ${e.message()}")
+    diag_puts("dfa: ${e.message()}")
     return build
   }
   obj = "${base}.o"
@@ -1214,7 +1215,7 @@ pub fn compile_re2c(plan: Re2cPlan): Re2cBuild {
   cc.push(c_path)
   code = run_cc(cc)
   if code != 0 {
-    diag_puts("re2c: C compile failed, pattern stays on PCRE2")
+    diag_puts("dfa: C compile failed, pattern stays on PCRE2")
     return build
   }
   build.obj = obj

@@ -29,7 +29,7 @@
 #   avant/       the tree (`git archive`), its runtime, B and C' built by
 #                tools/letters.sh with this checkout's copy of the tree's
 #                seed (the tree's letters.sh's default_seed, or
-#                LETTERS_SEED; linked) and bin/re2c (copied)
+#                LETTERS_SEED; linked)
 #   ll.tsv       every program of the corpus (examples/, tests/fixtures/,
 #                tests/cases/, tests/probe_matrix.av, compiler/main.av)
 #                through C''s `__emit-ll`: tools/ll-digests.sh's lines,

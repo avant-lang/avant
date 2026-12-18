@@ -88,9 +88,9 @@ fn main: Int {
     _ = fs.write(p, "import std.regex\n\nfn main {\n  r1 = switch regex.Regex.compile(\"{1,2}\") {\n    case r: regex.Regex {\n      r.close()\n      \"ok\"\n    }\n    case regex.RegexError {\n      \"err\"\n    }\n  }\n  r2 = switch regex.Regex.compile(\"a+{2}\") {\n    case r: regex.Regex {\n      r.close()\n      \"ok\"\n    }\n    case regex.RegexError {\n      \"err\"\n    }\n  }\n  r3 = switch regex.Regex.compile(\"a{2}{3}\") {\n    case r: regex.Regex {\n      r.close()\n      \"ok\"\n    }\n    case regex.RegexError {\n      \"err\"\n    }\n  }\n  puts(\"\${r1}:\${r2}:\${r3}\")\n}\n")
     if comp = process.output(compiler, ["compile", p, bin, "--debug"]) {
       t.check_eq(comp.status, 0, "re_bare_brace_quant compiles: ${comp.stderr}")
-      t.check(comp.stderr.contains("re2c: pattern stays on PCRE2 (bare quantifier): {1,2}"), "{1,2} stays on PCRE2: ${comp.stderr}")
-      t.check(comp.stderr.contains("re2c: pattern stays on PCRE2 (bare quantifier): a+{2}"), "a+{2} stays on PCRE2: ${comp.stderr}")
-      t.check(comp.stderr.contains("re2c: pattern stays on PCRE2 (bare quantifier): a{2}{3}"), "a{2}{3} stays on PCRE2: ${comp.stderr}")
+      t.check(comp.stderr.contains("dfa: pattern stays on PCRE2 (bare quantifier): {1,2}"), "{1,2} stays on PCRE2: ${comp.stderr}")
+      t.check(comp.stderr.contains("dfa: pattern stays on PCRE2 (bare quantifier): a+{2}"), "a+{2} stays on PCRE2: ${comp.stderr}")
+      t.check(comp.stderr.contains("dfa: pattern stays on PCRE2 (bare quantifier): a{2}{3}"), "a{2}{3} stays on PCRE2: ${comp.stderr}")
     } else _ {
       t.fail("failed to invoke compiler for re_bare_brace_quant")
     }
@@ -111,9 +111,9 @@ fn main: Int {
     _ = fs.write(p, "import std.regex\n\nfn main {\n  r1 = switch regex.Regex.compile(\"[0-[:digit:]]\") {\n    case r: regex.Regex {\n      r.close()\n      \"ok\"\n    }\n    case regex.RegexError {\n      \"err\"\n    }\n  }\n  r2 = switch regex.Regex.compile(\"[0-[.a.]]\") {\n    case r: regex.Regex {\n      r.close()\n      \"ok\"\n    }\n    case regex.RegexError {\n      \"err\"\n    }\n  }\n  r3 = switch regex.Regex.compile(\"[0-[=a=]]\") {\n    case r: regex.Regex {\n      r.close()\n      \"ok\"\n    }\n    case regex.RegexError {\n      \"err\"\n    }\n  }\n  puts(\"\${r1}:\${r2}:\${r3}\")\n}\n")
     if comp = process.output(compiler, ["compile", p, bin, "--debug"]) {
       t.check_eq(comp.status, 0, "re_posix_range_hi compiles: ${comp.stderr}")
-      t.check(comp.stderr.contains("re2c: pattern stays on PCRE2 (POSIX class): [0-[:digit:]]"), "[0-[:digit:]] stays on PCRE2: ${comp.stderr}")
-      t.check(comp.stderr.contains("re2c: pattern stays on PCRE2 (POSIX class): [0-[.a.]]"), "[0-[.a.]] stays on PCRE2: ${comp.stderr}")
-      t.check(comp.stderr.contains("re2c: pattern stays on PCRE2 (POSIX class): [0-[=a=]]"), "[0-[=a=]] stays on PCRE2: ${comp.stderr}")
+      t.check(comp.stderr.contains("dfa: pattern stays on PCRE2 (POSIX class): [0-[:digit:]]"), "[0-[:digit:]] stays on PCRE2: ${comp.stderr}")
+      t.check(comp.stderr.contains("dfa: pattern stays on PCRE2 (POSIX class): [0-[.a.]]"), "[0-[.a.]] stays on PCRE2: ${comp.stderr}")
+      t.check(comp.stderr.contains("dfa: pattern stays on PCRE2 (POSIX class): [0-[=a=]]"), "[0-[=a=]] stays on PCRE2: ${comp.stderr}")
     } else _ {
       t.fail("failed to invoke compiler for re_posix_range_hi")
     }

@@ -505,11 +505,19 @@ static void young_start_end(void) {
   }
 }
 
-/* The start phase (YOUNG_BYTES_START): a young large object as large as
- * the budget ends it (gc_los_alloc). */
+/* The start phase (YOUNG_BYTES_START): a young large object at least as large
+ * as the budget raises it gradually to min(bytes * 1.25, dflt) (gc_los_alloc). */
 void gc_young_start_large(uint64_t bytes) {
   if (!gc_heap.set.young_fixed && bytes >= avant_young_bytes) {
-    young_start_end();
+    uint64_t dflt = TUNE(dflt, YOUNG_BYTES_DEFAULT);
+    uint64_t want = bytes >= dflt ? dflt : bytes + (bytes >> 2);
+    if (want < bytes || want > dflt) {
+      want = dflt;
+    }
+    if (want > avant_young_bytes) {
+      avant_young_bytes = want;
+      gc_heap.ctr.size.grows++;
+    }
   }
 }
 
@@ -527,6 +535,11 @@ void gc_young_start_large(uint64_t bytes) {
  * the phase. */
 static int young_start_size(uint64_t used, uint64_t surv, uint64_t h, int budget) {
   uint64_t dflt = TUNE(dflt, YOUNG_BYTES_DEFAULT);
+  uint64_t prev = avant_young_bytes;
+  uint64_t nt = 0;
+  uint64_t per_t = 2ull * BLOCK_SIZE;
+  uint64_t tfloor;
+  ThreadReg *t;
   if (avant_young_bytes >= dflt) {
     return 0;
   }
@@ -544,12 +557,29 @@ static int young_start_size(uint64_t used, uint64_t surv, uint64_t h, int budget
     young_start_end();
     return 0;
   }
+  /* Scale the start-phase floor with registered mutator threads (2 blocks
+   * each, capped at the default) so many-thread workloads such as HTTP servers
+   * do not thrash stop-the-world collections against a 256 KiB nursery. */
+  for (t = gc_heap.threads; t; t = t->next) {
+    nt++;
+  }
+  tfloor = nt > dflt / per_t ? dflt : nt * per_t;
+  if (tfloor > avant_young_bytes) {
+    avant_young_bytes = tfloor;
+  }
   if (budget && surv * 8 > used) {
-    uint64_t want = surv * 8;
+    uint64_t want = surv * 2 > used ? dflt : surv * 8;
     if (want < avant_young_bytes * 2) {
       want = avant_young_bytes * 2;
     }
-    avant_young_bytes = want > dflt ? dflt : want;
+    if (want > dflt) {
+      want = dflt;
+    }
+    if (want > avant_young_bytes) {
+      avant_young_bytes = want;
+    }
+  }
+  if (avant_young_bytes > prev) {
     gc_heap.ctr.size.grows++;
   }
   if (h > avant_young_bytes) {
@@ -1317,12 +1347,15 @@ void gc_maybe_collect_large(uint64_t need, int already_collected) {
   if (gc_thread.collecting || gc_thread.nogc || gc_thread.hold || gc_heap.set.nursery_off) {
     return;
   }
-  if (need < avant_young_bytes || gc_heap.large_bytes == 0) {
+  uint64_t yl_new = gc_heap.young_large_new;
+  int yl_over = gc_heap.young_large >= (1024ull * 1024ull) &&
+                (yl_new >= avant_young_bytes || need >= avant_young_bytes - yl_new);
+  if (gc_heap.large_bytes == 0 || (need < avant_young_bytes && !yl_over)) {
     return;
   }
   if (gc_heap.mature_since_full > 0 && gc_heap.mature_since_full + need >= gc_heap.full_trigger) {
     gc_collect(GC_FULL, 1, GC_WHY_TRIGGER);
-  } else if (!already_collected && gc_heap.young_large > 0 && need >= avant_young_bytes) {
+  } else if (!already_collected && gc_heap.young_large > 0 && (need >= avant_young_bytes || yl_over)) {
     gc_collect(GC_YOUNG, 1, GC_WHY_BUDGET);
     if (gc_heap.mature_since_full > 0 && gc_heap.mature_since_full + need >= gc_heap.full_trigger) {
       gc_collect(GC_FULL, 1, GC_WHY_TRIGGER);

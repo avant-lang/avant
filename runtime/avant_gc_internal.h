@@ -86,7 +86,7 @@
  * the start bits (gc_object_payload). A frame slot of a Ptr or an
  * address (compiler/mir/types.av, words: a root word, never a heap
  * reference word) may hold any value C gave it, a small handle among
- * them (std.regex keeps an re2c scanner's number in a Ptr(Void)): the
+ * them (std.regex keeps a DFA scanner's number in a Ptr(Void)): the
  * lookups take every root word as an integer until the range test
  * passes it.
  *
@@ -201,7 +201,7 @@ _Static_assert(SCALAR_LOS_MIN == AVANT_GC_BYTES_LARGE, "avant_gc.h's large Bytes
  * Base64::Decode 7.8 -> 4.7). START_PROM_BYTES: the promotion that ends
  * the phase. */
 #ifndef YOUNG_BYTES_START
-#define YOUNG_BYTES_START (1ull * 1024ull * 1024ull)
+#define YOUNG_BYTES_START (256ull * 1024ull)
 #endif
 #ifndef START_PROM_BYTES
 #define START_PROM_BYTES (1ull * 1024ull * 1024ull)
@@ -1643,11 +1643,11 @@ typedef struct GcHeap {
   /* Set while a no-GC region takes a block past the heap limit. */
   int over_limit;
 
-  /* avant_gc_los.c. Up to 4 dead young large buffers (capped at 4 MiB total),
+  /* avant_gc_los.c. Up to 2 dead young large buffers (capped at 1 MiB total),
    * matched by page-run count on reuse: their pages stay allocated, start bits
    * clear (no lookup finds them). */
-#define LOS_SPARE_MAX 4
-#define LOS_SPARE_BUDGET (4u * 1024u * 1024u)
+#define LOS_SPARE_MAX 2
+#define LOS_SPARE_BUDGET (1024u * 1024u)
   AvantHeader *los_spares[LOS_SPARE_MAX];
   int los_spare_n;
   uint64_t los_spare_bytes;
@@ -1658,6 +1658,10 @@ typedef struct GcHeap {
    * collection frees the ones the mark does not reach. Their bytes are
    * also counted in avant_nursery_held, the one young budget. */
   uint64_t young_large;
+  /* Young large bytes allocated or extended since the last young/full
+   * collection, so live young-large survivors cannot re-trigger a collection
+   * on every subsequent small-LOS allocation. */
+  uint64_t young_large_new;
   int young_large_n;
   /* The young-allocation clock: young bytes
    * allocated before the last collection (young_clock), and the young

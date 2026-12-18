@@ -4807,7 +4807,7 @@ Each module is imported on its own and links only its own C library: a program t
 | [`std.msgpack`](#stdmsgpack) | pure-Avant MessagePack streaming `Packer`/`Unpacker` and bounded DOM `parse` | pure Avant (zero C dependencies) |
 | [`std.zlib`](#stdzlib) | `Bytes.compress`, `Bytes.uncompress` | zlib |
 | [`std.lz4`](#stdlz4) | LZ4 frame and raw block `compress`/`decompress` | pure Avant (LZ4 frame spec v1.6.4 + XXH32) |
-| [`std.base64`](#stdbase64) | `Bytes.to_base64`, `Bytes.from_base64`, and the URL-safe `to_base64_url`, `from_base64_url` | the aklomp Base64 codec |
+| [`std.base64`](#stdbase64) | `Bytes.to_base64`, `Bytes.from_base64`, and the URL-safe `to_base64_url`, `from_base64_url` | pure-Avant AVX2/SSSE3 Base64 codec |
 | `std.hex` | `hex.encode(b)`, `hex.encode_upper(b)`, `hex.decode(s)` (`Bytes \| HexError`) | pure Avant hexadecimal codec |
 | `std.float_fmt` | `float_fmt.format(v)`, `float_fmt.format_into(dst, v)` | pure Avant shortest-roundtrip `Float64` formatter (Zmij algorithm) |
 | `std.io` | `io.flush_stdout()`, `io.flush_stderr()` | standard stream flushing (for piped/line-delimited IPC) |
@@ -4815,7 +4815,7 @@ Each module is imported on its own and links only its own C library: a program t
 | [`std.net`](#stdnet) | `TcpConn`, `TcpListener`, `UnixConn`, `UnixListener` | blocking TCP and Unix sockets, zero OpenSSL |
 | [`std.path`](#stdpath) | `join`, `join_all`, `dirname`, `basename`, `ext`, `clean`, `is_abs` | pure Avant POSIX path helpers |
 | [`std.log`](#stdlog) | `Level`, `Logger` | structured text and JSON-lines logging with UTC timestamps |
-| [`std.digest`](#stddigest) | `crc32`, `sha256`, `xxh3_64`, `xxh3_128`, `blake3`, `blake3_keyed`, `blake3_derive_key` | hardware-accelerated CRC-32 and SHA-256, vendored xxHash3 and BLAKE3 |
+| [`std.digest`](#stddigest) | `crc32`, `crc32_range`, `sha256`, `xxh3_64`, `xxh3_128`, `blake3`, `blake3_keyed`, `blake3_derive_key` | pure-Avant SIMD CRC-32 (PCLMULQDQ), SHA-256 (SHA-NI), XXH3, and BLAKE3 |
 | [`std.crypto`](#stdcrypto) | `crypto.hmac_sha256(key, data)`, `crypto.hmac_sha256_hex`, `crypto.constant_time_eq` | `std.digest`'s hardware-accelerated SHA-256 |
 | [`std.bits`](#stdbits) | `bits.mul`, `bits.add`, `bits.sub`, `bits.div` on 128 bits in two words, `bits.rotate_left`, `bits.reverse`, `bits.reverse_bytes`, `bits.len` | the CPU's instructions, through LLVM's |
 | [`std.time`](#stdtime) | `time.now()`, `t.iso()`, `time.Time.parse_iso(s)`, `time.sleep_ms(ms)` | the system clock |
@@ -4981,7 +4981,7 @@ fn main {
 }
 ```
 
-Compiling it prints `re2c: pattern stays on PCRE2 (...)` on stderr (**Two engines**, below).
+Compiling it prints `dfa: pattern stays on PCRE2 (...)` on stderr (**Two engines**, below).
 
 | Call | Parameters | Result | Errors | Note |
 | --- | --- | --- | --- | --- |
@@ -5004,7 +5004,7 @@ Compiling it prints `re2c: pattern stays on PCRE2 (...)` on stderr (**Two engine
 
 **At a limit a match is never "no match"**: `find`, `count`, `replace`, `split` and `matches` trap with the operation and PCRE2's reason (`avant runtime: regex.Regex.replace: match limit exceeded (PCRE2 error -47)`), and their `try_` twins (`try_find`, `try_count`, `try_replace`, `try_replace_into`, `try_split`, `try_matches`) return a `RegexError`. Server code, and any code that matches a pattern or a text from outside, sets the limits and uses the `try_` forms: one request must not end the program.
 
-**Two engines.** The compiler's built-in DFA/PikeVM scanner generator compiles a string-literal pattern with at most one capture group and no named groups directly to native C (no external `re2c` binary required). Any other pattern runs on PCRE2's JIT, except a pattern whose compiled form is larger than 4 KiB or that holds a lookaround assertion under a repeat (`(?=a)+`, `(?:(?!x).)*`): PCRE2's interpreter matches those, with the same answers and limits, because the JIT's compile time grows faster than such patterns (a 22-byte one took 2.7 s), so a pattern from outside the program cannot hold `compile` for long. A literal one (with a literal `caseless`, if given) that falls back gets a note on stderr, so `avant run`'s stdout stays the program's. PCRE2 backtracks: adversarial patterns and texts can be catastrophic.
+**Two engines.** The compiler's built-in DFA/PikeVM scanner generator compiles a string-literal pattern with at most one capture group and no named groups directly to native C (no external binary required). Any other pattern runs on PCRE2's JIT, except a pattern whose compiled form is larger than 4 KiB or that holds a lookaround assertion under a repeat (`(?=a)+`, `(?:(?!x).)*`): PCRE2's interpreter matches those, with the same answers and limits, because the JIT's compile time grows faster than such patterns (a 22-byte one took 2.7 s), so a pattern from outside the program cannot hold `compile` for long. A literal one (with a literal `caseless`, if given) that falls back gets a note on stderr, so `avant run`'s stdout stays the program's. PCRE2 backtracks: adversarial patterns and texts can be catastrophic.
 
 ### std.http
 
@@ -5065,8 +5065,8 @@ fn main {
 | `every(ms, () { ... })` | `ms: Int` (1 or more), a lambda | the `Server` | a period under 1 traps (`avant runtime: http.Server.every(0): a period is 1 ms or more`); nothing else: every timer of a server shares the one system timer `http.listen` made, so `every` needs no descriptor and cannot fail | runs every `ms` while serving, the first time `ms` after `serve` starts, on the server's first loop thread; each period is counted from the last deadline, so the timer does not drift, and periods missed while the loop was busy (a slow handler) are skipped, not run in a burst; timers due together run in the order `every` was called; like a handler it must not block, and a trap in it is printed and the server goes on |
 | `on_close(() { ... })` | a lambda | the `Server` | as a route | runs once when the server stops, on the thread that called `serve`, after its loops stopped and before `serve` returns (in `close` for a server never served); hooks run in their order |
 | a handler, `(req) { ... }` | a `Request` | a `Response` | — | the fields `method` and `path`; `req.query()`, the raw query (`String?`, without the `?`); `req.header(name)`, a header's first value (`String?`, any case); `req.headers()`, all of them; `req.body()`, the body (`Bytes`), and `req.body_text()`, the body as text (`String?`, `nil` when it is not UTF-8); `req.peer()`, the peer's address (`"127.0.0.1"`, `"::1"`; an IPv4-mapped address as IPv4; no port). **A request's headers and peer are read while its handler runs**: they stay in the connection's buffer, and the first read builds the header set (a handler that reads none allocates nothing for them); once the handler has returned, that buffer holds the next requests, so a read then traps (`avant runtime: http.Request.header(name) after the request's handler returned: …`, naming the program's call). A request handed to a task takes them first (`hs = req.headers()`, `who = req.peer()` before the `spawn`); a request from `Request.build` keeps its own |
-| `http.Response.text(body, status = 200)`, `http.Response.bytes(body, status = 200)`, `http.Response.empty(status = 204)` | `body`: a `String`, `Bytes`; `status: Int` | a `Response` | a `status` outside 200 to 599 traps when written (`avant runtime: a response's status 99 is not 200 to 599: …`): a 1xx is an interim answer, never a handler's (the WebSocket upgrade's 101 is the server's) | `empty` builds a body-less response without a `Content-Type` header; the server sets `Content-Length` (omitted on `204` and `304` per RFC 9110), standard REST reason phrases (`201 Created`, `204 No Content`, `401 Unauthorized`, `422 Unprocessable Content`, `429 Too Many Requests`, etc.), and `Connection` |
-| `.header(name, value)` | `name`, `value: String` | the `Response` | a header name must be a token (letters, digits, RFC 9110's punctuation) and its value hold no control character but tab, or it traps (`avant runtime: http.Response.header value of X-A holds a control character (byte 13 at 1): …`) | check request text before putting it in a header. A `Content-Type` replaces the one `text` or `bytes` set (an empty value sends none): a response has one |
+| `http.Response.text(body, status = 200)`, `http.Response.json(body, status = 200)`, `http.Response.bytes(body, status = 200)`, `http.Response.empty(status = 204)` | `body`: a `String`, `Bytes`; `status: Int` | a `Response` | a `status` outside 200 to 599 traps when written (`avant runtime: a response's status 99 is not 200 to 599: …`): a 1xx is an interim answer, never a handler's (the WebSocket upgrade's 101 is the server's) | `json` sets `Content-Type: application/json`; `empty` builds a body-less response without a `Content-Type` header; the server sets `Content-Length` (omitted on `204` and `304` per RFC 9110), standard REST reason phrases (`201 Created`, `204 No Content`, `401 Unauthorized`, `422 Unprocessable Content`, `429 Too Many Requests`, etc.), and `Connection` |
+| `.header(name, value)` | `name`, `value: String` | the `Response` | a header name must be a token (letters, digits, RFC 9110's punctuation) and its value hold no control character but tab, or it traps (`avant runtime: http.Response.header value of X-A holds a control character (byte 13 at 1): …`) | check request text before putting it in a header. A `Content-Type` replaces the one `text`, `json` or `bytes` set (an empty value sends none): a response has one |
 | `get(name)`, `has(name)`, `get_all(name)`, `count`, `name_at(i)`, `value_at(i)` | `name: String`, `i: Int` | `String?`, `Bool`, `Array(String)`, `Int`, `String?`, `String?` | — | **headers**, on `req.headers()` and `resp.headers()`: a response's are those received, or for one built in code those it will send (its `Content-Type` first; `Content-Length` and `Connection` are the server's); `for name, value in req.headers() { ... }` walks a `Headers` value in wire order, duplicates included |
 | `req.param(name)`, `req.params()`, `http.Params.parse(text)` | `name`, `text: String` | `String?`, a `Params` | — | **query parameters**, decoded as a form is (`+` a space, `%XX` a byte, a `%` without two hex digits kept, bytes that are not UTF-8 read as U+FFFD, one for each maximal subpart of an invalid sequence, as the WHATWG decoder reads them); names exact, order and repeats kept. A `Params` has `get`, `has`, `get_all`, `count`, `name_at`, `value_at` as headers do; `http.Params.parse(req.body_text() ?? "")` reads a form body |
 | `http.decode_component(text)` | `text: String` | `String` | — | a path segment percent-decoded (`+` stays `+`), for a router |
@@ -5609,6 +5609,7 @@ fn main {
 | --- | --- | --- | --- | --- |
 | `bytes.compress` | — | `Bytes \| ZlibError` | `ZlibError` | |
 | `bytes.gzip_compress` | — | `Bytes \| ZlibError` | `ZlibError` | RFC 1952 gzip |
+| `bytes.compress_parallel`, `bytes.gzip_compress_parallel` | — | `Bytes \| ZlibError` | `ZlibError` | parallel zlib / single-member RFC 1952 gzip using independent 256 KiB DEFLATE chunks joined at `SYNC_FLUSH` boundaries with combined Adler-32 / CRC-32; inputs under 512 KiB run sequentially |
 | `bytes.gzip_uncompress` | — | `Bytes \| ZlibError` | `ZlibError` | RFC 1952 gzip |
 | `bytes.deflate_raw(window_bits = 15)`, `bytes.deflate_raw_sync(window_bits = 15)` | `window_bits: Int` (`8..15`) | `Bytes \| ZlibError` | `ZlibError` | raw DEFLATE (RFC 1951); `deflate_raw_sync` terminates with a non-final `SYNC_FLUSH` empty stored block ending in `0x00, 0x00, 0xff, 0xff` (RFC 7692) |
 | `bytes.inflate_raw(max_size = 16777216, window_bits = 15)`, `bytes.inflate_raw_sync(dict = "".bytes, max_size = 16777216, window_bits = 15)` | optional `dict: Bytes`, `max_size: Int`, `window_bits: Int` (`8..15`) | `Bytes \| ZlibError` | `ZlibError` (`too_large` / `invalid_data`) | raw DEFLATE decompression; `inflate_raw_sync` decodes a stripped `SYNC_FLUSH` message with an optional preset sliding-window dictionary |
@@ -5734,6 +5735,8 @@ fn main {
 | --- | --- | --- | --- | --- |
 | `digest.crc32(data)` | `data: Bytes` | `UInt32` | — | zlib's, gzip's and PNG's CRC-32 (the reflected polynomial `0xEDB88320`) |
 | `digest.crc32_update(crc, data)` | `crc: UInt32`, `data: Bytes` | `UInt32` | — | the CRC of the bytes `crc` covered followed by `data`: a stream's CRC a piece at a time |
+| `digest.crc32_range(data, start, stop)` | `data: Bytes`, `start: Int`, `stop: Int` | `UInt32` | traps if `start < 0`, `stop < start`, or `stop > data.size` | CRC-32 of the half-open slice `data[start..stop]` without copying or allocating |
+| `digest.crc32_update_range(crc, data, start, stop)` | `crc: UInt32`, `data: Bytes`, `start: Int`, `stop: Int` | `UInt32` | traps if `start < 0`, `stop < start`, or `stop > data.size` | continues `crc` over `data[start..stop]` without copying or allocating |
 | `digest.sha256(data)` | `data: Bytes` | `Bytes`, 32 of them | — | FIPS 180-4's SHA-256 |
 | `digest.sha256_hex(data)` | `data: Bytes` | `String`, 64 lower-case hex digits | — | |
 | `digest.xxh3_64(data)` | `data: Bytes` | `UInt64` | — | non-cryptographic 64-bit XXH3 (seed 0) |
@@ -6324,7 +6327,7 @@ What is missing, also said beside each feature it limits. **Decided**: designed,
 
 ## Benchmarks
 
-One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.79.0 `--release --cpu=v3` on 2026-12-17 (the other languages' LangArena runs 2026-11-14; other HTTP/WS/GC reference rows 2026-12-02); peak memory is `ru_maxrss`.
+One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.81.0 `--release --cpu=v3` on 2026-12-18 (the other languages' LangArena runs 2026-11-14; other HTTP/WS/GC reference rows 2026-12-02); peak memory is `ru_maxrss`.
 
 How each number was taken, the per-task tables, where Avant loses, standard library (`std.sqlite`, `std.tls`) benchmarks, and every note: [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -6332,34 +6335,34 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Language | 50 tasks (s) | Average peak memory | time × Avant | peak memory × Avant | time, geometric mean × Avant |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Avant | **80.829** | 24.4 MB | 1.00× | 1.00× | 1.00× |
-| C (Clang) | 138.008 | **23.0 MB** | 1.71× | 0.94× | 1.75× |
-| C (GCC) | 143.231 | 23.0 MB | 1.77× | 0.94× | 1.82× |
-| Rust | 137.709 | 29.3 MB | 1.70× | 1.20× | 1.78× |
-| Crystal | 194.527 | 65.2 MB | 2.41× | 2.68× | 2.69× |
-| Go | 311.401 | 62.8 MB | 3.85× | 2.58× | 3.27× |
+| Avant | **79.712** | 24.1 MB | 1.00× | 1.00× | 1.00× |
+| C (Clang) | 138.008 | **23.0 MB** | 1.73× | 0.95× | 1.79× |
+| C (GCC) | 143.231 | 23.0 MB | 1.80× | 0.95× | 1.86× |
+| Rust | 137.709 | 29.3 MB | 1.73× | 1.22× | 1.82× |
+| Crystal | 194.527 | 65.2 MB | 2.44× | 2.71× | 2.76× |
+| Go | 311.401 | 62.8 MB | 3.91× | 2.61× | 3.36× |
 
 ### The second half (52 additional tasks)
 
-52 held-out tasks covering services, large long-lived heaps, indexes, databases, text/UTF-8, serialization, interpreters, simulation, media, and concurrency (Avant 0.79.0 on 2026-12-17, reference languages on 2026-12-15, median of 3 rounds; per-task table and combined 102-task totals in [BENCHMARKS.md](BENCHMARKS.md#the-second-half-52-additional-tasks)).
+52 held-out tasks covering services, large long-lived heaps, indexes, databases, text/UTF-8, serialization, interpreters, simulation, media, and concurrency (Avant 0.81.0 on 2026-12-18, reference languages on 2026-12-15, median of 3 rounds; per-task table and combined 102-task totals in [BENCHMARKS.md](BENCHMARKS.md#the-second-half-52-additional-tasks)).
 
 | Language | 52 tasks (s) | Average peak memory | time × Avant | peak memory × Avant | time, geometric mean × Avant | Combined 102 tasks (s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Avant | **83.351** | 44.4 MB | 1.00× | 1.00× | 1.00× | **164.180** |
-| C (Clang) | 89.566 | 40.5 MB | 1.07× | 0.91× | 1.04× | 227.574 |
-| Rust | 89.639 | **38.0 MB** | 1.08× | 0.85× | 1.03× | 227.348 |
-| C (GCC) | 91.268 | 40.5 MB | 1.09× | 0.91× | 1.06× | 234.499 |
-| Crystal | 116.457 | 56.4 MB | 1.40× | 1.27× | 1.34× | 310.984 |
-| Go | 121.751 | 54.2 MB | 1.46× | 1.22× | 1.37× | 433.152 |
+| Avant | **83.511** | 43.4 MB | 1.00× | 1.00× | 1.00× | **163.223** |
+| C (Clang) | 89.566 | 40.5 MB | 1.07× | 0.93× | 1.05× | 227.574 |
+| Rust | 89.639 | **38.0 MB** | 1.07× | 0.87× | 1.04× | 227.348 |
+| C (GCC) | 91.268 | 40.5 MB | 1.09× | 0.93× | 1.07× | 234.499 |
+| Crystal | 116.457 | 56.4 MB | 1.39× | 1.30× | 1.35× | 310.984 |
+| Go | 121.751 | 54.2 MB | 1.46× | 1.25× | 1.37× | 433.152 |
 
 ### HTTP servers
 
 | Server | No pipelining (requests per second) | Peak memory | 16 pipelined (requests per second) | Peak memory |
 | --- | ---: | ---: | ---: | ---: |
-| Avant (`std.http`) | 350,838 | 3.8 MB | **4,132,818** | 4.2 MB |
+| Avant (`std.http`) | 352,960 | 3.8 MB | **4,174,777** | 4.2 MB |
 | C (h2o) | 339,779 | 9.6 MB | 1,601,605 | 10.7 MB |
 | Rust (std, thread per connection) | 345,557 | 7.0 MB | 1,730,916 | 19.1 MB |
-| Rust (hyper) | **352,456** | 13.1 MB | 3,948,764 | 29.1 MB |
+| Rust (hyper) | 352,456 | 13.1 MB | 3,948,764 | 29.1 MB |
 | Go (`net/http`) | 184,273 | 30.0 MB | 426,660 | 80.9 MB |
 | Go (fasthttp) | 341,769 | 18.0 MB | 3,443,206 | 28.2 MB |
 | Crystal (`HTTP::Server`) | 162,739 | 34.8 MB | 298,873 | 105.9 MB |
@@ -6369,7 +6372,7 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Server | Messages per second | Peak memory |
 | --- | ---: | ---: |
-| Avant (`std.http`) | 77,093 | 5.4 MB |
+| Avant (`std.http`) | 79,792 | 4.5 MB |
 | C (h2o) | 71,798 | 9.0 MB |
 | Rust (std, thread per connection) | **88,843** | 2.6 MB |
 | Go (`net/http`) | 53,492 | 11.4 MB |
@@ -6377,11 +6380,11 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 ### Garbage collector
 
-Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`, 2026-12-17, release 0.79.0), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 7 runs, the whole machine.
+Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`, 2026-12-18, release 0.81.0), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 7 runs, the whole machine.
 
 | Language | 1 short-lived (ms) | 2 stable collects (ms) | 3 build chain (ms) | 4 free chain (ms) | 5 mutate links (ms) | 6 churn + live (ms) | 7 tree churn (ms) | whole process (s) | peak memory (MB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Avant | **38.8** | 5.08 | 232 | **0.308** | **16.9** | 34.7 | 139 | 0.548 | 85.9 |
+| Avant | **38.7** | 5.10 | 206 | **0.470** | **16.9** | 34.4 | 140 | **0.522** | 85.7 |
 | Valk | 39.9 | **0.865** | **171** | 85.5 | 21.1 | **19.7** | **110** | 0.535 | 81.1 |
 | Go | 371 | 16845 | 272 | 278 | **16.9** | 327 | 801 | 19.090 | **44.3** |
 | D | 452 | 5179 | 462 | 27.9 | 23.6 | 303 | 794 | 7.432 | 160.9 |

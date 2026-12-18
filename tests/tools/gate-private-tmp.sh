@@ -34,8 +34,6 @@
 #   6. require: GATE_PRIVATE_TMP=require refuses to fall back;
 #   7. bind-missing: when the runtime's build skipped avant-bind (its
 #      notice), the gate stops after the runtime with that reason.
-#   re2c-missing: a checkout without bin/re2c is refused at once (status 2),
-#     the message naming tools/build-re2c.sh;
 # Prints one line per check, `ok: NAME`, `skip: NAME: why` or
 # `FAIL: NAME: why`, then `done`.
 set -u

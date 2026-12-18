@@ -1,0 +1,565 @@
+// Core Internals benchmark suite (Avant): isolated micro-benchmarks for
+// Hash, String, Array, and Buf runtime primitives.
+// Usage: bench_avant <case_name>
+import std.process
+import std.time
+
+fn rng_next(s: UInt64): UInt64 {
+  s &* 6364136223846793005u64 &+ 1442695040888963407u64
+}
+
+fn make_keys_str(n: Int, pad: Int): Array(String) {
+  out: Array(String) = []
+  out.reserve(n)
+  prefix = "k_".pad_right(pad, 'x')
+  i = 0
+  while i < n {
+    out.push("${prefix}_${i}")
+    i += 1
+  }
+  out
+}
+
+fn push_byte_round(n: Int): Int {
+  b = Buf.new(n)
+  i = 0
+  while i < n {
+    b.push_byte(i & 255)
+    i += 1
+  }
+  b.size
+}
+
+fn push_str_round(chunk: String, n: Int): Int {
+  b = Buf.new(16384)
+  i = 0
+  while i < n {
+    b.push_str(chunk)
+    i += 1
+  }
+  b.size
+}
+
+fn run_case(name: String): UInt64 {
+  if name == "hash_int_insert" {
+    n = 200000
+    t0 = time.now().unix_ms()
+    m: Hash(Int, Int) = [:]
+    i = 0
+    while i < n {
+      k = ((i.wrap_u64() &* 2654435761u64) & 0x7fffffffu64).wrap_i()
+      m[k] = i &+ 1
+      i += 1
+    }
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${m.size}")
+    return m.size.wrap_u64()
+  }
+  if name == "hash_int_hit" {
+    n = 100000
+    m: Hash(Int, Int) = [:]
+    i = 0
+    while i < n {
+      m[i] = i &* 3 &+ 7
+      i += 1
+    }
+    t0 = time.now().unix_ms()
+    acc = 0u64
+    s = 12345u64
+    i = 0
+    while i < 2000000 {
+      s = rng_next(s)
+      k = ((s >> 16u64) % n.wrap_u64()).wrap_i()
+      acc = acc &+ (m[k] ?? 0).wrap_u64()
+      i += 1
+    }
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${acc}")
+    return acc
+  }
+  if name == "hash_int_miss" {
+    n = 100000
+    m: Hash(Int, Int) = [:]
+    i = 0
+    while i < n {
+      m[i &* 2] = i
+      i += 1
+    }
+    t0 = time.now().unix_ms()
+    acc = 0u64
+    s = 54321u64
+    i = 0
+    while i < 2000000 {
+      s = rng_next(s)
+      k = (((s >> 16u64) % n.wrap_u64()) &* 2u64 &+ 1u64).wrap_i()
+      acc = acc &+ (m[k] ?? 1).wrap_u64()
+      i += 1
+    }
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${acc}")
+    return acc
+  }
+  if name == "hash_int_update" {
+    n = 100000
+    m: Hash(Int, Int) = [:]
+    i = 0
+    while i < n {
+      m[i] = 0
+      i += 1
+    }
+    t0 = time.now().unix_ms()
+    s = 99991u64
+    i = 0
+    while i < 2000000 {
+      s = rng_next(s)
+      k = ((s >> 16u64) % n.wrap_u64()).wrap_i()
+      m[k] = i
+      i += 1
+    }
+    acc = (m[0] ?? 0).wrap_u64() &+ (m[n - 1] ?? 0).wrap_u64() &+ m.size.wrap_u64()
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${acc}")
+    return acc
+  }
+  if name == "hash_int_churn" {
+    n = 100000
+    m: Hash(Int, Int) = [:]
+    i = 0
+    while i < n {
+      m[i] = i
+      i += 1
+    }
+    t0 = time.now().unix_ms()
+    i = 0
+    while i < 500000 {
+      _ = m.delete(i)
+      m[n &+ i] = i
+      i += 1
+    }
+    acc = m.size.wrap_u64() &+ (m[n &+ 499999] ?? 0).wrap_u64()
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${acc}")
+    return acc
+  }
+  if name == "hash_int_iter" {
+    n = 100000
+    m: Hash(Int, Int) = [:]
+    i = 0
+    while i < n {
+      m[i] = i &* 2
+      i += 1
+    }
+    t0 = time.now().unix_ms()
+    acc = 0u64
+    r = 0
+    while r < 200 {
+      for k, v in m {
+        acc = acc &+ k.wrap_u64() &+ v.wrap_u64()
+      }
+      r += 1
+    }
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${acc}")
+    return acc
+  }
+  if name == "hash_str_short_insert" {
+    keys = make_keys_str(100000, 6)
+    t0 = time.now().unix_ms()
+    m: Hash(String, Int) = [:]
+    i = 0
+    while i < keys.size {
+      m[keys[i]] = i
+      i += 1
+    }
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${m.size}")
+    return m.size.wrap_u64()
+  }
+  if name == "hash_str_short_hit" {
+    n = 50000
+    keys = make_keys_str(n, 6)
+    m: Hash(String, Int) = [:]
+    i = 0
+    while i < n {
+      m[keys[i]] = i &+ 1
+      i += 1
+    }
+    t0 = time.now().unix_ms()
+    acc = 0u64
+    s = 77777u64
+    i = 0
+    while i < 1000000 {
+      s = rng_next(s)
+      idx = ((s >> 16u64) % n.wrap_u64()).wrap_i()
+      acc = acc &+ (m[keys[idx]] ?? 0).wrap_u64()
+      i += 1
+    }
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${acc}")
+    return acc
+  }
+  if name == "hash_str_long_hit" {
+    n = 20000
+    keys = make_keys_str(n, 88)
+    m: Hash(String, Int) = [:]
+    i = 0
+    while i < n {
+      m[keys[i]] = i &+ 1
+      i += 1
+    }
+    t0 = time.now().unix_ms()
+    acc = 0u64
+    s = 88888u64
+    i = 0
+    while i < 500000 {
+      s = rng_next(s)
+      idx = ((s >> 16u64) % n.wrap_u64()).wrap_i()
+      acc = acc &+ (m[keys[idx]] ?? 0).wrap_u64()
+      i += 1
+    }
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${acc}")
+    return acc
+  }
+  if name == "str_find" {
+    hay = "abcdefghij".repeat(400) + "NEEDLE_HERE" + "klmnop"
+    t0 = time.now().unix_ms()
+    acc = 0u64
+    i = 0
+    while i < 500000 {
+      acc = acc &+ (hay.index_of("NEEDLE_HERE") ?? 0).wrap_u64()
+      i += 1
+    }
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${acc}")
+    return acc
+  }
+  if name == "str_split" {
+    line = "field,".repeat(99) + "last"
+    t0 = time.now().unix_ms()
+    acc = 0u64
+    i = 0
+    while i < 20000 {
+      parts = line.split(",")
+      acc = acc &+ parts.size.wrap_u64()
+      i += 1
+    }
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${acc}")
+    return acc
+  }
+  if name == "str_replace" {
+    src = "hello foo world foo! ".repeat(48)
+    t0 = time.now().unix_ms()
+    acc = 0u64
+    i = 0
+    while i < 50000 {
+      out = src.replace("foo", "barbaz")
+      acc = acc &+ out.size.wrap_u64()
+      i += 1
+    }
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${acc}")
+    return acc
+  }
+  if name == "str_trim" {
+    src = "   \t  hello_world_payload_123456  \r\n  "
+    t0 = time.now().unix_ms()
+    acc = 0u64
+    i = 0
+    while i < 2000000 {
+      acc = acc &+ src.strip().size.wrap_u64()
+      i += 1
+    }
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${acc}")
+    return acc
+  }
+  if name == "str_lower" {
+    src = "TheQuickBrownFoxJumpsOverTheLazyDog0123456789!@#".repeat(5)
+    t0 = time.now().unix_ms()
+    acc = 0u64
+    i = 0
+    while i < 200000 {
+      acc = acc &+ src.to_ascii_lower().size.wrap_u64()
+      i += 1
+    }
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${acc}")
+    return acc
+  }
+  if name == "str_join" {
+    parts = make_keys_str(64, 4)
+    t0 = time.now().unix_ms()
+    acc = 0u64
+    i = 0
+    while i < 50000 {
+      acc = acc &+ parts.join(",").size.wrap_u64()
+      i += 1
+    }
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${acc}")
+    return acc
+  }
+  if name == "str_starts_ends" {
+    src = "https://example.com/api/v1/resources/items/12345/details.json"
+    t0 = time.now().unix_ms()
+    acc = 0u64
+    i = 0
+    while i < 5000000 {
+      if src.starts_with("https://") { acc = acc &+ 1u64 }
+      if src.ends_with(".json") { acc = acc &+ 1u64 }
+      i += 1
+    }
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${acc}")
+    return acc
+  }
+  if name == "arr_push_grow" {
+    t0 = time.now().unix_ms()
+    acc = 0u64
+    r = 0
+    while r < 50 {
+      xs: Array(Int) = []
+      i = 0
+      while i < 200000 {
+        xs.push(i)
+        i += 1
+      }
+      acc = acc &+ xs.size.wrap_u64() &+ xs[199999].wrap_u64()
+      r += 1
+    }
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${acc}")
+    return acc
+  }
+  if name == "arr_push_res" {
+    t0 = time.now().unix_ms()
+    acc = 0u64
+    r = 0
+    while r < 50 {
+      xs: Array(Int) = []
+      xs.reserve(200000)
+      i = 0
+      while i < 200000 {
+        xs.push(i)
+        i += 1
+      }
+      acc = acc &+ xs.size.wrap_u64() &+ xs[199999].wrap_u64()
+      r += 1
+    }
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${acc}")
+    return acc
+  }
+  if name == "arr_sort_rand" {
+    n = 100000
+    base: Array(Int) = []
+    base.reserve(n)
+    s = 42u64
+    i = 0
+    while i < n {
+      s = rng_next(s)
+      base.push((s & 0x7fffffffffffffffu64).wrap_i())
+      i += 1
+    }
+    t0 = time.now().unix_ms()
+    acc = 0u64
+    r = 0
+    while r < 10 {
+      xs = base.dup()
+      xs.sort()
+      acc = acc &+ xs[0].wrap_u64() &+ xs[n / 2].wrap_u64() &+ xs[n - 1].wrap_u64()
+      r += 1
+    }
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${acc}")
+    return acc
+  }
+  if name == "arr_sort_sorted" {
+    n = 100000
+    xs: Array(Int) = []
+    xs.reserve(n)
+    i = 0
+    while i < n {
+      xs.push(i)
+      i += 1
+    }
+    t0 = time.now().unix_ms()
+    acc = 0u64
+    r = 0
+    while r < 50 {
+      xs.sort()
+      acc = acc &+ xs[n - 1].wrap_u64()
+      r += 1
+    }
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${acc}")
+    return acc
+  }
+  if name == "arr_sort_rev" {
+    n = 100000
+    base: Array(Int) = []
+    base.reserve(n)
+    i = 0
+    while i < n {
+      base.push(n - i)
+      i += 1
+    }
+    t0 = time.now().unix_ms()
+    acc = 0u64
+    r = 0
+    while r < 50 {
+      xs = base.dup()
+      xs.sort()
+      acc = acc &+ xs[0].wrap_u64() &+ xs[n - 1].wrap_u64()
+      r += 1
+    }
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${acc}")
+    return acc
+  }
+  if name == "arr_sort_few" {
+    n = 100000
+    base: Array(Int) = []
+    base.reserve(n)
+    s = 1337u64
+    i = 0
+    while i < n {
+      s = rng_next(s)
+      base.push((s & 7u64).wrap_i())
+      i += 1
+    }
+    t0 = time.now().unix_ms()
+    acc = 0u64
+    r = 0
+    while r < 20 {
+      xs = base.dup()
+      xs.sort()
+      acc = acc &+ xs[0].wrap_u64() &+ xs[n / 2].wrap_u64() &+ xs[n - 1].wrap_u64()
+      r += 1
+    }
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${acc}")
+    return acc
+  }
+  if name == "arr_sum" {
+    n = 200000
+    xs: Array(Int) = []
+    xs.reserve(n)
+    i = 0
+    while i < n {
+      xs.push(i)
+      i += 1
+    }
+    t0 = time.now().unix_ms()
+    acc = 0u64
+    r = 0
+    while r < 500 {
+      i = 0
+      while i < n {
+        acc = acc &+ xs[i].wrap_u64()
+        i += 1
+      }
+      r += 1
+    }
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${acc}")
+    return acc
+  }
+  if name == "arr_reverse" {
+    n = 200000
+    xs: Array(Int) = []
+    xs.reserve(n)
+    i = 0
+    while i < n {
+      xs.push(i)
+      i += 1
+    }
+    t0 = time.now().unix_ms()
+    acc = 0u64
+    r = 0
+    while r < 500 {
+      xs.reverse()
+      acc = acc &+ xs[0].wrap_u64()
+      r += 1
+    }
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${acc}")
+    return acc
+  }
+  if name == "buf_push_byte" {
+    t0 = time.now().unix_ms()
+    acc = 0u64
+    r = 0
+    while r < 50 {
+      acc = acc &+ push_byte_round(200000).wrap_u64()
+      r += 1
+    }
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${acc}")
+    return acc
+  }
+  if name == "buf_push_str" {
+    chunk = "0123456789abcdef"
+    t0 = time.now().unix_ms()
+    acc = 0u64
+    r = 0
+    while r < 200 {
+      acc = acc &+ push_str_round(chunk, 10000).wrap_u64()
+      r += 1
+    }
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${acc}")
+    return acc
+  }
+  if name == "buf_fmt_i64" {
+    t0 = time.now().unix_ms()
+    acc = 0u64
+    r = 0
+    while r < 20 {
+      b = Buf.new(65536)
+      i = 0
+      while i < 50000 {
+        b.push_int(i &* 1234567)
+        b.push_byte(10)
+        i += 1
+      }
+      acc = acc &+ b.size.wrap_u64()
+      r += 1
+    }
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${acc}")
+    return acc
+  }
+  if name == "buf_fmt_f64" {
+    t0 = time.now().unix_ms()
+    acc = 0u64
+    r = 0
+    while r < 10 {
+      b = Buf.new(65536)
+      i = 0
+      while i < 50000 {
+        b.push_float(i.to_f() * 0.123456789)
+        b.push_byte(10)
+        i += 1
+      }
+      acc = acc &+ b.size.wrap_u64()
+      r += 1
+    }
+    dt = time.now().unix_ms() - t0
+    puts("ok ${name} ${dt} ${acc}")
+    return acc
+  }
+  eprint("unknown case: ${name}\n")
+  0u64
+}
+
+fn main {
+  args = process.args()
+  if args.size < 2 {
+    eprint("usage: bench_avant <case>\n")
+    return
+  }
+  _ = run_case(args[1])
+}

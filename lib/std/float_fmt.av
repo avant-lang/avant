@@ -281,16 +281,7 @@ pub fn format_into(dst: Buf, v: Float64) {
       z = 0 &- dot
       if dst.size <= 0x7fffffff - 40 {
         ffbuf.avant_bytes_ensure(dst, dst.size &+ 40)
-        // Store "0." + z leading zeros + up to 17 digits using 1-2 SIMD stores.
-        if nd <= 8 {
-          w_msf = bits.reverse_bytes(w0) >> ((8 &- nd) << 3).wrap_u64()
-          sp = ((2 &+ z) << 3).wrap_u64()
-          mask_p = (1u64 << sp) &- 1u64
-          lo8 = (0x3030303030302e30u64 & mask_p) | (w_msf << sp)
-          hi8 = w_msf >> (64u64 &- sp)
-          simd.buf_store_u8x16(dst, simd.u8x16_from_words(lo8, hi8), 2 &+ z &+ nd)
-          return
-        }
+        // Store "0." + z leading zeros + 9..17 digits (1..8 handled above).
         dst.push_byte(48)
         dst.push_byte(46)
         push_zeros(dst, z)

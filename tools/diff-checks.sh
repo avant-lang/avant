@@ -48,7 +48,7 @@
 #   url          lib/std/http.av, lib/std/ws.av
 #   json, json_decode          lib/std/json.av
 #   regex, regex_diff          lib/std/regex.av, runtime/avant_re.c,
-#                runtime/third_party/pcre2/, compiler/re2c_pat.av
+#                runtime/third_party/pcre2/, compiler/regex_pat.av
 #   time_iso     lib/std/time.av
 #   utf8         runtime/avant_str.c
 #   zlib         lib/std/zlib.av
@@ -110,7 +110,7 @@ targets() {
       decode_component|params) p='^lib/std/http\.av$' ;;
       url) p='^lib/std/(http|ws)\.av$' ;;
       json|json_decode) p='^lib/std/json\.av$' ;;
-      regex|regex_diff) p='^(lib/std/regex\.av|runtime/avant_re\.c|runtime/third_party/pcre2/|compiler/re2c_pat\.av)' ;;
+      regex|regex_diff) p='^(lib/std/regex\.av|runtime/avant_re\.c|runtime/third_party/pcre2/|compiler/regex_pat\.av)' ;;
       time_iso) p='^lib/std/time\.av$' ;;
       utf8) p='^runtime/avant_str\.c$' ;;
       zlib) p='^lib/std/zlib\.av$' ;;

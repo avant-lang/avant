@@ -3,7 +3,7 @@
 #
 #   sh tools/archive-same.sh A.tar.gz B.tar.gz
 #
-# The archive is reproducible (tools/package.sh, tools/build-re2c.sh): two
+# The archive is reproducible (tools/package.sh): two
 # builds of one commit give the same bytes, and the last line says `the same
 # bytes`. Two builds of one tree from two commits (a pull request's job builds
 # GitHub's merge commit, whose tree is the head's) differ in versions.txt's
