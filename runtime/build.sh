@@ -208,10 +208,11 @@ build_core() {
   # object left here (they were 28 KB of dead weight in the release).
   rm -f "$@"
   mv "$out/avant_rt_merged.o" "$out/avant_rt.o"
-  for name in avant_buf avant_hash avant_array avant_task avant_wide avant_codec avant_io avant_cov; do
+  for name in avant_buf avant_hash avant_array avant_task avant_io avant_cov; do
     # shellcheck disable=SC2086
     par "$cc" -c $cflags -o "$out/$name.o" "$root/$name.c"
   done
+  rm -f "$out/avant_wide.o" "$out/avant_codec.o"
   # avant_str.o folds in third_party/zmij/zmij.c (pure-C11 shortest and fixed
   # float-to-string), keeping only avant_* symbols global.
   # shellcheck disable=SC2086
@@ -251,8 +252,8 @@ for name in avant_http.c avant_base64.c avant_sys.c avant_os.c avant_net.c; do
   compile "$root/$name" "$out/${name%.c}.o"
 done
 
-# Digest/crypto runtime (CPUID path reporting, HMAC-SHA256, PBKDF2, and the
-# bootstrap SHA-256 hex shim); CRC-32, SHA-256, XXH3, and BLAKE3 are pure Avant.
+# Digest/crypto runtime (CPUID path reporting, HMAC-SHA256, PBKDF2, and
+# constant-time comparison); CRC-32, SHA-256, XXH3, and BLAKE3 are pure Avant.
 compile "$root/avant_digest.c" "$out/avant_digest.o"
 
 # std.zlib (RFC 1950/1951/1952 DEFLATE/zlib/gzip) is implemented in pure Avant.

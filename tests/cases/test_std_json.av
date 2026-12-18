@@ -785,6 +785,108 @@ fn test_json_rfc_edges(c: Checks) {
   c.eq_str(parse_says("[[], {}, \"aaaaaaaaaaaaaaaaaaaaaaaaaaaa\", ]", 256, nil, nil), "invalid JSON at byte 39: trailing comma is not allowed", "avx2 trailing comma after empty containers")
 }
 
+fn test_json_swar_and_keys(c: Checks) {
+  // AVX2-length (>= 32 B) fractional-digit boundary cases (0, 7, 8, 9, 14, 15, 24 digits)
+  // exercising the 8-byte SWAR chunk path, scalar tail, and fallback path.
+  doc = "{\"a\":0.00000000,\"b\":0.99999999,\"c\":0.00000001,\"d\":0.12345678,\"e\":0.1234567,\"f\":0.123456789,\"g\":0.12345678901234,\"h\":0.123456789012345,\"i\":12345.12345678,\"j\":0.123456789012345678901234}"
+  if r = Json.parse(doc) {
+    c.eq_str("${r.f64("a") ?? -1.0}", "0.0", "swar frac 8 zeros")
+    c.eq_str("${r.f64("b") ?? -1.0}", "0.99999999", "swar frac 8 nines")
+    c.eq_str("${r.f64("c") ?? -1.0}", "1e-8", "swar frac 00000001")
+    c.eq_str("${r.f64("d") ?? -1.0}", "0.12345678", "swar frac 8 digits")
+    c.eq_str("${r.f64("e") ?? -1.0}", "0.1234567", "swar frac 7 digits")
+    c.eq_str("${r.f64("f") ?? -1.0}", "0.123456789", "swar frac 9 digits")
+    c.eq_str("${r.f64("g") ?? -1.0}", "0.12345678901234", "swar frac 14 digits fast boundary")
+    c.eq_str("${r.f64("h") ?? -1.0}", "0.123456789012345", "swar frac 15 digits fallback boundary")
+    c.eq_str("${r.f64("i") ?? -1.0}", "12345.12345678", "swar int+8 frac digits")
+    if _ = r.f64("j") {
+      c.expect(true, "swar frac 24 digits fallback succeeds")
+    } else {
+      c.expect(false, "swar frac 24 digits fallback succeeds")
+    }
+    // Single-byte missing key and non-matching key.
+    if _ = r.f64("z") {
+      c.expect(false, "single-byte missing key returns nil")
+    } else {
+      c.expect(true, "single-byte missing key returns nil")
+    }
+  } else {
+    c.expect(false, "swar frac boundary doc parsed")
+  }
+  // Root-level floats ending right at EOF across the 8-byte SWAR window boundary (padded with leading spaces to >= 32 B).
+  pad = "                              "
+  if r = Json.parse("${pad}0.12345678") {
+    c.eq_str("${r.f64() ?? -1.0}", "0.12345678", "swar frac 8 digits at EOF")
+  } else {
+    c.expect(false, "swar frac 8 digits at EOF parsed")
+  }
+  if r = Json.parse("${pad}0.1234567") {
+    c.eq_str("${r.f64() ?? -1.0}", "0.1234567", "swar frac 7 digits at EOF")
+  } else {
+    c.expect(false, "swar frac 7 digits at EOF parsed")
+  }
+  if r = Json.parse("${pad}0.123456789") {
+    c.eq_str("${r.f64() ?? -1.0}", "0.123456789", "swar frac 9 digits at EOF")
+  } else {
+    c.expect(false, "swar frac 9 digits at EOF parsed")
+  }
+  // Non-digit delimiter bytes adjacent to '0'..'9' ('/' = 0x2f, ':' = 0x3a) inside an 8-byte chunk must be rejected.
+  bad_slash = "${pad}0.1234/678"
+  if _ = Json.parse(bad_slash) {
+    c.expect(false, "swar rejects slash in fraction")
+  } else {
+    c.expect(true, "swar rejects slash in fraction")
+  }
+  bad_colon = "${pad}0.1234567:"
+  if _ = Json.parse(bad_colon) {
+    c.expect(false, "swar rejects colon in fraction")
+  } else {
+    c.expect(true, "swar rejects colon in fraction")
+  }
+  bad_lead = "${pad}0./1234567"
+  if _ = Json.parse(bad_lead) {
+    c.expect(false, "swar rejects leading slash in fraction")
+  } else {
+    c.expect(true, "swar rejects leading slash in fraction")
+  }
+  // Scientific notation after 8 fractional digits must hit fallback accurately.
+  if r = Json.parse("${pad}0.12345678e2") {
+    c.eq_str("${r.f64() ?? -1.0}", "12.345678", "swar frac 8 digits with exponent")
+  } else {
+    c.expect(false, "swar frac 8 digits with exponent parsed")
+  }
+  // Max 15-digit mantissa fast path (9.99999999999999, 16 chars including '.').
+  if r = Json.parse("${pad}9.99999999999999") {
+    c.eq_str("${r.f64() ?? -1.0}", "9.99999999999999", "swar max 15-digit mantissa")
+  } else {
+    c.expect(false, "swar max 15-digit mantissa parsed")
+  }
+  // High-bit byte (>= 0x80) inside 8-byte fractional window must be rejected.
+  hb = Buf.new(48)
+  hb.push_str(pad)
+  hb.push_str("0.1234")
+  hb.push_byte(0xb0)
+  hb.push_str("678")
+  if _ = Json.parse(hb.to_s()) {
+    c.expect(false, "swar rejects high-bit byte in fraction")
+  } else {
+    c.expect(true, "swar rejects high-bit byte in fraction")
+  }
+  // Empty, 1-byte, 8-byte, 9-byte, and escaped keys in object lookup.
+  kdoc = "{\"\":10,\"x\":20,\"12345678\":30,\"123456789\":40,\"\\u0079\":50,\"a\\\"b\":60}"
+  if r = Json.parse(kdoc) {
+    c.eq_int(r.int("") ?? -1, 10, "empty key lookup")
+    c.eq_int(r.int("x") ?? -1, 20, "1-byte key lookup")
+    c.eq_int(r.int("y") ?? -1, 50, "escaped 1-byte key lookup")
+    c.eq_int(r.int("12345678") ?? -1, 30, "8-byte key lookup")
+    c.eq_int(r.int("12345679") ?? -1, -1, "8-byte key last-byte mismatch")
+    c.eq_int(r.int("123456789") ?? -1, 40, "9-byte key lookup")
+    c.eq_int(r.int("a\"b") ?? -1, 60, "escaped quote key lookup")
+  } else {
+    c.expect(false, "key lookup edge doc parsed")
+  }
+}
+
 fn main: Int {
   if list_only() {
     return 0
@@ -802,5 +904,6 @@ fn main: Int {
   test_builder_values(c)
   test_json_pool(c)
   test_json_rfc_edges(c)
+  test_json_swar_and_keys(c)
   c.finish()
 }
