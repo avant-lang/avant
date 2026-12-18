@@ -111,7 +111,7 @@
 #      (of the merge base, as 5c),
 #      stats.txt compares every file with the pause_*_ns fields removed
 #   5b. the smoke test: tools/package.sh packs C' (bin/avant-c-llvm, with
-#      bin/re2c) into OUT/smoke, tools/smoke.sh runs the tarball's cases:
+#      runtime) into OUT/smoke, tools/smoke.sh runs the tarball's cases:
 #      smoke.log; red on a failed case. Then the archive checks only CI ran
 #      before (WAVE_ARCHIVE=0 skips them): tools/isa-check.sh --run on the
 #      unpacked tarball (qemu as an older x86-64; WAVE_QEMU_LD_PREFIX is

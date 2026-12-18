@@ -608,7 +608,7 @@ fn test_user_test(c: Checks) {
     limit = "trap '' XFSZ; ulimit -f 0; "
     w5_cmds = ["${qc} test tests/test_ok.av --junit ${qw}/isdir", "${qc} test --coverage tests/test_ok.av", "${limit}${qc} compile ${qw}/re.av ${qw}/re-bin", "${qc} __mir-build example ${qw}/mb --emit-ll ${qw}/nodir/k.ll", "${qc} __emit-ll ${qw}/ok.av ${qw}/nodir/e.ll", "${limit}${qc} format --write ${qw}/fmt.av", "${qc} fetch ${qw}/f"]
     w5_want = ["cannot write ${w5}/isdir: Is a directory\n", "cannot write coverage/lcov.info: Is a directory\n", "/regex_scan.in: File too large\n", "cannot write ${w5}/nodir/k.ll: No such file or directory\n", "cannot write ${w5}/nodir/e.ll: No such file or directory\n", "cannot write ${w5}/fmt.av: File too large\n", "avant fetch: cannot write ${w5}/f/avant.lock: Is a directory\n"]
-    w5_what = ["the JUnit report", "the lcov report", "re2c's input", "the kept .ll", "__emit-ll's .ll", "format --write", "fetch's avant.lock"]
+    w5_what = ["the JUnit report", "the lcov report", "the DFA scanner's input", "the kept .ll", "__emit-ll's .ll", "format --write", "fetch's avant.lock"]
     i = 0
     while i < w5_cmds.size {
       w_rc = "${w5}/w-${i}.rc"
@@ -616,7 +616,7 @@ fn test_user_test(c: Checks) {
       w_sh = "#!/bin/sh\ncd ${qw}/p && { (${w5_cmds[i]}) < /dev/null 2>&1; echo $? > ${ut_quote(w_rc)}; } | cat > ${ut_quote(w_log)}\n"
       w_code = ut_sh(w_sh, w_rc)
       if i == 2 {
-        // re2c's input is not fatal (the pattern stays on PCRE2); the
+        // the DFA scanner's input is not fatal (the pattern stays on PCRE2); the
         // compile fails later, when LLVM cannot write the object.
         c.expect(w_code != 0, "failed write: the compile under ulimit -f 0 fails")
       } else {
@@ -626,7 +626,7 @@ fn test_user_test(c: Checks) {
       c.expect(ut_has(w_text, w5_want[i]), "failed write: a failed write of ${w5_what[i]} names its reason: ${w5_want[i].strip()}")
       i += 1
     }
-    c.expect(ut_has(fs.read("${w5}/w-2.log") ?? "", "re2c: cannot write "), "failed write: re2c's failed input names re2c")
+    c.expect(ut_has(fs.read("${w5}/w-2.log") ?? "", "dfa: cannot write "), "failed write: the DFA scanner's failed input names dfa")
 
     // `avant version` (and `--version`) prints
     // the version and the commit from the build's record beside the

@@ -1,7 +1,7 @@
 import source
 import ast
 
-pub class Re2cPlan {
+pub class DfaPlan {
   pub src: String = ""
   pub ids: Hash(String, Int) = Hash(String, Int).new()
   pub groups: Array(Int) = []
@@ -10,16 +10,16 @@ pub class Re2cPlan {
   // to print on stderr (they were printed on stdout, where `avant run`
   // put them ahead of the program's output).
   pub notes: Array(String) = []
-  // Each scanner's key (re2c_key) and pattern, by id - 1.
+  // Each scanner's key (dfa_key) and pattern, by id - 1.
   pub keys: Array(String) = []
   pub pats: Array(String) = []
 }
 
-// Capture groups a re2c scanner can serve: group 0 and group 1 only,
+// Capture groups a DFA scanner can serve: group 0 and group 1 only,
 // and no named groups. Returns -1 when the pattern must stay on PCRE2
 // for correctness (more than one group, a named group, or a "(?"
 // construct other than "(?:").
-pub fn re2c_capture_groups(pat: String): Int {
+pub fn dfa_capture_groups(pat: String): Int {
   n = 0
   in_class = false
   class_start = false
@@ -162,7 +162,7 @@ pub class RePat {
     c = self.peek()
     self.bump()
     // A negated escape inside a class (`[\D]`) is every byte but those;
-    // a re2c class cannot hold that beside other members.
+    // a DFA class cannot hold that beside other members.
     if c == 68 || c == 87 || c == 83 {
       fail("negated escape inside a class")
       return false
@@ -1521,7 +1521,7 @@ pub class ReShape {
   }
 }
 
-pub fn re2c_key(pat: String, flags: Int): String {
+pub fn dfa_key(pat: String, flags: Int): String {
   "${flags}\n${pat}"
 }
 
@@ -1534,14 +1534,14 @@ pub fn body_has_capture(body: String): Bool {
   false
 }
 
-pub fn re2c_show(pat: String): String {
+pub fn dfa_show(pat: String): String {
   if pat.size > 48 {
     return pat[..48]
   }
   pat
 }
 
-pub class Re2cCollect {
+pub class DfaCollect {
   ids: Hash(String, Int) = Hash(String, Int).new()
   pats: Array(String) = []
   flags: Array(Int) = []
@@ -1551,7 +1551,7 @@ pub class Re2cCollect {
   notes: Array(String) = []
   keys: Array(String) = []
   // Keys of patterns kept on PCRE2 whatever their form, with the reason
-  // (re2c warned about their scanner: compile_re2c).
+  // (the DFA scanner warned about their scanner: compile_dfa).
   skip: Hash(String, String) = Hash(String, String).new()
   skipped: Hash(String, Int) = Hash(String, Int).new()
 
@@ -1559,7 +1559,7 @@ pub class Re2cCollect {
     if !(flags == 0 || flags == 1) {
       return
     }
-    key = re2c_key(pat, flags)
+    key = dfa_key(pat, flags)
     if id = self.ids.get(key) {
       return
     }
@@ -1568,18 +1568,18 @@ pub class Re2cCollect {
         return
       }
       self.skipped[key] = 1
-      self.notes.push("re2c: pattern stays on PCRE2 (${why}): ${re2c_show(pat)}")
+      self.notes.push("dfa: pattern stays on PCRE2 (${why}): ${dfa_show(pat)}")
       return
     }
-    ngroups = re2c_capture_groups(pat)
+    ngroups = dfa_capture_groups(pat)
     if ngroups < 0 {
-      self.notes.push("re2c: pattern stays on PCRE2 (capture groups beyond the first): ${re2c_show(pat)}")
+      self.notes.push("dfa: pattern stays on PCRE2 (capture groups beyond the first): ${dfa_show(pat)}")
       return
     }
     tr = RePat.new()
     body = tr.translate(pat, flags)
     if tr.bad {
-      self.notes.push("re2c: pattern stays on PCRE2 (${tr.why}): ${re2c_show(pat)}")
+      self.notes.push("dfa: pattern stays on PCRE2 (${tr.why}): ${dfa_show(pat)}")
       return
     }
     self.pats.push(pat)
@@ -1701,18 +1701,18 @@ pub class Re2cCollect {
     buf.push_str("#include <stddef.h>\n")
     buf.push_str("#include <stdint.h>\n")
     buf.push_str("#include <string.h>\n\n")
-    buf.push_str("/*!maxnmatch:re2c*/\n\n")
+    buf.push_str("/*!maxnmatch:dfa*/\n\n")
     // The matchers and their entry are hot code of the program's regex
     // searches: declared first with a section of the runtime's hot
     // functions (runtime/build.sh, place_hot; compiler/llvm/driver.av,
     // llvm_hot_script), so the runtime's size, linked before this
     // object, no longer moves them. Declarations, so
-    // each definition's first line stays the one re2c_line_owners reads.
-    place = " __attribute__((section(\".avant_hot.5.avant_re2c\")))"
+    // each definition's first line stays the one dfa_line_owners reads.
+    place = " __attribute__((section(\".avant_hot.5.avant_dfa\")))"
     for i in 0..self.bodies.size {
-      buf.push_str("static int32_t avant_re2c_find_${i + 1}(const char *s, avant_int from, avant_int *m0, avant_int *m1, avant_int *c0, avant_int *c1)${place};\n")
+      buf.push_str("static int32_t avant_dfa_find_${i + 1}(const char *s, avant_int from, avant_int *m0, avant_int *m1, avant_int *c0, avant_int *c1)${place};\n")
     }
-    buf.push_str("int32_t avant_re2c_find_into(void *re, const char *s, avant_int from, avant_int *spans, int32_t max_pairs)${place};\n\n")
+    buf.push_str("int32_t avant_dfa_find_into(void *re, const char *s, avant_int from, avant_int *spans, int32_t max_pairs)${place};\n\n")
     any_cap = false
     for bd in self.bodies {
       if body_has_capture(bd) {
@@ -1722,7 +1722,7 @@ pub class Re2cCollect {
     for i, body in self.bodies {
       id = i + 1
       cap = body_has_capture(body)
-      buf.push_str("static int32_t avant_re2c_find_${id}(const char *s, avant_int from, avant_int *m0, avant_int *m1, avant_int *c0, avant_int *c1) {\n")
+      buf.push_str("static int32_t avant_dfa_find_${id}(const char *s, avant_int from, avant_int *m0, avant_int *m1, avant_int *c0, avant_int *c1) {\n")
       buf.push_str("  size_t n = avant_str_n(s ? s : \"\");\n")
       buf.push_str("  if (!s) s = \"\";\n")
       buf.push_str("  if (from < 0) from = 0;\n")
@@ -1732,13 +1732,13 @@ pub class Re2cCollect {
       if any_cap {
         buf.push_str("  const char *yypmatch[YYMAXNMATCH * 2];\n")
         buf.push_str("  size_t yynmatch = 0;\n")
-        buf.push_str("  /*!stags:re2c format = 'const char *@@;\\n'; */\n")
+        buf.push_str("  /*!stags:dfa format = 'const char *@@;\\n'; */\n")
       }
       // The text is its bytes and their count: a NUL byte inside it is an
       // ordinary byte that any rule may match. The end is YYLIMIT (s + n),
-      // where the string's terminator stands as re2c's sentinel: each time
+      // where the string's terminator stands as the DFA scanner's sentinel: each time
       // the scanner reads that byte value it compares the cursor with the
-      // limit (re2c's end-of-input rule, `$`), so it never reads past the
+      // limit (the DFA scanner's end-of-input rule, `$`), so it never reads past the
       // text and stops only at its end. Positions are Ints.
       buf.push_str("  for (;;) {\n")
       // Every match starts with one byte: memchr finds the next place one
@@ -1750,15 +1750,15 @@ pub class Re2cCollect {
         buf.push_str("    if (!YYCURSOR) return 0;\n")
       }
       buf.push_str("    const char *start = YYCURSOR;\n")
-      buf.push_str("    /*!re2c\n")
-      buf.push_str("      re2c:yyfill:enable = 0;\n")
-      buf.push_str("      re2c:eof = 0;\n")
-      buf.push_str("      re2c:define:YYCTYPE = \"unsigned char\";\n")
+      buf.push_str("    /*!dfa\n")
+      buf.push_str("      dfa:yyfill:enable = 0;\n")
+      buf.push_str("      dfa:eof = 0;\n")
+      buf.push_str("      dfa:define:YYCTYPE = \"unsigned char\";\n")
       // Groups are chosen leftmost-first among the parses of the longest
       // match, as PCRE2 chooses them (ReShape keeps the patterns where
       // that longest match is PCRE2's).
       if any_cap {
-        buf.push_str("      re2c:leftmost-captures = 1;\n")
+        buf.push_str("      dfa:leftmost-captures = 1;\n")
       }
       buf.push_str("\n      ${body} {\n")
       if cap {
@@ -1792,14 +1792,14 @@ pub class Re2cCollect {
       buf.push_str("}\n\n")
     }
     n = self.bodies.size
-    buf.push_str("int32_t avant_re2c_owns(void *re) {\n")
+    buf.push_str("int32_t avant_dfa_owns(void *re) {\n")
     buf.push_str("  uintptr_t t = (uintptr_t)re;\n")
     buf.push_str("  return t >= 1 && t <= ${n};\n")
     buf.push_str("}\n\n")
-    buf.push_str("void *avant_re2c_handle(avant_int id) {\n")
+    buf.push_str("void *avant_dfa_handle(avant_int id) {\n")
     buf.push_str("  return (void *)(uintptr_t)id;\n")
     buf.push_str("}\n\n")
-    buf.push_str("int32_t avant_re2c_find_into(void *re, const char *s, avant_int from, avant_int *spans, int32_t max_pairs) {\n")
+    buf.push_str("int32_t avant_dfa_find_into(void *re, const char *s, avant_int from, avant_int *spans, int32_t max_pairs) {\n")
     buf.push_str("  int32_t id = (int32_t)(uintptr_t)re;\n")
     buf.push_str("  avant_int m0 = 0, m1 = 0, c0 = 0, c1 = 0;\n")
     buf.push_str("  int32_t rc = 0;\n")
@@ -1807,7 +1807,7 @@ pub class Re2cCollect {
     buf.push_str("  switch (id) {\n")
     for i in 0..self.bodies.size {
       id = i + 1
-      buf.push_str("    case ${id}: rc = avant_re2c_find_${id}(s, from, &m0, &m1, &c0, &c1); break;\n")
+      buf.push_str("    case ${id}: rc = avant_dfa_find_${id}(s, from, &m0, &m1, &c0, &c1); break;\n")
     }
     buf.push_str("    default: return 0;\n")
     buf.push_str("  }\n")
@@ -1821,7 +1821,7 @@ pub class Re2cCollect {
     buf.push_str("  }\n")
     buf.push_str("  return rc;\n")
     buf.push_str("}\n\n")
-    buf.push_str("int32_t avant_re2c_groups(int32_t id) {\n")
+    buf.push_str("int32_t avant_dfa_groups(int32_t id) {\n")
     buf.push_str("  switch (id) {\n")
     for i in 0..self.bodies.size {
       id = i + 1
@@ -1834,15 +1834,15 @@ pub class Re2cCollect {
   }
 }
 
-pub fn re2c_plan(program: Program): Re2cPlan {
-  re2c_plan(program, Hash(String, String).new())
+pub fn dfa_plan(program: Program): DfaPlan {
+  dfa_plan(program, Hash(String, String).new())
 }
 
 // The plan without the patterns whose keys skip names (each noted with
 // its reason).
-pub fn re2c_plan(program: Program, skip: Hash(String, String)): Re2cPlan {
-  plan = Re2cPlan.new()
-  col = Re2cCollect.new()
+pub fn dfa_plan(program: Program, skip: Hash(String, String)): DfaPlan {
+  plan = DfaPlan.new()
+  col = DfaCollect.new()
   col.skip = skip
   col.walk_fns(program.functions)
   for cls in program.classes {

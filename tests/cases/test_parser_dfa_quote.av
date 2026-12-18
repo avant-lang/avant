@@ -43,7 +43,7 @@ fn main: Int {
     _ = fs.write(p, "import std.regex\n\nfn hit(r: regex.Regex, s: String): Bool {\n  if _ = r.find(s) {\n    true\n  } else {\n    false\n  }\n}\n\nfn main {\n  if r1 = regex.Regex.compile(\"[0-\\\\x39]\") {\n    m5 = hit(r1, \"5\")\n    mx = hit(r1, \"x\")\n    ma = hit(r1, \"A\")\n    puts(\"hi:\${m5}:\${mx}:\${ma}\")\n    r1.close()\n  } else _ {\n    panic(\"[0-\\\\x39] compile failed\")\n  }\n  if r2 = regex.Regex.compile(\"[\\\\x30-9]\") {\n    m5 = hit(r2, \"5\")\n    ma = hit(r2, \"a\")\n    puts(\"lo:\${m5}:\${ma}\")\n    r2.close()\n  } else _ {\n    panic(\"[\\\\x30-9] compile failed\")\n  }\n  switch regex.Regex.compile(\"[a-\\\\]]\") {\n    case r: regex.Regex {\n      r.close()\n      puts(\"inv:ok\")\n    }\n    case regex.RegexError {\n      puts(\"inv:err\")\n    }\n  }\n}\n")
     if comp = process.output(compiler, ["compile", p, bin, "--debug"]) {
       t.check_eq(comp.status, 0, "re_escaped_range compiles: ${comp.stderr}")
-      t.check(!comp.stderr.contains("re2c warning"), "re_escaped_range emits no re2c warning: ${comp.stderr}")
+      t.check(!comp.stderr.contains("dfa warning"), "re_escaped_range emits no dfa warning: ${comp.stderr}")
     } else _ {
       t.fail("failed to invoke compiler for re_escaped_range")
     }
@@ -64,7 +64,7 @@ fn main: Int {
     _ = fs.write(p, "import std.regex\n\nfn hit(r: regex.Regex, s: String): Bool {\n  if _ = r.find(s) {\n    true\n  } else {\n    false\n  }\n}\n\nfn main {\n  if r1 = regex.Regex.compile(\"[a-~]\", true) {\n    m_up = hit(r1, \"A\")\n    m_tilde = hit(r1, \"~\")\n    m_zero = hit(r1, \"0\")\n    puts(\"tilde:\${m_up}:\${m_tilde}:\${m_zero}\")\n    r1.close()\n  } else _ {\n    panic(\"[a-~] compile failed\")\n  }\n  if r2 = regex.Regex.compile(\"[A-z]\", true) {\n    m_lo = hit(r2, \"a\")\n    m_up = hit(r2, \"Z\")\n    m_us = hit(r2, \"_\")\n    m_zero = hit(r2, \"0\")\n    puts(\"az:\${m_lo}:\${m_up}:\${m_us}:\${m_zero}\")\n    r2.close()\n  } else _ {\n    panic(\"[A-z] compile failed\")\n  }\n}\n")
     if comp = process.output(compiler, ["compile", p, bin, "--debug"]) {
       t.check_eq(comp.status, 0, "re_caseless_range compiles: ${comp.stderr}")
-      t.check(!comp.stderr.contains("re2c warning"), "re_caseless_range emits no re2c warning: ${comp.stderr}")
+      t.check(!comp.stderr.contains("dfa warning"), "re_caseless_range emits no dfa warning: ${comp.stderr}")
     } else _ {
       t.fail("failed to invoke compiler for re_caseless_range")
     }
@@ -85,10 +85,10 @@ fn main: Int {
     _ = fs.write(p, "import std.regex\n\nfn main {\n  r1 = switch regex.Regex.compile(\"*a\") {\n    case r: regex.Regex {\n      r.close()\n      \"ok\"\n    }\n    case regex.RegexError {\n      \"err\"\n    }\n  }\n  r2 = switch regex.Regex.compile(\"a+*\") {\n    case r: regex.Regex {\n      r.close()\n      \"ok\"\n    }\n    case regex.RegexError {\n      \"err\"\n    }\n  }\n  r3 = switch regex.Regex.compile(\"+a\") {\n    case r: regex.Regex {\n      r.close()\n      \"ok\"\n    }\n    case regex.RegexError {\n      \"err\"\n    }\n  }\n  r4 = switch regex.Regex.compile(\"?a\") {\n    case r: regex.Regex {\n      r.close()\n      \"ok\"\n    }\n    case regex.RegexError {\n      \"err\"\n    }\n  }\n  puts(\"\${r1}:\${r2}:\${r3}:\${r4}\")\n}\n")
     if comp = process.output(compiler, ["compile", p, bin, "--debug"]) {
       t.check_eq(comp.status, 0, "re_bare_quant compiles: ${comp.stderr}")
-      t.check(comp.stderr.contains("re2c: pattern stays on PCRE2 (bare quantifier): *a"), "*a stays on PCRE2: ${comp.stderr}")
-      t.check(comp.stderr.contains("re2c: pattern stays on PCRE2 (bare quantifier): a+*"), "a+* stays on PCRE2: ${comp.stderr}")
-      t.check(comp.stderr.contains("re2c: pattern stays on PCRE2 (bare quantifier): +a"), "+a stays on PCRE2: ${comp.stderr}")
-      t.check(comp.stderr.contains("re2c: pattern stays on PCRE2 (bare quantifier): ?a"), "?a stays on PCRE2: ${comp.stderr}")
+      t.check(comp.stderr.contains("dfa: pattern stays on PCRE2 (bare quantifier): *a"), "*a stays on PCRE2: ${comp.stderr}")
+      t.check(comp.stderr.contains("dfa: pattern stays on PCRE2 (bare quantifier): a+*"), "a+* stays on PCRE2: ${comp.stderr}")
+      t.check(comp.stderr.contains("dfa: pattern stays on PCRE2 (bare quantifier): +a"), "+a stays on PCRE2: ${comp.stderr}")
+      t.check(comp.stderr.contains("dfa: pattern stays on PCRE2 (bare quantifier): ?a"), "?a stays on PCRE2: ${comp.stderr}")
     } else _ {
       t.fail("failed to invoke compiler for re_bare_quant")
     }
@@ -148,8 +148,8 @@ fn main: Int {
     _ = fs.write(p, "import std.regex\n\nfn main {\n  r1 = switch regex.Regex.compile(\"[[=a=]]\") {\n    case r: regex.Regex {\n      r.close()\n      \"ok\"\n    }\n    case regex.RegexError {\n      \"err\"\n    }\n  }\n  r2 = switch regex.Regex.compile(\"[[.a.]]\") {\n    case r: regex.Regex {\n      r.close()\n      \"ok\"\n    }\n    case regex.RegexError {\n      \"err\"\n    }\n  }\n  puts(\"\${r1}:\${r2}\")\n}\n")
     if comp = process.output(compiler, ["compile", p, bin, "--debug"]) {
       t.check_eq(comp.status, 0, "re_posix_eq_col compiles: ${comp.stderr}")
-      t.check(comp.stderr.contains("re2c: pattern stays on PCRE2 (POSIX class): [[=a=]]"), "[[=a=]] stays on PCRE2: ${comp.stderr}")
-      t.check(comp.stderr.contains("re2c: pattern stays on PCRE2 (POSIX class): [[.a.]]"), "[[.a.]] stays on PCRE2: ${comp.stderr}")
+      t.check(comp.stderr.contains("dfa: pattern stays on PCRE2 (POSIX class): [[=a=]]"), "[[=a=]] stays on PCRE2: ${comp.stderr}")
+      t.check(comp.stderr.contains("dfa: pattern stays on PCRE2 (POSIX class): [[.a.]]"), "[[.a.]] stays on PCRE2: ${comp.stderr}")
     } else _ {
       t.fail("failed to invoke compiler for re_posix_eq_col")
     }

@@ -105,7 +105,7 @@
 # input it is a function of: the commit's and its parent's trees, the tree
 # the work tree's C' was built from, the state it starts from (the corpus,
 # LangArena and count tables), the seeds, the test map, the seed compiler,
-# bin/re2c and this script and the tools it runs. A later run whose row has
+# and this script and the tools it runs. A later run whose row has
 # the same key takes it, the Time cell reading `reused` and cache.txt naming
 # the run that computed it: the same inputs give the same row, and running
 # a green row's tests again would only test for flakiness. CC_REUSE=0
@@ -127,7 +127,7 @@
 #
 # The commits are checked out in OUT/work/avant, a detached worktree of
 # this repository, removed at the end (`git worktree prune` clears it if
-# the run was stopped). Its seed and bin/re2c are this checkout's. It
+# the run was stopped). Its seed is this checkout's. It
 # builds, compiles and counts; it does not time: the machine lock's shared
 # side. With CC_RUNNER (the runner's command words, such as `python3 -I
 # PATH/ledger run`), the script is started outside the lock and each piece
@@ -308,7 +308,7 @@ mkdir -p "$rows" 2> /dev/null || rows=$out/rows-local
 mkdir -p "$rows"
 cp "$blap/ins.tsv" "$out/state/ins.tsv"
 
-# The work tree, its seed and re2c as this checkout's.
+# The work tree, its seed as this checkout's.
 work=$out/work/avant
 git worktree add -q --detach "$work" "$first^" > /dev/null 2>> "$log" < /dev/null || { echo "change-check.sh: git worktree add failed (run.log)" >&2; exit 1; }
 cleanup() { git -C "$root" worktree remove --force "$work" > /dev/null 2>&1; rm -rf "$out/work"; }

@@ -11,7 +11,7 @@
 #include <emmintrin.h>
 #endif
 
-/* std.regex backing (PCRE2, plus re2c scanners for literal patterns).
+/* std.regex backing (PCRE2, plus DFA scanners for literal patterns).
  * A compiled pattern is a cache entry: entries are keyed by pattern text
  * and flags, shared between Regex handles, reference counted, and kept
  * for reuse after the last handle closes until the bounded cache evicts
@@ -236,25 +236,25 @@ static int re_deep(pcre2_code *code, const char *s, size_t n, size_t from,
   return rc;
 }
 
-/* re2c scanners, when the compiler generated them for this program.
+/* DFA scanners, when the compiler generated them for this program.
  * The generated object provides the strong versions; these weak
  * defaults keep a program without literal patterns linkable. */
-__attribute__((weak)) int32_t avant_re2c_owns(void *re) {
+__attribute__((weak)) int32_t avant_dfa_owns(void *re) {
   (void)re;
   return 0;
 }
 
-__attribute__((weak)) void *avant_re2c_handle(avant_int id) {
+__attribute__((weak)) void *avant_dfa_handle(avant_int id) {
   (void)id;
   return NULL;
 }
 
-__attribute__((weak)) int32_t avant_re2c_groups(int32_t id) {
+__attribute__((weak)) int32_t avant_dfa_groups(int32_t id) {
   (void)id;
   return 0;
 }
 
-__attribute__((weak)) int32_t avant_re2c_find_into(void *re, const char *s,
+__attribute__((weak)) int32_t avant_dfa_find_into(void *re, const char *s,
                                                    avant_int from,
                                                    avant_int *spans,
                                                    int32_t max_pairs) {
@@ -1059,7 +1059,7 @@ void *avant_regex_compile(const char *pat, avant_int flags,
 
 void avant_regex_release(void *handle) {
   ReEntry *e;
-  if (!handle || avant_re2c_owns(handle)) {
+  if (!handle || avant_dfa_owns(handle)) {
     return;
   }
   e = (ReEntry *)handle;
@@ -1078,8 +1078,8 @@ avant_int avant_regex_groups(void *handle) {
   if (!handle) {
     return 0;
   }
-  if (avant_re2c_owns(handle)) {
-    return avant_re2c_groups((int32_t)(uintptr_t)handle);
+  if (avant_dfa_owns(handle)) {
+    return avant_dfa_groups((int32_t)(uintptr_t)handle);
   }
   e = (ReEntry *)handle;
   return e->ngroups;
@@ -1090,7 +1090,7 @@ avant_int avant_regex_group_index(void *handle, const char *name) {
   int rc;
   size_t n = 0;
   const char *p;
-  if (!handle || !name || avant_re2c_owns(handle)) {
+  if (!handle || !name || avant_dfa_owns(handle)) {
     return -1;
   }
   p = avant_str_bytes(name, &n);
@@ -1108,7 +1108,7 @@ avant_int avant_regex_group_index(void *handle, const char *name) {
 int64_t avant_regex_find(void *handle, const char *s, avant_int from);
 
 /* Offsets travel as int32_t in g_last_spans and the two halves of a packed
- * pair (avant_regex_span_pair); the re2c scanners compute them as
+ * pair (avant_regex_span_pair); the DFA scanners compute them as
  * avant_int and they are narrowed only there. That holds
  * because no text is longer than a String may be (AVANT_SIZE_MAX, every
  * String is made through a check of it, a C string result included), so
@@ -1120,7 +1120,7 @@ _Static_assert(AVANT_SIZE_MAX <= INT32_MAX,
 /* The text a compiled pattern scans (std.regex's find, span and count take
  * the program's String as it is: these calls never collect). PCRE2 reads
  * the bytes and their count, a view's in place. A pattern compiled into
- * the program (re2c) reads a string object's bytes up to its count, NUL
+ * the program (DFA) reads a string object's bytes up to its count, NUL
  * bytes included, and needs the terminator after them as its end mark: a
  * flat string is passed as it is, and a view as a terminated copy in C
  * memory with a string header (RE_TEXT_FREE gives it back), so nothing
@@ -1308,9 +1308,9 @@ int64_t avant_regex_find(void *handle, const char *s, avant_int from) {
   if (!s) {
     s = AVANT_STR_EMPTY;
   }
-  if (avant_re2c_owns(handle)) {
+  if (avant_dfa_owns(handle)) {
     avant_int local[4];
-    int32_t groups = avant_re2c_groups((int32_t)(uintptr_t)handle);
+    int32_t groups = avant_dfa_groups((int32_t)(uintptr_t)handle);
     int32_t found;
     local[0] = local[1] = local[2] = local[3] = -1;
     /* A start past the text finds nothing; within it, it is a position. */
@@ -1321,7 +1321,7 @@ int64_t avant_regex_find(void *handle, const char *s, avant_int from) {
       g_re_match_err = PCRE2_ERROR_NOMEMORY;
       return -2;
     }
-    found = avant_re2c_find_into(handle, re_text_obj(&txt, s), from < 0 ? 0 : from, local, 2);
+    found = avant_dfa_find_into(handle, re_text_obj(&txt, s), from < 0 ? 0 : from, local, 2);
     re_text_free(&txt);
     if (!found) {
       return -1;

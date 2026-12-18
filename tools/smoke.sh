@@ -257,7 +257,7 @@ EOF
 expect std-json "7
 ada" "$avant" run json.av
 
-# A literal pattern must take re2c: the compile log must not say that it
+# A literal pattern must take dfa: the compile log must not say that it
 # stayed on PCRE2 (the suite's test_std_regex uses the same signal).
 src regex_literal.av <<'EOF'
 import std.regex
@@ -274,7 +274,7 @@ fn main {
 EOF
 if run compile-regex-literal "$avant" compile regex_literal.av regex_literal; then
   if grep -q "stays on PCRE2" "$work/logs/compile-regex-literal.log"; then
-    fail compile-regex-literal "the literal pattern stayed on PCRE2 (re2c not used)"
+    fail compile-regex-literal "the literal pattern stayed on PCRE2 (DFA scanner not used)"
   else
     pass compile-regex-literal
   fi

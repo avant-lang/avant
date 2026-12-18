@@ -1,7 +1,7 @@
 // In-compiler regex DFA/PikeVM scanner generator.
 //
-// Translates the re2c-format scanner source produced by re2c_pat.av into
-// direct-coded C scanners without invoking an external re2c binary:
+// Translates the DFA-format scanner source produced by regex_pat.av into
+// direct-coded C scanners in pure Avant:
 //   - Parses each scanner rule into an AST (literals, caseless literals,
 //     character classes, '.', non-capturing/capturing groups, alternation,
 //     concatenation, *, +, ?, and bounded {m,n} repetition).
@@ -1259,7 +1259,7 @@ fn rd_find_block_end(s: String, from: Int): Int {
   -1
 }
 
-// Translates re2c_pat.av's generated scanner file `src` into C. On any
+// Translates regex_pat.av's generated scanner file `src` into C. On any
 // unsupported or empty-matching scanner, appends diagnostics formatted as
 // `re_path:line:1: warning|error: ...` to `err_out` and returns "".
 pub fn regex_dfa_generate(src: String, re_path: String, err_out: Buf): String {
@@ -1295,24 +1295,24 @@ pub fn regex_dfa_generate(src: String, re_path: String, err_out: Buf): String {
         line_no += 1
       }
     }
-    if blk.starts_with("maxnmatch:re2c") {
+    if blk.starts_with("maxnmatch:dfa") {
       out.push_str("#define YYMAXNMATCH 2\n")
-    } else if blk.starts_with("stags:re2c") {
+    } else if blk.starts_with("stags:dfa") {
       // Tag registers are emitted inline per rule when needed.
-    } else if blk.starts_with("re2c") {
+    } else if blk.starts_with("dfa") {
       rule_id += 1
       lines = blk.split("\n")
       body_start = -1
       for li, ln in lines {
         tr = ln.strip()
-        if li == 0 || tr.size == 0 || tr.starts_with("re2c:") {
+        if li == 0 || tr.size == 0 || tr.starts_with("dfa:") {
           continue
         }
         body_start = li
         break
       }
       if body_start < 0 {
-        err_out.push_str("${re_path}:${blk_start_line}:1: warning: empty re2c block\n")
+        err_out.push_str("${re_path}:${blk_start_line}:1: warning: empty dfa block\n")
         warned = true
       } else {
         first_ln = lines[body_start]

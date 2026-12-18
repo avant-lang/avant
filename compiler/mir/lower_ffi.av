@@ -27,7 +27,7 @@ import mir.lower_expr
 import mir.lower_agg
 import mir.lower_union
 import mir.lower_fn
-import re2c_pat
+import regex_pat
 
 // ---- types
 
@@ -1855,13 +1855,13 @@ pub fn (lw: MirLower) unpin_all {
 // ---- literal regex patterns
 
 // `Regex.compile("<literal>", <literal flags>, <limits>)` whose pattern
-// re2c compiled at build time (pipeline.av re2c_plan; calls.av emit_call,
-// re2c_call_id): `regex_from_re2c(id, groups, pattern, caseless,
+// the DFA scanner compiled at build time (pipeline.av dfa_plan; calls.av emit_call,
+// dfa_call_id): `regex_from_dfa(id, groups, pattern, caseless,
 // match_limit, depth_limit, heap_limit)` in std.regex, as the old back
 // end; nil when the call is not one. The limits are lowered in the
 // parameters' order, so a call whose named arguments are evaluated in
 // another order stays an ordinary call unless they are literals.
-pub fn (lw: MirLower) lower_re2c_compile(e: Expr): MOperand? {
+pub fn (lw: MirLower) lower_dfa_compile(e: Expr): MOperand? {
   pat = e.args[0]
   flags = e.args[1]
   if pat.kind != ex_string || e.args.size != 5 {
@@ -1886,12 +1886,12 @@ pub fn (lw: MirLower) lower_re2c_compile(e: Expr): MOperand? {
   if fv < 0 {
     return nil
   }
-  rid = if id = lw.lw_prog.re2c_ids.get(re2c_key(pat.value_str, fv)) { id } else { 0 }
+  rid = if id = lw.lw_prog.dfa_ids.get(dfa_key(pat.value_str, fv)) { id } else { 0 }
   if rid <= 0 {
     return nil
   }
-  groups = if rid <= lw.lw_prog.re2c_groups.size { lw.lw_prog.re2c_groups[rid - 1] } else { 0 }
-  if sym = lw.lw_fn_syms.get("regex_from_re2c") {
+  groups = if rid <= lw.lw_prog.dfa_groups.size { lw.lw_prog.dfa_groups[rid - 1] } else { 0 }
+  if sym = lw.lw_fn_syms.get("regex_from_dfa") {
     b = lw.lw_b
     args: Array(MOperand) = []
     args.push(b.c_i64(rid.to_i()))

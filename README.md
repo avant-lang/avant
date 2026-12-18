@@ -4981,7 +4981,7 @@ fn main {
 }
 ```
 
-Compiling it prints `re2c: pattern stays on PCRE2 (...)` on stderr (**Two engines**, below).
+Compiling it prints `dfa: pattern stays on PCRE2 (...)` on stderr (**Two engines**, below).
 
 | Call | Parameters | Result | Errors | Note |
 | --- | --- | --- | --- | --- |
@@ -5004,7 +5004,7 @@ Compiling it prints `re2c: pattern stays on PCRE2 (...)` on stderr (**Two engine
 
 **At a limit a match is never "no match"**: `find`, `count`, `replace`, `split` and `matches` trap with the operation and PCRE2's reason (`avant runtime: regex.Regex.replace: match limit exceeded (PCRE2 error -47)`), and their `try_` twins (`try_find`, `try_count`, `try_replace`, `try_replace_into`, `try_split`, `try_matches`) return a `RegexError`. Server code, and any code that matches a pattern or a text from outside, sets the limits and uses the `try_` forms: one request must not end the program.
 
-**Two engines.** The compiler's built-in DFA/PikeVM scanner generator compiles a string-literal pattern with at most one capture group and no named groups directly to native C (no external `re2c` binary required). Any other pattern runs on PCRE2's JIT, except a pattern whose compiled form is larger than 4 KiB or that holds a lookaround assertion under a repeat (`(?=a)+`, `(?:(?!x).)*`): PCRE2's interpreter matches those, with the same answers and limits, because the JIT's compile time grows faster than such patterns (a 22-byte one took 2.7 s), so a pattern from outside the program cannot hold `compile` for long. A literal one (with a literal `caseless`, if given) that falls back gets a note on stderr, so `avant run`'s stdout stays the program's. PCRE2 backtracks: adversarial patterns and texts can be catastrophic.
+**Two engines.** The compiler's built-in DFA/PikeVM scanner generator compiles a string-literal pattern with at most one capture group and no named groups directly to native C (no external binary required). Any other pattern runs on PCRE2's JIT, except a pattern whose compiled form is larger than 4 KiB or that holds a lookaround assertion under a repeat (`(?=a)+`, `(?:(?!x).)*`): PCRE2's interpreter matches those, with the same answers and limits, because the JIT's compile time grows faster than such patterns (a 22-byte one took 2.7 s), so a pattern from outside the program cannot hold `compile` for long. A literal one (with a literal `caseless`, if given) that falls back gets a note on stderr, so `avant run`'s stdout stays the program's. PCRE2 backtracks: adversarial patterns and texts can be catastrophic.
 
 ### std.http
 

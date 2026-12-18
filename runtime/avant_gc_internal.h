@@ -86,7 +86,7 @@
  * the start bits (gc_object_payload). A frame slot of a Ptr or an
  * address (compiler/mir/types.av, words: a root word, never a heap
  * reference word) may hold any value C gave it, a small handle among
- * them (std.regex keeps an re2c scanner's number in a Ptr(Void)): the
+ * them (std.regex keeps a DFA scanner's number in a Ptr(Void)): the
  * lookups take every root word as an integer until the range test
  * passes it.
  *

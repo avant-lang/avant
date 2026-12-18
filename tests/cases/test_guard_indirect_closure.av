@@ -5,7 +5,7 @@
 // pre-statement generic type substitution, module-qualified type pinning
 // inside generic contexts, single-expression defer CLayout value rejection,
 // inline fixed byte-array to_s lowering on Avant classes and structs, and
-// re2c literal pattern collection in pre-statements and else-guard bodies.
+// DFA literal pattern collection in pre-statements and else-guard bodies.
 
 import std.fs
 import std.process
@@ -213,32 +213,32 @@ fn main: Int {
     nil
   })
 
-  // 10a. re2c literal pattern collection traverses loop pre-statements.
-  t.test("re2c-collect-stmt-pre", () {
-    p = "${dir}/re2c_stmt_pre.av"
+  // 10a. DFA literal pattern collection traverses loop pre-statements.
+  t.test("dfa-collect-stmt-pre", () {
+    p = "${dir}/dfa_stmt_pre.av"
     _ = fs.write(p, "import std.regex\n\nfn main {\n  for r in [regex.Regex.compile(\"foo\")] {\n    if re = r {\n      _ = re.find(\"foo\")\n      re.close()\n    }\n  }\n}\n")
     if res = process.output(compiler, ["dump", p]) {
-      t.check_eq(res.status, 0, "re2c stmt.pre MIR dump exits 0: ${res.stderr}")
+      t.check_eq(res.status, 0, "DFA stmt.pre MIR dump exits 0: ${res.stderr}")
       if res.status == 0 {
-        t.check(res.stdout.contains("regex_from_re2c"), "for-iterable Regex.compile in stmt.pre lowers via regex_from_re2c")
+        t.check(res.stdout.contains("regex_from_dfa"), "for-iterable Regex.compile in stmt.pre lowers via regex_from_dfa")
       }
     } else _ {
-      t.fail("failed to dump MIR for re2c_stmt_pre")
+      t.fail("failed to dump MIR for dfa_stmt_pre")
     }
     nil
   })
 
-  // 10b. re2c literal pattern collection traverses expression else-guard bodies.
-  t.test("re2c-collect-expr-else-body", () {
-    p = "${dir}/re2c_else_body.av"
+  // 10b. DFA literal pattern collection traverses expression else-guard bodies.
+  t.test("dfa-collect-expr-else-body", () {
+    p = "${dir}/dfa_else_body.av"
     _ = fs.write(p, "import std.regex\n\nclass MyErr: Error {\n  pub message: String = \"nope\"\n}\n\nfn maybe_int(flag: Bool): Int | MyErr {\n  if flag {\n    return 1\n  }\n  MyErr.new()\n}\n\nfn main {\n  v = maybe_int(false) else e {\n    _ = e\n    if r = regex.Regex.compile(\"baz\") {\n      _ = r.find(\"baz\")\n      r.close()\n    }\n    return\n  }\n  puts(v)\n}\n")
     if res = process.output(compiler, ["dump", p]) {
-      t.check_eq(res.status, 0, "re2c expr.else_body MIR dump exits 0: ${res.stderr}")
+      t.check_eq(res.status, 0, "DFA expr.else_body MIR dump exits 0: ${res.stderr}")
       if res.status == 0 {
-        t.check(res.stdout.contains("regex_from_re2c"), "else-guard Regex.compile lowers via regex_from_re2c")
+        t.check(res.stdout.contains("regex_from_dfa"), "else-guard Regex.compile lowers via regex_from_dfa")
       }
     } else _ {
-      t.fail("failed to dump MIR for re2c_else_body")
+      t.fail("failed to dump MIR for dfa_else_body")
     }
     nil
   })
