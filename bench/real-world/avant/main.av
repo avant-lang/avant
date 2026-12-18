@@ -1,0 +1,259 @@
+// Real World benchmark suite (Avant): outcome-first production workloads.
+// Usage: rw_avant <case> <data_dir>
+import std.digest
+import std.fs
+import std.json
+import std.lz4
+import std.process
+import std.time
+import std.zlib
+
+struct DeptAgg {
+  pub count: Int
+  pub score: Int
+}
+
+struct PathAgg {
+  pub count: Int
+  pub bytes: Int
+}
+
+fn fmt_hex_u64(v: UInt64): String {
+  digits = "0123456789abcdef"
+  b = Buf.new(16)
+  sh = 60
+  while sh >= 0 {
+    idx = ((v >> sh.wrap_u64()) & 15u64).wrap_i()
+    b.push_byte(digits.bytes[idx])
+    sh -= 4
+  }
+  b.to_s()
+}
+
+fn run_json_ingest(dir: String) {
+  raw = fs.read("${dir}/records.json") ?? ""
+  t0 = time.now().unix_ms()
+  depts: Hash(String, DeptAgg) = [:]
+  if doc = json.Json.parse(raw) {
+    if it = doc.arr() {
+      while item = it.next() {
+        if item.bool("active") ?? false {
+          dept = item.str("dept") ?? ""
+          sc = item.int("score") ?? 0
+          if cur = depts[dept] {
+            depts[dept] = DeptAgg { count: cur.count + 1, score: cur.score + sc }
+          } else {
+            depts[dept] = DeptAgg { count: 1, score: sc }
+          }
+        }
+      }
+    }
+  }
+  keys = depts.keys()
+  keys.sort()
+  out = Buf.new(1024)
+  for k in keys {
+    if agg = depts[k] {
+      out.push_str(k)
+      out.push_byte(61)
+      out.push_int(agg.count)
+      out.push_byte(58)
+      out.push_int(agg.score)
+      out.push_byte(10)
+    }
+  }
+  chk = digest.sha256_hex(out.to_bytes())
+  dt = time.now().unix_ms() - t0
+  puts("ok json_ingest ${dt} ${chk}")
+}
+
+fn run_gzip_seq(dir: String) {
+  data = fs.read_bytes("${dir}/corpus.json") ?? "".bytes
+  t0 = time.now().unix_ms()
+  gz = data.gzip_compress() ?? "".bytes
+  t1 = time.now().unix_ms()
+  back = gz.gzip_uncompress() ?? "".bytes
+  t2 = time.now().unix_ms()
+  chk = digest.sha256_hex(back)
+  puts("ok gzip_seq_comp ${t1 - t0} ${gz.size}")
+  puts("ok gzip_seq_decomp ${t2 - t1} ${chk}")
+}
+
+fn run_gzip_par(dir: String) {
+  data = fs.read_bytes("${dir}/corpus.json") ?? "".bytes
+  // Warm up thread pool once.
+  w = spawn { 1 }
+  _ = w.join()
+  t0 = time.now().unix_ms()
+  gz = data.gzip_compress_parallel() ?? "".bytes
+  t1 = time.now().unix_ms()
+  back = gz.gzip_uncompress() ?? "".bytes
+  chk = digest.sha256_hex(back)
+  puts("ok gzip_par_comp ${t1 - t0} ${chk}")
+}
+
+fn run_deflate_sync(dir: String) {
+  msg = fs.read_bytes("${dir}/ws_msg.json") ?? "".bytes
+  rounds = 2000
+  t0 = time.now().unix_ms()
+  total_c = 0
+  last_c = "".bytes
+  i = 0
+  while i < rounds {
+    c = msg.deflate_raw_sync() ?? "".bytes
+    total_c += c.size
+    last_c = c
+    i += 1
+  }
+  t1 = time.now().unix_ms()
+  total_d = 0
+  last_d = "".bytes
+  stripped = if last_c.size >= 4 { last_c.slice(0, last_c.size - 4) } else { last_c }
+  i = 0
+  while i < rounds {
+    d = stripped.inflate_raw_sync() ?? "".bytes
+    total_d += d.size
+    last_d = d
+    i += 1
+  }
+  t2 = time.now().unix_ms()
+  chk = digest.sha256_hex(last_d)
+  puts("ok deflate_sync_comp ${t1 - t0} ${total_c}")
+  puts("ok deflate_sync_decomp ${t2 - t1} ${chk}")
+}
+
+fn run_lz4_block(dir: String) {
+  data = fs.read_bytes("${dir}/corpus.json") ?? "".bytes
+  t0 = time.now().unix_ms()
+  comp = lz4.compress_block(data) ?? "".bytes
+  t1 = time.now().unix_ms()
+  back = lz4.decompress_block(comp, data.size) ?? "".bytes
+  t2 = time.now().unix_ms()
+  chk = digest.sha256_hex(back)
+  puts("ok lz4_comp ${t1 - t0} ${comp.size}")
+  puts("ok lz4_decomp ${t2 - t1} ${chk}")
+}
+
+fn run_log_etl(dir: String) {
+  raw = fs.read("${dir}/access.log") ?? ""
+  t0 = time.now().unix_ms()
+  agg: Hash(String, PathAgg) = [:]
+  n = raw.size
+  rb = raw.bytes
+  pos = 0
+  while pos < n {
+    le = raw.index_of("\n", pos) ?? n
+    if le > pos {
+      f1 = raw.index_of("|", pos) ?? le
+      if f1 < le {
+        f2 = raw.index_of("|", f1 + 1) ?? le
+        if f2 < le {
+          f3 = raw.index_of("|", f2 + 1) ?? le
+          if f3 < le {
+            f4 = raw.index_of("|", f3 + 1) ?? le
+            if f4 < le && f4 - f3 - 1 == 3 && rb[f3 + 1] == 50 && rb[f3 + 2] == 48 && rb[f3 + 3] == 48 {
+              f5 = raw.index_of("|", f4 + 1) ?? le
+              if f5 < le {
+                nb = 0
+                q = f4 + 1
+                while q < f5 {
+                  nb = nb &* 10 &+ (rb[q] &- 48)
+                  q += 1
+                }
+                path = raw[(f2 + 1)..f3]
+                if cur = agg[path] {
+                  agg[path] = PathAgg { count: cur.count + 1, bytes: cur.bytes + nb }
+                } else {
+                  agg[path] = PathAgg { count: 1, bytes: nb }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    pos = le + 1
+  }
+  keys = agg.keys()
+  keys.sort()
+  out = Buf.new(4096)
+  for k in keys {
+    if a = agg[k] {
+      out.push_str(k)
+      out.push_byte(61)
+      out.push_int(a.count)
+      out.push_byte(58)
+      out.push_int(a.bytes)
+      out.push_byte(10)
+    }
+  }
+  chk = digest.sha256_hex(out.to_bytes())
+  dt = time.now().unix_ms() - t0
+  puts("ok log_etl ${dt} ${chk}")
+}
+
+fn crc_chunk(data: Bytes, start: Int, stop: Int): UInt64 {
+  acc = 0u64
+  i = start
+  while i < stop {
+    rec = data.slice(i, i + 256)
+    c = digest.crc32(rec).to_i().wrap_u64() & 0xffffffffu64
+    acc = acc ^ c
+    i += 256
+  }
+  acc
+}
+
+fn run_parallel_crc(dir: String) {
+  data = fs.read_bytes("${dir}/records_bin.dat") ?? "".bytes
+  w = spawn { 1 }
+  _ = w.join()
+  t0 = time.now().unix_ms()
+  n = data.size
+  workers = 16
+  chunk_recs = (n / 256) / workers
+  handles: Array(JoinHandle(UInt64)) = []
+  wi = 0
+  while wi < workers {
+    st = wi * chunk_recs * 256
+    en = if wi == workers - 1 { n } else { (wi + 1) * chunk_recs * 256 }
+    h = spawn { crc_chunk(data, st, en) }
+    handles.push(h)
+    wi += 1
+  }
+  total = 0u64
+  for h in handles {
+    total = total ^ (h.join() ?? 0u64)
+  }
+  dt = time.now().unix_ms() - t0
+  puts("ok parallel_crc ${dt} ${fmt_hex_u64(total)}")
+}
+
+fn main {
+  args = process.args()
+  if args.size < 2 {
+    puts("ok noop 0 0")
+    return
+  }
+  name = args[1]
+  dir = if args.size > 2 { args[2] } else { "." }
+  if name == "noop" {
+    puts("ok noop 0 0")
+  } else if name == "json_ingest" {
+    run_json_ingest(dir)
+  } else if name == "gzip_seq" {
+    run_gzip_seq(dir)
+  } else if name == "gzip_par" {
+    run_gzip_par(dir)
+  } else if name == "deflate_sync" {
+    run_deflate_sync(dir)
+  } else if name == "lz4_block" {
+    run_lz4_block(dir)
+  } else if name == "log_etl" {
+    run_log_etl(dir)
+  } else if name == "parallel_crc" {
+    run_parallel_crc(dir)
+  } else {
+    eprint("unknown case: ${name}\n")
+  }
+}

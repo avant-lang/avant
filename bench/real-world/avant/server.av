@@ -1,0 +1,46 @@
+// Real World HTTP JSON routing API server (Avant: std.http + std.json).
+// Usage: rw_avant_srv [port]
+import std.http
+import std.json
+import std.process
+
+fn main {
+  args = process.args()
+  port = if args.size > 1 { args[1].to_i() ?? 18401 } else { 18401 }
+  if server = http.listen(port) {
+    server.get("/health", (req) {
+      _ = req
+      http.Response.text("{\"status\":\"ok\"}").header("Content-Type", "application/json")
+    })
+    server.fallback((req) {
+      if req.path.starts_with("/users/") {
+        id = req.path[7..].to_i() ?? 0
+        b = Buf.new(96)
+        jb = json.JsonBuilder.into(b).obj()
+        _ = jb.key("id").value(id)
+        _ = jb.key("name").value("user_${id}")
+        _ = jb.key("active").value(true)
+        _ = jb.key("score").value(985)
+        _ = jb.end()
+        return http.Response.text(b.to_s()).header("Content-Type", "application/json")
+      }
+      http.Response.text("not found", 404)
+    })
+    server.post("/sum", (req) {
+      body = req.body_text() ?? ""
+      a = 0
+      bv = 0
+      if doc = json.Json.parse(body) {
+        a = doc.int("a") ?? 0
+        bv = doc.int("b") ?? 0
+      }
+      http.Response.text("{\"sum\":${a + bv}}").header("Content-Type", "application/json")
+    })
+    server.get("/quit", (req) {
+      _ = req
+      server.close()
+      http.Response.text("bye")
+    })
+    server.serve()
+  }
+}
