@@ -13,22 +13,11 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 run_http_parse() {
-  echo "=== Stdlib Parity: http_parse (std.http_parse vs picohttpparser) ==="
-  cc -O3 -o "$tmp/pico_base" \
-    "$root/bench/stdlib-parity/http_parse/baseline_pico.c" \
-    "$root/runtime/third_party/picohttpparser/picohttpparser.c"
-  cc -O3 -march=x86-64-v3 -o "$tmp/pico_v3" \
-    "$root/bench/stdlib-parity/http_parse/baseline_pico.c" \
-    "$root/runtime/third_party/picohttpparser/picohttpparser.c"
+  echo "=== Stdlib Parity: http_parse (pure-Avant std.http_parse) ==="
   "$avant" compile "$root/bench/stdlib-parity/http_parse/bench_avant.av" "$tmp/avant_base" --release --cpu=baseline
   "$avant" compile "$root/bench/stdlib-parity/http_parse/bench_avant.av" "$tmp/avant_v3" --release --cpu=v3
-
-  echo "--- Baseline x86-64 (SSE2): C picohttpparser ---"
-  "$tmp/pico_base"
   echo "--- Baseline x86-64 (SSE2): Pure Avant (std.http_parse + std.simd) ---"
   "$tmp/avant_base"
-  echo "--- x86-64-v3 (AVX2): C picohttpparser ---"
-  "$tmp/pico_v3"
   echo "--- x86-64-v3 (AVX2): Pure Avant (std.http_parse + std.simd) ---"
   "$tmp/avant_v3"
 }

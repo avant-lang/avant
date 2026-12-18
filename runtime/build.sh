@@ -107,7 +107,7 @@ fi
 # ones can be placed apart from the rest (place_hot below); the linker
 # keeps the others in the order they had in one .text.
 place="-falign-functions=64 -falign-loops=32 -ffunction-sections"
-# A source path in an object (`__FILE__` of an `assert`, as picohttpparser's)
+# A source path in an object (such as `__FILE__` of an `assert`)
 # is written relative to the checkout (runtime/...), so a program built in
 # one checkout is byte for byte the one built from the same commit in
 # another.
@@ -121,7 +121,7 @@ prefix="-ffile-prefix-map=$root=runtime"
 # An instrumented build (--sanitize) adds its instrumentation here, so the
 # vendored libraries take it too.
 harden="-fstack-protector-strong -fstack-clash-protection -fcf-protection=full -D_FORTIFY_SOURCE=3 -Wformat -Wformat-security${san_cflags:+ $san_cflags}"
-cflags="-O3 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix -I$root -I$root/third_party/zmij -I$root/third_party/picohttpparser"
+cflags="-O3 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix -I$root -I$root/third_party/zmij"
 
 # The translation units compile at once: par starts a command in the
 # background, par_wait waits for every one started and stops the build when
@@ -310,27 +310,16 @@ do
     -DHEAP_LIMIT=262144 -I"$pcre/src" -o "$pcre_out/pcre2_$f.o" "$pcre/src/pcre2_$f.c"
 done
 par "$cc" -c $cflags -DPCRE2_STATIC -I"$pcre/src" -o "$out/avant_re_own.o" "$root/avant_re.c"
-# picohttpparser compiles beside PCRE2;
-# avant_http.o's merge below reads them.
 # std.json is implemented in pure Avant; remove any stale object files.
-rm -f "$out/avant_json.o" "$out/yyjson.o"
-compile "$root/third_party/picohttpparser/picohttpparser.c" "$out/picohttpparser.o"
+rm -f "$out/avant_json.o" "$out/yyjson.o" "$out/picohttpparser.o" "$out/libbase64.o"
 par_wait
 ld -r -o "$out/avant_re.o" "$out/avant_re_own.o" "$pcre_out"/*.o
 objcopy -w --localize-symbol='pcre2_*' --localize-symbol='_pcre2_*' "$out/avant_re.o"
 rm -rf "$pcre_out" "$out/avant_re_own.o"
 
 
-# picohttpparser folds into avant_http.o: the seed's link table names
-# avant_http.o only, so a new object could not be linked by the old
-# seed. The compiler's std.http row names avant_http.o for the pair.
-par_wait
-ld -r -o "$out/avant_http_merged.o" "$out/avant_http.o" "$out/picohttpparser.o"
-mv "$out/avant_http_merged.o" "$out/avant_http.o"
-rm -f "$out/picohttpparser.o" "$out/libbase64.o"
-
-# The HTTP/WebSocket transport lives in runtime/http/http_transport.c (folded
-# into avant_http.o); remove any stale uSockets objects.
+# The HTTP/1 parser and transport live in runtime/http/{http_parse,http_transport}.c
+# (folded into avant_http.o); remove any stale objects.
 rm -f "$out"/us_*.o
 
 # The hot functions' own place. A function of runtime/hot.txt (the

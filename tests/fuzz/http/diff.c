@@ -1,6 +1,6 @@
 /* The request framing of runtime/avant_http.c against llhttp (Node's
  * HTTP/1 parser, tests/third_party/llhttp, a second opinion that shares
- * no code with picohttpparser): where a request's head ends, how long its
+ * no code with Avant's HTTP/1 parser): where a request's head ends, how long its
  * body is, whether it is refused, and whether the connection stays open.
  *
  *   diff check CASES       every case of CASES read by both; status 1 when

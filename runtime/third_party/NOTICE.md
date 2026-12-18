@@ -1,12 +1,11 @@
 # Third-party C libraries
 
-Avant wraps these; it does not reimplement HTTP or SQLite.
+Avant wraps these; it does not reimplement SQLite or PCRE2.
 
 | Tree | Role | License | Pin |
 | --- | --- | --- | --- |
 | `zmij/` | Shortest and fixed float-to-string (`runtime/avant_str.c`, vitaut/zmij pure-C11 port `zmij.c` / `zmij-c.h` unmodified) | MIT (dual-licensed MIT / Boost-1.0; the MIT side is taken), copyright Victor Zverovich (see `zmij/LICENSE`) | `160a798d8f129692a1a1156d6878fe47d1fab1d6` (`zmij/PIN`: file sha256s recorded) |
 | `pcre2/` | Regular expressions for `std.regex` computed patterns; literal patterns use the built-in DFA/PikeVM scanner generator | BSD-3-Clause with the PCRE2 exception, copyright University of Cambridge and the PCRE2 authors (see `pcre2/LICENCE.md`, `pcre2/AUTHORS.md`); the bundled sljit JIT compiler is BSD-2-Clause, copyright Zoltan Herczeg (`pcre2/deps/sljit/LICENSE`) | 10.49 (`pcre2/PIN`: tarball sha256 and the release signature checked) |
-| `picohttpparser/` | HTTP/1 request/response parser (h2o/picohttpparser) | MIT (dual-licensed MIT/Perl; the MIT side is taken), copyright Kazuho Oku, Tokuhiro Matsuno, Daisuke Murase, and Shigeo Mitsunari (see the license header in `picohttpparser.h`) | `dd573d8` |
 | `sqlite/` | Embedded SQLite database for `std.sqlite` (official SQLite amalgamation) | public domain (https://www.sqlite.org/copyright.html) | 3.54.1 (`sqlite/PIN`: amalgamation zip sha256 recorded) |
 
 Attribution: PCRE2 and sljit keep their license files in place (`pcre2/LICENCE.md`, `pcre2/deps/sljit/LICENSE`), as their terms require; a binary that links `std.regex` carries PCRE2, so its distributor reproduces that notice.
@@ -15,7 +14,7 @@ Do not tidy these trees except to update the pin.
 
 ## CVE and update policy
 
-Each vendored tree has exactly one pin of record: the table above for `picohttpparser/`, `sqlite/PIN` for `sqlite/`, `zmij/PIN` for `zmij/`, and `pcre2/PIN` for `pcre2/`. A security fix or a needed upstream fix updates the work the same way every time: replace the tree with the fixed upstream revision, update the pin in this file (and the tree's `PIN` file where it has one) in the same change, and record the reason in the commit message. There is no floating "latest" anywhere: a build always names the revision it vendored. If upstream has no fixed revision yet, the pin stays and the exposure is recorded here rather than patched silently in-tree, so the vendored tree never diverges from its named pin without this file saying so.
+Each vendored tree has exactly one pin of record: `sqlite/PIN` for `sqlite/`, `zmij/PIN` for `zmij/`, and `pcre2/PIN` for `pcre2/`. A security fix or a needed upstream fix updates the work the same way every time: replace the tree with the fixed upstream revision, update the pin in this file (and the tree's `PIN` file where it has one) in the same change, and record the reason in the commit message. There is no floating "latest" anywhere: a build always names the revision it vendored. If upstream has no fixed revision yet, the pin stays and the exposure is recorded here rather than patched silently in-tree, so the vendored tree never diverges from its named pin without this file saying so.
 
 ## PCRE2
 

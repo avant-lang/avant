@@ -1380,7 +1380,7 @@ static int resp_ows(char c) {
 }
 
 /* A response's folded lines joined to the field each continues (obs-fold:
- * a line that begins with a space or a tab; picohttpparser gives it as a
+ * a line that begins with a space or a tab; the parser gives it as a
  * line with no name, its value with its leading whitespace). RFC 9112 5.2
  * has a user agent replace each fold with spaces before it reads the
  * value: the field's value now runs from its own first byte to the

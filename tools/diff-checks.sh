@@ -53,7 +53,7 @@
 #   utf8         runtime/avant_str.c
 #   zlib         lib/std/zlib.av
 #   http/request, http/response, http/stream, http/ws
-#                runtime/avant_http.c, runtime/third_party/picohttpparser/
+#                runtime/avant_http.c, runtime/http/
 #   frontend     compiler/ outside compiler/llvm/, tests/fuzz/frontend/
 # and each target's own directory under tests/fuzz/.
 #
@@ -118,7 +118,7 @@ targets() {
     if changed "$p" || changed "$kit" || changed "^tests/fuzz/$t/"; then echo "$t"; fi
   done
   for t in request response stream ws; do
-    if changed '^(runtime/avant_http\.c|runtime/http/|runtime/third_party/picohttpparser/|tests/fuzz/http/|tools/http-seam\.sh$)'; then echo "http/$t"; fi
+    if changed '^(runtime/avant_http\.c|runtime/http/|tests/fuzz/http/|tools/http-seam\.sh$)'; then echo "http/$t"; fi
   done
   if changed '^(compiler/[^/]*\.av$|compiler/(checker|mir)/|tests/fuzz/frontend/)'; then echo frontend; fi
 }
