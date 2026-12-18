@@ -1,5 +1,40 @@
 # Avant Language changelog
 
+## 0.81.0 - 2026-12-18
+
+### Added
+
+* Parallel `std.zlib` compression (`lib/std/zlib.av`): added `Bytes.compress_parallel` and `Bytes.gzip_compress_parallel`, splitting inputs `>= 512 KiB` into independent 256 KiB DEFLATE chunks joined at byte-aligned `SYNC_FLUSH` boundaries (`BFINAL=1` on the final chunk) with parallel Adler-32 / CRC-32 combined via `z_adler32_combine` / `z_crc32_combine` (deterministic single-member RFC 1950/1951/1952 output, sequential fallback below 512 KiB).
+* Zero-copy CRC-32 range API (`lib/std/digest.av`): added `digest.crc32_range(data, start, stop)` and `digest.crc32_update_range(crc, data, start, stop)` backed by the existing PCLMULQDQ/AVX, PCLMULQDQ/SSE4.2, and scalar kernels with `Bytes.slice`-matching bounds traps (`crc32_update` delegates to `crc32_update_range`).
+* JSON response helper (`lib/std/http.av`): added `http.Response.json(body, status = 200)` with `Content-Type: application/json`, skipping per-request header validation and extra struct copying.
+* Two new 5-language benchmark suites: **Core Internals** (`bench/internals/`, 28 focused cases across `Hash`, `String`, `Array`, and `Buf`) and **Real World** (`bench/real-world/`, outcome-first workloads comparing Avant's pure-Avant stdlib against each reference language's fastest idiomatic production libraries, plus HTTP JSON routing API and operational footprint).
+
+### Performance
+
+* **SwissTable `Hash` (`runtime/avant_hash.c`):** implemented 16-byte aligned baseline-SSE2 control groups for the open layout (`0x80 | h2` live tags, `0x00` empty, `0x02` non-reusable tombstones preserving duplicate-free `order[]` iteration, `0x03` pending compaction), triangular group stepping at `7/8` load factor for `cap >= 16` (`3/4` for `cap == 8` and compact), unified `fmax / 4` compaction headroom, and `_Static_assert`s on all `AvantHash` offsets. `Map::IntChurn` improved `0.505 → 0.413 s` (−18.2%, fastest of all 6 languages in the second half).
+* **`Array` and `String` runtime (`runtime/avant_array.c`, `runtime/avant_str.c`):** added baseline-SSE2 `reverse_u64` and typed `1/2/4/8/16`-byte specializations in `avant_array_reverse`, single-pass sorted/reverse fast paths in `avant_array_sort_i64`, exact-capacity `avant_array_reserve` and `1.5×` growth above `256 KiB`, baseline-SSE2 `find_sub` and `avant_str_ascii_case`, a 256-slot stack offset cache in `split_limit` and `avant_str_replace`, inline bump allocation fast paths, and `copy_short` in `avant_str_join`.
+* **LLVM / MIR inlining and promotion (`compiler/llvm/emit.av`, `compiler/llvm/emit_gc.av`, `compiler/mir/runtime.av`):** inlined `ll_buf_push_str`, `ll_str_affix` (`starts_with`/`ends_with`), and `ll_hash_walk{,_key,_val}` (with a dense `size == used` fast path); marked `memcmp`, `avant_hash_walk{,_key,_val,_ok}`, and `avant_hash_size` read-only; and added single-local `Buf` promotion in `ll_buf_promo_plan` (`buf_push_byte` `37 → 8 ms`).
+* **GC RSS footprint & scaling (`runtime/avant_gc_{internal.h,collect.c,los.c}`):** lowered `YOUNG_BYTES_START` to `256 KiB`, tightened `LOS_SPARE_MAX = 2` / `LOS_SPARE_BUDGET = 1 MiB`, switched `gc_young_start_large` to gradual `min(bytes * 1.25, dflt)` growth, scaled the start-phase nursery floor with registered mutator threads (`min(nt * 2 * BLOCK_SIZE, dflt)`, fixing 32-thread HTTP JSON API throughput from `40,297 → 185,218 req/s` while keeping 1–4 thread programs at `256 KiB`), and added `gc_heap.young_large_new` so live young-large survivors cannot re-trigger young collections on every subsequent small-LOS allocation (eliminating a `+3.98 s` `Matmul::Single` thrash and cutting `gzip_par_comp` `64 → 31 ms`).
+* **Full release benchmarks (2026-12-18, `--release --cpu=v3`, see `BENCHMARKS.md`):**
+  * **LangArena (50 tasks):** **79.712 s** total wall (down from `80.829 s` in v0.79.0; total compile time `16.381 s` across all 50 tasks), **24.09 MB** average peak RSS (down from `24.4 MB`), **35/50 wins**, median `1.00×` vs. best of 5 (max `1.29×`), median `0.88×` vs. best non-Avant. Worst delta vs. v0.79.0 is `+0.091 s` on `Calculator::Interpreter` (still a win, `−2.7 MB` RSS).
+  * **Second half (52 held-out tasks):** **83.511 s** total wall (`+0.160 s` vs. v0.79.0; **43.4 MB** avg peak RSS, down from `44.4 MB`; **13/52 wins**; combined 102-task total **163.223 s** vs. `164.180 s` in v0.79.0). Only material regression: `Conc::SharedMap` `1.772 → 2.211 s` (`+0.439 s`, still `1.70×` faster than C `3.748 s` and `1.15×` faster than Rust `2.544 s`, while dropping peak RSS `33.6 → 27.4 MB`, `−18.5%`, from the tighter nursery/SwissTable footprint).
+  * **HTTP / WebSocket:** Method A8 **352,960 req/s** (`3.8 MB`), Method B (16-pipelined, 900 conns) **4,174,777 req/s** (`4.2 MB`, `0` alloc/req), WebSocket echo **79,792 msg/s** (`4.5 MB`, down from `5.4 MB`). Autobahn|Testsuite v25.10.1: **517/517 passed** (`OK=512`, `NON-STRICT=2`, `INFORMATIONAL=3`, `FAILED=0`).
+  * **Valk GC:** whole process **0.522 s** (down from `0.548 s`, faster than Valk `0.535 s`), `85.7 MB` peak RSS.
+  * **SQLite / TLS:** `std.sqlite` **349 ms** (`11.7 MB`), `std.tls` **1,111 ms** (`192 ms` bulk, fastest of 5).
+  * **Real World:** `parallel_crc` `3 ms` (`218 → 3 ms` via `digest.crc32_range`), `gzip_par_comp` `31 ms`, `json_api` `185,218 req/s` (`6.5 MB`, beating Go `fasthttp` `164,102 req/s` at `24.9 MB`), cold RSS `2.4 MB`.
+
+### Fixed
+
+* Reset all five per-function LLVM promotion fields (`buf_promo`, `str_promo`, `str_promo_ptr`, `arr_sz_promo`, `arr_promo`) at the top of `ll_function` to prevent cross-function stale shadow-slot state.
+* Removed the unreachable `nd <= 8` branch in `lib/std/float_fmt.av`.
+* Replaced hardcoded `line[31..]` offset slicing in `dfa_line_owners` (`compiler/pipeline.av`) with `hdr.size`.
+
+### Changed
+
+* Renamed internal regex scanner identifiers and files from `re2c_*` to `dfa_*` (`compiler/re2c_pat.av` → `compiler/regex_pat.av`, `avant_re2c_*` → `avant_dfa_*`, `regex_from_re2c` → `regex_from_dfa`, `/*!re2c` → `/*!dfa`, and the stderr fallback prefix `re2c:` → `dfa:`).
+* Updated `BENCHMARKS.md` and `README.md` to remove stale references to retired vendored C libraries (`yyjson`, `aklomp/base64`, `crc32-chromium`, `xxHash`, `BLAKE3`, and `re2c`).
+* The compiler is built from v0.80.0.
+
 ## 0.80.0 - 2026-12-18
 
 ### Added

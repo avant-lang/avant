@@ -4807,7 +4807,7 @@ Each module is imported on its own and links only its own C library: a program t
 | [`std.msgpack`](#stdmsgpack) | pure-Avant MessagePack streaming `Packer`/`Unpacker` and bounded DOM `parse` | pure Avant (zero C dependencies) |
 | [`std.zlib`](#stdzlib) | `Bytes.compress`, `Bytes.uncompress` | zlib |
 | [`std.lz4`](#stdlz4) | LZ4 frame and raw block `compress`/`decompress` | pure Avant (LZ4 frame spec v1.6.4 + XXH32) |
-| [`std.base64`](#stdbase64) | `Bytes.to_base64`, `Bytes.from_base64`, and the URL-safe `to_base64_url`, `from_base64_url` | the aklomp Base64 codec |
+| [`std.base64`](#stdbase64) | `Bytes.to_base64`, `Bytes.from_base64`, and the URL-safe `to_base64_url`, `from_base64_url` | pure-Avant AVX2/SSSE3 Base64 codec |
 | `std.hex` | `hex.encode(b)`, `hex.encode_upper(b)`, `hex.decode(s)` (`Bytes \| HexError`) | pure Avant hexadecimal codec |
 | `std.float_fmt` | `float_fmt.format(v)`, `float_fmt.format_into(dst, v)` | pure Avant shortest-roundtrip `Float64` formatter (Zmij algorithm) |
 | `std.io` | `io.flush_stdout()`, `io.flush_stderr()` | standard stream flushing (for piped/line-delimited IPC) |
@@ -4815,7 +4815,7 @@ Each module is imported on its own and links only its own C library: a program t
 | [`std.net`](#stdnet) | `TcpConn`, `TcpListener`, `UnixConn`, `UnixListener` | blocking TCP and Unix sockets, zero OpenSSL |
 | [`std.path`](#stdpath) | `join`, `join_all`, `dirname`, `basename`, `ext`, `clean`, `is_abs` | pure Avant POSIX path helpers |
 | [`std.log`](#stdlog) | `Level`, `Logger` | structured text and JSON-lines logging with UTC timestamps |
-| [`std.digest`](#stddigest) | `crc32`, `sha256`, `xxh3_64`, `xxh3_128`, `blake3`, `blake3_keyed`, `blake3_derive_key` | hardware-accelerated CRC-32 and SHA-256, vendored xxHash3 and BLAKE3 |
+| [`std.digest`](#stddigest) | `crc32`, `crc32_range`, `sha256`, `xxh3_64`, `xxh3_128`, `blake3`, `blake3_keyed`, `blake3_derive_key` | pure-Avant SIMD CRC-32 (PCLMULQDQ), SHA-256 (SHA-NI), XXH3, and BLAKE3 |
 | [`std.crypto`](#stdcrypto) | `crypto.hmac_sha256(key, data)`, `crypto.hmac_sha256_hex`, `crypto.constant_time_eq` | `std.digest`'s hardware-accelerated SHA-256 |
 | [`std.bits`](#stdbits) | `bits.mul`, `bits.add`, `bits.sub`, `bits.div` on 128 bits in two words, `bits.rotate_left`, `bits.reverse`, `bits.reverse_bytes`, `bits.len` | the CPU's instructions, through LLVM's |
 | [`std.time`](#stdtime) | `time.now()`, `t.iso()`, `time.Time.parse_iso(s)`, `time.sleep_ms(ms)` | the system clock |
@@ -6327,7 +6327,7 @@ What is missing, also said beside each feature it limits. **Decided**: designed,
 
 ## Benchmarks
 
-One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.79.0 `--release --cpu=v3` on 2026-12-17 (the other languages' LangArena runs 2026-11-14; other HTTP/WS/GC reference rows 2026-12-02); peak memory is `ru_maxrss`.
+One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.81.0 `--release --cpu=v3` on 2026-12-18 (the other languages' LangArena runs 2026-11-14; other HTTP/WS/GC reference rows 2026-12-02); peak memory is `ru_maxrss`.
 
 How each number was taken, the per-task tables, where Avant loses, standard library (`std.sqlite`, `std.tls`) benchmarks, and every note: [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -6335,34 +6335,34 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Language | 50 tasks (s) | Average peak memory | time × Avant | peak memory × Avant | time, geometric mean × Avant |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Avant | **80.829** | 24.4 MB | 1.00× | 1.00× | 1.00× |
-| C (Clang) | 138.008 | **23.0 MB** | 1.71× | 0.94× | 1.75× |
-| C (GCC) | 143.231 | 23.0 MB | 1.77× | 0.94× | 1.82× |
-| Rust | 137.709 | 29.3 MB | 1.70× | 1.20× | 1.78× |
-| Crystal | 194.527 | 65.2 MB | 2.41× | 2.68× | 2.69× |
-| Go | 311.401 | 62.8 MB | 3.85× | 2.58× | 3.27× |
+| Avant | **79.712** | 24.1 MB | 1.00× | 1.00× | 1.00× |
+| C (Clang) | 138.008 | **23.0 MB** | 1.73× | 0.95× | 1.79× |
+| C (GCC) | 143.231 | 23.0 MB | 1.80× | 0.95× | 1.86× |
+| Rust | 137.709 | 29.3 MB | 1.73× | 1.22× | 1.82× |
+| Crystal | 194.527 | 65.2 MB | 2.44× | 2.71× | 2.76× |
+| Go | 311.401 | 62.8 MB | 3.91× | 2.61× | 3.36× |
 
 ### The second half (52 additional tasks)
 
-52 held-out tasks covering services, large long-lived heaps, indexes, databases, text/UTF-8, serialization, interpreters, simulation, media, and concurrency (Avant 0.79.0 on 2026-12-17, reference languages on 2026-12-15, median of 3 rounds; per-task table and combined 102-task totals in [BENCHMARKS.md](BENCHMARKS.md#the-second-half-52-additional-tasks)).
+52 held-out tasks covering services, large long-lived heaps, indexes, databases, text/UTF-8, serialization, interpreters, simulation, media, and concurrency (Avant 0.81.0 on 2026-12-18, reference languages on 2026-12-15, median of 3 rounds; per-task table and combined 102-task totals in [BENCHMARKS.md](BENCHMARKS.md#the-second-half-52-additional-tasks)).
 
 | Language | 52 tasks (s) | Average peak memory | time × Avant | peak memory × Avant | time, geometric mean × Avant | Combined 102 tasks (s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Avant | **83.351** | 44.4 MB | 1.00× | 1.00× | 1.00× | **164.180** |
-| C (Clang) | 89.566 | 40.5 MB | 1.07× | 0.91× | 1.04× | 227.574 |
-| Rust | 89.639 | **38.0 MB** | 1.08× | 0.85× | 1.03× | 227.348 |
-| C (GCC) | 91.268 | 40.5 MB | 1.09× | 0.91× | 1.06× | 234.499 |
-| Crystal | 116.457 | 56.4 MB | 1.40× | 1.27× | 1.34× | 310.984 |
-| Go | 121.751 | 54.2 MB | 1.46× | 1.22× | 1.37× | 433.152 |
+| Avant | **83.511** | 43.4 MB | 1.00× | 1.00× | 1.00× | **163.223** |
+| C (Clang) | 89.566 | 40.5 MB | 1.07× | 0.93× | 1.05× | 227.574 |
+| Rust | 89.639 | **38.0 MB** | 1.07× | 0.87× | 1.04× | 227.348 |
+| C (GCC) | 91.268 | 40.5 MB | 1.09× | 0.93× | 1.07× | 234.499 |
+| Crystal | 116.457 | 56.4 MB | 1.39× | 1.30× | 1.35× | 310.984 |
+| Go | 121.751 | 54.2 MB | 1.46× | 1.25× | 1.37× | 433.152 |
 
 ### HTTP servers
 
 | Server | No pipelining (requests per second) | Peak memory | 16 pipelined (requests per second) | Peak memory |
 | --- | ---: | ---: | ---: | ---: |
-| Avant (`std.http`) | 350,838 | 3.8 MB | **4,132,818** | 4.2 MB |
+| Avant (`std.http`) | 352,960 | 3.8 MB | **4,174,777** | 4.2 MB |
 | C (h2o) | 339,779 | 9.6 MB | 1,601,605 | 10.7 MB |
 | Rust (std, thread per connection) | 345,557 | 7.0 MB | 1,730,916 | 19.1 MB |
-| Rust (hyper) | **352,456** | 13.1 MB | 3,948,764 | 29.1 MB |
+| Rust (hyper) | 352,456 | 13.1 MB | 3,948,764 | 29.1 MB |
 | Go (`net/http`) | 184,273 | 30.0 MB | 426,660 | 80.9 MB |
 | Go (fasthttp) | 341,769 | 18.0 MB | 3,443,206 | 28.2 MB |
 | Crystal (`HTTP::Server`) | 162,739 | 34.8 MB | 298,873 | 105.9 MB |
@@ -6372,7 +6372,7 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Server | Messages per second | Peak memory |
 | --- | ---: | ---: |
-| Avant (`std.http`) | 77,093 | 5.4 MB |
+| Avant (`std.http`) | 79,792 | 4.5 MB |
 | C (h2o) | 71,798 | 9.0 MB |
 | Rust (std, thread per connection) | **88,843** | 2.6 MB |
 | Go (`net/http`) | 53,492 | 11.4 MB |
@@ -6380,11 +6380,11 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 ### Garbage collector
 
-Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`, 2026-12-17, release 0.79.0), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 7 runs, the whole machine.
+Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`, 2026-12-18, release 0.81.0), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 7 runs, the whole machine.
 
 | Language | 1 short-lived (ms) | 2 stable collects (ms) | 3 build chain (ms) | 4 free chain (ms) | 5 mutate links (ms) | 6 churn + live (ms) | 7 tree churn (ms) | whole process (s) | peak memory (MB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Avant | **38.8** | 5.08 | 232 | **0.308** | **16.9** | 34.7 | 139 | 0.548 | 85.9 |
+| Avant | **38.7** | 5.10 | 206 | **0.470** | **16.9** | 34.4 | 140 | **0.522** | 85.7 |
 | Valk | 39.9 | **0.865** | **171** | 85.5 | 21.1 | **19.7** | **110** | 0.535 | 81.1 |
 | Go | 371 | 16845 | 272 | 278 | **16.9** | 327 | 801 | 19.090 | **44.3** |
 | D | 452 | 5179 | 462 | 27.9 | 23.6 | 303 | 794 | 7.432 | 160.9 |
