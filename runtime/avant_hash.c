@@ -11,6 +11,9 @@
 #include <sys/random.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 /* Hash(K, V): one table for every key and value type the compiler builds.
  *
@@ -112,6 +115,16 @@ typedef struct {
   int32_t frozen;
 } AvantHash;
 
+_Static_assert(offsetof(AvantHash, keys) == 0, "compiler/llvm/emit_gc.av reads keys at byte 0");
+_Static_assert(offsetof(AvantHash, vals) == 8, "compiler/llvm/emit_gc.av reads vals at byte 8");
+_Static_assert(offsetof(AvantHash, meta) == 16, "compiler/llvm/emit_gc.av reads meta at byte 16");
+_Static_assert(offsetof(AvantHash, size) == 24, "compiler/llvm/emit_gc.av reads size at byte 24");
+_Static_assert(offsetof(AvantHash, cap) == 28, "compiler/llvm/emit_gc.av reads cap at byte 28");
+_Static_assert(offsetof(AvantHash, desc) == 32, "compiler/llvm/emit_gc.av reads desc at byte 32");
+_Static_assert(offsetof(AvantHash, used) == 40, "compiler/llvm/emit_gc.av reads used at byte 40");
+_Static_assert(offsetof(AvantHash, kw) == 44, "compiler/llvm/emit_gc.av reads kw at byte 44");
+_Static_assert(offsetof(AvantHash, vshift) == 46, "compiler/llvm/emit_gc.av reads vshift at byte 46");
+_Static_assert(offsetof(AvantHash, compact) == 47, "compiler/llvm/emit_gc.av reads compact at byte 47");
 _Static_assert(offsetof(AvantHash, changes) == 48, "the generated code reads a hash's count of changes at byte 48");
 
 /* A deletion's step of the count of changes: an addition's is 1, so a
@@ -645,8 +658,15 @@ static void *wide_taken_buf(size_t n) {
  * avant_str_n, so a C string keeps the slow check. */
 #define HASH_HEAP_LEN 0x80u
 
-static int st_full(uint8_t st) {
-  return (st & 0x7fu) == 1;
+static inline int st_full(uint8_t st) {
+  /* Open layout stores SwissTable control bytes 0x80 | h2 (bit 7 set) for live
+   * entries (0x00 empty, 0x02 deleted, 0x03 pending compaction). Compact layout
+   * stores 0x01 or 0x81 (HASH_HEAP_LEN | 1) for live entries and 0x00 empty. */
+  return (st & 0x80u) != 0 || st == 1;
+}
+
+static inline uint8_t open_tag(uint32_t hv) {
+  return (uint8_t)(0x80u | ((hv >> 25) & 0x7fu));
 }
 
 static uint8_t occ_mark(const char *key, size_t n) {
@@ -720,29 +740,21 @@ static inline int is_compact(const AvantHash *h) {
 }
 
 /* The most entries a table of CAP positions takes before it grows (or
- * compacts): an entry deleted since the last growth still counts. */
-static int32_t fill_max(int32_t cap) {
+ * compacts): an entry deleted since the last growth still counts. The open
+ * layout uses SwissTable 16-byte SIMD control groups (7/8 load factor for
+ * cap >= 16); the compact layout keeps 3/4 for its 64-bit linear index. */
+static inline int32_t fill_max_of(const AvantHash *h, int32_t cap) {
+  if (!is_compact(h) && cap >= 16) {
+    return cap - cap / 8;
+  }
   return cap - cap / 4;
 }
 
-/* Compact meta: uint64 index[cap], uint8 state[fill_max(cap)], then (String
- * and struct keys) uint32 hash[fill_max(cap)] at the next 4-byte boundary.
- * An index position holds its entry's number plus one in its low word (0:
- * empty) and the entry's hash in its high word: a probe compares the hash
- * in the position it loaded, and reads an entry's key only when the hash
- * agrees (with the hash in the entries alone, each probe read the index
- * and then the entry's hash, two cache lines apart in a large table:
- * Calculator::Interpreter, LZWEncode and CacheSimulation spent a fifth of
- * their time in those loads).
- * Open meta: uint8 state[cap] (0 empty, 1 live, 2 deleted: a deleted
- * position is not taken again until the next growth, so no entry moves
- * while the table lives), then uint32 order[fill_max(cap)] at the next
- * 4-byte boundary: the positions in the order of insertion. */
 static inline size_t meta_hash_off(const AvantHash *h, int32_t cap) {
   if (!is_compact(h)) {
     return ((size_t)cap + 3) & ~(size_t)3;
   }
-  size_t off = (size_t)cap * 8 + (size_t)fill_max(cap);
+  size_t off = (size_t)cap * 8 + (size_t)fill_max_of(h, cap);
   return (off + 3) & ~(size_t)3;
 }
 
@@ -751,17 +763,17 @@ static uint64_t meta_bytes(const AvantHash *h, int32_t cap) {
     return 0;
   }
   if (!is_compact(h)) {
-    return (uint64_t)meta_hash_off(h, cap) + (uint64_t)fill_max(cap) * 4;
+    return (uint64_t)meta_hash_off(h, cap) + (uint64_t)fill_max_of(h, cap) * 4;
   }
   if (key_hashed(h)) {
-    return (uint64_t)meta_hash_off(h, cap) + (uint64_t)fill_max(cap) * 4;
+    return (uint64_t)meta_hash_off(h, cap) + (uint64_t)fill_max_of(h, cap) * 4;
   }
-  return (uint64_t)cap * 8 + (uint64_t)fill_max(cap);
+  return (uint64_t)cap * 8 + (uint64_t)fill_max_of(h, cap);
 }
 
 /* The entries a table of CAP positions has room for. */
 static int32_t entry_cap(const AvantHash *h, int32_t cap) {
-  return is_compact(h) ? fill_max(cap) : cap;
+  return is_compact(h) ? fill_max_of(h, cap) : cap;
 }
 
 static inline uint64_t *index_of(const AvantHash *h) {
@@ -840,7 +852,6 @@ static int ent_live(const AvantHash *h, int32_t e) {
  * the width are chosen once, outside the probe loop: one loop per pair,
  * whose position test (POS, below) and key compare are a load and a
  * compare each. */
-#define POS_OPEN(i) (st[i] == 0 ? -1 : (st_full(st[i]) ? (i) : -2))
 #define POS_COMPACT(i) ix_entry(ix[i])
 
 #define FIND_INT_AT(T, POS)                                                         \
@@ -861,24 +872,121 @@ static int ent_live(const AvantHash *h, int32_t e) {
     }                                                                             \
   } while (0)
 
-/* The open layout's probe: a live position whose key is the one wanted
- * is found, an empty one ends it, a deleted one is passed over. */
+/* Find the first slot in the open layout's probe sequence whose state byte is
+ * unplaced (bit 7 clear: 0x00 empty or 0x03 pending compaction). For cap >= 16,
+ * probes 16-byte aligned groups with triangular stepping so every group is
+ * visited once and no mirrored tail bytes are needed. */
+static inline int32_t open_find_unplaced(const uint8_t *st, int32_t cap, uint32_t hv) {
+  int32_t mask = cap - 1;
+  if (cap < 16) {
+    int32_t i = (int32_t)(hv & (uint32_t)mask);
+    for (int32_t n = 0; n < cap; n++) {
+      if ((st[i] & 0x80u) == 0) {
+        return i;
+      }
+      i = (i + 1) & mask;
+    }
+    return 0;
+  }
+  int32_t g = (int32_t)(hv & (uint32_t)mask & ~(uint32_t)15);
+  int32_t step = 0;
+  for (int32_t seen = 0; seen < cap; seen += 16) {
+#if defined(__SSE2__)
+    __m128i ctrl = _mm_loadu_si128((const __m128i *)(st + g));
+    uint32_t full = (uint32_t)_mm_movemask_epi8(ctrl);
+    uint32_t free_m = (~full) & 0xffffu;
+    if (free_m != 0) {
+      return g + (int32_t)__builtin_ctz(free_m);
+    }
+#else
+    for (int32_t b = 0; b < 16; b++) {
+      if ((st[g + b] & 0x80u) == 0) {
+        return g + b;
+      }
+    }
+#endif
+    step += 16;
+    g = (g + step) & mask;
+  }
+  return 0;
+}
+
+/* The open layout's SwissTable probe: 16-byte aligned groups with triangular
+ * stepping for cap >= 16 (linear for cap < 16). Deleted slots (0x02) are never
+ * reused until compaction/growth so order[] indices stay unique during walks. */
+#if defined(__SSE2__)
+#define _FIND_VTAG_INIT                                                             \
+  __m128i vtag_ = _mm_set1_epi8((char)tag);                                         \
+  __m128i vzero_ = _mm_setzero_si128()
+#define FIND_INT_OPEN_GROUP(T, g, ks, want, st, vtag, vzero)                        \
+  do {                                                                              \
+    __m128i ctrl_ = _mm_loadu_si128((const __m128i *)((st) + (g)));                 \
+    uint32_t mm_ = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(ctrl_, (vtag)));      \
+    while (mm_ != 0) {                                                              \
+      int32_t idx_ = (g) + (int32_t)__builtin_ctz(mm_);                             \
+      if ((ks)[idx_] == (want)) {                                                   \
+        *ent = idx_;                                                                \
+        return 1;                                                                   \
+      }                                                                             \
+      mm_ &= mm_ - 1;                                                               \
+    }                                                                               \
+    uint32_t em_ = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(ctrl_, (vzero)));     \
+    if (em_ != 0) {                                                                 \
+      *pos = (g) + (int32_t)__builtin_ctz(em_);                                     \
+      return 0;                                                                     \
+    }                                                                               \
+  } while (0)
+#else
+#define _FIND_VTAG_INIT                                                             \
+  int vtag_ = 0;                                                                    \
+  int vzero_ = 0
+#define FIND_INT_OPEN_GROUP(T, g, ks, want, st, vtag, vzero)                        \
+  do {                                                                              \
+    (void)(vtag);                                                                   \
+    (void)(vzero);                                                                  \
+    for (int32_t b_ = 0; b_ < 16; b_++) {                                           \
+      if ((st)[(g) + b_] == tag && (ks)[(g) + b_] == (want)) {                      \
+        *ent = (g) + b_;                                                            \
+        return 1;                                                                   \
+      }                                                                             \
+    }                                                                               \
+    for (int32_t b_ = 0; b_ < 16; b_++) {                                           \
+      if ((st)[(g) + b_] == 0) {                                                    \
+        *pos = (g) + b_;                                                            \
+        return 0;                                                                   \
+      }                                                                             \
+    }                                                                               \
+  } while (0)
+#endif
+
 #define FIND_INT_OPEN_AT(T)                                                         \
-  do {                                                                            \
-    const T *ks = (const T *)h->keys;                                             \
-    T want = (T)key;                                                              \
-    for (n = 0; n < cap; n++) {                                                   \
-      uint8_t s = st[i];                                                          \
-      if (s == 1 && ks[i] == want) {                                              \
-        *ent = i;                                                                 \
-        return 1;                                                                 \
-      }                                                                           \
-      if (s == 0) {                                                               \
-        *pos = i;                                                                 \
-        return 0;                                                                 \
-      }                                                                           \
-      i = (i + 1) & mask;                                                         \
-    }                                                                             \
+  do {                                                                              \
+    const T *ks = (const T *)h->keys;                                               \
+    T want = (T)key;                                                                \
+    uint8_t tag = open_tag(hv);                                                     \
+    if (cap < 16) {                                                                 \
+      for (n = 0; n < cap; n++) {                                                   \
+        uint8_t s = st[i];                                                          \
+        if (s == tag && ks[i] == want) {                                            \
+          *ent = i;                                                                 \
+          return 1;                                                                 \
+        }                                                                           \
+        if (s == 0) {                                                               \
+          *pos = i;                                                                 \
+          return 0;                                                                 \
+        }                                                                           \
+        i = (i + 1) & mask;                                                         \
+      }                                                                             \
+    } else {                                                                        \
+      int32_t g = i & ~15;                                                          \
+      int32_t step = 0;                                                             \
+      _FIND_VTAG_INIT;                                                              \
+      for (n = 0; n < cap; n += 16) {                                               \
+        FIND_INT_OPEN_GROUP(T, g, ks, want, st, vtag_, vzero_);                     \
+        step += 16;                                                                 \
+        g = (g + step) & mask;                                                      \
+      }                                                                             \
+    }                                                                               \
   } while (0)
 
 #define FIND_INT_WIDTHS(POS)                                                        \
@@ -970,11 +1078,12 @@ static int32_t claim(AvantHash *h, int32_t pos, uint8_t st, uint32_t hv) {
   if (is_compact(h)) {
     e = h->used;
     index_of(h)[pos] = ix_word(e, hv);
+    states_of(h)[e] = st;
   } else {
     order_of(h)[h->used] = (uint32_t)pos;
+    states_of(h)[e] = open_tag(hv);
   }
   h->used += 1;
-  states_of(h)[e] = st;
   h->size += 1;
   /* A growth claims into a copy of the hash whose count is not written
    * back, so only a new key counts. */
@@ -1023,9 +1132,14 @@ static uint32_t val_type_id(const AvantHash *h) {
 static void move_entry(AvantHash *dst, const AvantHash *src, void *okeys, void *ovals, uint8_t st, uint32_t hv,
                        int32_t e) {
   int32_t mask = dst->cap - 1;
-  int32_t i = (int32_t)(hv & (uint32_t)mask);
-  while (pos_entry(dst, i) >= 0) {
-    i = (i + 1) & mask;
+  int32_t i;
+  if (is_compact(dst)) {
+    i = (int32_t)(hv & (uint32_t)mask);
+    while (pos_entry(dst, i) >= 0) {
+      i = (i + 1) & mask;
+    }
+  } else {
+    i = open_find_unplaced(states_of(dst), dst->cap, hv);
   }
   int32_t ne = claim(dst, i, st, hv);
   if (key_is_str(src)) {
@@ -1132,7 +1246,6 @@ static void compact_in_place(AvantHash *h) {
  * gc-lint: holds nothing (no allocation of the collector). */
 static int open_compact_in_place(AvantHash *h) {
   int32_t cap = h->cap;
-  int32_t mask = cap - 1;
   uint8_t *st = states_of(h);
   uint32_t *ord = order_of(h);
   int32_t *inv = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
@@ -1157,23 +1270,22 @@ static int open_compact_in_place(AvantHash *h) {
   }
   for (n = 0; n < h->used; n++) {
     int32_t x = (int32_t)ord[n];
-    if (st[x] == 1) {
+    if ((st[x] & 0x80u) != 0) {
       ord[w] = (uint32_t)x;
       inv[x] = w;
       w++;
     }
   }
   for (i = 0; i < cap; i++) {
-    st[i] = st[i] == 1 ? 3 : 0;
+    st[i] = (st[i] & 0x80u) != 0 ? 3 : 0;
   }
   for (i = 0; i < cap; i++) {
     while (st[i] == 3) {
-      int32_t p = (int32_t)(hash_int(ikey_at(h, h->keys, i), h->seed) & (uint32_t)mask);
-      while (p != i && st[p] == 1) {
-        p = (p + 1) & mask;
-      }
+      uint32_t hv = hash_int(ikey_at(h, h->keys, i), h->seed);
+      uint8_t tag = open_tag(hv);
+      int32_t p = open_find_unplaced(st, cap, hv);
       if (p == i) {
-        st[i] = 1;
+        st[i] = tag;
         break;
       }
       int32_t r = inv[i];
@@ -1181,7 +1293,7 @@ static int open_compact_in_place(AvantHash *h) {
         memcpy((char *)h->keys + (size_t)p * kb, (char *)h->keys + (size_t)i * kb, kb);
         memcpy(val_at(h, h->vals, p), val_at(h, h->vals, i), vb);
         memset(val_at(h, h->vals, i), 0, vb);
-        st[p] = 1;
+        st[p] = tag;
         st[i] = 0;
         inv[p] = r;
         ord[r] = (uint32_t)p;
@@ -1196,7 +1308,7 @@ static int open_compact_in_place(AvantHash *h) {
       memcpy(vtmp, val_at(h, h->vals, p), vb);
       memcpy(val_at(h, h->vals, p), val_at(h, h->vals, i), vb);
       memcpy(val_at(h, h->vals, i), vtmp, vb);
-      st[p] = 1;
+      st[p] = tag;
       inv[p] = r;
       ord[r] = (uint32_t)p;
       inv[i] = r2;
@@ -1214,16 +1326,11 @@ static int open_compact_in_place(AvantHash *h) {
 static void grow_to(AvantHash *h, int64_t want);
 
 /* Whether a full table can be compacted in place at the same size instead
- * of doubling. Open tables (sparse keys/vals of size cap) compact at 1/8
- * deleted (for cap >= 16, so fill_max(cap) / 8 >= 1) to avoid doubling
- * large sparse tables prematurely; compact tables (dense entry arrays)
- * compact at 1/4 deleted to keep LRU churn compaction overhead low.
- * Shared by grow() and put_ceiling() so the two thresholds cannot drift. */
+ * of doubling. Both open and compact tables compact at 1/4 deleted (for any
+ * h->cap != 0) to keep LRU churn compaction overhead low. Shared by grow()
+ * and put_ceiling() so the two thresholds cannot drift. */
 static inline int can_compact_in_place(const AvantHash *h) {
-  int32_t fmax = fill_max(h->cap);
-  if (!is_compact(h)) {
-    return h->cap >= 16 && h->size <= fmax - fmax / 8;
-  }
+  int32_t fmax = fill_max_of(h, h->cap);
   return h->cap && h->size <= fmax - fmax / 4;
 }
 
@@ -1232,14 +1339,13 @@ static void grow(AvantHash *h) {
   /* Doubled in 64 bits: past the ceiling it is a number grow_to refuses,
    * never a wrapped one. */
   int64_t ncap = h->cap ? (int64_t)h->cap * 2 : 8;
-  /* A table whose live entries are at most seven eighths of the entries
-   * it takes (an eighth or more deleted): the live ones are compacted at
-   * the same size, a compact table's where it is. A table that deletes
-   * as much as it inserts so stays at its size (a deleted position is
-   * not taken again before a growth, so the threshold decides its
-   * memory), and each compaction is followed by at least an eighth of
-   * the table's entries made anew, so its cost stays a constant per
-   * insertion. */
+  /* A table whose live entries are at most three quarters of the entries
+   * it takes (a quarter or more deleted): the live ones are compacted at
+   * the same size. A table that deletes as much as it inserts stays at its
+   * size (a deleted position is not taken again before a growth, so the
+   * threshold decides its memory), and each compaction is followed by at
+   * least a quarter of the table's entries made anew, so its cost stays
+   * amortized constant per insertion. */
   if (can_compact_in_place(h)) {
     if (is_compact(h)) {
       compact_in_place(h);
@@ -1362,10 +1468,10 @@ static void grow_to(AvantHash *h, int64_t want) {
 void avant_hash_reserve(void *hash, avant_int n) {
   AvantHash *h = (AvantHash *)hash;
   int32_t ncap = 8;
-  if (!h || n <= 0 || (h->cap && n <= fill_max(h->cap))) {
+  if (!h || n <= 0 || (h->cap && n <= fill_max_of(h, h->cap))) {
     return;
   }
-  while (fill_max(ncap) < n) {
+  while (fill_max_of(h, ncap) < n) {
     if (ncap >= AVANT_HASH_SLOTS_MAX) {
       avant_trap_size(AVANT_SIZE_HASH);
     }
@@ -1647,7 +1753,7 @@ void *avant_hash_find_sk(void *hp, const char *key, int32_t *found) {
 
 /* Whether one more entry needs a larger (or compacted) table first. */
 static int needs_grow(const AvantHash *h) {
-  return h->used >= fill_max(h->cap);
+  return h->used >= fill_max_of(h, h->cap);
 }
 
 /* A set into a full table at the slot ceiling, whose growth would not

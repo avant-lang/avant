@@ -98,8 +98,8 @@ int64_t ceil_probe(int64_t mode) {
     h->vals = calloc(1, 16);
     h->meta = (uint8_t *)calloc(1, 16);
     h->cap = 1073741824;
-    h->size = 805306368;
-    h->used = 805306368;
+    h->size = 939524096; /* 7/8 of 2^30 (open layout fill_max_of) */
+    h->used = 939524096;
     h->kw = 8;
     h->vw = 8;
     h->vshift = 3;

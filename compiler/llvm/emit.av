@@ -615,6 +615,11 @@ fn ll_function(e: LlEmit, f: MFunc) {
     ll_const_locals(e, f)
   }
   e.tn = 0
+  e.buf_promo = -1
+  e.str_promo = -1
+  e.str_promo_ptr = false
+  e.arr_sz_promo = -1
+  e.arr_promo = -1
   e.trap_ovf = false
   e.trap_div0 = false
   e.trap_bounds = false
@@ -1030,7 +1035,7 @@ fn ll_call(e: LlEmit, st: MStmt) {
       if x = e.m.ext(st.callee) {
         if x.name == "avant_gc_poll" || (x.alloc && ll_alloc_inline(e, st.args)) {
           deferred = true
-        } else if e.inline_fast && (x.name == "avant_buf_push_byte" || x.name == "avant_buf_push_slice" || x.name == "avant_buf_append_within" || ((x.name == "avant_buf_ensure" || x.name == "avant_bytes_ensure") && st.args.size == 2 && (e.buf_promo <= 0 || ll_op_is_bare_local(st.args[0], e.buf_promo))) || x.name == "avant_array_push_i32" || x.name == "avant_array_push_i64" || x.name == "avant_array_push_ptr" || x.name == "avant_array_push_slot" || x.name == "avant_array_pop_ptr" || x.name == "avant_array_pop_slot" || x.name == "avant_str_flat" || x.name == "avant_str_c_arg") {
+        } else if e.inline_fast && (x.name == "avant_buf_push_byte" || (x.name == "avant_buf_push_str" && st.args.size == 2) || x.name == "avant_buf_push_slice" || x.name == "avant_buf_append_within" || ((x.name == "avant_buf_ensure" || x.name == "avant_bytes_ensure") && st.args.size == 2 && (e.buf_promo <= 0 || ll_op_is_bare_local(st.args[0], e.buf_promo))) || x.name == "avant_array_push_i32" || x.name == "avant_array_push_i64" || x.name == "avant_array_push_ptr" || x.name == "avant_array_push_slot" || x.name == "avant_array_pop_ptr" || x.name == "avant_array_pop_slot" || x.name == "avant_str_flat" || x.name == "avant_str_c_arg") {
           deferred = true
         }
       }
@@ -1153,6 +1158,16 @@ fn ll_call(e: LlEmit, st: MStmt) {
       result = ll_buf_size(e, st.args)
     } else if x.name == "avant_buf_push_byte" && e.inline_fast {
       result = ll_buf_push_byte(e, st.args)
+    } else if x.name == "avant_buf_push_str" && e.inline_fast && st.args.size == 2 {
+      result = ll_buf_push_str(e, st.args)
+    } else if x.name == "avant_seq_find" && e.inline_fast && st.args.size == 6 && st.args[1].place.is_nil() && st.args[1].kind == mok_int && st.args[1].ival == 0 && st.args[3].place.is_nil() && st.args[3].kind == mok_int && st.args[3].ival == 0 && st.args[5].place.is_nil() && st.args[5].kind == mok_int && (st.args[5].ival == 2 || st.args[5].ival == 3) {
+      result = ll_str_affix(e, st.args, st.args[5].ival == 3)
+    } else if x.name == "avant_hash_walk" && e.inline_fast && st.args.size == 2 {
+      result = ll_hash_walk(e, st.args)
+    } else if x.name == "avant_hash_walk_key" && e.inline_fast && st.args.size == 2 {
+      result = ll_hash_walk_key(e, st.args)
+    } else if x.name == "avant_hash_walk_val" && e.inline_fast && st.args.size == 2 {
+      result = ll_hash_walk_val(e, st.args)
     } else if (x.name == "avant_buf_ensure" || x.name == "avant_bytes_ensure") && e.inline_fast && st.args.size == 2 && (e.buf_promo <= 0 || ll_op_is_bare_local(st.args[0], e.buf_promo)) {
       if !e.called_externs.has(x.name) {
         e.called_externs[x.name] = sig

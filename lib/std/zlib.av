@@ -1847,6 +1847,189 @@ pub fn (b: Bytes) gzip_compress: Bytes | ZlibError {
   dst.to_bytes()
 }
 
+const z_par_chunk = 262144
+const z_par_min = 524288
+
+struct ZParChunk {
+  pub data: Bytes
+  pub csum: UInt64
+  pub len: Int
+}
+
+fn z_adler32_combine(ad1: UInt64, ad2: UInt64, len2: Int): UInt64 {
+  if len2 <= 0 { return ad1 }
+  rem = len2.wrap_u64() % z_adler_mod
+  s1 = ad1 & 0xffffu64
+  s2 = (rem &* s1) % z_adler_mod
+  s1 = (s1 &+ (ad2 & 0xffffu64) &+ z_adler_mod &- 1u64) % z_adler_mod
+  s2 = (s2 &+ ((ad1 >> 16u64) & 0xffffu64) &+ ((ad2 >> 16u64) & 0xffffu64) &+ z_adler_mod &- rem) % z_adler_mod
+  s1 | (s2 << 16u64)
+}
+
+fn z_gf2_mul_vec(mat: Array(UInt64), vec: UInt64): UInt64 {
+  sum = 0u64
+  v = vec
+  i = 0
+  while v != 0u64 {
+    if (v & 1u64) != 0u64 {
+      sum = sum ^ mat[i]
+    }
+    v = v >> 1u64
+    i += 1
+  }
+  sum
+}
+
+fn z_gf2_sq_mat(square: Array(UInt64), mat: Array(UInt64)) {
+  i = 0
+  while i < 32 {
+    square[i] = z_gf2_mul_vec(mat, mat[i])
+    i += 1
+  }
+}
+
+fn z_crc32_combine(crc1: UInt64, crc2: UInt64, len2: Int): UInt64 {
+  if len2 <= 0 { return crc1 & 0xffffffffu64 }
+  odd: Array(UInt64) = []
+  even: Array(UInt64) = []
+  odd.reserve(32)
+  even.reserve(32)
+  i = 0
+  while i < 32 {
+    odd.push(0u64)
+    even.push(0u64)
+    i += 1
+  }
+  odd[0] = 0xedb88320u64
+  row = 1u64
+  i = 1
+  while i < 32 {
+    odd[i] = row
+    row = row << 1u64
+    i += 1
+  }
+  z_gf2_sq_mat(even, odd)
+  z_gf2_sq_mat(odd, even)
+  c1 = crc1 & 0xffffffffu64
+  rem = len2
+  while rem != 0 {
+    z_gf2_sq_mat(even, odd)
+    if (rem & 1) != 0 {
+      c1 = z_gf2_mul_vec(even, c1)
+    }
+    rem = rem >> 1
+    if rem == 0 { break }
+    z_gf2_sq_mat(odd, even)
+    if (rem & 1) != 0 {
+      c1 = z_gf2_mul_vec(odd, c1)
+    }
+    rem = rem >> 1
+  }
+  (c1 ^ (crc2 & 0xffffffffu64)) & 0xffffffffu64
+}
+
+fn z_run_parallel_chunks(b: Bytes, use_crc: Bool): Array(ZParChunk) {
+  n = b.size
+  handles: Array(JoinHandle(ZParChunk)) = []
+  start = 0
+  while start < n {
+    stop = start + z_par_chunk
+    if stop > n { stop = n }
+    chunk = b.slice(start, stop)
+    is_last = stop == n
+    clen = stop - start
+    h = spawn {
+      cbuf = Buf.new(clen / 2 + 64)
+      z_deflate_raw(chunk, cbuf, !is_last, 32768)
+      cs = if use_crc { digest.crc32(chunk).to_i().wrap_u64() & 0xffffffffu64 } else { z_adler32(chunk, 0, clen) }
+      ZParChunk { data: cbuf.to_bytes(), csum: cs, len: clen }
+    }
+    handles.push(h)
+    start = stop
+  }
+  out: Array(ZParChunk) = []
+  out.reserve(handles.size)
+  for h in handles {
+    if r = h.join() {
+      out.push(r)
+    } else {
+      out.push(ZParChunk { data: "".bytes, csum: 0u64, len: 0 })
+    }
+  }
+  out
+}
+
+// Parallel zlib compression using independent 256 KiB DEFLATE chunks joined
+// at byte-aligned SYNC_FLUSH boundaries and combined Adler-32 checksums.
+// Payloads below 512 KiB run sequentially with no task scheduling overhead.
+// Callers needing a custom thread-pool size should call sync.set_pool_size
+// before the first parallel call.
+pub fn (b: Bytes) compress_parallel: Bytes | ZlibError {
+  if b.size < z_par_min {
+    return b.compress()
+  }
+  n = b.size
+  chunks = z_run_parallel_chunks(b, false)
+  total = 10
+  for c in chunks {
+    if c.len == 0 || c.data.size > z_int32_max - total {
+      return ZlibError.too_large
+    }
+    total += c.data.size
+  }
+  dst = Buf.new(total)
+  dst.push_byte((n >> 24) & 255)
+  dst.push_byte((n >> 16) & 255)
+  dst.push_byte((n >> 8) & 255)
+  dst.push_byte(n & 255)
+  dst.push_byte(0x78)
+  dst.push_byte(0x9c)
+  ad = 1u64
+  for c in chunks {
+    dst.push_bytes(c.data)
+    ad = z_adler32_combine(ad, c.csum, c.len)
+  }
+  dst.push_byte(((ad >> 24u64) & 255u64).wrap_i())
+  dst.push_byte(((ad >> 16u64) & 255u64).wrap_i())
+  dst.push_byte(((ad >> 8u64) & 255u64).wrap_i())
+  dst.push_byte((ad & 255u64).wrap_i())
+  dst.to_bytes()
+}
+
+// Parallel gzip compression (single-member RFC 1952 stream) using independent
+// 256 KiB DEFLATE chunks joined at byte-aligned SYNC_FLUSH boundaries and
+// combined CRC-32 checksums. Payloads below 512 KiB run sequentially.
+pub fn (b: Bytes) gzip_compress_parallel: Bytes | ZlibError {
+  if b.size < z_par_min {
+    return b.gzip_compress()
+  }
+  n = b.size
+  chunks = z_run_parallel_chunks(b, true)
+  total = 18
+  for c in chunks {
+    if c.len == 0 || c.data.size > z_int32_max - total {
+      return ZlibError.too_large
+    }
+    total += c.data.size
+  }
+  dst = Buf.new(total)
+  dst.push_byte(0x1f)
+  dst.push_byte(0x8b)
+  dst.push_byte(8)
+  dst.push_byte(0)
+  dst.push_i32_le(0)
+  dst.push_byte(0)
+  dst.push_byte(255)
+  crc = 0u64
+  for c in chunks {
+    dst.push_bytes(c.data)
+    crc = z_crc32_combine(crc, c.csum, c.len)
+  }
+  dst.push_i32_le(crc.wrap_i())
+  dst.push_i32_le(n)
+  dst.to_bytes()
+}
+
 pub fn (b: Bytes) gzip_uncompress: Bytes | ZlibError {
   n = b.size
   if n < 18 { return ZlibError.invalid_data }

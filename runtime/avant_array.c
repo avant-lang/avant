@@ -1236,6 +1236,34 @@ static int str_cmp_raw(const char *a, const char *b) {
  * overlap only narrowed elements at or after i, already widened);
  * otherwise the stable merge sort. The same order, with no memory beyond
  * sort_i32's. */
+static void reverse_u64(void *buf, int32_t n) {
+  uint8_t *p = (uint8_t *)buf;
+  int32_t i = 0;
+  int32_t j = n - 1;
+#if defined(__SSE2__)
+  while (i + 3 <= j) {
+    __m128i lo = _mm_loadu_si128((const __m128i *)(p + (size_t)i * 8));
+    __m128i hi = _mm_loadu_si128((const __m128i *)(p + (size_t)(j - 1) * 8));
+    lo = _mm_shuffle_epi32(lo, _MM_SHUFFLE(1, 0, 3, 2));
+    hi = _mm_shuffle_epi32(hi, _MM_SHUFFLE(1, 0, 3, 2));
+    _mm_storeu_si128((__m128i *)(p + (size_t)i * 8), hi);
+    _mm_storeu_si128((__m128i *)(p + (size_t)(j - 1) * 8), lo);
+    i += 2;
+    j -= 2;
+  }
+#endif
+  while (i < j) {
+    uint64_t a;
+    uint64_t b;
+    memcpy(&a, p + (size_t)i * 8, 8);
+    memcpy(&b, p + (size_t)j * 8, 8);
+    memcpy(p + (size_t)i * 8, &b, 8);
+    memcpy(p + (size_t)j * 8, &a, 8);
+    i++;
+    j--;
+  }
+}
+
 void avant_array_sort_i64(void *arr) {
   AvantArray *a = (AvantArray *)arr;
   int64_t *w;
@@ -1250,6 +1278,25 @@ void avant_array_sort_i64(void *arr) {
   }
   w = (int64_t *)a->buf;
   n = a->size;
+  for (i = 1; i < n; i++) {
+    if (w[i] < w[i - 1]) {
+      break;
+    }
+  }
+  if (i == n) {
+    return;
+  }
+  if (i == 1 || w[i - 1] == w[0]) {
+    for (; i < n; i++) {
+      if (w[i] > w[i - 1]) {
+        break;
+      }
+    }
+    if (i == n) {
+      reverse_u64(w, n);
+      return;
+    }
+  }
   for (i = 0; i < n; i++) {
     if (w[i] < INT32_MIN || w[i] > INT32_MAX) {
       stable_sort_i64(w, n);
@@ -1362,6 +1409,68 @@ void avant_array_reverse(void *arr, uint64_t elem_size) {
    * references marked. */
   avant_gc_overwrite(a->buf);
   avant_gc_moved(a->buf);
+  if (elem_size == 8) {
+    reverse_u64(a->buf, a->size);
+    return;
+  }
+  if (elem_size == 4) {
+    uint8_t *p = (uint8_t *)a->buf;
+    i = 0;
+    j = a->size - 1;
+    while (i < j) {
+      uint32_t x;
+      uint32_t y;
+      memcpy(&x, p + (size_t)i * 4, 4);
+      memcpy(&y, p + (size_t)j * 4, 4);
+      memcpy(p + (size_t)i * 4, &y, 4);
+      memcpy(p + (size_t)j * 4, &x, 4);
+      i++;
+      j--;
+    }
+    return;
+  }
+  if (elem_size == 1) {
+    uint8_t *p = (uint8_t *)a->buf;
+    i = 0;
+    j = a->size - 1;
+    while (i < j) {
+      uint8_t t = p[i];
+      p[i] = p[j];
+      p[j] = t;
+      i++;
+      j--;
+    }
+    return;
+  }
+  if (elem_size == 2) {
+    uint8_t *p = (uint8_t *)a->buf;
+    i = 0;
+    j = a->size - 1;
+    while (i < j) {
+      uint16_t x;
+      uint16_t y;
+      memcpy(&x, p + (size_t)i * 2, 2);
+      memcpy(&y, p + (size_t)j * 2, 2);
+      memcpy(p + (size_t)i * 2, &y, 2);
+      memcpy(p + (size_t)j * 2, &x, 2);
+      i++;
+      j--;
+    }
+    return;
+  }
+  if (elem_size == 16) {
+    uint8_t *p = (uint8_t *)a->buf;
+    i = 0;
+    j = a->size - 1;
+    while (i < j) {
+      memcpy(tmp, p + (size_t)i * 16, 16);
+      memcpy(p + (size_t)i * 16, p + (size_t)j * 16, 16);
+      memcpy(p + (size_t)j * 16, tmp, 16);
+      i++;
+      j--;
+    }
+    return;
+  }
   if (elem_size > sizeof(tmp)) {
     uint8_t *big = (uint8_t *)malloc((size_t)elem_size);
     if (!big) {

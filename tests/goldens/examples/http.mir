@@ -14,7 +14,7 @@ layout %std.http.Request = struct { 0 method: ref str, 1 path: ref str, 2 raw_qu
 layout %std.http.Response = struct { 0 status: i64, 1 hs: %std.http.Headers, 2 ctype: ref str, 3 head: ref str, 4 body: ref str, 5 deferred: bool }  size 48 align 8
 layout %fn(std.http.Request):std.http.Response = fnval { 0 env: ref, 1 code: code(ref, %std.http.Request) -> %std.http.Response }  size 16 align 8
 layout %std.http.Route = struct { 0 method: ref str, 1 path: ref str, 2 handler: %fn(std.http.Request):std.http.Response }  size 32 align 8
-layout %elems(std.http.Route) = elems { 0: %std.http.Route }  size 32 align 8 id 8
+layout %elems(std.http.Route) = elems { 0: %std.http.Route }  size 32 align 8 id 11
 layout %Array(std.http.Route) = array { 0 data: ref %elems(std.http.Route), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
 layout %std.http.WsConn = struct { 0 conn_id: i64, 1 handle: ptr }  size 16 align 8
 layout %std.http.WsMessage = struct { 0 is_text: bool, 1 body: ref str }  size 16 align 8
@@ -22,24 +22,27 @@ layout %fn(std.http.WsConn,std.http.WsMessage):Void = fnval { 0 env: ref, 1 code
 layout %std.http.WsView = struct { 0 raw: ptr, 1 gen: i64, 2 is_text: bool, 3 size: i64 }  size 32 align 8
 layout %fn(std.http.WsConn,std.http.WsView):Void = fnval { 0 env: ref, 1 code: code(ref, %std.http.WsConn, %std.http.WsView) -> void }  size 16 align 8
 layout %std.http.WsRoute = struct { 0 path: ref str, 1 handler: %fn(std.http.WsConn,std.http.WsMessage):Void, 2 view_handler: %fn(std.http.WsConn,std.http.WsView):Void, 3 next: i64 }  size 48 align 8
-layout %elems(std.http.WsRoute) = elems { 0: %std.http.WsRoute }  size 48 align 8 id 10
+layout %elems(std.http.WsRoute) = elems { 0: %std.http.WsRoute }  size 48 align 8 id 13
 layout %Array(std.http.WsRoute) = array { 0 data: ref %elems(std.http.WsRoute), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
 layout %fn(std.http.WsConn,std.http.Request):Void = fnval { 0 env: ref, 1 code: code(ref, %std.http.WsConn, %std.http.Request) -> void }  size 16 align 8
 layout %std.http.WsOpenRoute = struct { 0 path: ref str, 1 handler: %fn(std.http.WsConn,std.http.Request):Void }  size 24 align 8
-layout %elems(std.http.WsOpenRoute) = elems { 0: %std.http.WsOpenRoute }  size 24 align 8 id 11
+layout %elems(std.http.WsOpenRoute) = elems { 0: %std.http.WsOpenRoute }  size 24 align 8 id 14
 layout %Array(std.http.WsOpenRoute) = array { 0 data: ref %elems(std.http.WsOpenRoute), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
 layout %fn(std.http.WsConn,Int,String):Void = fnval { 0 env: ref, 1 code: code(ref, %std.http.WsConn, i64, ref str) -> void }  size 16 align 8
 layout %std.http.WsCloseRoute = struct { 0 path: ref str, 1 handler: %fn(std.http.WsConn,Int,String):Void }  size 24 align 8
-layout %elems(std.http.WsCloseRoute) = elems { 0: %std.http.WsCloseRoute }  size 24 align 8 id 12
+layout %elems(std.http.WsCloseRoute) = elems { 0: %std.http.WsCloseRoute }  size 24 align 8 id 15
 layout %Array(std.http.WsCloseRoute) = array { 0 data: ref %elems(std.http.WsCloseRoute), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
 layout %fn():Void = fnval { 0 env: ref, 1 code: code(ref) -> void }  size 16 align 8
 layout %std.http.Hook = struct { 0 handler: %fn():Void }  size 16 align 8
-layout %elems(std.http.Hook) = elems { 0: %std.http.Hook }  size 16 align 8 id 9
+layout %elems(std.http.Hook) = elems { 0: %std.http.Hook }  size 16 align 8 id 12
 layout %Array(std.http.Hook) = array { 0 data: ref %elems(std.http.Hook), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
+layout %std.zlib.ZParChunk = struct { 0 data: ref str, 1 csum: u64, 2 len: i64 }  size 24 align 8
+layout %task_handle(std.zlib.ZParChunk) = record { 0 task: u64, 1 what: ref str, 2 site: ref str, 3 value: %std.zlib.ZParChunk }  size 48 align 8 id 4
+layout %spawn_cap(av.std.zlib/z_run_parallel_chunks#spawn1) = record { 0 clen: i64, 1 chunk: ref str, 2 is_last: bool, 3 use_crc: bool }  size 24 align 8 id 5
 layout %std.http.Server = struct { 0 handle: ptr, 1 state: ref %std.http.HttpState }  size 16 align 8
-layout %box(std.http.Server) = record { 0 v: %std.http.Server }  size 16 align 8 id 4
-layout %env(av.http/main#lam1) = record { 0 server: ref %box(std.http.Server) }  size 8 align 8 id 5
-layout %task_handle(Int) = record { 0 task: u64, 1 what: ref str, 2 site: ref str, 3 value: i64 }  size 32 align 8 id 6
+layout %box(std.http.Server) = record { 0 v: %std.http.Server }  size 16 align 8 id 6
+layout %env(av.http/main#lam1) = record { 0 server: ref %box(std.http.Server) }  size 8 align 8 id 7
+layout %task_handle(Int) = record { 0 task: u64, 1 what: ref str, 2 site: ref str, 3 value: i64 }  size 32 align 8 id 8
 layout %spawn_cap(av.http/main#spawn1) = record { 0 port: i64 }  size 8 align 8
 layout %std.simd.U8x16 = struct { 0 lo: u64, 1 hi: u64 }  size 16 align 8
 layout %elems(u8) = elems { 0: u8 }  size 1 align 1
@@ -61,6 +64,11 @@ layout %elems(Int32) = elems { 0: i32 }  size 4 align 4
 layout %Array(Int32) = array { 0 data: ref %elems(Int32), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
 layout %(Bytes|std.zlib.ZlibError) = union { 0 tag: i32, 1 m0: ref str, 2 m1: u8 }  size 24 align 8
 layout %(Void|std.zlib.ZlibError) = union { 0 tag: i32, 1 m0: u8 }  size 8 align 4
+layout %elems(std.zlib.ZParChunk) = elems { 0: %std.zlib.ZParChunk }  size 24 align 8 id 9
+layout %Array(std.zlib.ZParChunk) = array { 0 data: ref %elems(std.zlib.ZParChunk), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
+layout %elems(JoinHandle(std.zlib.ZParChunk)) = elems { 0: ref }  size 8 align 8 id 65535
+layout %Array(JoinHandle(std.zlib.ZParChunk)) = array { 0 data: ref %elems(JoinHandle(std.zlib.ZParChunk)), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
+layout %(task.TaskError|std.zlib.ZParChunk) = union { 0 tag: i32, 1 m0: ref %task.TaskError, 2 m1: %std.zlib.ZParChunk }  size 40 align 8
 layout %std.http.TargetParts = struct { 0 path: ref str, 1 query: ref str }  size 16 align 8
 layout %(Nil|std.http.WsMessage) = union { 0 tag: i32, 1 m0: %std.http.WsMessage }  size 24 align 8
 layout %(Nil|Int) = union { 0 tag: i32, 1 m0: i64 }  size 16 align 8
@@ -70,7 +78,7 @@ layout %elems(String) = elems { 0: ref str }  size 8 align 8 id 65535
 layout %Array(String) = array { 0 data: ref %elems(String), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
 layout %(Bytes|String) = union { 0 tag: i32, 1 m0: ref str, 2 m1: ref str }  size 24 align 8
 layout %std.http.Header = struct { 0 name: ref str, 1 value: ref str }  size 16 align 8
-layout %elems(std.http.Header) = elems { 0: %std.http.Header }  size 16 align 8 id 7
+layout %elems(std.http.Header) = elems { 0: %std.http.Header }  size 16 align 8 id 10
 layout %Array(std.http.Header) = array { 0 data: ref %elems(std.http.Header), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
 layout %(std.http.HttpError|std.http.Response) = union { 0 tag: i32, 1 m0: ref %std.http.HttpError, 2 m1: %std.http.Response }  size 64 align 8
 layout %(std.http.HttpError|std.http.Server) = union { 0 tag: i32, 1 m0: ref %std.http.HttpError, 2 m1: %std.http.Server }  size 32 align 8
@@ -89,185 +97,186 @@ const str.1 = " out of bounds"
 const str.2 = "simd.U8x32.lane: index "
 const str.3 = "0123456789abcdef"
 const str.4 = ""
-const str.5 = "httpc.avant_http_headers_pack"
-const str.6 = "content-length"
-const str.7 = "connection"
-const str.8 = "transfer-encoding"
-const str.9 = "httpc.avant_http_req_method"
-const str.10 = "httpc.avant_http_req_body"
-const str.11 = "httpc.avant_http_req_query"
-const str.12 = "httpc.avant_http_req_path"
-const str.13 = "httpc.avant_ws_event_dict"
-const str.14 = "httpc.avant_ws_event_data"
-const str.15 = "httpc.avant_ws_event_path"
-const str.16 = "httpc.avant_ws_event_reason"
-const str.17 = "lib/std/http.av:1140:5"
-const str.18 = "lib/std/http.av:1147:7"
-const str.19 = "http://"
-const str.20 = "["
-const str.21 = "/"
-const str.22 = "?"
-const str.23 = "."
-const str.24 = ".."
-const str.25 = "http"
-const str.26 = "://"
-const str.27 = "//"
-const str.28 = "http:"
-const str.29 = "#"
-const str.30 = "empty"
-const str.31 = "byte "
-const str.32 = " at "
-const str.33 = "authorization"
-const str.34 = "proxy-authorization"
-const str.35 = "cookie"
-const str.36 = "letters, digits and !#$%&'*+-.^_`|~ (RFC 9110)"
-const str.37 = "invalid request method ("
-const str.38 = "): a method is a token: "
-const str.39 = "lib/std/http.av:1792:3"
-const str.40 = "invalid request header name (header "
-const str.41 = ", "
-const str.42 = "): a header name is "
-const str.43 = "invalid request header value of "
-const str.44 = " ("
-const str.45 = "): a header value holds no CR, LF or other control character but tab (RFC 9110)"
-const str.46 = "invalid URL ("
-const str.47 = "): a URL holds no space or control character (RFC 3986)"
-const str.48 = "https://"
-const str.49 = "https is not supported yet: std.http speaks plain http:// only"
-const str.50 = "only http:// URLs are supported"
-const str.51 = " "
-const str.52 = " HTTP/1.1\0D\0AHost: "
-const str.53 = "host"
-const str.54 = "\0D\0A"
-const str.55 = ": "
-const str.56 = "Content-Length: "
-const str.57 = "\0D\0AConnection: close\0D\0A\0D\0A"
-const str.58 = "request to "
-const str.59 = " timed out"
-const str.60 = "httpc.avant_http_fetch"
-const str.61 = "could not connect to "
-const str.62 = " stalled: nothing arrived or left for "
-const str.63 = " ms"
-const str.64 = "the connection to "
-const str.65 = " was reset"
-const str.66 = " closed the connection without answering"
-const str.67 = "the response head from "
-const str.68 = " is larger than 16384 bytes"
-const str.69 = " failed"
-const str.70 = "invalid HTTP response from "
-const str.71 = "HEAD"
-const str.72 = "httpc.avant_http_resp_body"
-const str.73 = "invalid HTTP response body from "
-const str.74 = "httpc.avant_http_resp_headers"
-const str.75 = "invalid URL: "
-const str.76 = "could not listen on "
-const str.77 = ":"
-const str.78 = "invalid unix socket permissions mode "
-const str.79 = "could not listen on unix:"
-const str.80 = "could not set permissions on unix:"
-const str.81 = "invalid HTTP method"
-const str.82 = "invalid HTTP request path"
-const str.83 = "invalid header "
-const str.84 = " HTTP/1.1\0D\0A"
-const str.85 = "Host: localhost\0D\0A"
-const str.86 = "Connection: close\0D\0A"
-const str.87 = "could not connect to unix:"
-const str.88 = "request to unix:"
-const str.89 = " failed ("
-const str.90 = ")"
-const str.91 = "invalid HTTP response from unix:"
-const str.92 = "invalid HTTP response body from unix:"
-const str.93 = "GET"
-const str.94 = "lib/std/http.av:2064:7"
-const str.95 = "lib/std/http.av:2093:9"
-const str.96 = "httpc.avant_http_decode_component"
-const str.97 = "content-type"
-const str.98 = "Content-Type"
-const str.99 = "text/plain; charset=utf-8"
-const str.100 = "application/octet-stream"
-const str.101 = "POST"
-const str.102 = "Location"
-const str.103 = "too many redirects"
-const str.104 = "invalid redirect location: "
-const str.105 = "127.0.0.1"
-const str.106 = "Hello Avant"
-const str.107 = "invalid zlib data"
-const str.108 = "the zlib result would pass a Buf's size limit"
-const str.109 = "ZlibError"
-const str.110 = "httpc.avant_http_header_at"
-const str.111 = "httpc.avant_http_header_value_at"
-const str.112 = "httpc.avant_http_header_name_at"
-const str.113 = "httpc.avant_http_params_pack"
-const str.114 = "httpc.avant_http_param_at"
-const str.115 = "header(name)"
-const str.116 = "headers()"
-const str.117 = "httpc.avant_http_req_headers_now"
-const str.118 = "http.Request."
-const str.119 = " after the request's handler returned: a received request's headers and peer are read while its handler runs (the connection's buffer then holds the next requests); a request handed to a task takes them first (req.headers(), req.peer())"
-const str.120 = "peer()"
-const str.121 = "httpc.avant_http_headers_peer"
-const str.122 = "http.Request.reply() is called by the request's own handler while it runs: a request built in memory, or one kept past its handler, has no connection to answer"
-const str.123 = "http.Request.reply(): a WebSocket upgrade's request is answered by the upgrade, never later"
-const str.124 = "lib/std/http.av:368:5"
-const str.125 = "Content-Type: "
-const str.126 = "httpc.avant_ws_view_body"
-const str.127 = "the WebSocket connection is closed"
-const str.128 = "the WebSocket connection's send queue is full"
-const str.129 = "WsSendError"
-const str.130 = "the request was answered already or its connection closed"
-const str.131 = "http.HttpReply.send(Response.later()): a reply sends the final answer"
-const str.132 = "PUT"
-const str.133 = "DELETE"
-const str.134 = "PATCH"
-const str.135 = "http.Server.every("
-const str.136 = "): a period is 1 ms or more"
-const str.137 = "head_timeout"
-const str.138 = "min_rate"
-const str.139 = "body_budget"
-const str.140 = "memory_ceiling"
-const str.141 = "max_connections"
-const str.142 = "idle_timeout"
-const str.143 = "websocket_idle_timeout"
-const str.144 = "shutdown_timeout"
-const str.145 = "reply_timeout"
-const str.146 = "http.Server."
-const str.147 = " called while the server is serving: set every limit before serve"
-const str.148 = "lib/std/http.av:1455:5"
-const str.149 = "route "
-const str.150 = " registered while the server is serving: register every route before serve"
-const str.151 = "fallback route registered while the server is serving: register every route before serve"
-const str.152 = "every timer registered while the server is serving: register every route before serve"
-const str.153 = "on_close hook registered while the server is serving: register every route before serve"
-const str.154 = "lib/std/http.av:826:5"
-const str.155 = "websocket route "
-const str.156 = "websocket_view route "
-const str.157 = "websocket_open route "
-const str.158 = "websocket_close route "
-const str.159 = "lib/std/http.av:927:5"
-const str.160 = "lib/std/http.av:934:7"
-const str.161 = "not found"
-const str.162 = "the task trapped: "
-const str.163 = "the constant crc32_tbl (lib/std/digest.av:35:7)"
-const str.164 = "the constant sha256_k (lib/std/digest.av:458:7)"
-const str.165 = "the constant xxh3_secret (lib/std/digest.av:629:7)"
-const str.166 = "the constant b3_iv (lib/std/digest.av:1165:7)"
-const str.167 = "the constant z_len_base (lib/std/zlib.av:40:7)"
-const str.168 = "the constant z_len_extra (lib/std/zlib.av:44:7)"
-const str.169 = "the constant z_dist_base (lib/std/zlib.av:48:7)"
-const str.170 = "the constant z_dist_extra (lib/std/zlib.av:52:7)"
-const str.171 = "the constant z_cl_order (lib/std/zlib.av:56:7)"
-const str.172 = "the constant z_rev8 (lib/std/zlib.av:96:7)"
-const str.173 = "the constant z_fixed_lit (lib/std/zlib.av:531:7)"
-const str.174 = "the constant z_fixed_dist (lib/std/zlib.av:532:7)"
-const str.175 = "the constant z_fix_lit_lens (lib/std/zlib.av:1074:7)"
-const str.176 = "the constant z_enc_lit (lib/std/zlib.av:1075:7)"
-const str.177 = "the constant z_enc_dist (lib/std/zlib.av:1076:7)"
-const str.178 = "the constant z_len_sym (lib/std/zlib.av:1077:7)"
-const str.179 = "the constant z_dist_lut (lib/std/zlib.av:1078:7)"
-const str.180 = "http://127.0.0.1:"
-const str.181 = "callback av.std.http/http_dispatch parameter 1"
-const str.182 = "callback av.std.http/ws_dispatch parameter 1"
-const str.183 = "callback av.std.http/timer_dispatch parameter 1"
+const str.5 = "lib/std/zlib.av:1952:3"
+const str.6 = "httpc.avant_http_headers_pack"
+const str.7 = "content-length"
+const str.8 = "connection"
+const str.9 = "transfer-encoding"
+const str.10 = "httpc.avant_http_req_method"
+const str.11 = "httpc.avant_http_req_body"
+const str.12 = "httpc.avant_http_req_query"
+const str.13 = "httpc.avant_http_req_path"
+const str.14 = "httpc.avant_ws_event_dict"
+const str.15 = "httpc.avant_ws_event_data"
+const str.16 = "httpc.avant_ws_event_path"
+const str.17 = "httpc.avant_ws_event_reason"
+const str.18 = "lib/std/http.av:1140:5"
+const str.19 = "lib/std/http.av:1147:7"
+const str.20 = "http://"
+const str.21 = "["
+const str.22 = "/"
+const str.23 = "?"
+const str.24 = "."
+const str.25 = ".."
+const str.26 = "http"
+const str.27 = "://"
+const str.28 = "//"
+const str.29 = "http:"
+const str.30 = "#"
+const str.31 = "empty"
+const str.32 = "byte "
+const str.33 = " at "
+const str.34 = "authorization"
+const str.35 = "proxy-authorization"
+const str.36 = "cookie"
+const str.37 = "letters, digits and !#$%&'*+-.^_`|~ (RFC 9110)"
+const str.38 = "invalid request method ("
+const str.39 = "): a method is a token: "
+const str.40 = "lib/std/http.av:1792:3"
+const str.41 = "invalid request header name (header "
+const str.42 = ", "
+const str.43 = "): a header name is "
+const str.44 = "invalid request header value of "
+const str.45 = " ("
+const str.46 = "): a header value holds no CR, LF or other control character but tab (RFC 9110)"
+const str.47 = "invalid URL ("
+const str.48 = "): a URL holds no space or control character (RFC 3986)"
+const str.49 = "https://"
+const str.50 = "https is not supported yet: std.http speaks plain http:// only"
+const str.51 = "only http:// URLs are supported"
+const str.52 = " "
+const str.53 = " HTTP/1.1\0D\0AHost: "
+const str.54 = "host"
+const str.55 = "\0D\0A"
+const str.56 = ": "
+const str.57 = "Content-Length: "
+const str.58 = "\0D\0AConnection: close\0D\0A\0D\0A"
+const str.59 = "request to "
+const str.60 = " timed out"
+const str.61 = "httpc.avant_http_fetch"
+const str.62 = "could not connect to "
+const str.63 = " stalled: nothing arrived or left for "
+const str.64 = " ms"
+const str.65 = "the connection to "
+const str.66 = " was reset"
+const str.67 = " closed the connection without answering"
+const str.68 = "the response head from "
+const str.69 = " is larger than 16384 bytes"
+const str.70 = " failed"
+const str.71 = "invalid HTTP response from "
+const str.72 = "HEAD"
+const str.73 = "httpc.avant_http_resp_body"
+const str.74 = "invalid HTTP response body from "
+const str.75 = "httpc.avant_http_resp_headers"
+const str.76 = "invalid URL: "
+const str.77 = "could not listen on "
+const str.78 = ":"
+const str.79 = "invalid unix socket permissions mode "
+const str.80 = "could not listen on unix:"
+const str.81 = "could not set permissions on unix:"
+const str.82 = "invalid HTTP method"
+const str.83 = "invalid HTTP request path"
+const str.84 = "invalid header "
+const str.85 = " HTTP/1.1\0D\0A"
+const str.86 = "Host: localhost\0D\0A"
+const str.87 = "Connection: close\0D\0A"
+const str.88 = "could not connect to unix:"
+const str.89 = "request to unix:"
+const str.90 = " failed ("
+const str.91 = ")"
+const str.92 = "invalid HTTP response from unix:"
+const str.93 = "invalid HTTP response body from unix:"
+const str.94 = "GET"
+const str.95 = "lib/std/http.av:2064:7"
+const str.96 = "lib/std/http.av:2093:9"
+const str.97 = "httpc.avant_http_decode_component"
+const str.98 = "content-type"
+const str.99 = "Content-Type"
+const str.100 = "text/plain; charset=utf-8"
+const str.101 = "application/octet-stream"
+const str.102 = "POST"
+const str.103 = "Location"
+const str.104 = "too many redirects"
+const str.105 = "invalid redirect location: "
+const str.106 = "127.0.0.1"
+const str.107 = "Hello Avant"
+const str.108 = "invalid zlib data"
+const str.109 = "the zlib result would pass a Buf's size limit"
+const str.110 = "ZlibError"
+const str.111 = "httpc.avant_http_header_at"
+const str.112 = "httpc.avant_http_header_value_at"
+const str.113 = "httpc.avant_http_header_name_at"
+const str.114 = "httpc.avant_http_params_pack"
+const str.115 = "httpc.avant_http_param_at"
+const str.116 = "header(name)"
+const str.117 = "headers()"
+const str.118 = "httpc.avant_http_req_headers_now"
+const str.119 = "http.Request."
+const str.120 = " after the request's handler returned: a received request's headers and peer are read while its handler runs (the connection's buffer then holds the next requests); a request handed to a task takes them first (req.headers(), req.peer())"
+const str.121 = "peer()"
+const str.122 = "httpc.avant_http_headers_peer"
+const str.123 = "http.Request.reply() is called by the request's own handler while it runs: a request built in memory, or one kept past its handler, has no connection to answer"
+const str.124 = "http.Request.reply(): a WebSocket upgrade's request is answered by the upgrade, never later"
+const str.125 = "lib/std/http.av:368:5"
+const str.126 = "Content-Type: "
+const str.127 = "httpc.avant_ws_view_body"
+const str.128 = "the WebSocket connection is closed"
+const str.129 = "the WebSocket connection's send queue is full"
+const str.130 = "WsSendError"
+const str.131 = "the request was answered already or its connection closed"
+const str.132 = "http.HttpReply.send(Response.later()): a reply sends the final answer"
+const str.133 = "PUT"
+const str.134 = "DELETE"
+const str.135 = "PATCH"
+const str.136 = "http.Server.every("
+const str.137 = "): a period is 1 ms or more"
+const str.138 = "head_timeout"
+const str.139 = "min_rate"
+const str.140 = "body_budget"
+const str.141 = "memory_ceiling"
+const str.142 = "max_connections"
+const str.143 = "idle_timeout"
+const str.144 = "websocket_idle_timeout"
+const str.145 = "shutdown_timeout"
+const str.146 = "reply_timeout"
+const str.147 = "http.Server."
+const str.148 = " called while the server is serving: set every limit before serve"
+const str.149 = "lib/std/http.av:1455:5"
+const str.150 = "route "
+const str.151 = " registered while the server is serving: register every route before serve"
+const str.152 = "fallback route registered while the server is serving: register every route before serve"
+const str.153 = "every timer registered while the server is serving: register every route before serve"
+const str.154 = "on_close hook registered while the server is serving: register every route before serve"
+const str.155 = "lib/std/http.av:826:5"
+const str.156 = "websocket route "
+const str.157 = "websocket_view route "
+const str.158 = "websocket_open route "
+const str.159 = "websocket_close route "
+const str.160 = "lib/std/http.av:927:5"
+const str.161 = "lib/std/http.av:934:7"
+const str.162 = "not found"
+const str.163 = "the task trapped: "
+const str.164 = "the constant crc32_tbl (lib/std/digest.av:35:7)"
+const str.165 = "the constant sha256_k (lib/std/digest.av:458:7)"
+const str.166 = "the constant xxh3_secret (lib/std/digest.av:629:7)"
+const str.167 = "the constant b3_iv (lib/std/digest.av:1165:7)"
+const str.168 = "the constant z_len_base (lib/std/zlib.av:40:7)"
+const str.169 = "the constant z_len_extra (lib/std/zlib.av:44:7)"
+const str.170 = "the constant z_dist_base (lib/std/zlib.av:48:7)"
+const str.171 = "the constant z_dist_extra (lib/std/zlib.av:52:7)"
+const str.172 = "the constant z_cl_order (lib/std/zlib.av:56:7)"
+const str.173 = "the constant z_rev8 (lib/std/zlib.av:96:7)"
+const str.174 = "the constant z_fixed_lit (lib/std/zlib.av:531:7)"
+const str.175 = "the constant z_fixed_dist (lib/std/zlib.av:532:7)"
+const str.176 = "the constant z_fix_lit_lens (lib/std/zlib.av:1074:7)"
+const str.177 = "the constant z_enc_lit (lib/std/zlib.av:1075:7)"
+const str.178 = "the constant z_enc_dist (lib/std/zlib.av:1076:7)"
+const str.179 = "the constant z_len_sym (lib/std/zlib.av:1077:7)"
+const str.180 = "the constant z_dist_lut (lib/std/zlib.av:1078:7)"
+const str.181 = "http://127.0.0.1:"
+const str.182 = "callback av.std.http/http_dispatch parameter 1"
+const str.183 = "callback av.std.http/ws_dispatch parameter 1"
+const str.184 = "callback av.std.http/timer_dispatch parameter 1"
 
 global av.const.std.digest.crc32_tbl: ref %Array(UInt32) // the constant crc32_tbl
 global av.const.std.digest.sha256_k: ref %Array(UInt64) // the constant sha256_k
@@ -294,15 +303,18 @@ typemap 1020 %String view stride 0 bits [0x1]
 typemap 1 %std.http.HttpError stride 0 bits [0x1]
 typemap 2 %std.http.HttpState stride 0 bits [0x7f]
 typemap 3 %task.TaskError stride 0 bits [0x3]
-typemap 4 %box(std.http.Server) stride 0 bits [0x2]
-typemap 5 %env(av.http/main#lam1) stride 0 bits [0x1]
-typemap 6 %task_handle(Int) stride 0 bits [0x6]
-typemap 7 %elems(std.http.Header) stride 2 bits [0x3]
-typemap 8 %elems(std.http.Route) stride 4 bits [0x7]
-typemap 9 %elems(std.http.Hook) stride 2 bits [0x1]
-typemap 10 %elems(std.http.WsRoute) stride 6 bits [0xb]
-typemap 11 %elems(std.http.WsOpenRoute) stride 3 bits [0x3]
-typemap 12 %elems(std.http.WsCloseRoute) stride 3 bits [0x3]
+typemap 4 %task_handle(std.zlib.ZParChunk) stride 0 bits [0xe]
+typemap 5 %spawn_cap(av.std.zlib/z_run_parallel_chunks#spawn1) stride 0 bits [0x2]
+typemap 6 %box(std.http.Server) stride 0 bits [0x2]
+typemap 7 %env(av.http/main#lam1) stride 0 bits [0x1]
+typemap 8 %task_handle(Int) stride 0 bits [0x6]
+typemap 9 %elems(std.zlib.ZParChunk) stride 3 bits [0x1]
+typemap 10 %elems(std.http.Header) stride 2 bits [0x3]
+typemap 11 %elems(std.http.Route) stride 4 bits [0x7]
+typemap 12 %elems(std.http.Hook) stride 2 bits [0x1]
+typemap 13 %elems(std.http.WsRoute) stride 6 bits [0xb]
+typemap 14 %elems(std.http.WsOpenRoute) stride 3 bits [0x3]
+typemap 15 %elems(std.http.WsCloseRoute) stride 3 bits [0x3]
 
 extern __avant_type_maps() -> void never
 extern avant_alloc(u64, u32) -> ref collects alloc
@@ -10761,7 +10773,7 @@ bb28:
   goto bb26   @1067:3
 }
 
-fn av.std.zlib/Bytes.inflate_raw_sync(_1: ref str, _2: ref str, _3: i64, _4: i64) -> %(Bytes|std.zlib.ZlibError) frame @lib/std/zlib.av:1958:5 {
+fn av.std.zlib/Bytes.inflate_raw_sync(_1: ref str, _2: ref str, _3: i64, _4: i64) -> %(Bytes|std.zlib.ZlibError) frame @lib/std/zlib.av:2141:5 {
   let _0: %(Bytes|std.zlib.ZlibError)
   let _1 (b): ref str slot
   let _2 (dict): ref str slot
@@ -10836,200 +10848,200 @@ fn av.std.zlib/Bytes.inflate_raw_sync(_1: ref str, _2: ref str, _3: i64, _4: i64
   let _71: %(Bytes|std.zlib.ZlibError)
 
 bb0:
-  _30 = zero   @1958:5
-  _34 = zero   @1958:5
-  _47 = zero   @1958:5
-  _68 = zero   @1958:5
-  gc.enter   @1958:5
-  gc.roots _1, _2, _30, _34, _47, _68   @1958:5
-  _5 = lt copy _4, const i64 8   @1959:18
-  _6 = gt copy _4, const i64 15   @1959:37
-  _7 = or copy _5, copy _6   @1959:22
-  _8 = lt copy _3, const i64 0   @1959:54
-  _9 = or copy _7, copy _8   @1959:42
-  branch copy _9, bb1, bb2   @1959:3
+  _30 = zero   @2141:5
+  _34 = zero   @2141:5
+  _47 = zero   @2141:5
+  _68 = zero   @2141:5
+  gc.enter   @2141:5
+  gc.roots _1, _2, _30, _34, _47, _68   @2141:5
+  _5 = lt copy _4, const i64 8   @2142:18
+  _6 = gt copy _4, const i64 15   @2142:37
+  _7 = or copy _5, copy _6   @2142:22
+  _8 = lt copy _3, const i64 0   @2142:54
+  _9 = or copy _7, copy _8   @2142:42
+  branch copy _9, bb1, bb2   @2142:3
 
 bb1:
-  _10 = union %(Bytes|std.zlib.ZlibError) tag 1 (const u8 0)   @1959:76
-  _0 = copy _10   @1959:60
-  gc.leave   @1959:60
-  return   @1959:60
+  _10 = union %(Bytes|std.zlib.ZlibError) tag 1 (const u8 0)   @2142:76
+  _0 = copy _10   @2142:60
+  gc.leave   @2142:60
+  return   @2142:60
 
 bb2:
-  _11 = cast copy _4 to u64   @1960:16
-  _12 = gt copy _11, const u64 63   @1960:16
-  branch copy _12, bb3, bb4   @1960:16
+  _11 = cast copy _4 to u64   @2143:16
+  _12 = gt copy _11, const u64 63   @2143:16
+  branch copy _12, bb3, bb4   @2143:16
 
 bb3:
-  call avant_trap_shift(copy _4, const i32 16) nocollect   @1960:16
-  unreachable   @1960:16
+  call avant_trap_shift(copy _4, const i32 16) nocollect   @2143:16
+  unreachable   @2143:16
 
 bb4:
-  _13 = shl const i64 1, copy _4   @1960:16
-  _14 = copy _13   @1960:12
-  _15 = const i64 0   @1961:14
-  _16 = call avant_str_size(copy _2) nocollect   @1962:14
-  _17 = copy _16   @1962:8
-  _18 = gt copy _17, copy _14   @1963:11
-  branch copy _18, bb5, bb6   @1963:3
+  _13 = shl const i64 1, copy _4   @2143:16
+  _14 = copy _13   @2143:12
+  _15 = const i64 0   @2144:14
+  _16 = call avant_str_size(copy _2) nocollect   @2145:14
+  _17 = copy _16   @2145:8
+  _18 = gt copy _17, copy _14   @2146:11
+  branch copy _18, bb5, bb6   @2146:3
 
 bb5:
-  _19 = sub.chk copy _17, copy _14   @1964:23
-  _15 = copy _19   @1964:16
-  _17 = copy _14   @1965:10
-  goto bb6   @1963:3
+  _19 = sub.chk copy _17, copy _14   @2147:23
+  _15 = copy _19   @2147:16
+  _17 = copy _14   @2148:10
+  goto bb6   @2146:3
 
 bb6:
-  _20 = sub.chk const i64 2147483647, copy _17   @1967:29
-  _21 = gt copy _3, copy _20   @1967:15
-  branch copy _21, bb7, bb8   @1967:3
+  _20 = sub.chk const i64 2147483647, copy _17   @2150:29
+  _21 = gt copy _3, copy _20   @2150:15
+  branch copy _21, bb7, bb8   @2150:3
 
 bb7:
-  _22 = union %(Bytes|std.zlib.ZlibError) tag 1 (const u8 1)   @1967:54
-  _0 = copy _22   @1967:38
-  gc.leave   @1967:38
-  return   @1967:38
+  _22 = union %(Bytes|std.zlib.ZlibError) tag 1 (const u8 1)   @2150:54
+  _0 = copy _22   @2150:38
+  gc.leave   @2150:38
+  return   @2150:38
 
 bb8:
-  _23 = call avant_str_size(copy _1) nocollect   @1968:7
-  _24 = sub const i64 2147483647, const i64 4   @1968:27
-  _25 = gt copy _23, copy _24   @1968:13
-  branch copy _25, bb9, bb10   @1968:3
+  _23 = call avant_str_size(copy _1) nocollect   @2151:7
+  _24 = sub const i64 2147483647, const i64 4   @2151:27
+  _25 = gt copy _23, copy _24   @2151:13
+  branch copy _25, bb9, bb10   @2151:3
 
 bb9:
-  _26 = union %(Bytes|std.zlib.ZlibError) tag 1 (const u8 1)   @1968:49
-  _0 = copy _26   @1968:33
-  gc.leave   @1968:33
-  return   @1968:33
+  _26 = union %(Bytes|std.zlib.ZlibError) tag 1 (const u8 1)   @2151:49
+  _0 = copy _26   @2151:33
+  gc.leave   @2151:33
+  return   @2151:33
 
 bb10:
-  _27 = call avant_str_size(copy _1) nocollect   @1969:21
-  _28 = add copy _27, const i64 4   @1969:27
-  _29 = call avant_buf_new(copy _28) collects   @1969:15
-  _30 = copy _29   @1969:10
-  _31 = copy _27   @1970:7
-  _32 = gt copy _31, const i64 0   @1970:13
-  branch copy _32, bb11, bb12   @1970:3
+  _27 = call avant_str_size(copy _1) nocollect   @2152:21
+  _28 = add copy _27, const i64 4   @2152:27
+  _29 = call avant_buf_new(copy _28) collects   @2152:15
+  _30 = copy _29   @2152:10
+  _31 = copy _27   @2153:7
+  _32 = gt copy _31, const i64 0   @2153:13
+  branch copy _32, bb11, bb12   @2153:3
 
 bb11:
-  call avant_buf_push_str(copy _30, copy _1) collects   @1971:11
-  goto bb12   @1970:3
+  call avant_buf_push_str(copy _30, copy _1) collects   @2154:11
+  goto bb12   @2153:3
 
 bb12:
-  call avant_buf_push_byte(copy _30, const i64 0) collects   @1973:9
-  call avant_buf_push_byte(copy _30, const i64 0) collects   @1974:9
-  call avant_buf_push_byte(copy _30, const i64 255) collects   @1975:9
-  call avant_buf_push_byte(copy _30, const i64 255) collects   @1976:9
-  _33 = call avant_buf_take_str(copy _30) collects   @1977:15
-  _30 = zero   @1977:15
-  _34 = copy _33   @1977:7
-  _35 = call avant_str_size(copy _1) nocollect   @1978:22
-  _1 = zero   @1978:22
-  _36 = mul copy _35, const i64 2   @1978:28
-  _37 = add.chk copy _17, copy _36   @1978:19
-  _38 = add.chk copy _37, const i64 64   @1978:32
-  _39 = copy _38   @1978:12
-  _40 = add.chk copy _17, copy _3   @1979:22
-  _41 = gt copy _39, copy _40   @1979:15
-  branch copy _41, bb13, bb14   @1979:3
+  call avant_buf_push_byte(copy _30, const i64 0) collects   @2156:9
+  call avant_buf_push_byte(copy _30, const i64 0) collects   @2157:9
+  call avant_buf_push_byte(copy _30, const i64 255) collects   @2158:9
+  call avant_buf_push_byte(copy _30, const i64 255) collects   @2159:9
+  _33 = call avant_buf_take_str(copy _30) collects   @2160:15
+  _30 = zero   @2160:15
+  _34 = copy _33   @2160:7
+  _35 = call avant_str_size(copy _1) nocollect   @2161:22
+  _1 = zero   @2161:22
+  _36 = mul copy _35, const i64 2   @2161:28
+  _37 = add.chk copy _17, copy _36   @2161:19
+  _38 = add.chk copy _37, const i64 64   @2161:32
+  _39 = copy _38   @2161:12
+  _40 = add.chk copy _17, copy _3   @2162:22
+  _41 = gt copy _39, copy _40   @2162:15
+  branch copy _41, bb13, bb14   @2162:3
 
 bb13:
-  _42 = add.chk copy _17, copy _3   @1979:51
-  _39 = copy _42   @1979:44
-  goto bb14   @1979:3
+  _42 = add.chk copy _17, copy _3   @2162:51
+  _39 = copy _42   @2162:44
+  goto bb14   @2162:3
 
 bb14:
-  _43 = add.chk copy _39, const i64 32   @1980:25
-  _44 = copy _43   @1980:14
-  _45 = gt copy _44, const i64 2147483647   @1981:17
-  branch copy _45, bb15, bb16   @1981:3
+  _43 = add.chk copy _39, const i64 32   @2163:25
+  _44 = copy _43   @2163:14
+  _45 = gt copy _44, const i64 2147483647   @2164:17
+  branch copy _45, bb15, bb16   @2164:3
 
 bb15:
-  _44 = const i64 2147483647   @1981:44
-  goto bb16   @1981:3
+  _44 = const i64 2147483647   @2164:44
+  goto bb16   @2164:3
 
 bb16:
-  _46 = call avant_buf_new(copy _44) collects   @1982:12
-  _47 = copy _46   @1982:7
-  _48 = gt copy _17, const i64 0   @1983:11
-  branch copy _48, bb17, bb18   @1983:3
+  _46 = call avant_buf_new(copy _44) collects   @2165:12
+  _47 = copy _46   @2165:7
+  _48 = gt copy _17, const i64 0   @2166:11
+  branch copy _48, bb17, bb18   @2166:3
 
 bb17:
-  _49 = call avant_str_size(copy _2) nocollect   @1984:42
-  call avant_buf_push_slice(copy _47, copy _2, copy _15, copy _49) collects   @1984:8
-  _2 = zero   @1984:8
-  goto bb18   @1983:3
+  _49 = call avant_str_size(copy _2) nocollect   @2167:42
+  call avant_buf_push_slice(copy _47, copy _2, copy _15, copy _49) collects   @2167:8
+  _2 = zero   @2167:8
+  goto bb18   @2166:3
 
 bb18:
-  _2 = zero   @1986:7
-  call avant_bytes_ensure(copy _47, copy _44) collects   @1986:7
-  _50 = call avant_str_size(copy _34) nocollect   @1987:38
-  _51 = add.chk copy _17, copy _3   @1987:55
-  _52 = call av.std.zlib/z_inflate_raw(copy _34, const i64 0, copy _50, copy _47, copy _51, copy _14, copy _44, copy _17, const bool true) collects   @1987:13
-  _53 = copy _52   @1987:11
-  _54 = eq copy _53, const i64 -2   @1988:14
-  branch copy _54, bb19, bb20   @1988:3
+  _2 = zero   @2169:7
+  call avant_bytes_ensure(copy _47, copy _44) collects   @2169:7
+  _50 = call avant_str_size(copy _34) nocollect   @2170:38
+  _51 = add.chk copy _17, copy _3   @2170:55
+  _52 = call av.std.zlib/z_inflate_raw(copy _34, const i64 0, copy _50, copy _47, copy _51, copy _14, copy _44, copy _17, const bool true) collects   @2170:13
+  _53 = copy _52   @2170:11
+  _54 = eq copy _53, const i64 -2   @2171:14
+  branch copy _54, bb19, bb20   @2171:3
 
 bb19:
-  _55 = union %(Bytes|std.zlib.ZlibError) tag 1 (const u8 1)   @1988:38
-  _0 = copy _55   @1988:22
-  gc.leave   @1988:22
-  return   @1988:22
+  _55 = union %(Bytes|std.zlib.ZlibError) tag 1 (const u8 1)   @2171:38
+  _0 = copy _55   @2171:22
+  gc.leave   @2171:22
+  return   @2171:22
 
 bb20:
-  _56 = lt copy _53, const i64 0   @1989:14
-  _57 = copy _56   @1989:18
-  branch copy _57, bb22, bb21   @1989:18
+  _56 = lt copy _53, const i64 0   @2172:14
+  _57 = copy _56   @2172:18
+  branch copy _57, bb22, bb21   @2172:18
 
 bb21:
-  _58 = call avant_str_size(copy _34) nocollect   @1989:36
-  _59 = ne copy _53, copy _58   @1989:30
-  _60 = copy _59   @1989:42
-  branch copy _60, bb23, bb24   @1989:42
+  _58 = call avant_str_size(copy _34) nocollect   @2172:36
+  _59 = ne copy _53, copy _58   @2172:30
+  _60 = copy _59   @2172:42
+  branch copy _60, bb23, bb24   @2172:42
 
 bb22:
-  _34 = zero   @1989:3
-  branch copy _57, bb25, bb26   @1989:3
+  _34 = zero   @2172:3
+  branch copy _57, bb25, bb26   @2172:3
 
 bb23:
-  _61 = call avant_str_size(copy _34) nocollect   @1989:59
-  _34 = zero   @1989:59
-  _62 = sub copy _61, const i64 4   @1989:65
-  _63 = ne copy _53, copy _62   @1989:53
-  _60 = copy _63   @1989:42
-  goto bb24   @1989:42
+  _61 = call avant_str_size(copy _34) nocollect   @2172:59
+  _34 = zero   @2172:59
+  _62 = sub copy _61, const i64 4   @2172:65
+  _63 = ne copy _53, copy _62   @2172:53
+  _60 = copy _63   @2172:42
+  goto bb24   @2172:42
 
 bb24:
-  _34 = zero   @1989:18
-  _57 = copy _60   @1989:18
-  goto bb22   @1989:18
+  _34 = zero   @2172:18
+  _57 = copy _60   @2172:18
+  goto bb22   @2172:18
 
 bb25:
-  _64 = union %(Bytes|std.zlib.ZlibError) tag 1 (const u8 0)   @1989:88
-  _0 = copy _64   @1989:72
-  gc.leave   @1989:72
-  return   @1989:72
+  _64 = union %(Bytes|std.zlib.ZlibError) tag 1 (const u8 0)   @2172:88
+  _0 = copy _64   @2172:72
+  gc.leave   @2172:72
+  return   @2172:72
 
 bb26:
-  _65 = eq copy _17, const i64 0   @1990:11
-  branch copy _65, bb27, bb28   @1990:3
+  _65 = eq copy _17, const i64 0   @2173:11
+  branch copy _65, bb27, bb28   @2173:3
 
 bb27:
-  _66 = call avant_buf_take_str(copy _47) collects   @1991:15
-  _67 = union %(Bytes|std.zlib.ZlibError) tag 0 (copy _66)   @1991:15
-  _0 = copy _67   @1991:5
-  gc.leave   @1991:5
-  return   @1991:5
+  _66 = call avant_buf_take_str(copy _47) collects   @2174:15
+  _67 = union %(Bytes|std.zlib.ZlibError) tag 0 (copy _66)   @2174:15
+  _0 = copy _67   @2174:5
+  gc.leave   @2174:5
+  return   @2174:5
 
 bb28:
-  _68 = call avant_buf_take_str(copy _47) collects   @1993:6
-  _47 = zero   @1993:6
-  _69 = call avant_str_size(copy _68) nocollect   @1993:17
-  _70 = call avant_str_slice(copy _68, copy _17, copy _69) collects   @1993:17
-  _71 = union %(Bytes|std.zlib.ZlibError) tag 0 (copy _70)   @1993:17
-  _0 = copy _71   @1993:17
-  gc.leave   @1993:17
-  return   @1993:17
+  _68 = call avant_buf_take_str(copy _47) collects   @2176:6
+  _47 = zero   @2176:6
+  _69 = call avant_str_size(copy _68) nocollect   @2176:17
+  _70 = call avant_str_slice(copy _68, copy _17, copy _69) collects   @2176:17
+  _71 = union %(Bytes|std.zlib.ZlibError) tag 0 (copy _70)   @2176:17
+  _0 = copy _71   @2176:17
+  gc.leave   @2176:17
+  return   @2176:17
 }
 
 fn av.std.http/empty_headers() -> %std.http.Headers frame @lib/std/http.av:233:1 {
@@ -11061,7 +11073,7 @@ bb0:
   branch copy _4, bb1, bb2   @240:24
 
 bb1:
-  call avant_trap_c_null(const str.5) nocollect   @240:24
+  call avant_trap_c_null(const str.6) nocollect   @240:24
   unreachable   @240:24
 
 bb2:
@@ -11084,13 +11096,13 @@ fn av.std.http/is_managed_header(_1: ref str) -> bool frame @lib/std/http.av:458
   let _9: bool
 
 bb0:
-  _2 = call avant_seq_find(copy _1, const i32 0, const str.6, const i32 0, const i64 0, const i32 5) nocollect   @459:7
+  _2 = call avant_seq_find(copy _1, const i32 0, const str.7, const i32 0, const i64 0, const i32 5) nocollect   @459:7
   _3 = eq copy _2, const i64 1   @459:7
   _4 = copy _3   @459:47
   branch copy _4, bb2, bb1   @459:47
 
 bb1:
-  _5 = call avant_seq_find(copy _1, const i32 0, const str.7, const i32 0, const i64 0, const i32 5) nocollect   @459:54
+  _5 = call avant_seq_find(copy _1, const i32 0, const str.8, const i32 0, const i64 0, const i32 5) nocollect   @459:54
   _6 = eq copy _5, const i64 1   @459:54
   _4 = copy _6   @459:47
   goto bb2   @459:47
@@ -11100,7 +11112,7 @@ bb2:
   branch copy _7, bb4, bb3   @459:90
 
 bb3:
-  _8 = call avant_seq_find(copy _1, const i32 0, const str.8, const i32 0, const i64 0, const i32 5) nocollect   @459:97
+  _8 = call avant_seq_find(copy _1, const i32 0, const str.9, const i32 0, const i64 0, const i32 5) nocollect   @459:97
   _9 = eq copy _8, const i64 1   @459:97
   _7 = copy _9   @459:90
   goto bb4   @459:90
@@ -11136,7 +11148,7 @@ bb0:
   branch copy _5, bb1, bb2   @955:17
 
 bb1:
-  call avant_trap_c_null(const str.9) nocollect   @955:17
+  call avant_trap_c_null(const str.10) nocollect   @955:17
   unreachable   @955:17
 
 bb2:
@@ -11146,7 +11158,7 @@ bb2:
   branch copy _8, bb3, bb4   @956:19
 
 bb3:
-  call avant_trap_c_null(const str.10) nocollect   @956:19
+  call avant_trap_c_null(const str.11) nocollect   @956:19
   unreachable   @956:19
 
 bb4:
@@ -11262,7 +11274,7 @@ bb2:
   branch copy _14, bb5, bb6   @989:3
 
 bb3:
-  call avant_trap_c_null(const str.11) nocollect   @980:18
+  call avant_trap_c_null(const str.12) nocollect   @980:18
   unreachable   @980:18
 
 bb4:
@@ -11279,7 +11291,7 @@ bb6:
   branch copy _31, bb17, bb15   @1003:10
 
 bb7:
-  call avant_trap_c_null(const str.12) nocollect   @990:17
+  call avant_trap_c_null(const str.13) nocollect   @990:17
   unreachable   @990:17
 
 bb8:
@@ -11348,7 +11360,7 @@ bb17:
   branch copy _42, bb18, bb19   @1010:18
 
 bb18:
-  call avant_trap_c_null(const str.10) nocollect   @1010:18
+  call avant_trap_c_null(const str.11) nocollect   @1010:18
   unreachable   @1010:18
 
 bb19:
@@ -11368,7 +11380,7 @@ bb19:
   goto bb16   @1003:10
 
 bb20:
-  call avant_trap_c_null(const str.12) nocollect   @1016:47
+  call avant_trap_c_null(const str.13) nocollect   @1016:47
   unreachable   @1016:47
 
 bb21:
@@ -11732,7 +11744,7 @@ bb9:
   goto bb8   @1059:14
 
 bb10:
-  call avant_trap_c_null(const str.13) nocollect   @1059:51
+  call avant_trap_c_null(const str.14) nocollect   @1059:51
   unreachable   @1059:51
 
 bb11:
@@ -11740,7 +11752,7 @@ bb11:
   goto bb8   @1059:14
 
 bb12:
-  call avant_trap_c_null(const str.14) nocollect   @1060:25
+  call avant_trap_c_null(const str.15) nocollect   @1060:25
   unreachable   @1060:25
 
 bb13:
@@ -11996,7 +12008,7 @@ bb51:
   return   @1117:9
 
 bb52:
-  call avant_trap_c_null(const str.14) nocollect   @1113:23
+  call avant_trap_c_null(const str.15) nocollect   @1113:23
   unreachable   @1113:23
 
 bb53:
@@ -12082,7 +12094,7 @@ bb64:
   goto bb61   @1125:16
 
 bb65:
-  call avant_trap_c_null(const str.14) nocollect   @1126:67
+  call avant_trap_c_null(const str.15) nocollect   @1126:67
   unreachable   @1126:67
 
 bb66:
@@ -12100,7 +12112,7 @@ bb68:
   return   @1041:1
 
 bb69:
-  call avant_trap_c_null(const str.15) nocollect   @1136:17
+  call avant_trap_c_null(const str.16) nocollect   @1136:17
   unreachable   @1136:17
 
 bb70:
@@ -12113,7 +12125,7 @@ bb70:
   branch copy _156, bb71, bb72   @1138:19
 
 bb71:
-  call avant_trap_c_null(const str.16) nocollect   @1138:19
+  call avant_trap_c_null(const str.17) nocollect   @1138:19
   unreachable   @1138:19
 
 bb72:
@@ -12124,7 +12136,7 @@ bb72:
   _161 = const i64 0   @1140:5
   _162 = copy _160   @1140:5
   _163 = addr.raw _162   @1140:5
-  call avant_array_walk_begin(copy _163, const str.17) nocollect   @1140:5
+  call avant_array_walk_begin(copy _163, const str.18) nocollect   @1140:5
   goto bb73   @1140:5
 
 bb73:
@@ -12176,7 +12188,7 @@ bb78:
   _183 = const i64 0   @1147:7
   _184 = copy _182   @1147:7
   _185 = addr.raw _184   @1147:7
-  call avant_array_walk_begin(copy _185, const str.18) nocollect   @1147:7
+  call avant_array_walk_begin(copy _185, const str.19) nocollect   @1147:7
   goto bb80   @1147:7
 
 bb79:
@@ -12479,7 +12491,7 @@ bb0:
   _111 = zero   @1535:1
   gc.enter   @1535:1
   gc.roots _1, _8, _28, _31, _46, _111   @1535:1
-  _2 = call avant_seq_find(copy _1, const i32 0, const str.19, const i32 0, const i64 0, const i32 2) nocollect   @1536:10
+  _2 = call avant_seq_find(copy _1, const i32 0, const str.20, const i32 0, const i64 0, const i32 2) nocollect   @1536:10
   _3 = eq copy _2, const i64 1   @1536:10
   _4 = not copy _3   @1536:6
   branch copy _4, bb1, bb2   @1536:3
@@ -12574,7 +12586,7 @@ bb12:
 bb13:
   _46 = copy _28   @1561:8
   _47 = const i64 80   @1562:8
-  _48 = call avant_seq_find(copy _28, const i32 0, const str.20, const i32 0, const i64 0, const i32 2) nocollect   @1563:15
+  _48 = call avant_seq_find(copy _28, const i32 0, const str.21, const i32 0, const i64 0, const i32 2) nocollect   @1563:15
   _49 = eq copy _48, const i64 1   @1563:15
   branch copy _49, bb16, bb17   @1563:3
 
@@ -12814,11 +12826,11 @@ bb53:
   goto bb48   @1608:3
 
 bb54:
-  _111 = const str.21   @1617:12
+  _111 = const str.22   @1617:12
   goto bb56   @1616:3
 
 bb55:
-  _126 = call avant_seq_find(copy _111, const i32 0, const str.22, const i32 0, const i64 0, const i32 2) nocollect   @1618:19
+  _126 = call avant_seq_find(copy _111, const i32 0, const str.23, const i32 0, const i64 0, const i32 2) nocollect   @1618:19
   _127 = eq copy _126, const i64 1   @1618:19
   branch copy _127, bb57, bb58   @1618:10
 
@@ -12830,7 +12842,7 @@ bb56:
   return   @1621:3
 
 bb57:
-  _128 = call avant_str_concat(const str.21, copy _111) collects   @1619:14
+  _128 = call avant_str_concat(const str.22, copy _111) collects   @1619:14
   _111 = copy _128   @1619:12
   goto bb58   @1618:10
 
@@ -12915,7 +12927,7 @@ bb0:
   _40 = zero   @1625:1
   gc.enter   @1625:1
   gc.roots _1, _3, _5, _6, _13, _29, _37, _40   @1625:1
-  _2 = call avant_str_split(copy _1, const str.21) collects   @1626:15
+  _2 = call avant_str_split(copy _1, const str.22) collects   @1626:15
   _1 = zero   @1626:15
   _3 = copy _2   @1626:9
   _4 = call avant_alloc(const u64 16, const u32 1022) collects   @1627:25
@@ -12936,7 +12948,7 @@ bb2:
   _11 = copy (*_6).0   @1628:3
   _12 = copy (*_11)[copy _7]   @1628:3
   _13 = copy _12   @1628:3
-  _14 = call avant_str_eq(copy _13, const str.23) nocollect   @1629:12
+  _14 = call avant_str_eq(copy _13, const str.24) nocollect   @1629:12
   _15 = eq copy _14, const i32 1   @1629:12
   branch copy _15, bb4, bb5   @1629:5
 
@@ -12955,7 +12967,7 @@ bb4:
   goto bb6   @1629:5
 
 bb5:
-  _16 = call avant_str_eq(copy _13, const str.24) nocollect   @1630:19
+  _16 = call avant_str_eq(copy _13, const str.25) nocollect   @1630:19
   _17 = eq copy _16, const i32 1   @1630:19
   branch copy _17, bb7, bb8   @1630:12
 
@@ -13024,7 +13036,7 @@ bb18:
   branch copy _42, bb21, bb22   @1646:3
 
 bb19:
-  call avant_buf_push_str(copy _29, const str.21) collects   @1641:10
+  call avant_buf_push_str(copy _29, const str.22) collects   @1641:10
   goto bb20   @1640:5
 
 bb20:
@@ -13037,18 +13049,18 @@ bb20:
   goto bb16   @1639:3
 
 bb21:
-  _0 = const str.21   @1647:5
+  _0 = const str.22   @1647:5
   gc.leave   @1647:5
   return   @1647:5
 
 bb22:
-  _43 = call avant_seq_find(copy _40, const i32 0, const str.21, const i32 0, const i64 0, const i32 2) nocollect   @1649:10
+  _43 = call avant_seq_find(copy _40, const i32 0, const str.22, const i32 0, const i64 0, const i32 2) nocollect   @1649:10
   _44 = eq copy _43, const i64 1   @1649:10
   _45 = not copy _44   @1649:6
   branch copy _45, bb23, bb24   @1649:3
 
 bb23:
-  _46 = call avant_str_concat(const str.21, copy _40) collects   @1650:11
+  _46 = call avant_str_concat(const str.22, copy _40) collects   @1650:11
   _40 = copy _46   @1650:9
   goto bb24   @1649:3
 
@@ -13234,7 +13246,7 @@ bb1:
   branch copy _17, bb3, bb4   @1660:5
 
 bb2:
-  _60 = call avant_seq_find(copy _2, const i32 0, const str.27, const i32 0, const i64 0, const i32 2) nocollect   @1680:9
+  _60 = call avant_seq_find(copy _2, const i32 0, const str.28, const i32 0, const i64 0, const i32 2) nocollect   @1680:9
   _61 = eq copy _60, const i64 1   @1680:9
   branch copy _61, bb16, bb17   @1680:3
 
@@ -13267,7 +13279,7 @@ bb8:
   _1 = zero   @1665:23
   _27 = call avant_str_slice(copy _2, const i64 0, copy _18) collects   @1665:23
   _28 = copy _27   @1665:18
-  _29 = call avant_seq_find(copy _28, const i32 0, const str.25, const i32 0, const i64 0, const i32 5) nocollect   @1666:20
+  _29 = call avant_seq_find(copy _28, const i32 0, const str.26, const i32 0, const i64 0, const i32 5) nocollect   @1666:20
   _30 = eq copy _29, const i64 1   @1666:20
   _31 = copy _30   @1666:50
   branch copy _31, bb10, bb11   @1666:50
@@ -13297,7 +13309,7 @@ bb9:
 bb10:
   _32 = call avant_str_size(copy _2) nocollect   @1666:56
   _33 = call avant_str_slice(copy _2, copy _18, copy _32) collects   @1666:56
-  _34 = call avant_seq_find(copy _33, const i32 0, const str.26, const i32 0, const i64 0, const i32 2) nocollect   @1666:62
+  _34 = call avant_seq_find(copy _33, const i32 0, const str.27, const i32 0, const i64 0, const i32 2) nocollect   @1666:62
   _35 = eq copy _34, const i64 1   @1666:62
   _31 = copy _35   @1666:50
   goto bb11   @1666:50
@@ -13310,7 +13322,7 @@ bb12:
   _37 = call avant_str_size(copy _2) nocollect   @1667:33
   _38 = call avant_str_slice(copy _2, copy _36, copy _37) collects   @1667:33
   _2 = zero   @1667:33
-  _39 = call avant_str_concat(const str.19, copy _38) collects   @1667:20
+  _39 = call avant_str_concat(const str.20, copy _38) collects   @1667:20
   _0 = copy _39   @1667:13
   gc.leave   @1667:13
   return   @1667:13
@@ -13330,7 +13342,7 @@ bb15:
 
 bb16:
   _1 = zero   @1681:12
-  _62 = call avant_str_concat(const str.28, copy _2) collects   @1681:12
+  _62 = call avant_str_concat(const str.29, copy _2) collects   @1681:12
   _0 = copy _62   @1681:5
   gc.leave   @1681:5
   return   @1681:5
@@ -13346,10 +13358,10 @@ bb18:
   _67 = copy _64.1   @1684:3
   _68 = copy _67   @1684:3
   _69 = copy _68.2   @1685:25
-  _70 = call avant_str_concat(const str.19, copy _69) collects   @1685:14
+  _70 = call avant_str_concat(const str.20, copy _69) collects   @1685:14
   _69 = zero   @1685:14
   _71 = copy _70   @1685:12
-  _72 = call avant_seq_find(copy _2, const i32 0, const str.21, const i32 0, const i64 0, const i32 2) nocollect   @1686:11
+  _72 = call avant_seq_find(copy _2, const i32 0, const str.22, const i32 0, const i64 0, const i32 2) nocollect   @1686:11
   _73 = eq copy _72, const i64 1   @1686:11
   branch copy _73, bb20, bb21   @1686:5
 
@@ -13400,7 +13412,7 @@ bb25:
   branch copy _87, bb27, bb28   @1695:7
 
 bb26:
-  _91 = call avant_seq_find(copy _2, const i32 0, const str.22, const i32 0, const i64 0, const i32 2) nocollect   @1702:11
+  _91 = call avant_seq_find(copy _2, const i32 0, const str.23, const i32 0, const i64 0, const i32 2) nocollect   @1702:11
   _92 = eq copy _91, const i64 1   @1702:11
   branch copy _92, bb30, bb31   @1702:5
 
@@ -13427,7 +13439,7 @@ bb30:
   return   @1703:7
 
 bb31:
-  _94 = call avant_seq_find(copy _2, const i32 0, const str.29, const i32 0, const i64 0, const i32 2) nocollect   @1705:11
+  _94 = call avant_seq_find(copy _2, const i32 0, const str.30, const i32 0, const i64 0, const i32 2) nocollect   @1705:11
   _95 = eq copy _94, const i64 1   @1705:11
   branch copy _95, bb32, bb33   @1705:5
 
@@ -13574,7 +13586,7 @@ bb0:
   branch copy _4, bb1, bb2   @1731:3
 
 bb1:
-  _0 = const str.30   @1732:5
+  _0 = const str.31   @1732:5
   gc.leave   @1732:5
   return   @1732:5
 
@@ -13587,7 +13599,7 @@ bb2:
   _9 = cast copy _8 to i64   @1734:12
   _10 = call avant_str_from_int(copy _9) collects   @1734:12
   _11 = call avant_str_from_int(copy _2) collects   @1734:22
-  _12 = call avant_str_concat4(const str.31, copy _10, const str.32, copy _11) collects   @1734:3
+  _12 = call avant_str_concat4(const str.32, copy _10, const str.33, copy _11) collects   @1734:3
   _0 = copy _12   @1734:3
   gc.leave   @1734:3
   return   @1734:3
@@ -13638,13 +13650,13 @@ fn av.std.http/is_credential_header(_1: ref str) -> bool frame @lib/std/http.av:
   let _9: bool
 
 bb0:
-  _2 = call avant_seq_find(copy _1, const i32 0, const str.33, const i32 0, const i64 0, const i32 5) nocollect   @1749:7
+  _2 = call avant_seq_find(copy _1, const i32 0, const str.34, const i32 0, const i64 0, const i32 5) nocollect   @1749:7
   _3 = eq copy _2, const i64 1   @1749:7
   _4 = copy _3   @1749:46
   branch copy _4, bb2, bb1   @1749:46
 
 bb1:
-  _5 = call avant_seq_find(copy _1, const i32 0, const str.34, const i32 0, const i64 0, const i32 5) nocollect   @1749:53
+  _5 = call avant_seq_find(copy _1, const i32 0, const str.35, const i32 0, const i64 0, const i32 5) nocollect   @1749:53
   _6 = eq copy _5, const i64 1   @1749:53
   _4 = copy _6   @1749:46
   goto bb2   @1749:46
@@ -13654,7 +13666,7 @@ bb2:
   branch copy _7, bb4, bb3   @1749:98
 
 bb3:
-  _8 = call avant_seq_find(copy _1, const i32 0, const str.35, const i32 0, const i64 0, const i32 5) nocollect   @1749:105
+  _8 = call avant_seq_find(copy _1, const i32 0, const str.36, const i32 0, const i64 0, const i32 5) nocollect   @1749:105
   _9 = eq copy _8, const i64 1   @1749:105
   _7 = copy _9   @1749:98
   goto bb4   @1749:98
@@ -13930,7 +13942,7 @@ bb0:
   _59 = zero   @1783:1
   gc.enter   @1783:1
   gc.roots _1, _2, _3, _4, _5, _9, _10, _11, _15, _17, _25, _26, _30, _35, _36, _37, _38, _43, _44, _51, _56, _57, _58, _59   @1783:1
-  _4 = const str.36   @1784:14
+  _4 = const str.37   @1784:14
   _5 = call avant_str_flat(copy _1) collects   @1784:14
   _6 = call avant_http_token_bad(copy _5) collects   @1785:12
   _5 = zero   @1785:12
@@ -13943,7 +13955,7 @@ bb1:
   _3 = zero   @1787:53
   _9 = call av.std.http/bad_byte(copy _1, copy _7) collects   @1787:53
   _1 = zero   @1787:53
-  _10 = call avant_str_concat4(const str.37, copy _9, const str.38, copy _4) collects   @1787:26
+  _10 = call avant_str_concat4(const str.38, copy _9, const str.39, copy _4) collects   @1787:26
   _9 = zero   @1787:26
   _4 = zero   @1787:26
   _11 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1787:21
@@ -13971,7 +13983,7 @@ bb4:
   _16 = const i64 0   @1792:3
   _17 = copy _15   @1792:3
   _18 = addr.raw _17   @1792:3
-  call avant_array_walk_begin(copy _18, const str.39) nocollect   @1792:3
+  call avant_array_walk_begin(copy _18, const str.40) nocollect   @1792:3
   goto bb5   @1792:3
 
 bb5:
@@ -14012,10 +14024,10 @@ bb8:
   _15 = zero   @1795:82
   _34 = copy (*_33)[copy _16].0   @1795:83
   _35 = call av.std.http/bad_byte(copy _34, copy _28) collects   @1795:73
-  _36 = call avant_str_concat4(const str.40, copy _30, const str.41, copy _35) collects   @1795:28
+  _36 = call avant_str_concat4(const str.41, copy _30, const str.42, copy _35) collects   @1795:28
   _30 = zero   @1795:28
   _35 = zero   @1795:28
-  _37 = call avant_str_concat3(copy _36, const str.42, copy _4) collects   @1795:28
+  _37 = call avant_str_concat3(copy _36, const str.43, copy _4) collects   @1795:28
   _36 = zero   @1795:28
   _4 = zero   @1795:28
   _38 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1795:23
@@ -14055,10 +14067,10 @@ bb10:
   _15 = zero   @1799:83
   _55 = copy (*_54)[copy _16].1   @1799:84
   _56 = call av.std.http/bad_byte(copy _55, copy _46) collects   @1799:74
-  _57 = call avant_str_concat4(const str.43, copy _51, const str.44, copy _56) collects   @1799:28
+  _57 = call avant_str_concat4(const str.44, copy _51, const str.45, copy _56) collects   @1799:28
   _51 = zero   @1799:28
   _56 = zero   @1799:28
-  _58 = call avant_str_concat(copy _57, const str.45) collects   @1799:28
+  _58 = call avant_str_concat(copy _57, const str.46) collects   @1799:28
   _57 = zero   @1799:28
   _59 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1799:23
   call av.std.http/HttpError.initialize(copy _59, copy _58) collects   @1799:23
@@ -14103,7 +14115,7 @@ bb0:
 bb1:
   _6 = call av.std.http/bad_byte(copy _1, copy _4) collects   @1808:42
   _1 = zero   @1808:42
-  _7 = call avant_str_concat3(const str.46, copy _6, const str.47) collects   @1808:26
+  _7 = call avant_str_concat3(const str.47, copy _6, const str.48) collects   @1808:26
   _6 = zero   @1808:26
   _8 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1808:21
   call av.std.http/HttpError.initialize(copy _8, copy _7) collects   @1808:21
@@ -14338,7 +14350,7 @@ bb1:
   return   @1817:5
 
 bb2:
-  _11 = call avant_seq_find(copy _2, const i32 0, const str.48, const i32 0, const i64 0, const i32 2) nocollect   @1819:9
+  _11 = call avant_seq_find(copy _2, const i32 0, const str.49, const i32 0, const i64 0, const i32 2) nocollect   @1819:9
   _12 = eq copy _11, const i64 1   @1819:9
   branch copy _12, bb3, bb4   @1819:3
 
@@ -14348,14 +14360,14 @@ bb3:
   _3 = zero   @1820:21
   _4 = zero   @1820:21
   _13 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1820:21
-  call av.std.http/HttpError.initialize(copy _13, const str.49) collects   @1820:21
+  call av.std.http/HttpError.initialize(copy _13, const str.50) collects   @1820:21
   _14 = union %(std.http.HttpError|std.http.Response) tag 0 (copy _13)   @1820:21
   _0 = copy _14   @1820:5
   gc.leave   @1820:5
   return   @1820:5
 
 bb4:
-  _15 = call avant_seq_find(copy _2, const i32 0, const str.19, const i32 0, const i64 0, const i32 2) nocollect   @1822:10
+  _15 = call avant_seq_find(copy _2, const i32 0, const str.20, const i32 0, const i64 0, const i32 2) nocollect   @1822:10
   _16 = eq copy _15, const i64 1   @1822:10
   _17 = not copy _16   @1822:6
   branch copy _17, bb5, bb6   @1822:3
@@ -14366,7 +14378,7 @@ bb5:
   _3 = zero   @1823:21
   _4 = zero   @1823:21
   _18 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1823:21
-  call av.std.http/HttpError.initialize(copy _18, const str.50) collects   @1823:21
+  call av.std.http/HttpError.initialize(copy _18, const str.51) collects   @1823:21
   _19 = union %(std.http.HttpError|std.http.Response) tag 0 (copy _18)   @1823:21
   _0 = copy _19   @1823:5
   gc.leave   @1823:5
@@ -14386,11 +14398,11 @@ bb7:
   _26 = call avant_buf_new(const i64 0) collects   @1827:14
   _27 = copy _26   @1827:9
   call avant_buf_push_str(copy _27, copy _1) collects   @1828:8
-  call avant_buf_push_str(copy _27, const str.51) collects   @1829:8
+  call avant_buf_push_str(copy _27, const str.52) collects   @1829:8
   _28 = copy _25.3   @1830:19
   call avant_buf_push_str(copy _27, copy _28) collects   @1830:8
   _28 = zero   @1830:8
-  call avant_buf_push_str(copy _27, const str.52) collects   @1831:8
+  call avant_buf_push_str(copy _27, const str.53) collects   @1831:8
   _29 = copy _25.2   @1835:19
   _30 = copy _29   @1835:16
   _31 = copy _4   @1836:5
@@ -14401,7 +14413,7 @@ bb8:
   _1 = zero   @1914:17
   _3 = zero   @1914:17
   _4 = zero   @1914:17
-  _150 = call avant_str_concat(const str.75, copy _2) collects   @1914:17
+  _150 = call avant_str_concat(const str.76, copy _2) collects   @1914:17
   _2 = zero   @1914:17
   _151 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1914:12
   call av.std.http/HttpError.initialize(copy _151, copy _150) collects   @1914:12
@@ -14422,14 +14434,14 @@ bb10:
   check.bounds copy _32, copy _37   @1837:10
   _38 = copy (*_31).0   @1837:10
   _39 = copy (*_38)[copy _32].0   @1837:11
-  _40 = call avant_seq_find(copy _39, const i32 0, const str.53, const i32 0, const i64 0, const i32 5) nocollect   @1837:16
+  _40 = call avant_seq_find(copy _39, const i32 0, const str.54, const i32 0, const i64 0, const i32 5) nocollect   @1837:16
   _41 = eq copy _40, const i64 1   @1837:16
   branch copy _41, bb12, bb13   @1837:7
 
 bb11:
   call avant_buf_push_str(copy _27, copy _30) collects   @1841:8
   _30 = zero   @1841:8
-  call avant_buf_push_str(copy _27, const str.54) collects   @1842:8
+  call avant_buf_push_str(copy _27, const str.55) collects   @1842:8
   _47 = const i64 0   @1843:7
   goto bb14   @1848:5
 
@@ -14465,9 +14477,9 @@ bb15:
 bb16:
   _4 = zero   @1857:41
   _66 = call avant_str_size(copy _3) nocollect   @1857:41
-  call avant_buf_push_str(copy _27, const str.56) collects   @1857:8
-  call avant_buf_push_fmt_i(copy _27, copy _66) collects   @1857:8
   call avant_buf_push_str(copy _27, const str.57) collects   @1857:8
+  call avant_buf_push_fmt_i(copy _27, copy _66) collects   @1857:8
+  call avant_buf_push_str(copy _27, const str.58) collects   @1857:8
   call avant_buf_push_str(copy _27, copy _3) collects   @1862:8
   _3 = zero   @1862:8
   _67 = call avant_clock_ms() nocollect   @1863:23
@@ -14479,7 +14491,7 @@ bb16:
 bb17:
   _56 = copy (*_4).0   @1849:57
   _57 = copy (*_56)[copy _47].0   @1849:60
-  _58 = call avant_seq_find(copy _57, const i32 0, const str.53, const i32 0, const i64 0, const i32 5) nocollect   @1849:65
+  _58 = call avant_seq_find(copy _57, const i32 0, const str.54, const i32 0, const i64 0, const i32 5) nocollect   @1849:65
   _59 = eq copy _58, const i64 1   @1849:65
   _60 = not copy _59   @1849:49
   _55 = copy _60   @1849:46
@@ -14493,12 +14505,12 @@ bb19:
   _62 = copy (*_61)[copy _47].0   @1850:32
   call avant_buf_push_str(copy _27, copy _62) collects   @1850:12
   _62 = zero   @1850:12
-  call avant_buf_push_str(copy _27, const str.55) collects   @1851:12
+  call avant_buf_push_str(copy _27, const str.56) collects   @1851:12
   _63 = copy (*_4).0   @1852:29
   _64 = copy (*_63)[copy _47].1   @1852:32
   call avant_buf_push_str(copy _27, copy _64) collects   @1852:12
   _64 = zero   @1852:12
-  call avant_buf_push_str(copy _27, const str.54) collects   @1853:12
+  call avant_buf_push_str(copy _27, const str.55) collects   @1853:12
   goto bb20   @1849:7
 
 bb20:
@@ -14511,7 +14523,7 @@ bb21:
   _27 = zero   @1865:43
   _71 = copy _25.2   @1865:43
   _25 = zero   @1865:43
-  _72 = call avant_str_concat3(const str.58, copy _71, const str.59) collects   @1865:28
+  _72 = call avant_str_concat3(const str.59, copy _71, const str.60) collects   @1865:28
   _71 = zero   @1865:28
   _73 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1865:23
   call av.std.http/HttpError.initialize(copy _73, copy _72) collects   @1865:23
@@ -14536,7 +14548,7 @@ bb22:
   branch copy _81, bb23, bb24   @1867:16
 
 bb23:
-  call avant_trap_c_null(const str.60) nocollect   @1867:16
+  call avant_trap_c_null(const str.61) nocollect   @1867:16
   unreachable   @1867:16
 
 bb24:
@@ -14551,7 +14563,7 @@ bb25:
   _82 = zero   @1870:53
   _86 = copy _25.2   @1870:53
   _25 = zero   @1870:53
-  _87 = call avant_str_concat(const str.61, copy _86) collects   @1870:28
+  _87 = call avant_str_concat(const str.62, copy _86) collects   @1870:28
   _86 = zero   @1870:28
   _88 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1870:23
   call av.std.http/HttpError.initialize(copy _88, copy _87) collects   @1870:23
@@ -14569,7 +14581,7 @@ bb27:
   _82 = zero   @1873:43
   _91 = copy _25.2   @1873:43
   _25 = zero   @1873:43
-  _92 = call avant_str_concat3(const str.58, copy _91, const str.59) collects   @1873:28
+  _92 = call avant_str_concat3(const str.59, copy _91, const str.60) collects   @1873:28
   _91 = zero   @1873:28
   _93 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1873:23
   call av.std.http/HttpError.initialize(copy _93, copy _92) collects   @1873:23
@@ -14588,10 +14600,10 @@ bb29:
   _96 = copy _25.2   @1876:43
   _25 = zero   @1876:43
   _97 = call avant_str_from_int(copy _6) collects   @1876:94
-  _98 = call avant_str_concat4(const str.58, copy _96, const str.62, copy _97) collects   @1876:28
+  _98 = call avant_str_concat4(const str.59, copy _96, const str.63, copy _97) collects   @1876:28
   _96 = zero   @1876:28
   _97 = zero   @1876:28
-  _99 = call avant_str_concat(copy _98, const str.63) collects   @1876:28
+  _99 = call avant_str_concat(copy _98, const str.64) collects   @1876:28
   _98 = zero   @1876:28
   _100 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1876:23
   call av.std.http/HttpError.initialize(copy _100, copy _99) collects   @1876:23
@@ -14609,7 +14621,7 @@ bb31:
   _82 = zero   @1879:50
   _103 = copy _25.2   @1879:50
   _25 = zero   @1879:50
-  _104 = call avant_str_concat3(const str.64, copy _103, const str.65) collects   @1879:28
+  _104 = call avant_str_concat3(const str.65, copy _103, const str.66) collects   @1879:28
   _103 = zero   @1879:28
   _105 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1879:23
   call av.std.http/HttpError.initialize(copy _105, copy _104) collects   @1879:23
@@ -14627,7 +14639,7 @@ bb33:
   _82 = zero   @1882:32
   _108 = copy _25.2   @1882:32
   _25 = zero   @1882:32
-  _109 = call avant_str_concat(copy _108, const str.66) collects   @1882:28
+  _109 = call avant_str_concat(copy _108, const str.67) collects   @1882:28
   _108 = zero   @1882:28
   _110 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1882:23
   call av.std.http/HttpError.initialize(copy _110, copy _109) collects   @1882:23
@@ -14645,7 +14657,7 @@ bb35:
   _82 = zero   @1885:55
   _113 = copy _25.2   @1885:55
   _25 = zero   @1885:55
-  _114 = call avant_str_concat3(const str.67, copy _113, const str.68) collects   @1885:28
+  _114 = call avant_str_concat3(const str.68, copy _113, const str.69) collects   @1885:28
   _113 = zero   @1885:28
   _115 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1885:23
   call av.std.http/HttpError.initialize(copy _115, copy _114) collects   @1885:23
@@ -14663,7 +14675,7 @@ bb37:
   _82 = zero   @1888:43
   _118 = copy _25.2   @1888:43
   _25 = zero   @1888:43
-  _119 = call avant_str_concat3(const str.58, copy _118, const str.69) collects   @1888:28
+  _119 = call avant_str_concat3(const str.59, copy _118, const str.70) collects   @1888:28
   _118 = zero   @1888:28
   _120 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1888:23
   call av.std.http/HttpError.initialize(copy _120, copy _119) collects   @1888:23
@@ -14686,7 +14698,7 @@ bb39:
   _82 = zero   @1892:59
   _127 = copy _25.2   @1892:59
   _25 = zero   @1892:59
-  _128 = call avant_str_concat(const str.70, copy _127) collects   @1892:28
+  _128 = call avant_str_concat(const str.71, copy _127) collects   @1892:28
   _127 = zero   @1892:28
   _129 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1892:23
   call av.std.http/HttpError.initialize(copy _129, copy _128) collects   @1892:23
@@ -14697,7 +14709,7 @@ bb39:
 
 bb40:
   _131 = const str.4   @1897:15
-  _132 = call avant_str_eq(copy _1, const str.71) nocollect   @1898:15
+  _132 = call avant_str_eq(copy _1, const str.72) nocollect   @1898:15
   _1 = zero   @1898:15
   _133 = eq copy _132, const i32 0   @1898:15
   branch copy _133, bb41, bb42   @1898:5
@@ -14719,7 +14731,7 @@ bb42:
   branch copy _145, bb47, bb48   @1904:25
 
 bb43:
-  call avant_trap_c_null(const str.72) nocollect   @1899:24
+  call avant_trap_c_null(const str.73) nocollect   @1899:24
   unreachable   @1899:24
 
 bb44:
@@ -14733,7 +14745,7 @@ bb45:
   _131 = zero   @1901:66
   _139 = copy _25.2   @1901:66
   _25 = zero   @1901:66
-  _140 = call avant_str_concat(const str.73, copy _139) collects   @1901:30
+  _140 = call avant_str_concat(const str.74, copy _139) collects   @1901:30
   _139 = zero   @1901:30
   _141 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1901:25
   call av.std.http/HttpError.initialize(copy _141, copy _140) collects   @1901:25
@@ -14747,7 +14759,7 @@ bb46:
   goto bb42   @1898:5
 
 bb47:
-  call avant_trap_c_null(const str.74) nocollect   @1904:25
+  call avant_trap_c_null(const str.75) nocollect   @1904:25
   unreachable   @1904:25
 
 bb48:
@@ -14802,7 +14814,7 @@ bb0:
 bb1:
   _8 = zero   @1935:57
   _11 = call avant_str_from_int(copy _1) collects   @1935:57
-  _12 = call avant_str_concat4(const str.76, copy _2, const str.77, copy _11) collects   @1935:26
+  _12 = call avant_str_concat4(const str.77, copy _2, const str.78, copy _11) collects   @1935:26
   _2 = zero   @1935:26
   _11 = zero   @1935:26
   _13 = call avant_alloc(const u64 8, const u32 1) collects fresh   @1935:21
@@ -14843,7 +14855,7 @@ bb0:
   gc.roots _1, _6   @2195:5
   _6 = union %(Bytes|String) tag 0 (const str.4)   @2196:31
   _7 = call av.std.http/header_lines(copy _5) collects   @2196:39
-  _8 = call av.std.http/request_lines(const str.93, copy _1, copy _6, copy _7, copy _2, copy _3, copy _4) collects   @2196:3
+  _8 = call av.std.http/request_lines(const str.94, copy _1, copy _6, copy _7, copy _2, copy _3, copy _4) collects   @2196:3
   _0 = copy _8   @2196:3
   gc.leave   @2196:3
   return   @2196:3
@@ -14938,7 +14950,7 @@ bb8:
   unreachable   @2225:8
 
 bb9:
-  _21 = call avant_array_push_slot(copy _3, const u64 16, const u32 7) collects   @2225:8
+  _21 = call avant_array_push_slot(copy _3, const u64 16, const u32 10) collects   @2225:8
   (*_21) = copy _18   @2225:8
   _18 = zero   @2225:8
   goto bb6   @2224:3
@@ -15159,7 +15171,7 @@ bb9:
   check.bounds copy _24, copy _36   @2270:42
   _37 = copy (*_23).0   @2270:42
   _38 = copy (*_37)[copy _24].0   @2270:43
-  _39 = call avant_seq_find(copy _38, const i32 0, const str.53, const i32 0, const i64 0, const i32 5) nocollect   @2270:48
+  _39 = call avant_seq_find(copy _38, const i32 0, const str.54, const i32 0, const i64 0, const i32 5) nocollect   @2270:48
   _40 = eq copy _39, const i64 1   @2270:48
   _41 = not copy _40   @2270:41
   _34 = copy _41   @2270:38
@@ -15188,7 +15200,7 @@ bb13:
   unreachable   @2271:16
 
 bb14:
-  _48 = call avant_array_push_slot(copy _22, const u64 16, const u32 7) collects   @2271:16
+  _48 = call avant_array_push_slot(copy _22, const u64 16, const u32 10) collects   @2271:16
   (*_48) = copy _45   @2271:16
   _45 = zero   @2271:16
   goto bb12   @2270:5
@@ -15211,7 +15223,7 @@ bb17:
   _20 = zero   @2296:12
   _22 = zero   @2296:12
   _111 = call avant_alloc(const u64 8, const u32 1) collects fresh   @2296:12
-  call av.std.http/HttpError.initialize(copy _111, const str.103) collects   @2296:12
+  call av.std.http/HttpError.initialize(copy _111, const str.104) collects   @2296:12
   _112 = union %(std.http.HttpError|std.http.Response) tag 0 (copy _111)   @2296:12
   _0 = copy _112   @2296:12
   gc.leave   @2296:12
@@ -15277,7 +15289,7 @@ bb25:
   _81 = call av.std.http/Response.headers(copy _80) collects   @2284:20
   _82 = copy _81   @2284:20
   _83 = addr _82   @2284:30
-  _84 = call av.std.http/Headers.get(copy _83, const str.102) collects   @2284:30
+  _84 = call av.std.http/Headers.get(copy _83, const str.103) collects   @2284:30
   _86 = eq copy _84, const ref str null   @2284:47
   branch copy _86, bb26, bb27   @2284:47
 
@@ -15307,7 +15319,7 @@ bb29:
   _22 = zero   @2287:23
   _88 = zero   @2287:23
   _91 = call avant_alloc(const u64 8, const u32 1) collects fresh   @2287:23
-  call av.std.http/HttpError.initialize(copy _91, const str.103) collects   @2287:23
+  call av.std.http/HttpError.initialize(copy _91, const str.104) collects   @2287:23
   _92 = union %(std.http.HttpError|std.http.Response) tag 0 (copy _91)   @2287:23
   _0 = copy _92   @2287:7
   gc.leave   @2287:7
@@ -15325,7 +15337,7 @@ bb31:
   _11 = zero   @2289:71
   _20 = zero   @2289:71
   _22 = zero   @2289:71
-  _96 = call avant_str_concat(const str.104, copy _88) collects   @2289:71
+  _96 = call avant_str_concat(const str.105, copy _88) collects   @2289:71
   _88 = zero   @2289:71
   _97 = call avant_alloc(const u64 8, const u32 1) collects fresh   @2289:66
   call av.std.http/HttpError.initialize(copy _97, copy _96) collects   @2289:66
@@ -15359,7 +15371,7 @@ bb35:
   branch copy _102, bb38, bb39   @2290:5
 
 bb36:
-  _109 = call avant_str_eq(copy _8, const str.101) nocollect   @2290:88
+  _109 = call avant_str_eq(copy _8, const str.102) nocollect   @2290:88
   _110 = eq copy _109, const i32 1   @2290:88
   _108 = copy _110   @2290:74
   goto bb37   @2290:74
@@ -15369,7 +15381,7 @@ bb37:
   goto bb35   @2290:27
 
 bb38:
-  _8 = const str.93   @2291:18
+  _8 = const str.94   @2291:18
   _11 = const str.4   @2292:16
   goto bb39   @2290:5
 
@@ -15429,19 +15441,19 @@ bb0:
   call av.http/__consts() collects   @3:1
   _3 = zero   @3:1
   _3 = zero   @3:1
-  _4 = call av.std.http/listen(const i64 0, const str.105, const i64 1048576, const i64 0, const i64 1048576) collects   @4:19
+  _4 = call av.std.http/listen(const i64 0, const str.106, const i64 1048576, const i64 0, const i64 1048576) collects   @4:19
   _5 = copy _4.0   @4:3
   _6 = ne copy _5, const i32 0   @4:3
   branch copy _6, bb1, bb2   @4:3
 
 bb1:
   _7 = copy _4.2   @4:3
-  _3 = call avant_alloc(const u64 16, const u32 4) collects fresh   @4:3
+  _3 = call avant_alloc(const u64 16, const u32 6) collects fresh   @4:3
   (*_3).0 = copy _7 fresh   @4:3
   _7 = zero   @4:3
-  _8 = call avant_alloc(const u64 8, const u32 5) collects   @5:21
+  _8 = call avant_alloc(const u64 8, const u32 7) collects   @5:21
   _9 = copy (*_3).0   @5:21
-  _10 = call avant_alloc(const u64 16, const u32 4) collects fresh   @5:21
+  _10 = call avant_alloc(const u64 16, const u32 6) collects fresh   @5:21
   (*_10).0 = copy _9 fresh   @5:21
   _9 = zero   @5:21
   barrier copy _8   @5:21
@@ -15449,13 +15461,13 @@ bb1:
   _11 = fnval %fn(std.http.Request):std.http.Response (copy _8, const fn av.http/main#lam1)   @5:21
   _8 = zero   @5:21
   _12 = addr (*_3).0   @5:11
-  _13 = call av.std.http/Server.get(copy _12, const str.21, copy _11) collects   @5:11
+  _13 = call av.std.http/Server.get(copy _12, const str.22, copy _11) collects   @5:11
   _14 = addr (*_3).0   @9:18
   _15 = call av.std.http/Server.port(copy _14) collects   @9:18
   _16 = copy _15   @9:10
   _17 = call avant_alloc(const u64 8, const u32 0) collects   @10:14
   (*_17).0 = copy _16   @10:14
-  _19 = call avant_alloc(const u64 32, const u32 6) collects   @10:14
+  _19 = call avant_alloc(const u64 32, const u32 8) collects   @10:14
   _18 = call avant_spawn_h(const fn av.http/main#spawn1, copy _17, const ptr null, copy _19) collects   @10:14
   _17 = zero   @10:14
   _19 = zero   @10:14
@@ -15508,7 +15520,7 @@ bb0:
   _4 = copy (*_3).0   @6:7
   _5 = addr (*_4).0   @6:13
   call av.std.http/Server.close(copy _5) collects   @6:13
-  _6 = call av.std.http/Response.text(const str.106, const i64 200) collects   @7:20
+  _6 = call av.std.http/Response.text(const str.107, const i64 200) collects   @7:20
   _0 = copy _6   @7:20
   return   @7:20
 }
@@ -15562,7 +15574,7 @@ bb0:
   branch copy _7, bb1, bb2   @133:14
 
 bb1:
-  call avant_trap_c_null(const str.110) nocollect   @133:14
+  call avant_trap_c_null(const str.111) nocollect   @133:14
   unreachable   @133:14
 
 bb2:
@@ -15646,7 +15658,7 @@ bb5:
 bb6:
   _15 = copy (*_1).2   @410:37
   _16 = copy (*_1).3   @410:54
-  _17 = call avant_str_concat4(const str.125, copy _15, const str.54, copy _16) collects   @410:16
+  _17 = call avant_str_concat4(const str.126, copy _15, const str.55, copy _16) collects   @410:16
   _15 = zero   @410:16
   _16 = zero   @410:16
   _18 = call av.std.http/headers_of(copy _17) collects   @410:5
@@ -15702,7 +15714,7 @@ bb0:
   gc.enter   @418:7
   gc.roots _1   @418:7
   _3 = call av.std.http/empty_headers() collects   @419:36
-  _4 = struct %std.http.Response (copy _2, copy _3, const str.99, const str.4, copy _1, const bool false)   @419:5
+  _4 = struct %std.http.Response (copy _2, copy _3, const str.100, const str.4, copy _1, const bool false)   @419:5
   _0 = copy _4   @419:5
   gc.leave   @419:5
   return   @419:5
@@ -15733,7 +15745,7 @@ bb0:
   gc.enter   @1219:7
   gc.roots _1   @1219:7
   _4 = copy (*_1).1   @1220:9
-  call av.std.http/HttpState.add(copy _4, const str.93, copy _2, copy _3) collects   @1220:15
+  call av.std.http/HttpState.add(copy _4, const str.94, copy _2, copy _3) collects   @1220:15
   _5 = copy (*_1)   @1221:5
   _0 = copy _5   @1221:5
   gc.leave   @1221:5
@@ -15811,7 +15823,7 @@ bb2:
   _8 = const i64 0   @1455:5
   _9 = copy _7   @1455:5
   _10 = addr.raw _9   @1455:5
-  call avant_array_walk_begin(copy _10, const str.148) nocollect   @1455:5
+  call avant_array_walk_begin(copy _10, const str.149) nocollect   @1455:5
   goto bb3   @1455:5
 
 bb3:
@@ -15962,10 +15974,10 @@ bb0:
   branch copy _5, bb1, bb2   @792:5
 
 bb1:
-  _6 = call avant_str_concat4(const str.149, copy _2, const str.51, copy _3) collects   @793:13
+  _6 = call avant_str_concat4(const str.150, copy _2, const str.52, copy _3) collects   @793:13
   _2 = zero   @793:13
   _3 = zero   @793:13
-  _7 = call avant_str_concat(copy _6, const str.150) collects   @793:13
+  _7 = call avant_str_concat(copy _6, const str.151) collects   @793:13
   call avant_trap_expect(copy _7) nocollect   @793:7
   unreachable   @793:7
 
@@ -15983,7 +15995,7 @@ bb3:
   unreachable   @795:16
 
 bb4:
-  _12 = call avant_array_push_slot(copy _9, const u64 32, const u32 8) collects   @795:16
+  _12 = call avant_array_push_slot(copy _9, const u64 32, const u32 11) collects   @795:16
   (*_12) = copy _8   @795:16
   gc.leave   @791:3
   return   @791:3
@@ -16027,7 +16039,7 @@ bb2:
   _5 = const i64 0   @826:5
   _6 = copy _4   @826:5
   _7 = addr.raw _6   @826:5
-  call avant_array_walk_begin(copy _7, const str.154) nocollect   @826:5
+  call avant_array_walk_begin(copy _7, const str.155) nocollect   @826:5
   goto bb3   @826:5
 
 bb3:
@@ -16901,7 +16913,7 @@ bb0:
   _8 = const i64 0   @927:5
   _9 = copy _7   @927:5
   _10 = addr.raw _9   @927:5
-  call avant_array_walk_begin(copy _10, const str.159) nocollect   @927:5
+  call avant_array_walk_begin(copy _10, const str.160) nocollect   @927:5
   goto bb1   @927:5
 
 bb1:
@@ -16953,7 +16965,7 @@ bb6:
   _30 = const i64 0   @934:7
   _31 = copy _29   @934:7
   _32 = addr.raw _31   @934:7
-  call avant_array_walk_begin(copy _32, const str.160) nocollect   @934:7
+  call avant_array_walk_begin(copy _32, const str.161) nocollect   @934:7
   goto bb8   @934:7
 
 bb7:
@@ -17036,7 +17048,7 @@ bb1:
   return   @946:7
 
 bb2:
-  _14 = call av.std.http/Response.text(const str.161, const i64 404) collects   @948:13
+  _14 = call av.std.http/Response.text(const str.162, const i64 404) collects   @948:13
   _0 = copy _14   @948:13
   return   @948:13
 }
@@ -17111,13 +17123,13 @@ bb0:
   _30 = zero   @35:7
   gc.enter   @35:7
   gc.roots _3, _18, _21, _24, _27, _30   @35:7
-  call avant_const_begin(const str.163) nocollect   @35:7
+  call avant_const_begin(const str.164) nocollect   @35:7
   _1 = call av.std.digest/make_crc32_table() collects   @35:19
   _2 = const global av.const.std.digest.crc32_tbl   @35:7
   barrier_at copy _2   @35:7
   (*_2) = copy _1   @35:7
   call avant_const_ready(const global av.const.std.digest.crc32_tbl, const u64 1) nocollect   @35:7
-  call avant_const_begin(const str.164) nocollect   @458:7
+  call avant_const_begin(const str.165) nocollect   @458:7
   _3 = call avant_alloc(const u64 512, const u32 0) collects   @458:18
   (*_3)[const i64 0] = const u64 1116352408   @459:3
   (*_3)[const i64 1] = const u64 1899447441   @459:18
@@ -17192,13 +17204,13 @@ bb0:
   barrier_at copy _5   @458:7
   (*_5) = copy _4   @458:7
   call avant_const_ready(const global av.const.std.digest.sha256_k, const u64 1) nocollect   @458:7
-  call avant_const_begin(const str.165) nocollect   @629:7
+  call avant_const_begin(const str.166) nocollect   @629:7
   _6 = call av.std.digest/xxh_make_secret() collects   @629:21
   _7 = const global av.const.std.digest.xxh3_secret   @629:7
   barrier_at copy _7   @629:7
   (*_7) = copy _6   @629:7
   call avant_const_ready(const global av.const.std.digest.xxh3_secret, const u64 1) nocollect   @629:7
-  call avant_const_begin(const str.166) nocollect   @1165:7
+  call avant_const_begin(const str.167) nocollect   @1165:7
   _8 = shl const u64 3144134277, const u64 32   @1165:54
   _9 = or const u64 1779033703, copy _8   @1165:44
   _10 = shl const u64 2773480762, const u64 32   @1165:82
@@ -17210,7 +17222,7 @@ bb0:
   _16 = call av.std.simd/u8x32_from_words(copy _9, copy _11, copy _13, copy _15) nocollect   @1165:19
   _17 = const global av.const.std.digest.b3_iv   @1165:7
   (*_17) = copy _16   @1165:7
-  call avant_const_begin(const str.167) nocollect   @lib/std/zlib.av:40:7
+  call avant_const_begin(const str.168) nocollect   @lib/std/zlib.av:40:7
   _18 = call avant_alloc(const u64 232, const u32 0) collects   @lib/std/zlib.av:40:20
   (*_18)[const i64 0] = const i64 3   @lib/std/zlib.av:41:3
   (*_18)[const i64 1] = const i64 4   @lib/std/zlib.av:41:6
@@ -17250,7 +17262,7 @@ bb0:
   barrier_at copy _20   @lib/std/zlib.av:40:7
   (*_20) = copy _19   @lib/std/zlib.av:40:7
   call avant_const_ready(const global av.const.std.zlib.z_len_base, const u64 1) nocollect   @lib/std/zlib.av:40:7
-  call avant_const_begin(const str.168) nocollect   @lib/std/zlib.av:44:7
+  call avant_const_begin(const str.169) nocollect   @lib/std/zlib.av:44:7
   _21 = call avant_alloc(const u64 232, const u32 0) collects   @lib/std/zlib.av:44:21
   (*_21)[const i64 0] = const i64 0   @lib/std/zlib.av:45:3
   (*_21)[const i64 1] = const i64 0   @lib/std/zlib.av:45:6
@@ -17290,7 +17302,7 @@ bb0:
   barrier_at copy _23   @lib/std/zlib.av:44:7
   (*_23) = copy _22   @lib/std/zlib.av:44:7
   call avant_const_ready(const global av.const.std.zlib.z_len_extra, const u64 1) nocollect   @lib/std/zlib.av:44:7
-  call avant_const_begin(const str.169) nocollect   @lib/std/zlib.av:48:7
+  call avant_const_begin(const str.170) nocollect   @lib/std/zlib.av:48:7
   _24 = call avant_alloc(const u64 240, const u32 0) collects   @lib/std/zlib.av:48:21
   (*_24)[const i64 0] = const i64 1   @lib/std/zlib.av:49:3
   (*_24)[const i64 1] = const i64 2   @lib/std/zlib.av:49:6
@@ -17331,7 +17343,7 @@ bb0:
   barrier_at copy _26   @lib/std/zlib.av:48:7
   (*_26) = copy _25   @lib/std/zlib.av:48:7
   call avant_const_ready(const global av.const.std.zlib.z_dist_base, const u64 1) nocollect   @lib/std/zlib.av:48:7
-  call avant_const_begin(const str.170) nocollect   @lib/std/zlib.av:52:7
+  call avant_const_begin(const str.171) nocollect   @lib/std/zlib.av:52:7
   _27 = call avant_alloc(const u64 240, const u32 0) collects   @lib/std/zlib.av:52:22
   (*_27)[const i64 0] = const i64 0   @lib/std/zlib.av:53:3
   (*_27)[const i64 1] = const i64 0   @lib/std/zlib.av:53:6
@@ -17372,7 +17384,7 @@ bb0:
   barrier_at copy _29   @lib/std/zlib.av:52:7
   (*_29) = copy _28   @lib/std/zlib.av:52:7
   call avant_const_ready(const global av.const.std.zlib.z_dist_extra, const u64 1) nocollect   @lib/std/zlib.av:52:7
-  call avant_const_begin(const str.171) nocollect   @lib/std/zlib.av:56:7
+  call avant_const_begin(const str.172) nocollect   @lib/std/zlib.av:56:7
   _30 = call avant_alloc(const u64 152, const u32 0) collects   @lib/std/zlib.av:56:20
   (*_30)[const i64 0] = const i64 16   @lib/std/zlib.av:56:21
   (*_30)[const i64 1] = const i64 17   @lib/std/zlib.av:56:25
@@ -17402,49 +17414,49 @@ bb0:
   barrier_at copy _32   @lib/std/zlib.av:56:7
   (*_32) = copy _31   @lib/std/zlib.av:56:7
   call avant_const_ready(const global av.const.std.zlib.z_cl_order, const u64 1) nocollect   @lib/std/zlib.av:56:7
-  call avant_const_begin(const str.172) nocollect   @lib/std/zlib.av:96:7
+  call avant_const_begin(const str.173) nocollect   @lib/std/zlib.av:96:7
   _33 = call av.std.zlib/z_make_rev8() collects   @lib/std/zlib.av:96:16
   _34 = const global av.const.std.zlib.z_rev8   @lib/std/zlib.av:96:7
   barrier_at copy _34   @lib/std/zlib.av:96:7
   (*_34) = copy _33   @lib/std/zlib.av:96:7
   call avant_const_ready(const global av.const.std.zlib.z_rev8, const u64 1) nocollect   @lib/std/zlib.av:96:7
-  call avant_const_begin(const str.173) nocollect   @lib/std/zlib.av:531:7
+  call avant_const_begin(const str.174) nocollect   @lib/std/zlib.av:531:7
   _35 = call av.std.zlib/z_make_fixed_lit() collects   @lib/std/zlib.av:531:21
   _36 = const global av.const.std.zlib.z_fixed_lit   @lib/std/zlib.av:531:7
   barrier_at copy _36   @lib/std/zlib.av:531:7
   (*_36) = copy _35   @lib/std/zlib.av:531:7
   call avant_const_ready(const global av.const.std.zlib.z_fixed_lit, const u64 1) nocollect   @lib/std/zlib.av:531:7
-  call avant_const_begin(const str.174) nocollect   @lib/std/zlib.av:532:7
+  call avant_const_begin(const str.175) nocollect   @lib/std/zlib.av:532:7
   _37 = call av.std.zlib/z_make_fixed_dist() collects   @lib/std/zlib.av:532:22
   _38 = const global av.const.std.zlib.z_fixed_dist   @lib/std/zlib.av:532:7
   barrier_at copy _38   @lib/std/zlib.av:532:7
   (*_38) = copy _37   @lib/std/zlib.av:532:7
   call avant_const_ready(const global av.const.std.zlib.z_fixed_dist, const u64 1) nocollect   @lib/std/zlib.av:532:7
-  call avant_const_begin(const str.175) nocollect   @lib/std/zlib.av:1074:7
+  call avant_const_begin(const str.176) nocollect   @lib/std/zlib.av:1074:7
   _39 = call av.std.zlib/z_make_fixed_lit_lens() collects   @lib/std/zlib.av:1074:24
   _40 = const global av.const.std.zlib.z_fix_lit_lens   @lib/std/zlib.av:1074:7
   barrier_at copy _40   @lib/std/zlib.av:1074:7
   (*_40) = copy _39   @lib/std/zlib.av:1074:7
   call avant_const_ready(const global av.const.std.zlib.z_fix_lit_lens, const u64 1) nocollect   @lib/std/zlib.av:1074:7
-  call avant_const_begin(const str.176) nocollect   @lib/std/zlib.av:1075:7
+  call avant_const_begin(const str.177) nocollect   @lib/std/zlib.av:1075:7
   _41 = call av.std.zlib/z_make_enc_fixed_lit() collects   @lib/std/zlib.av:1075:19
   _42 = const global av.const.std.zlib.z_enc_lit   @lib/std/zlib.av:1075:7
   barrier_at copy _42   @lib/std/zlib.av:1075:7
   (*_42) = copy _41   @lib/std/zlib.av:1075:7
   call avant_const_ready(const global av.const.std.zlib.z_enc_lit, const u64 1) nocollect   @lib/std/zlib.av:1075:7
-  call avant_const_begin(const str.177) nocollect   @lib/std/zlib.av:1076:7
+  call avant_const_begin(const str.178) nocollect   @lib/std/zlib.av:1076:7
   _43 = call av.std.zlib/z_make_enc_fixed_dist() collects   @lib/std/zlib.av:1076:20
   _44 = const global av.const.std.zlib.z_enc_dist   @lib/std/zlib.av:1076:7
   barrier_at copy _44   @lib/std/zlib.av:1076:7
   (*_44) = copy _43   @lib/std/zlib.av:1076:7
   call avant_const_ready(const global av.const.std.zlib.z_enc_dist, const u64 1) nocollect   @lib/std/zlib.av:1076:7
-  call avant_const_begin(const str.178) nocollect   @lib/std/zlib.av:1077:7
+  call avant_const_begin(const str.179) nocollect   @lib/std/zlib.av:1077:7
   _45 = call av.std.zlib/z_make_len_sym() collects   @lib/std/zlib.av:1077:19
   _46 = const global av.const.std.zlib.z_len_sym   @lib/std/zlib.av:1077:7
   barrier_at copy _46   @lib/std/zlib.av:1077:7
   (*_46) = copy _45   @lib/std/zlib.av:1077:7
   call avant_const_ready(const global av.const.std.zlib.z_len_sym, const u64 1) nocollect   @lib/std/zlib.av:1077:7
-  call avant_const_begin(const str.179) nocollect   @lib/std/zlib.av:1078:7
+  call avant_const_begin(const str.180) nocollect   @lib/std/zlib.av:1078:7
   _47 = call av.std.zlib/z_make_dist_lut() collects   @lib/std/zlib.av:1078:20
   _48 = const global av.const.std.zlib.z_dist_lut   @lib/std/zlib.av:1078:7
   barrier_at copy _48   @lib/std/zlib.av:1078:7
@@ -17530,7 +17542,7 @@ bb0:
   _3 = copy (*_2).0   @10:14
   _4 = copy _3   @10:14
   _5 = call avant_str_from_int(copy _4) collects   @11:46
-  _6 = call avant_str_concat3(const str.180, copy _5, const str.21) collects   @11:26
+  _6 = call avant_str_concat3(const str.181, copy _5, const str.22) collects   @11:26
   _5 = zero   @11:26
   _7 = call avant_hash_create(const u32 6184) collects   @lib/std/http.av:2195:121
   _8 = call av.std.http/get(copy _6, const bool true, const i64 10000, const i64 0, copy _7) collects   @11:21
@@ -17601,7 +17613,7 @@ bb0:
   branch copy _3, bb1, bb2   @1460:64
 
 bb1:
-  call avant_trap_c_null(const str.181) nocollect   @1460:64
+  call avant_trap_c_null(const str.182) nocollect   @1460:64
   unreachable   @1460:64
 
 bb2:
@@ -17636,7 +17648,7 @@ bb0:
   branch copy _3, bb1, bb2   @1460:79
 
 bb1:
-  call avant_trap_c_null(const str.182) nocollect   @1460:79
+  call avant_trap_c_null(const str.183) nocollect   @1460:79
   unreachable   @1460:79
 
 bb2:
@@ -17671,7 +17683,7 @@ bb0:
   branch copy _3, bb1, bb2   @1460:92
 
 bb1:
-  call avant_trap_c_null(const str.183) nocollect   @1460:92
+  call avant_trap_c_null(const str.184) nocollect   @1460:92
   unreachable   @1460:92
 
 bb2:

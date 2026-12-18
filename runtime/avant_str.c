@@ -11,6 +11,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 typedef struct {
   void *buf;
@@ -1182,12 +1185,54 @@ static void str_array_put(AvantArray *a, char *p) {
  * last holds the rest of the text, separators and all); a LIMIT below 1
  * means no limit. RC1: the text, the separator and the array are handles
  * across each piece's allocation. */
+static inline const char *find_sub(const char *hay, size_t n, const char *needle, size_t m) {
+  if (m > n) {
+    return NULL;
+  }
+  if (m == 1) {
+    return (const char *)memchr(hay, (unsigned char)needle[0], n);
+  }
+  uint8_t first = (uint8_t)needle[0];
+  uint8_t last = (uint8_t)needle[m - 1];
+  size_t limit = n - m + 1;
+  size_t i = 0;
+#if defined(__SSE2__)
+  __m128i vf = _mm_set1_epi8((char)first);
+  __m128i vl = _mm_set1_epi8((char)last);
+  while (i + 16 <= limit) {
+    __m128i bf = _mm_loadu_si128((const __m128i *)(hay + i));
+    __m128i bl = _mm_loadu_si128((const __m128i *)(hay + i + m - 1));
+    uint32_t mask = (uint32_t)_mm_movemask_epi8(
+        _mm_and_si128(_mm_cmpeq_epi8(bf, vf), _mm_cmpeq_epi8(bl, vl)));
+    while (mask != 0) {
+      uint32_t bit = (uint32_t)__builtin_ctz(mask);
+      if (m == 2 || (m == 3 ? hay[i + bit + 1] == needle[1]
+                            : memcmp(hay + i + bit + 1, needle + 1, m - 2) == 0)) {
+        return hay + i + bit;
+      }
+      mask &= mask - 1;
+    }
+    i += 16;
+  }
+#endif
+  while (i < limit) {
+    if ((uint8_t)hay[i] == first && (uint8_t)hay[i + m - 1] == last &&
+        (m == 2 || (m == 3 ? hay[i + 1] == needle[1]
+                           : memcmp(hay + i + 1, needle + 1, m - 2) == 0))) {
+      return hay + i;
+    }
+    i++;
+  }
+  return NULL;
+}
+
 static void *split_limit(const char *s, const char *sep, int64_t limit) {
   size_t n;
   size_t m;
   size_t i;
   size_t start;
   uint64_t count = 1;
+  size_t pos_buf[256];
   AvantArray *a = NULL;
   if (!s) {
     s = AVANT_STR_EMPTY;
@@ -1200,12 +1245,49 @@ static void *split_limit(const char *s, const char *sep, int64_t limit) {
   if (m == 0) {
     avant_trap_text("split separator is empty");
   }
-  for (i = 0; i + m <= n && (limit < 1 || count < (uint64_t)limit); i++) {
-    if (memcmp(d + i, e, m) == 0) {
+  i = 0;
+  if (m == 1) {
+#if defined(__SSE2__)
+    __m128i vc = _mm_set1_epi8(e[0]);
+    while (i + 16 <= n) {
+      uint32_t mask = (uint32_t)_mm_movemask_epi8(
+          _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(d + i)), vc));
+      while (mask != 0) {
+        if (limit >= 1 && count >= (uint64_t)limit) {
+          goto split_counted;
+        }
+        uint32_t bit = (uint32_t)__builtin_ctz(mask);
+        if (count - 1 < 256) {
+          pos_buf[count - 1] = i + bit;
+        }
+        count++;
+        mask &= mask - 1;
+      }
+      i += 16;
+    }
+#endif
+    while (i < n && (limit < 1 || count < (uint64_t)limit)) {
+      if (d[i] == e[0]) {
+        if (count - 1 < 256) {
+          pos_buf[count - 1] = i;
+        }
+        count++;
+      }
+      i++;
+    }
+  } else {
+    const char *at;
+    while (i + m <= n && (limit < 1 || count < (uint64_t)limit) &&
+           (at = find_sub(d + i, n - i, e, m)) != NULL) {
+      size_t j = (size_t)(at - d);
+      if (count - 1 < 256) {
+        pos_buf[count - 1] = j;
+      }
       count++;
-      i += m - 1;
+      i = j + m;
     }
   }
+split_counted:
   if (count > (uint64_t)avant_array_max(sizeof(char *))) {
     avant_trap_array_size(sizeof(char *));
   }
@@ -1215,20 +1297,28 @@ static void *split_limit(const char *s, const char *sep, int64_t limit) {
   AVANT_GC_ROOT(2, &a);
   a = (AvantArray *)str_array_new((int32_t)count);
   start = 0;
-  i = 0;
-  /* RC2: both texts' bytes are formed again after each allocation. */
-  d = avant_str_bytes(s, &n);
-  e = avant_str_bytes(sep, &m);
-  while (i + m <= n && (uint64_t)(a->size + 1) < count) {
-    if (memcmp(d + i, e, m) == 0) {
-      char *p = str_part(s, start, i - start);
+  if (count <= 257) {
+    uint64_t k;
+    for (k = 0; k + 1 < count; k++) {
+      char *p = str_part(s, start, pos_buf[k] - start);
+      str_array_put(a, p);
+      start = pos_buf[k] + m;
+    }
+  } else {
+    const char *at;
+    i = 0;
+    /* RC2: both texts' bytes are formed again after each allocation. */
+    d = avant_str_bytes(s, &n);
+    e = avant_str_bytes(sep, &m);
+    while (i + m <= n && (uint64_t)(a->size + 1) < count &&
+           (at = find_sub(d + i, n - i, e, m)) != NULL) {
+      size_t j = (size_t)(at - d);
+      char *p = str_part(s, start, j - start);
       str_array_put(a, p);
       d = avant_str_bytes(s, &n);
       e = avant_str_bytes(sep, &m);
-      i += m;
+      i = j + m;
       start = i;
-    } else {
-      i++;
     }
   }
   {
@@ -1636,6 +1726,8 @@ char *avant_str_replace(const char *s, const char *from, const char *to) {
   size_t i = 0;
   size_t o = 0;
   uint64_t count = 0;
+  uint64_t total;
+  size_t pos_buf[256];
   const char *d;
   const char *f;
   const char *t;
@@ -1656,31 +1748,100 @@ char *avant_str_replace(const char *s, const char *from, const char *to) {
   if (m == 0) {
     avant_trap_text("replace of an empty pattern");
   }
-  while (i + m <= n && (at = (const char *)memmem(d + i, n - i, f, m)) != NULL) {
+#if defined(__SSE2__)
+  if (m == 1) {
+    __m128i vc = _mm_set1_epi8(f[0]);
+    while (i + 16 <= n) {
+      uint32_t mask = (uint32_t)_mm_movemask_epi8(
+          _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(d + i)), vc));
+      while (mask != 0) {
+        uint32_t bit = (uint32_t)__builtin_ctz(mask);
+        if (count < 256) {
+          pos_buf[count] = i + bit;
+        }
+        count++;
+        mask &= mask - 1;
+      }
+      i += 16;
+    }
+  } else if (n >= m) {
+    __m128i vf = _mm_set1_epi8(f[0]);
+    __m128i vl = _mm_set1_epi8(f[m - 1]);
+    size_t limit = n - m + 1;
+    size_t next_i = 0;
+    size_t blk = 0;
+    while (blk + 16 <= limit) {
+      __m128i bf = _mm_loadu_si128((const __m128i *)(d + blk));
+      __m128i bl = _mm_loadu_si128((const __m128i *)(d + blk + m - 1));
+      uint32_t mask = (uint32_t)_mm_movemask_epi8(
+          _mm_and_si128(_mm_cmpeq_epi8(bf, vf), _mm_cmpeq_epi8(bl, vl)));
+      while (mask != 0) {
+        uint32_t bit = (uint32_t)__builtin_ctz(mask);
+        size_t pos = blk + bit;
+        if (pos >= next_i &&
+            (m == 2 || (m == 3 ? d[pos + 1] == f[1]
+                               : memcmp(d + pos + 1, f + 1, m - 2) == 0))) {
+          if (count < 256) {
+            pos_buf[count] = pos;
+          }
+          count++;
+          next_i = pos + m;
+        }
+        mask &= mask - 1;
+      }
+      blk += 16;
+      if (next_i > blk) {
+        blk = next_i;
+      }
+    }
+    i = (next_i > blk) ? next_i : blk;
+  }
+#endif
+  while (i + m <= n && (at = find_sub(d + i, n - i, f, m)) != NULL) {
+    size_t j = (size_t)(at - d);
+    if (count < 256) {
+      pos_buf[count] = j;
+    }
     count++;
-    i = (size_t)(at - d) + m;
+    i = j + m;
   }
   if (count == 0) {
     return (char *)s;
   }
-  AVANT_GC_SCOPE(3);
-  AVANT_GC_ROOT(0, &s);
-  AVANT_GC_ROOT(1, &from);
-  AVANT_GC_ROOT(2, &to);
-  p = avant_str_alloc((uint64_t)n - count * (uint64_t)m + count * (uint64_t)k);
+  total = (uint64_t)n - count * (uint64_t)m + count * (uint64_t)k;
+  p = avant_str_alloc_try(total);
+  if (!p) {
+    AVANT_GC_SCOPE(3);
+    AVANT_GC_ROOT(0, &s);
+    AVANT_GC_ROOT(1, &from);
+    AVANT_GC_ROOT(2, &to);
+    p = avant_str_alloc(total);
+  }
   d = avant_str_bytes(s, &n);
   f = avant_str_bytes(from, &m);
   t = avant_str_bytes(to, &k);
   i = 0;
-  while (i + m <= n && (at = (const char *)memmem(d + i, n - i, f, m)) != NULL) {
-    size_t j = (size_t)(at - d);
-    memcpy(p + o, d + i, j - i);
-    o += j - i;
-    memcpy(p + o, t, k);
-    o += k;
-    i = j + m;
+  if (count <= 256) {
+    uint64_t ci;
+    for (ci = 0; ci < count; ci++) {
+      size_t j = pos_buf[ci];
+      copy_short(p + o, d + i, j - i);
+      o += j - i;
+      copy_short(p + o, t, k);
+      o += k;
+      i = j + m;
+    }
+  } else {
+    while (i + m <= n && (at = find_sub(d + i, n - i, f, m)) != NULL) {
+      size_t j = (size_t)(at - d);
+      copy_short(p + o, d + i, j - i);
+      o += j - i;
+      copy_short(p + o, t, k);
+      o += k;
+      i = j + m;
+    }
   }
-  memcpy(p + o, d + i, n - i);
+  copy_short(p + o, d + i, n - i);
   o += n - i;
   p[o] = 0;
   avant_str_tag(p);
@@ -1766,7 +1927,8 @@ char *avant_str_pad(const char *s, avant_int width, avant_int fill, int32_t left
  * allocation. */
 char *avant_str_ascii_case(const char *s, int32_t upper) {
   size_t n;
-  size_t i;
+  size_t i = 0;
+  size_t first;
   const char *d;
   char *p;
   unsigned char from = upper ? 'a' : 'A';
@@ -1774,7 +1936,20 @@ char *avant_str_ascii_case(const char *s, int32_t upper) {
     s = AVANT_STR_EMPTY;
   }
   d = avant_str_bytes(s, &n);
-  for (i = 0; i < n; i++) {
+#if defined(__SSE2__)
+  __m128i vbias = _mm_set1_epi8((char)(from + 128u));
+  __m128i vlim = _mm_set1_epi8((char)(-102));
+  __m128i vflip = _mm_set1_epi8(0x20);
+  while (i + 16 <= n) {
+    __m128i v = _mm_loadu_si128((const __m128i *)(d + i));
+    __m128i cmp = _mm_cmplt_epi8(_mm_sub_epi8(v, vbias), vlim);
+    if (_mm_movemask_epi8(cmp) != 0) {
+      break;
+    }
+    i += 16;
+  }
+#endif
+  for (; i < n; i++) {
     if ((unsigned char)((unsigned char)d[i] - from) < 26u) {
       break;
     }
@@ -1782,11 +1957,27 @@ char *avant_str_ascii_case(const char *s, int32_t upper) {
   if (i == n) {
     return (char *)s;
   }
-  AVANT_GC_SCOPE(1);
-  AVANT_GC_ROOT(0, &s);
-  p = avant_str_alloc((uint64_t)n);
+  first = i;
+  p = avant_str_alloc_try((uint64_t)n);
+  if (!p) {
+    AVANT_GC_SCOPE(1);
+    AVANT_GC_ROOT(0, &s);
+    p = avant_str_alloc((uint64_t)n);
+  }
   d = avant_str_bytes(s, &n);
-  for (i = 0; i < n; i++) {
+  if (first > 0) {
+    memcpy(p, d, first);
+  }
+  i = first;
+#if defined(__SSE2__)
+  while (i + 16 <= n) {
+    __m128i v = _mm_loadu_si128((const __m128i *)(d + i));
+    __m128i cmp = _mm_cmplt_epi8(_mm_sub_epi8(v, vbias), vlim);
+    _mm_storeu_si128((__m128i *)(p + i), _mm_xor_si128(v, _mm_and_si128(cmp, vflip)));
+    i += 16;
+  }
+#endif
+  for (; i < n; i++) {
     unsigned char c = (unsigned char)d[i];
     p[i] = (char)((unsigned char)(c - from) < 26u ? c ^ 0x20 : c);
   }
@@ -1892,8 +2083,10 @@ char *avant_str_join(void *arr, const char *sep) {
   size_t n;
   uint64_t total = 0;
   int32_t i;
+  int32_t sz;
   size_t o = 0;
   const char *e;
+  char **items;
   char *p;
   if (!sep) {
     sep = AVANT_STR_EMPTY;
@@ -1901,29 +2094,54 @@ char *avant_str_join(void *arr, const char *sep) {
   if (!a || a->size <= 0) {
     return empty_str();
   }
-  if (a->size == 1) {
-    char *only = ((char **)a->buf)[0];
+  sz = a->size;
+  items = (char **)a->buf;
+  if (sz == 1) {
+    char *only = items[0];
     return only ? only : empty_str();
   }
   avant_str_bytes(sep, &m);
-  for (i = 0; i < a->size; i++) {
-    avant_str_bytes(((char **)a->buf)[i], &n);
+  for (i = 0; i < sz; i++) {
+    avant_str_bytes(items[i], &n);
     total += (uint64_t)n;
   }
-  total += (uint64_t)m * (uint64_t)(a->size - 1);
-  AVANT_GC_SCOPE(2);
-  AVANT_GC_ROOT(0, &a);
-  AVANT_GC_ROOT(1, &sep);
-  p = avant_str_alloc(total);
+  total += (uint64_t)m * (uint64_t)(sz - 1);
+  p = avant_str_alloc_try(total);
+  if (!p) {
+    AVANT_GC_SCOPE(2);
+    AVANT_GC_ROOT(0, &a);
+    AVANT_GC_ROOT(1, &sep);
+    p = avant_str_alloc(total);
+  }
+  items = (char **)a->buf;
   e = avant_str_bytes(sep, &m);
-  for (i = 0; i < a->size; i++) {
-    const char *d = avant_str_bytes(((char **)a->buf)[i], &n);
-    if (i > 0) {
-      memcpy(p + o, e, m);
-      o += m;
+  {
+    const char *d = avant_str_bytes(items[0], &n);
+    copy_short(p, d, n);
+    o = n;
+  }
+  if (m == 0) {
+    for (i = 1; i < sz; i++) {
+      const char *d = avant_str_bytes(items[i], &n);
+      copy_short(p + o, d, n);
+      o += n;
     }
-    memcpy(p + o, d, n);
-    o += n;
+  } else if (m == 1) {
+    char sc = e[0];
+    for (i = 1; i < sz; i++) {
+      const char *d = avant_str_bytes(items[i], &n);
+      p[o++] = sc;
+      copy_short(p + o, d, n);
+      o += n;
+    }
+  } else {
+    for (i = 1; i < sz; i++) {
+      const char *d = avant_str_bytes(items[i], &n);
+      copy_short(p + o, e, m);
+      o += m;
+      copy_short(p + o, d, n);
+      o += n;
+    }
   }
   p[o] = 0;
   avant_str_tag(p);

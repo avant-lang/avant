@@ -5609,6 +5609,7 @@ fn main {
 | --- | --- | --- | --- | --- |
 | `bytes.compress` | — | `Bytes \| ZlibError` | `ZlibError` | |
 | `bytes.gzip_compress` | — | `Bytes \| ZlibError` | `ZlibError` | RFC 1952 gzip |
+| `bytes.compress_parallel`, `bytes.gzip_compress_parallel` | — | `Bytes \| ZlibError` | `ZlibError` | parallel zlib / single-member RFC 1952 gzip using independent 256 KiB DEFLATE chunks joined at `SYNC_FLUSH` boundaries with combined Adler-32 / CRC-32; inputs under 512 KiB run sequentially |
 | `bytes.gzip_uncompress` | — | `Bytes \| ZlibError` | `ZlibError` | RFC 1952 gzip |
 | `bytes.deflate_raw(window_bits = 15)`, `bytes.deflate_raw_sync(window_bits = 15)` | `window_bits: Int` (`8..15`) | `Bytes \| ZlibError` | `ZlibError` | raw DEFLATE (RFC 1951); `deflate_raw_sync` terminates with a non-final `SYNC_FLUSH` empty stored block ending in `0x00, 0x00, 0xff, 0xff` (RFC 7692) |
 | `bytes.inflate_raw(max_size = 16777216, window_bits = 15)`, `bytes.inflate_raw_sync(dict = "".bytes, max_size = 16777216, window_bits = 15)` | optional `dict: Bytes`, `max_size: Int`, `window_bits: Int` (`8..15`) | `Bytes \| ZlibError` | `ZlibError` (`too_large` / `invalid_data`) | raw DEFLATE decompression; `inflate_raw_sync` decodes a stripped `SYNC_FLUSH` message with an optional preset sliding-window dictionary |
