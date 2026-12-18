@@ -4806,7 +4806,7 @@ Each module is imported on its own and links only its own C library: a program t
 | [`std.sqlite`](#stdsqlite) | embedded SQLite database (`sqlite.open`, prepared statements, transactions) | vendored SQLite 3.54.1 amalgamation, linked on demand |
 | [`std.msgpack`](#stdmsgpack) | pure-Avant MessagePack streaming `Packer`/`Unpacker` and bounded DOM `parse` | pure Avant (zero C dependencies) |
 | [`std.zlib`](#stdzlib) | `Bytes.compress`, `Bytes.uncompress` | zlib |
-| [`std.lz4`](#stdlz4) | LZ4 frame and raw block `compress`/`decompress` | vendored LZ4 v1.11.1 (`lib/` only), linked on demand |
+| [`std.lz4`](#stdlz4) | LZ4 frame and raw block `compress`/`decompress` | pure Avant (LZ4 frame spec v1.6.4 + XXH32) |
 | [`std.base64`](#stdbase64) | `Bytes.to_base64`, `Bytes.from_base64`, and the URL-safe `to_base64_url`, `from_base64_url` | the aklomp Base64 codec |
 | `std.hex` | `hex.encode(b)`, `hex.encode_upper(b)`, `hex.decode(s)` (`Bytes \| HexError`) | pure Avant hexadecimal codec |
 | `std.io` | `io.flush_stdout()`, `io.flush_stderr()` | standard stream flushing (for piped/line-delimited IPC) |
@@ -5615,7 +5615,7 @@ fn main {
 
 ### std.lz4
 
-`std.lz4` provides standard LZ4 frame compression (`lz4.compress` / `lz4.decompress`, interoperable with the `lz4` CLI, Kafka, and ClickHouse) and raw LZ4 block compression (`lz4.compress_block`, `lz4.compress_block_hc`, `lz4.decompress_block`), backed by vendored `lz4/lz4` v1.11.1 (`lib/` only) and linked on demand.
+`std.lz4` provides standard LZ4 frame compression (`lz4.compress` / `lz4.decompress`, interoperable with the `lz4` CLI, Kafka, and ClickHouse) and raw LZ4 block compression (`lz4.compress_block`, `lz4.compress_block_hc`, `lz4.decompress_block`), implemented in pure Avant with no external C dependency.
 
 #### LZ4 frames and raw blocks
 

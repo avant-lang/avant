@@ -98,6 +98,105 @@ fn run_block_tests(t: testing.Test): Void | lz4.Lz4Error {
     case lz4.Lz4Error { t.check(true, "raw block rejects too-small max_size") }
     case Bytes { t.fail("raw block should reject too-small max_size") }
   }
+
+  // Exact boundary lengths (1, 12, 13, and offset == 16 overlap)
+  for s in ["A", "0123456789ab", "0123456789abc", "0123456789abcdef".repeat(300)] {
+    sb = s.bytes
+    c1 = lz4.compress_block(sb)?
+    c2 = lz4.compress_block_hc(sb, 12)?
+    t.check(lz4.decompress_block(c1, sb.size)? == sb, "boundary block fast roundtrip")
+    t.check(lz4.decompress_block(c2, sb.size)? == sb, "boundary block hc12 roundtrip")
+    fc1 = lz4.compress(sb)?
+    fc2 = lz4.compress(sb, 1)?
+    t.check(lz4.decompress(fc1)? == sb, "boundary frame fast roundtrip")
+    t.check(lz4.decompress(fc2)? == sb, "boundary frame hc1 roundtrip")
+  }
+
+  // Malformed raw blocks: empty, offset 0, offset past output start, truncated ext length
+  switch lz4.decompress_block("".bytes, 16) {
+    case e: lz4.Lz4Error { t.check(e == lz4.Lz4Error.invalid_data, "empty raw block rejected") }
+    case Bytes { t.fail("empty raw block should fail") }
+  }
+  bad_off0 = Buf.new(4)
+  bad_off0.push_byte(0x10)
+  bad_off0.push_byte(65)
+  bad_off0.push_byte(0)
+  bad_off0.push_byte(0)
+  switch lz4.decompress_block(bad_off0.to_bytes(), 16) {
+    case e: lz4.Lz4Error { t.check(e == lz4.Lz4Error.invalid_data, "offset 0 rejected") }
+    case Bytes { t.fail("offset 0 should fail") }
+  }
+  bad_oob = Buf.new(4)
+  bad_oob.push_byte(0x10)
+  bad_oob.push_byte(65)
+  bad_oob.push_byte(5)
+  bad_oob.push_byte(0)
+  switch lz4.decompress_block(bad_oob.to_bytes(), 16) {
+    case e: lz4.Lz4Error { t.check(e == lz4.Lz4Error.invalid_data, "offset past output rejected") }
+    case Bytes { t.fail("offset past output should fail") }
+  }
+  bad_ext = Buf.new(2)
+  bad_ext.push_byte(0xf0)
+  bad_ext.push_byte(0xff)
+  switch lz4.decompress_block(bad_ext.to_bytes(), 1024) {
+    case e: lz4.Lz4Error { t.check(e == lz4.Lz4Error.invalid_data, "truncated ext lit len rejected") }
+    case Bytes { t.fail("truncated ext lit len should fail") }
+  }
+
+  // Skippable frame prefix accepted; corrupted content checksum and header checksum rejected
+  base_f = lz4.compress("skippable-check-payload".repeat(20).bytes)?
+  skip = Buf.new(13 + base_f.size)
+  skip.push_i32_le(0x184d2a53)
+  skip.push_i32_le(4)
+  skip.push_str("meta")
+  skip.push_bytes(base_f)
+  t.check(lz4.decompress(skip.to_bytes())? == "skippable-check-payload".repeat(20).bytes, "skippable frame prefix decoded")
+
+  bad_hc = Buf.new(base_f.size)
+  bad_hc.push_bytes(base_f)
+  hc_bytes = bad_hc.to_bytes()
+  corrupt_hc = Buf.new(hc_bytes.size)
+  corrupt_hc.push_slice(hc_bytes, 0, 14)
+  corrupt_hc.push_byte(hc_bytes[14] ^ 1)
+  corrupt_hc.push_slice(hc_bytes, 15, hc_bytes.size)
+  switch lz4.decompress(corrupt_hc.to_bytes()) {
+    case e: lz4.Lz4Error { t.check(e == lz4.Lz4Error.invalid_data, "corrupted header checksum rejected") }
+    case Bytes { t.fail("corrupted header checksum should fail") }
+  }
+
+  corrupt_cc = Buf.new(hc_bytes.size)
+  corrupt_cc.push_slice(hc_bytes, 0, hc_bytes.size - 1)
+  corrupt_cc.push_byte(hc_bytes[hc_bytes.size - 1] ^ 0x80)
+  switch lz4.decompress(corrupt_cc.to_bytes()) {
+    case e: lz4.Lz4Error { t.check(e == lz4.Lz4Error.invalid_data, "corrupted content checksum rejected") }
+    case Bytes { t.fail("corrupted content checksum should fail") }
+  }
+
+  // Multi-block (> 4 MiB) frame roundtrip (fast + uncompressed incompressible tail)
+  big = "Multi-block-LZ4-payload-".repeat(200000).bytes
+  big_c = lz4.compress(big)?
+  t.check(lz4.decompress(big_c)? == big, "multi-block >4MiB frame roundtrip")
+
+  // Raw block ending with a match (no trailing literals) must be rejected as invalid_data
+  bad_trail_match = Buf.new(4)
+  bad_trail_match.push_byte(0x10)
+  bad_trail_match.push_byte(65)
+  bad_trail_match.push_byte(1)
+  bad_trail_match.push_byte(0)
+  switch lz4.decompress_block(bad_trail_match.to_bytes(), 16) {
+    case e: lz4.Lz4Error { t.check(e == lz4.Lz4Error.invalid_data, "raw block ending with match rejected") }
+    case Bytes { t.fail("raw block ending with match should fail") }
+  }
+
+  // Corrupted header checksum with huge contentSize returns invalid_data (not too_large)
+  bad_cs_hc = Buf.new(hc_bytes.size)
+  bad_cs_hc.push_slice(hc_bytes, 0, 6)
+  bad_cs_hc.push_i64_le(0x70000000)
+  bad_cs_hc.push_slice(hc_bytes, 14, hc_bytes.size)
+  switch lz4.decompress(bad_cs_hc.to_bytes(), 16) {
+    case e: lz4.Lz4Error { t.check(e == lz4.Lz4Error.invalid_data, "corrupt header checksum checked before contentSize") }
+    case Bytes { t.fail("corrupt header checksum with huge contentSize should fail") }
+  }
   return
 }
 
