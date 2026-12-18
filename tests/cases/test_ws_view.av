@@ -1,0 +1,199 @@
+// Regression tests for scoped, zero-copy WebSocket views (`WsView`,
+// `Server.websocket_view`, `Server.websocket_view_fallback`, `WsConn.send_view`).
+import std.http
+import std.sync
+import std.ws
+
+class Counter {
+  failed: Int = 0
+  passed: Int = 0
+
+  fn check(cond: Bool, label: String) {
+    if cond {
+      self.passed = self.passed + 1
+    } else {
+      self.failed = self.failed + 1
+      eprint("FAIL: ${label}\n")
+    }
+  }
+
+  fn check_eq(got: String, want: String, label: String) {
+    if got == want {
+      self.passed = self.passed + 1
+    } else {
+      self.failed = self.failed + 1
+      eprint("FAIL: ${label}: got [${got}], want [${want}]\n")
+    }
+  }
+}
+
+class ViewBox {
+  v: http.WsView? = nil
+}
+
+fn main: Int {
+  t = Counter.new()
+  port_ch = sync.Channel(Int).new(1)
+  closer_ch = sync.Channel(http.ServerCloser).new(1)
+  stale_ch = sync.Channel(String).new(1)
+  mixed_ch = sync.Channel(String).new(1)
+
+  h = spawn {
+    if srv = http.listen(0, "127.0.0.1", 1048576, 1) {
+      saved = ViewBox.new()
+      srv.websocket_view("/echo", (conn, view) {
+        if prev = saved.v {
+          b0 = if b = prev.byte_at(0) { "${b}" } else { "nil" }
+          bt = if txt = prev.text() { txt } else { "nil" }
+          send_res = switch conn.send_view(prev) {
+            case http.WsSendError { "err" }
+            else { "ok" }
+          }
+          _ = stale_ch.try_send("b0=${b0},len=${prev.body().size},t=${bt},send=${send_res}")
+        }
+        saved.v = view
+        if view.is_text && (view.text() ?? "") == "inspect" {
+          first = view.byte_at(0) ?? -1
+          last = view.byte_at(view.size - 1) ?? -1
+          neg = view.byte_at(-1) ?? -9
+          oob = view.byte_at(view.size) ?? -9
+          msg = view.to_message()
+          _ = conn.send_text("sz=${view.size},f=${first},l=${last},neg=${neg},oob=${oob},bin=${view.is_binary()},mt=${msg.is_text},ml=${msg.body.size}")
+          return
+        }
+        if view.is_binary() && view.size == 2 && (view.byte_at(0) ?? -1) == 0xfe && (view.byte_at(1) ?? -1) == 0xff {
+          bt = if _ = view.text() { "some" } else { "nil" }
+          _ = conn.send_text("bin_text=${bt},sz=${view.size}")
+          return
+        }
+        _ = conn.send_view(view)
+      })
+
+      srv.websocket_view("/mixed", (conn, view) {
+        _ = conn
+        _ = mixed_ch.try_send("view:${view.size}:${view.text() ?? ""}")
+      })
+      srv.websocket("/mixed", (conn, msg) {
+        _ = conn.send_text("owned:${msg.body.size}:${msg.text() ?? ""}")
+      })
+
+      srv.websocket_view_fallback((conn, view) {
+        _ = conn.send_text("fb:${view.text() ?? ""}")
+      })
+
+      _ = port_ch.send(srv.port())
+      _ = closer_ch.send(srv.closer())
+      srv.serve()
+    } else _ {
+      _ = port_ch.send(0)
+    }
+  }
+
+  port = port_ch.recv(5000) ?? 0
+  t.check(port > 0, "server bound")
+  if port <= 0 {
+    return 1
+  }
+
+  // 1. Text and binary zero-copy echo + empty payloads + inspect + stale view
+  if c = ws.connect("ws://127.0.0.1:${port}/echo") {
+    _ = c.send_text("hello zero-copy")
+    if m = c.recv(3000) {
+      t.check(m.is_text, "echo text is_text")
+      t.check_eq(m.text() ?? "", "hello zero-copy", "echo text payload")
+    } else _ {
+      t.check(false, "echo text recv error")
+    }
+
+    _ = c.send_text("")
+    if m = c.recv(3000) {
+      t.check(m.is_text, "empty text is_text")
+      t.check_eq(m.text() ?? "x", "", "empty text payload")
+    } else _ {
+      t.check(false, "empty text recv error")
+    }
+
+    stale_report = stale_ch.recv(3000) ?? "missing"
+    t.check_eq(stale_report, "b0=nil,len=0,t=nil,send=err", "stale view expires across dispatches")
+
+    _ = c.send_text("inspect")
+    if m = c.recv(3000) {
+      t.check_eq(m.text() ?? "", "sz=7,f=105,l=116,neg=-9,oob=-9,bin=false,mt=true,ml=7", "view inspection methods")
+    } else _ {
+      t.check(false, "inspect recv error")
+    }
+
+    raw_bin = "\x00\x01\x02\x7f\x80\xff".bytes
+    _ = c.send_bytes(raw_bin)
+    if m = c.recv(3000) {
+      t.check(m.is_binary(), "echo binary is_binary")
+      t.check(m.body.size == 6, "echo binary size")
+      t.check(m.body[0] == 0 && m.body[5] == 255, "echo binary bytes preserved")
+    } else _ {
+      t.check(false, "echo binary recv error")
+    }
+
+    _ = c.send_bytes("".bytes)
+    if m = c.recv(3000) {
+      t.check(m.is_binary(), "empty binary is_binary")
+      t.check(m.body.size == 0, "empty binary size")
+    } else _ {
+      t.check(false, "empty binary recv error")
+    }
+
+    _ = c.send_bytes("\xfe\xff".bytes)
+    if m = c.recv(3000) {
+      t.check_eq(m.text() ?? "", "bin_text=nil,sz=2", "binary view text() returns nil")
+    } else _ {
+      t.check(false, "binary text() recv error")
+    }
+
+    // 16 KiB text message zero-copy echo
+    big = "abcdefgh12345678".repeat(1024)
+    _ = c.send_text(big)
+    if m = c.recv(3000) {
+      t.check(m.is_text && m.body.size == 16384 && (m.text() ?? "") == big, "16 KiB zero-copy echo")
+    } else _ {
+      t.check(false, "16 KiB recv error")
+    }
+
+    c.close()
+  } else _ {
+    t.check(false, "connect /echo")
+  }
+
+  // 2. Mixed websocket_view + websocket on same path
+  if c = ws.connect("ws://127.0.0.1:${port}/mixed") {
+    _ = c.send_text("dual")
+    if m = c.recv(3000) {
+      t.check_eq(m.text() ?? "", "owned:4:dual", "mixed owned handler ran")
+    } else _ {
+      t.check(false, "mixed recv error")
+    }
+    t.check_eq(mixed_ch.recv(3000) ?? "", "view:4:dual", "mixed view handler ran")
+    c.close()
+  } else _ {
+    t.check(false, "connect /mixed")
+  }
+
+  // 3. websocket_view_fallback
+  if c = ws.connect("ws://127.0.0.1:${port}/any/other") {
+    _ = c.send_text("hi")
+    if m = c.recv(3000) {
+      t.check_eq(m.text() ?? "", "fb:hi", "websocket_view_fallback matched")
+    } else _ {
+      t.check(false, "fallback recv error")
+    }
+    c.close()
+  } else _ {
+    t.check(false, "connect fallback")
+  }
+
+  if closer = closer_ch.recv(3000) {
+    closer.close()
+  }
+  _ = h.join()
+
+  puts("${t.failed} failed, ${t.passed} passed")
+  if t.failed > 0 { 1 } else { 0 }
+}

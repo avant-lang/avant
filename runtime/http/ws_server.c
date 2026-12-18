@@ -324,6 +324,12 @@ static inline void ws_set_dead(AvantWsConn *ws) {
  * The caller has already taken it out of the server's and the global
  * list, so no sender by id can reach it; its owner thread is the only
  * other user of the queue and is the caller, or is gone. */
+struct AvantWsEvent;
+static __thread AvantWsConn *g_ws_active_conn = NULL;
+static __thread struct AvantWsEvent *g_ws_active_ev = NULL;
+static __thread uint64_t g_ws_active_gen = 0;
+static __thread uint64_t g_ws_gen_seq = 0;
+
 static void ws_record_release(AvantWsConn *ws) {
   WsOut *node = ws->out_head;
   while (node) {
@@ -344,6 +350,10 @@ static void ws_record_release(AvantWsConn *ws) {
   ws->path = NULL;
   ws_set_dead(ws);
   ws->sock = NULL;
+  if (g_ws_active_conn == ws) {
+    g_ws_active_ev = NULL;
+    g_ws_active_gen = 0;
+  }
   pthread_mutex_lock(&g_ws_mu);
   __atomic_store_n(&ws->id, 0, __ATOMIC_RELEASE);
   ws->next_all = g_ws_free;
@@ -538,7 +548,6 @@ static void ws_cork_release(void) {
   t_ws_cork_owner = NULL;
 }
 
-static __thread AvantWsConn *g_ws_active_conn = NULL;
 static int conn_buf_append(Conn *conn, const char *p, size_t n);
 
 static void ws_flush(AvantWsConn *ws);
@@ -1022,6 +1031,7 @@ typedef struct AvantWsEvent {
   int32_t code;
   const char *reason;
   size_t reason_len;
+  uint64_t gen;
 } AvantWsEvent;
 
 /* The handshake's rule 3 (avant_gc_safepoint.c): a thread runs the
@@ -1060,6 +1070,8 @@ static void ws_dispatch_event(AvantWsConn *ws, int32_t kind, int32_t is_text,
                               const char *reason, size_t reason_len) {
   AvantWsEvent ev;
   AvantWsConn *prev_active;
+  AvantWsEvent *prev_ev;
+  uint64_t prev_gen;
   int trapped;
   if (!ws->srv->ws_dispatch || !ws->srv->state) { return; }
   memset(&ev, 0, sizeof(ev));
@@ -1076,10 +1088,24 @@ static void ws_dispatch_event(AvantWsConn *ws, int32_t kind, int32_t is_text,
    * unexpected condition, RFC 6455 7.4.1) and the server goes on; one in
    * a close handler has nothing left to close. */
   prev_active = g_ws_active_conn;
+  prev_ev = g_ws_active_ev;
+  prev_gen = g_ws_active_gen;
   g_ws_active_conn = ws;
+  if (kind == 1) {
+    uint64_t gen = ++g_ws_gen_seq;
+    if (gen == 0) { gen = ++g_ws_gen_seq; }
+    ev.gen = gen;
+    g_ws_active_ev = &ev;
+    g_ws_active_gen = gen;
+  } else {
+    g_ws_active_ev = NULL;
+    g_ws_active_gen = 0;
+  }
   enter_avant();
   trapped = avant_task_recover_call(ws->srv->ws_dispatch, ws->srv->state, &ev);
   leave_avant();
+  g_ws_active_ev = prev_ev;
+  g_ws_active_gen = prev_gen;
   g_ws_active_conn = prev_active;
   if (trapped && kind == 1) {
     ws_fail(ws, 1011);
@@ -1128,6 +1154,44 @@ char *avant_ws_event_data(void *evp) {
   return make_bytes(ev->data, ev->len);
 }
 
+avant_int avant_ws_event_len(void *evp) {
+  return (avant_int)((AvantWsEvent *)evp)->len;
+}
+
+avant_int avant_ws_event_gen(void *evp) {
+  return (avant_int)((AvantWsEvent *)evp)->gen;
+}
+
+static inline AvantWsEvent *ws_active_event(void *evp, avant_int gen) {
+  AvantWsEvent *ev = (AvantWsEvent *)evp;
+  if (__builtin_expect(ev != NULL && ev == g_ws_active_ev &&
+                       (uint64_t)gen == g_ws_active_gen && ev->kind == 1, 1)) {
+    return ev;
+  }
+  return NULL;
+}
+
+avant_int avant_ws_view_byte_at(void *evp, avant_int gen, avant_int index) {
+  AvantWsEvent *ev = ws_active_event(evp, gen);
+  if (!ev || index < 0 || (size_t)index >= ev->len) {
+    return -1;
+  }
+  return (avant_int)(unsigned char)ev->data[index];
+}
+
+char *avant_ws_view_body(void *evp, avant_int gen) {
+  AvantWsEvent *ev = ws_active_event(evp, gen);
+  if (!ev || ev->len == 0) { return avant_str_empty(); }
+  return make_bytes(ev->data, ev->len);
+}
+
+char *avant_ws_view_text(void *evp, avant_int gen) {
+  AvantWsEvent *ev = ws_active_event(evp, gen);
+  if (!ev || !ev->is_text) { return NULL; }
+  if (ev->len == 0) { return avant_str_empty(); }
+  return make_string(ev->data, ev->len);
+}
+
 avant_int avant_ws_event_code(void *evp) {
   return ((AvantWsEvent *)evp)->code;
 }
@@ -1151,19 +1215,11 @@ static int32_t ws_send_sent(const AvantWsConn *ws, int sent) {
   return sent < 0 || ws_is_dead(ws) ? 0 : 2;
 }
 
-static int32_t ws_send_common(void *srvp, avant_int id, int32_t is_text,
-                              const char *data) {
+static int32_t ws_send_common_raw(void *srvp, avant_int id, int32_t is_text,
+                                  const char *data, size_t len) {
   AvantHttpServer *srv = (AvantHttpServer *)srvp;
   AvantWsConn *ws;
-  size_t len;
   int ok;
-  /* The data pointer names an Avant heap object held only in a C
-   * register; nothing here is a safepoint (no allocation, no native wait:
-   * g_ws_mu is a brief plain lock whose holders never stop), so no
-   * collection runs on any thread meanwhile (the safepoint handshake;
-   * before it this and the send and close entries below held a no-GC
-   * region). */
-  data = avant_str_bytes(data, &len);
   ws = g_ws_active_conn;
   if (ws && ws->id == id && (!srv || ws->srv == srv)) {
     if (ws_is_dead(ws)) {
@@ -1182,6 +1238,19 @@ static int32_t ws_send_common(void *srvp, avant_int id, int32_t is_text,
   ok = ws_send_sent(ws, ws_send_frame(ws, is_text ? 1 : 2, data, len));
   pthread_mutex_unlock(&g_ws_mu);
   return ok;
+}
+
+static int32_t ws_send_common(void *srvp, avant_int id, int32_t is_text,
+                              const char *data) {
+  size_t len;
+  /* The data pointer names an Avant heap object held only in a C
+   * register; nothing here is a safepoint (no allocation, no native wait:
+   * g_ws_mu is a brief plain lock whose holders never stop), so no
+   * collection runs on any thread meanwhile (the safepoint handshake;
+   * before it this and the send and close entries below held a no-GC
+   * region). */
+  data = avant_str_bytes(data, &len);
+  return ws_send_common_raw(srvp, id, is_text, data, len);
 }
 
 avant_int avant_ws_send_text_by_id(avant_int id, const char *data) {
@@ -1266,22 +1335,34 @@ void *avant_ws_event_conn(void *evp) {
  * connection. On the owner thread a matching id cannot change under
  * the call (only this thread releases the record); from any other
  * thread the send goes by the value's id under the registry's lock. */
-static int32_t ws_send_direct(void *handle, avant_int id, int32_t is_text,
-                              const char *data) {
+static int32_t ws_send_raw_direct(void *handle, avant_int id, int32_t is_text,
+                                  const char *data, size_t len) {
   AvantWsConn *ws = (AvantWsConn *)handle;
-  size_t len;
   if (__builtin_expect(ws != NULL && ws == g_ws_active_conn && ws->id == id, 1)) {
     if (ws->dead || ws->close_sent) { return 0; }
-    data = avant_str_bytes(data, &len);
     return ws_send_sent(ws, ws_send_frame(ws, is_text ? 1 : 2, data, len));
   }
   if (!ws || !ws_record_is(ws, id)) { return 0; }
   if (!ws_record_owned(ws)) {
-    return ws_send_common(NULL, id, is_text, data);
+    return ws_send_common_raw(NULL, id, is_text, data, len);
   }
   if (ws->dead || ws->close_sent) { return 0; }
-  data = avant_str_bytes(data, &len);
   return ws_send_sent(ws, ws_send_frame(ws, is_text ? 1 : 2, data, len));
+}
+
+static int32_t ws_send_direct(void *handle, avant_int id, int32_t is_text,
+                              const char *data) {
+  size_t len;
+  data = avant_str_bytes(data, &len);
+  return ws_send_raw_direct(handle, id, is_text, data, len);
+}
+
+avant_int avant_ws_send_view_direct(void *handle, avant_int id, void *evp,
+                                    avant_int gen) {
+  AvantWsEvent *ev = ws_active_event(evp, gen);
+  if (__builtin_expect(!ev, 0)) { return 0; }
+  return ws_send_raw_direct(handle, id, ev->is_text,
+                            ev->data ? ev->data : "", ev->len);
 }
 
 avant_int avant_ws_send_text_direct(void *handle, avant_int id,
