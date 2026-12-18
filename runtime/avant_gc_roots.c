@@ -743,6 +743,7 @@ void avant_release_range(void *lo, uint64_t n) {
  * left where it is. The region is written only here, before main, on
  * the main thread. */
 void avant_trap_note_const_frozen(void);
+void avant_value_freeze_const(void *v, int32_t depth, uint32_t hashes);
 
 /* A map from a heap object to its copy (open addressing by address). */
 typedef struct ConstMap {
@@ -879,10 +880,10 @@ static void *const_copy(void *root) {
     void *obj = g_const_list[k];
     uint32_t id = avant_header(obj)->type_id;
     if (id == AVANT_TYPE_ARRAY_OBJ) {
-      avant_value_freeze(obj, 1, 0);
+      avant_value_freeze_const(obj, 1, 0);
       avant_trap_note_const_frozen();
     } else if (id == AVANT_TYPE_HASH) {
-      avant_value_freeze(obj, 1, 1);
+      avant_value_freeze_const(obj, 1, 1);
       avant_trap_note_const_frozen();
     }
     EACH_REF_SLOT(obj, slot, {

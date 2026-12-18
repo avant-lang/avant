@@ -290,6 +290,14 @@ static AvantWsConn *ws_record_take(void) {
   ws->corking = 0;
   ws->owner_out_pending = 0;
   ws->owner_close_queued = 0;
+  ws->deflate_on = 0;
+  ws->deflate_client_no_ctx = 0;
+  ws->deflate_client_wbits = 15;
+  ws->deflate_server_no_ctx = 0;
+  ws->deflate_server_wbits = 15;
+  ws->frag_rsv1 = 0;
+  ws->inflate_dict = NULL;
+  ws->inflate_dict_len = 0;
   ws->shared = 0;
   ws->out_head = NULL;
   ws->out_tail = NULL;
@@ -346,6 +354,10 @@ static void ws_record_release(AvantWsConn *ws) {
   ws->frag_len = 0;
   ws->frag_cap = 0;
   ws->frag_frames = 0;
+  ws->frag_rsv1 = 0;
+  free(ws->inflate_dict);
+  ws->inflate_dict = NULL;
+  ws->inflate_dict_len = 0;
   free(ws->path);
   ws->path = NULL;
   ws_set_dead(ws);
@@ -363,7 +375,10 @@ static void ws_record_release(AvantWsConn *ws) {
 
 static size_t ws_frame_header(char *dst, int opcode, size_t len) {
   size_t n = 0;
-  dst[n++] = (char)(0x80 | (opcode & 0x0f));
+  /* Bit 6 (0x40) carries RSV1 for RFC 7692 permessage-deflate data frames;
+   * control frames (opcode >= 8) must never set RSV1. */
+  int wire_op = ((opcode & 0x0f) >= 8) ? (opcode & 0x0f) : (opcode & 0x4f);
+  dst[n++] = (char)(0x80 | wire_op);
   if (len < 126) {
     dst[n++] = (char)len;
   } else if (len <= 65535) {
@@ -1026,8 +1041,10 @@ typedef struct AvantWsEvent {
   AvantWsConn *ws;
   int32_t kind;
   int32_t is_text;
+  int32_t rsv1;
   const char *data;
   size_t len;
+  char *plain_buf;
   int32_t code;
   const char *reason;
   size_t reason_len;
@@ -1065,9 +1082,10 @@ static void leave_avant(void) {
 
 static void ws_fail(AvantWsConn *ws, int code);
 
-static void ws_dispatch_event(AvantWsConn *ws, int32_t kind, int32_t is_text,
-                              const char *data, size_t len, int32_t code,
-                              const char *reason, size_t reason_len) {
+static void ws_dispatch_event_rsv(AvantWsConn *ws, int32_t kind, int32_t is_text,
+                                  int32_t rsv1, const char *data, size_t len,
+                                  int32_t code, const char *reason,
+                                  size_t reason_len) {
   AvantWsEvent ev;
   AvantWsConn *prev_active;
   AvantWsEvent *prev_ev;
@@ -1079,6 +1097,7 @@ static void ws_dispatch_event(AvantWsConn *ws, int32_t kind, int32_t is_text,
   ev.ws = ws;
   ev.kind = kind;
   ev.is_text = is_text;
+  ev.rsv1 = rsv1;
   ev.data = data;
   ev.len = len;
   ev.code = code;
@@ -1107,18 +1126,27 @@ static void ws_dispatch_event(AvantWsConn *ws, int32_t kind, int32_t is_text,
   g_ws_active_ev = prev_ev;
   g_ws_active_gen = prev_gen;
   g_ws_active_conn = prev_active;
+  if (ev.plain_buf) { free(ev.plain_buf); }
   if (trapped && kind == 1) {
     ws_fail(ws, 1011);
   }
 }
 
+static void ws_dispatch_event(AvantWsConn *ws, int32_t kind, int32_t is_text,
+                              const char *data, size_t len, int32_t code,
+                              const char *reason, size_t reason_len) {
+  ws_dispatch_event_rsv(ws, kind, is_text, 0, data, len, code, reason, reason_len);
+}
+
 /* Packed event metadata for ws_dispatch: kind (bits 0..1), is_text (bit 2),
- * route + 1 (bits 3..62). Runs the heap-goal boundary once per dispatch. */
+ * rsv1 (bit 3, compressed message), route + 1 (bits 4..62). Runs the
+ * heap-goal boundary once per dispatch. */
 avant_int avant_ws_event_meta(void *evp) {
   AvantWsEvent *ev = (AvantWsEvent *)evp;
   avant_gc_heap_goal_collect();
-  return (avant_int)((ev->kind & 3) | ((ev->is_text ? 1 : 0) << 2)) |
-         ((ev->ws->route + 1) << 3);
+  return (avant_int)((ev->kind & 3) | ((ev->is_text ? 1 : 0) << 2) |
+                     ((ev->rsv1 ? 1 : 0) << 3)) |
+         ((ev->ws->route + 1) << 4);
 }
 
 avant_int avant_ws_event_kind(void *evp) {
@@ -1192,6 +1220,103 @@ char *avant_ws_view_text(void *evp, avant_int gen) {
   return make_string(ev->data, ev->len);
 }
 
+void avant_http_enable_ws_deflate(void *srvp) {
+  AvantHttpServer *srv = (AvantHttpServer *)srvp;
+  if (srv) { srv->ws_deflate_enabled = 1; }
+}
+
+/* Packed deflate config: bit 0 = client_no_ctx, bits 1..5 = client_wbits,
+ * bit 6 = server_no_ctx, bits 7..11 = server_wbits. */
+avant_int avant_ws_event_deflate_info(void *evp) {
+  AvantWsConn *ws = ((AvantWsEvent *)evp)->ws;
+  return (avant_int)((ws->deflate_client_no_ctx & 1) |
+                     ((ws->deflate_client_wbits & 31) << 1) |
+                     ((ws->deflate_server_no_ctx & 1) << 6) |
+                     ((ws->deflate_server_wbits & 31) << 7));
+}
+
+avant_int avant_ws_event_max_message(void *evp) {
+  return (avant_int)((AvantWsEvent *)evp)->srv->max_message;
+}
+
+char *avant_ws_event_dict(void *evp) {
+  AvantWsConn *ws = ((AvantWsEvent *)evp)->ws;
+  if (!ws->inflate_dict || ws->inflate_dict_len == 0) {
+    return avant_str_empty();
+  }
+  return make_bytes(ws->inflate_dict, ws->inflate_dict_len);
+}
+
+avant_int avant_ws_event_set_dict(void *evp, const char *plain, avant_int win_size) {
+  AvantWsConn *ws = ((AvantWsEvent *)evp)->ws;
+  size_t plen = 0;
+  const char *p = avant_str_bytes(plain, &plen);
+  size_t w = win_size > 0 ? (size_t)win_size : 0;
+  if (w == 0 || plen == 0) { return 1; }
+  if (w > 32768) { w = 32768; }
+  if (plen >= w) {
+    char *nb = (char *)realloc(ws->inflate_dict, w);
+    if (!nb) { return 0; }
+    memcpy(nb, p + (plen - w), w);
+    ws->inflate_dict = nb;
+    ws->inflate_dict_len = w;
+    return 1;
+  }
+  {
+    size_t keep = ws->inflate_dict_len;
+    size_t total = keep + plen;
+    size_t drop = total > w ? total - w : 0;
+    size_t new_len = total - drop;
+    char *nb = (char *)malloc(new_len);
+    if (!nb) { return 0; }
+    if (keep > drop) {
+      memcpy(nb, ws->inflate_dict + drop, keep - drop);
+      memcpy(nb + (keep - drop), p, plen);
+    } else {
+      memcpy(nb, p, plen);
+    }
+    free(ws->inflate_dict);
+    ws->inflate_dict = nb;
+    ws->inflate_dict_len = new_len;
+  }
+  return 1;
+}
+
+/* Copy decompressed plaintext into a C-owned buffer bound to this dispatch so
+ * WsView handlers can borrow ev->data safely even across GC. */
+avant_int avant_ws_event_set_plain(void *evp, const char *plain) {
+  AvantWsEvent *ev = (AvantWsEvent *)evp;
+  size_t plen = 0;
+  const char *p = avant_str_bytes(plain, &plen);
+  free(ev->plain_buf);
+  ev->plain_buf = NULL;
+  if (plen == 0) {
+    ev->data = "";
+    ev->len = 0;
+    return 1;
+  }
+  ev->plain_buf = (char *)malloc(plen);
+  if (!ev->plain_buf) { return 0; }
+  memcpy(ev->plain_buf, p, plen);
+  ev->data = ev->plain_buf;
+  ev->len = plen;
+  return 1;
+}
+
+avant_int avant_ws_utf8_valid_bytes(const char *data) {
+  size_t len = 0;
+  const char *p = avant_str_bytes(data, &len);
+  return ws_utf8_valid((const unsigned char *)p, len) ? 1 : 0;
+}
+
+void avant_ws_fail_direct(void *handle, avant_int id, avant_int code) {
+  AvantWsConn *ws = (AvantWsConn *)handle;
+  if (ws && ws == g_ws_active_conn && ws->id == id && !ws->dead) {
+    (void)ws_uncork(ws);
+    ws_fail(ws, (int)code);
+  }
+}
+
 avant_int avant_ws_event_code(void *evp) {
   return ((AvantWsEvent *)evp)->code;
 }
@@ -1215,8 +1340,9 @@ static int32_t ws_send_sent(const AvantWsConn *ws, int sent) {
   return sent < 0 || ws_is_dead(ws) ? 0 : 2;
 }
 
-static int32_t ws_send_common_raw(void *srvp, avant_int id, int32_t is_text,
-                                  const char *data, size_t len) {
+static int32_t ws_send_common_raw(void *srvp, avant_int id, int32_t opcode,
+                                  int32_t check_deflate, const char *data,
+                                  size_t len) {
   AvantHttpServer *srv = (AvantHttpServer *)srvp;
   AvantWsConn *ws;
   int ok;
@@ -1225,7 +1351,8 @@ static int32_t ws_send_common_raw(void *srvp, avant_int id, int32_t is_text,
     if (ws_is_dead(ws)) {
       return 0;
     }
-    return ws_send_sent(ws, ws_send_frame(ws, is_text ? 1 : 2, data, len));
+    if (check_deflate && __builtin_expect(ws->deflate_on, 0)) { return 3; }
+    return ws_send_sent(ws, ws_send_frame(ws, opcode, data, len));
   }
   pthread_mutex_lock(&g_ws_mu);
   ws = srv ? ws_find(srv, id) : ws_find_global(id);
@@ -1235,7 +1362,11 @@ static int32_t ws_send_common_raw(void *srvp, avant_int id, int32_t is_text,
     pthread_mutex_unlock(&g_ws_mu);
     return 0;
   }
-  ok = ws_send_sent(ws, ws_send_frame(ws, is_text ? 1 : 2, data, len));
+  if (check_deflate && __builtin_expect(ws->deflate_on, 0)) {
+    pthread_mutex_unlock(&g_ws_mu);
+    return 3;
+  }
+  ok = ws_send_sent(ws, ws_send_frame(ws, opcode, data, len));
   pthread_mutex_unlock(&g_ws_mu);
   return ok;
 }
@@ -1250,7 +1381,7 @@ static int32_t ws_send_common(void *srvp, avant_int id, int32_t is_text,
    * before it this and the send and close entries below held a no-GC
    * region). */
   data = avant_str_bytes(data, &len);
-  return ws_send_common_raw(srvp, id, is_text, data, len);
+  return ws_send_common_raw(srvp, id, is_text ? 1 : 2, 1, data, len);
 }
 
 avant_int avant_ws_send_text_by_id(avant_int id, const char *data) {
@@ -1335,34 +1466,76 @@ void *avant_ws_event_conn(void *evp) {
  * connection. On the owner thread a matching id cannot change under
  * the call (only this thread releases the record); from any other
  * thread the send goes by the value's id under the registry's lock. */
-static int32_t ws_send_raw_direct(void *handle, avant_int id, int32_t is_text,
-                                  const char *data, size_t len) {
+static int32_t ws_send_raw_direct(void *handle, avant_int id, int32_t opcode,
+                                  int32_t check_deflate, const char *data,
+                                  size_t len) {
   AvantWsConn *ws = (AvantWsConn *)handle;
   if (__builtin_expect(ws != NULL && ws == g_ws_active_conn && ws->id == id, 1)) {
     if (ws->dead || ws->close_sent) { return 0; }
-    return ws_send_sent(ws, ws_send_frame(ws, is_text ? 1 : 2, data, len));
+    if (check_deflate && __builtin_expect(ws->deflate_on, 0)) { return 3; }
+    return ws_send_sent(ws, ws_send_frame(ws, opcode, data, len));
   }
   if (!ws || !ws_record_is(ws, id)) { return 0; }
   if (!ws_record_owned(ws)) {
-    return ws_send_common_raw(NULL, id, is_text, data, len);
+    return ws_send_common_raw(NULL, id, opcode, check_deflate, data, len);
   }
   if (ws->dead || ws->close_sent) { return 0; }
-  return ws_send_sent(ws, ws_send_frame(ws, is_text ? 1 : 2, data, len));
+  if (check_deflate && __builtin_expect(ws->deflate_on, 0)) { return 3; }
+  return ws_send_sent(ws, ws_send_frame(ws, opcode, data, len));
 }
 
 static int32_t ws_send_direct(void *handle, avant_int id, int32_t is_text,
                               const char *data) {
   size_t len;
   data = avant_str_bytes(data, &len);
-  return ws_send_raw_direct(handle, id, is_text, data, len);
+  return ws_send_raw_direct(handle, id, is_text ? 1 : 2, 1, data, len);
 }
 
 avant_int avant_ws_send_view_direct(void *handle, avant_int id, void *evp,
                                     avant_int gen) {
   AvantWsEvent *ev = ws_active_event(evp, gen);
   if (__builtin_expect(!ev, 0)) { return 0; }
-  return ws_send_raw_direct(handle, id, ev->is_text,
+  return ws_send_raw_direct(handle, id, ev->is_text ? 1 : 2, 1,
                             ev->data ? ev->data : "", ev->len);
+}
+
+avant_int avant_ws_send_compressed_direct(void *handle, avant_int id,
+                                          avant_int is_text, const char *data) {
+  size_t len;
+  data = avant_str_bytes(data, &len);
+  return ws_send_raw_direct(handle, id, (is_text ? 1 : 2) | 0x40, 0, data, len);
+}
+
+avant_int avant_ws_send_compressed_by_id(avant_int id, avant_int is_text,
+                                         const char *data) {
+  size_t len;
+  data = avant_str_bytes(data, &len);
+  return ws_send_common_raw(NULL, id, (is_text ? 1 : 2) | 0x40, 0, data, len);
+}
+
+avant_int avant_ws_server_wbits_direct(void *handle, avant_int id) {
+  AvantWsConn *ws = (AvantWsConn *)handle;
+  if (ws && ws == g_ws_active_conn && ws->id == id) {
+    return (avant_int)ws->deflate_server_wbits;
+  }
+  if (ws && ws_record_is(ws, id) && ws_record_owned(ws)) {
+    return (avant_int)ws->deflate_server_wbits;
+  }
+  pthread_mutex_lock(&g_ws_mu);
+  ws = ws_find_global(id);
+  avant_int wb = (ws && !ws_is_dead(ws)) ? (avant_int)ws->deflate_server_wbits : 15;
+  pthread_mutex_unlock(&g_ws_mu);
+  return wb;
+}
+
+avant_int avant_ws_server_wbits_by_id(avant_int id) {
+  AvantWsConn *ws = g_ws_active_conn;
+  if (ws && ws->id == id) { return (avant_int)ws->deflate_server_wbits; }
+  pthread_mutex_lock(&g_ws_mu);
+  ws = ws_find_global(id);
+  avant_int wb = (ws && !ws_is_dead(ws)) ? (avant_int)ws->deflate_server_wbits : 15;
+  pthread_mutex_unlock(&g_ws_mu);
+  return wb;
 }
 
 avant_int avant_ws_send_text_direct(void *handle, avant_int id,
@@ -1463,6 +1636,7 @@ static int ws_close_code_valid(int code) {
  * parser's tests and fuzzers on theirs). */
 typedef struct WsFrame {
   int fin;
+  int rsv1;
   int opcode;
   size_t header_len;  /* the frame's head, its mask included */
   size_t payload_len;
@@ -1518,14 +1692,18 @@ ws_frame_length(const unsigned char *buf, size_t len, size_t *payload_len,
  * (RFC 6455 5.2 and 5.5 hold at both ends): a server's continuations grew
  * its buffer without bound and an unknown opcode was skipped. */
 static inline __attribute__((always_inline)) int
-ws_frame_next(const unsigned char *buf, size_t len, int frag_opcode,
-              size_t frag_len, size_t max_message, int from_client,
-              WsFrame *f) {
+ws_frame_next_ext(const unsigned char *buf, size_t len, int frag_opcode,
+                  size_t frag_len, size_t max_message, int from_client,
+                  int allow_rsv1, int frag_rsv1, WsFrame *f) {
   int masked, got;
   if (len < 2) { return WS_FRAME_PARTIAL; }
   f->fin = (buf[0] & 0x80) != 0;
-  if (buf[0] & 0x70) { return 1002; }
+  if (buf[0] & 0x30) { return 1002; }
+  f->rsv1 = (buf[0] & 0x40) != 0;
   f->opcode = buf[0] & 0x0f;
+  if (f->rsv1 && (!allow_rsv1 || f->opcode == 0 || f->opcode >= 8 || frag_opcode >= 0)) {
+    return 1002;
+  }
   masked = (buf[1] & 0x80) != 0;
   got = ws_frame_length(buf, len, &f->payload_len, &f->header_len);
   if (got <= 0) { return got == 0 ? WS_FRAME_PARTIAL : 1002; }
@@ -1544,8 +1722,14 @@ ws_frame_next(const unsigned char *buf, size_t len, int frag_opcode,
     if (f->opcode == 0 && frag_opcode < 0) { return 1002; }
     if (f->opcode != 0 && frag_opcode >= 0) { return 1002; }
     {
+      int is_comp = f->rsv1 || (f->opcode == 0 && frag_rsv1);
+      size_t limit = max_message;
+      if (is_comp) {
+        size_t slack = ((max_message / 65535u) + 2u) * 5u + 64u;
+        limit = (slack <= SIZE_MAX - max_message) ? (max_message + slack) : SIZE_MAX;
+      }
       size_t projected = frag_len + f->payload_len;
-      if (f->payload_len > max_message || projected > max_message) {
+      if (f->payload_len > limit || projected > limit) {
         return 1009;
       }
     }
@@ -1554,6 +1738,14 @@ ws_frame_next(const unsigned char *buf, size_t len, int frag_opcode,
   if (len < f->header_len) { return WS_FRAME_PARTIAL; }
   if (len < f->header_len + f->payload_len) { return WS_FRAME_PARTIAL; }
   return WS_FRAME_WHOLE;
+}
+
+static inline __attribute__((always_inline)) int
+ws_frame_next(const unsigned char *buf, size_t len, int frag_opcode,
+              size_t frag_len, size_t max_message, int from_client,
+              WsFrame *f) {
+  return ws_frame_next_ext(buf, len, frag_opcode, frag_len, max_message,
+                           from_client, 0, 0, f);
 }
 
 /* A close frame's payload, unmasked (n bytes): 0 with its code and
@@ -1608,8 +1800,9 @@ static void ws_process_buf(Conn *conn, struct us_socket_t *s,
     uint32_t m32;
     unsigned char *payload;
     WsFrame f;
-    st = ws_frame_next(buf, len, ws->frag_opcode, ws->frag_len,
-                       (size_t)srv->max_message, 1, &f);
+    st = ws_frame_next_ext(buf, len, ws->frag_opcode, ws->frag_len,
+                           (size_t)srv->max_message, 1, ws->deflate_on,
+                           ws->frag_rsv1, &f);
     if (st != WS_FRAME_WHOLE) {
       if (st != WS_FRAME_PARTIAL) {
         (void)ws_uncork(ws);
@@ -1661,7 +1854,7 @@ static void ws_process_buf(Conn *conn, struct us_socket_t *s,
           ws_fail(ws, 1009);
           break;
         }
-        if (ws->frag_opcode == 1 &&
+        if (ws->frag_opcode == 1 && !ws->frag_rsv1 &&
             !ws_utf8_stream_feed(ws, payload, payload_len, f.fin)) {
           (void)ws_uncork(ws);
           ws_fail(ws, 1007);
@@ -1686,13 +1879,16 @@ static void ws_process_buf(Conn *conn, struct us_socket_t *s,
       }
       if (!f.fin) {
         /* Non-final continuation: validated and appended above. */
-      } else if (opcode != 0 && msg_opcode == 1 &&
+      } else if (opcode != 0 && msg_opcode == 1 && !f.rsv1 &&
                  !ws_utf8_valid((const unsigned char *)msg, msg_len)) {
         (void)ws_uncork(ws);
         ws_fail(ws, 1007);
         break;
       } else {
-        ws_dispatch_event(ws, 1, msg_opcode == 1, msg, msg_len, 0, NULL, 0);
+        int msg_rsv1 = (opcode == 0) ? ws->frag_rsv1 : f.rsv1;
+        if (opcode == 0 && f.fin) { ws->frag_rsv1 = 0; }
+        ws_dispatch_event_rsv(ws, 1, msg_opcode == 1, msg_rsv1, msg, msg_len,
+                              0, NULL, 0);
       }
       if (opcode == 0 && f.fin) {
         free(ws->frag);
@@ -1706,7 +1902,8 @@ static void ws_process_buf(Conn *conn, struct us_socket_t *s,
     } else {
       /* First fragment of a fragmented message. */
       ws->utf8_carry_len = 0;
-      if (opcode == 1 && !ws_utf8_stream_feed(ws, payload, payload_len, 0)) {
+      ws->frag_rsv1 = (uint8_t)f.rsv1;
+      if (opcode == 1 && !f.rsv1 && !ws_utf8_stream_feed(ws, payload, payload_len, 0)) {
         (void)ws_uncork(ws);
         ws_fail(ws, 1007);
         break;
@@ -1763,13 +1960,161 @@ avant_int avant_http_req_ws_id(void *reqp) {
   return req->ws_conn ? req->ws_conn->id : 0;
 }
 
+static int ws_ieq(const char *a, size_t alen, const char *lit) {
+  size_t i;
+  for (i = 0; lit[i]; i++) {
+    if (i >= alen) { return 0; }
+    unsigned char ca = (unsigned char)a[i];
+    unsigned char cb = (unsigned char)lit[i];
+    if (ca >= 'A' && ca <= 'Z') { ca = (unsigned char)(ca + ('a' - 'A')); }
+    if (ca != cb) { return 0; }
+  }
+  return i == alen;
+}
+
+static int ws_eq_lit(const char *a, size_t alen, const char *lit) {
+  size_t n = strlen(lit);
+  return alen == n && memcmp(a, lit, n) == 0;
+}
+
+static void ws_trim_ows(const char **p, const char **end) {
+  while (*p < *end && (**p == ' ' || **p == '\t')) { (*p)++; }
+  while (*end > *p && ((*end)[-1] == ' ' || (*end)[-1] == '\t')) { (*end)--; }
+}
+
+static int ws_parse_wbits_val(const char *p, const char *end, uint8_t *out) {
+  int val = 0;
+  ws_trim_ows(&p, &end);
+  if (end - p >= 2 && p[0] == '"' && end[-1] == '"') {
+    p++;
+    end--;
+  }
+  if (p >= end || p[0] == '0') { return 0; }
+  while (p < end) {
+    if (*p < '0' || *p > '9') { return 0; }
+    val = val * 10 + (*p - '0');
+    if (val > 15) { return 0; }
+    p++;
+  }
+  if (val < 8 || val > 15) { return 0; }
+  *out = (uint8_t)val;
+  return 1;
+}
+
+static const char *ws_find_unquoted(const char *p, const char *end, char ch) {
+  int in_quote = 0;
+  while (p < end) {
+    if (in_quote) {
+      if (*p == '\\' && p + 1 < end) {
+        p += 2;
+        continue;
+      }
+      if (*p == '"') { in_quote = 0; }
+    } else {
+      if (*p == '"') {
+        in_quote = 1;
+      } else if (*p == ch) {
+        return p;
+      }
+    }
+    p++;
+  }
+  return NULL;
+}
+
+/* Parse RFC 7692 permessage-deflate offers across all Sec-WebSocket-Extensions
+ * headers. Selects the first valid offer and returns 1, or 0 if none matches. */
+static int ws_parse_deflate_ext(const struct phr_header *headers,
+                                size_t num_headers, uint8_t *c_no_ctx,
+                                uint8_t *c_wbits, int *c_wbits_echo,
+                                uint8_t *s_no_ctx, uint8_t *s_wbits,
+                                int *s_wbits_echo) {
+  size_t hi;
+  for (hi = 0; hi < num_headers; hi++) {
+    const char *p, *end;
+    if (!headers[hi].name || !headers[hi].value || headers[hi].value_len == 0 ||
+        !ws_ieq(headers[hi].name, headers[hi].name_len, "sec-websocket-extensions")) {
+      continue;
+    }
+    p = headers[hi].value;
+    end = p + headers[hi].value_len;
+    while (p < end) {
+      const char *comma = ws_find_unquoted(p, end, ',');
+      const char *oend = comma ? comma : end;
+      const char *semi = ws_find_unquoted(p, oend, ';');
+      const char *nstart = p;
+      const char *nend = semi ? semi : oend;
+      int ok = 1;
+      int seen_sn = 0, seen_cn = 0, seen_sw = 0, seen_cw = 0;
+      uint8_t sw = 15, cw = 15;
+      int cw_has_val = 0;
+      ws_trim_ows(&nstart, &nend);
+      if (ws_eq_lit(nstart, (size_t)(nend - nstart), "permessage-deflate")) {
+        const char *pp = semi ? semi + 1 : oend;
+        if (semi && semi + 1 == oend) { ok = 0; }
+        while (pp < oend && ok) {
+          const char *next_s = ws_find_unquoted(pp, oend, ';');
+          const char *pend = next_s ? next_s : oend;
+          const char *eq = (const char *)memchr(pp, '=', (size_t)(pend - pp));
+          const char *ks = pp;
+          const char *ke = eq ? eq : pend;
+          if (next_s && next_s + 1 == oend) { ok = 0; break; }
+          ws_trim_ows(&ks, &ke);
+          if (ws_eq_lit(ks, (size_t)(ke - ks), "server_no_context_takeover")) {
+            if (seen_sn || eq != NULL) { ok = 0; } else { seen_sn = 1; }
+          } else if (ws_eq_lit(ks, (size_t)(ke - ks), "client_no_context_takeover")) {
+            if (seen_cn || eq != NULL) { ok = 0; } else { seen_cn = 1; }
+          } else if (ws_eq_lit(ks, (size_t)(ke - ks), "server_max_window_bits")) {
+            if (seen_sw || eq == NULL || !ws_parse_wbits_val(eq + 1, pend, &sw)) {
+              ok = 0;
+            } else {
+              seen_sw = 1;
+            }
+          } else if (ws_eq_lit(ks, (size_t)(ke - ks), "client_max_window_bits")) {
+            if (seen_cw) {
+              ok = 0;
+            } else if (eq == NULL) {
+              seen_cw = 1;
+              cw = 15;
+              cw_has_val = 0;
+            } else if (!ws_parse_wbits_val(eq + 1, pend, &cw)) {
+              ok = 0;
+            } else {
+              seen_cw = 1;
+              cw_has_val = 1;
+            }
+          } else {
+            ok = 0;
+          }
+          pp = next_s ? next_s + 1 : oend;
+        }
+        if (ok) {
+          *c_no_ctx = (uint8_t)seen_cn;
+          *c_wbits = cw;
+          *c_wbits_echo = cw_has_val;
+          *s_no_ctx = (uint8_t)seen_sn;
+          *s_wbits = sw;
+          *s_wbits_echo = seen_sw;
+          return 1;
+        }
+      }
+      p = comma ? comma + 1 : end;
+    }
+  }
+  return 0;
+}
+
 avant_int avant_http_req_ws_upgrade(void *reqp, avant_int route) {
   AvantHttpReq *req = (AvantHttpReq *)reqp;
   AvantHttpServer *srv = req->srv;
   AvantWsConn *ws;
   char accept[29];
-  char response[256];
+  char ext_hdr[192];
+  char response[512];
   int response_len;
+  int use_deflate = 0;
+  uint8_t c_no_ctx = 0, c_wbits = 15, s_no_ctx = 0, s_wbits = 15;
+  int c_wbits_echo = 0, s_wbits_echo = 0;
   size_t path_len = 0;
   if (!req->is_ws || req->upgraded) { return 0; }
   ws = ws_record_take();
@@ -1789,13 +2134,47 @@ avant_int avant_http_req_ws_upgrade(void *reqp, avant_int route) {
   memcpy(ws->path, req->target, path_len);
   ws->path[path_len] = 0;
   ws_accept_key(req->ws_key, strlen(req->ws_key), accept);
+  ext_hdr[0] = 0;
+  if (srv->ws_deflate_enabled &&
+      ws_parse_deflate_ext(req->headers, req->num_headers, &c_no_ctx, &c_wbits,
+                           &c_wbits_echo, &s_no_ctx, &s_wbits, &s_wbits_echo)) {
+    int n = snprintf(ext_hdr, sizeof(ext_hdr),
+                     "Sec-WebSocket-Extensions: permessage-deflate");
+    if (n > 0 && (size_t)n < sizeof(ext_hdr) && s_no_ctx) {
+      int r = snprintf(ext_hdr + n, sizeof(ext_hdr) - (size_t)n,
+                       "; server_no_context_takeover");
+      n = (r < 0) ? -1 : n + r;
+    }
+    if (n > 0 && (size_t)n < sizeof(ext_hdr) && c_no_ctx) {
+      int r = snprintf(ext_hdr + n, sizeof(ext_hdr) - (size_t)n,
+                       "; client_no_context_takeover");
+      n = (r < 0) ? -1 : n + r;
+    }
+    if (n > 0 && (size_t)n < sizeof(ext_hdr) && s_wbits_echo) {
+      int r = snprintf(ext_hdr + n, sizeof(ext_hdr) - (size_t)n,
+                       "; server_max_window_bits=%u", (unsigned)s_wbits);
+      n = (r < 0) ? -1 : n + r;
+    }
+    if (n > 0 && (size_t)n < sizeof(ext_hdr) && c_wbits_echo) {
+      int r = snprintf(ext_hdr + n, sizeof(ext_hdr) - (size_t)n,
+                       "; client_max_window_bits=%u", (unsigned)c_wbits);
+      n = (r < 0) ? -1 : n + r;
+    }
+    if (n > 0 && (size_t)n + 3 <= sizeof(ext_hdr)) {
+      memcpy(ext_hdr + n, "\r\n", 3);
+      use_deflate = 1;
+    } else {
+      ext_hdr[0] = 0;
+    }
+  }
   response_len = snprintf(response, sizeof(response),
                           "HTTP/1.1 101 Switching Protocols\r\n"
                           "Upgrade: websocket\r\n"
                           "Connection: Upgrade\r\n"
-                          "Sec-WebSocket-Accept: %s\r\n\r\n",
-                          accept);
-  if (response_len < 0 ||
+                          "Sec-WebSocket-Accept: %s\r\n"
+                          "%s\r\n",
+                          accept, ext_hdr);
+  if (response_len < 0 || (size_t)response_len >= sizeof(response) ||
       us_socket_write(0, req->sock, response, response_len, 0) != response_len) {
     ws_record_release(ws);
     us_socket_close(0, req->sock, 0, NULL);
@@ -1806,6 +2185,13 @@ avant_int avant_http_req_ws_upgrade(void *reqp, avant_int route) {
   ws->loop = loop_of_socket(req->sock);
   ws->sock = req->sock;
   ws->conn = req->conn;
+  if (use_deflate) {
+    ws->deflate_on = 1;
+    ws->deflate_client_no_ctx = c_no_ctx;
+    ws->deflate_client_wbits = c_wbits;
+    ws->deflate_server_no_ctx = s_no_ctx;
+    ws->deflate_server_wbits = s_wbits;
+  }
   __atomic_store_n(&ws->owner_tid, pthread_self(), __ATOMIC_RELAXED);
   pthread_mutex_lock(&g_ws_mu);
   __atomic_store_n(&ws->id, ++g_next_ws_id, __ATOMIC_RELEASE);

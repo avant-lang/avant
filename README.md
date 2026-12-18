@@ -5269,7 +5269,7 @@ fn main {
 | `send_text`, `send_bytes`, `send_message`, `close(code = 1000, reason = "")` | the text, `Bytes` or message; `code: Int`, `reason: String` | `Void \| WsSendError` | `WsSendError.closed` when the connection is closed (or closing), `WsSendError.full` when its send queue is full | a message that cannot go out at once and would leave more than 1 MiB waiting is refused whole (`full`: a slow reader; `_ = conn.send_text(x)` where such a message may be dropped); one the socket has begun to take is always sent whole, or, when no memory is left to hold its rest, the connection is closed. The result cannot be dropped silently ([Errors cannot be dropped](#errors-cannot-be-dropped)) |
 | `conn.sender` | — | a sender with the same four calls | — | a connection stays on its loop thread: to answer from a `spawn` block, capture `conn.sender` and send through it |
 
-A `WsConn` kept after its connection closed, or after `serve` returned, answers `WsSendError.closed` to all four. Ping, the close handshake and fragmentation are handled for you, and a silent connection is pinged after the server's `websocket_idle_timeout` and closed if it stays silent (see the limits under [HTTP server](#http-server)). `server.close()` sends code 1001 to open connections.
+A `WsConn` kept after its connection closed, or after `serve` returned, answers `WsSendError.closed` to all four. Ping, the close handshake, fragmentation, and RFC 7692 `permessage-deflate` negotiation (`server_no_context_takeover`, `client_no_context_takeover`, `server_max_window_bits`, `client_max_window_bits` 8–15, backed by pure-Avant `std.zlib` when requested by the client) are handled for you, and a silent connection is pinged after the server's `websocket_idle_timeout` and closed if it stays silent (see the limits under [HTTP server](#http-server)). `server.close()` sends code 1001 to open connections.
 
 #### WebSocket client
 
@@ -5610,6 +5610,8 @@ fn main {
 | `bytes.compress` | — | `Bytes \| ZlibError` | `ZlibError` | |
 | `bytes.gzip_compress` | — | `Bytes \| ZlibError` | `ZlibError` | RFC 1952 gzip |
 | `bytes.gzip_uncompress` | — | `Bytes \| ZlibError` | `ZlibError` | RFC 1952 gzip |
+| `bytes.deflate_raw(window_bits = 15)`, `bytes.deflate_raw_sync(window_bits = 15)` | `window_bits: Int` (`8..15`) | `Bytes \| ZlibError` | `ZlibError` | raw DEFLATE (RFC 1951); `deflate_raw_sync` terminates with a non-final `SYNC_FLUSH` empty stored block ending in `0x00, 0x00, 0xff, 0xff` (RFC 7692) |
+| `bytes.inflate_raw(max_size = 16777216, window_bits = 15)`, `bytes.inflate_raw_sync(dict = "".bytes, max_size = 16777216, window_bits = 15)` | optional `dict: Bytes`, `max_size: Int`, `window_bits: Int` (`8..15`) | `Bytes \| ZlibError` | `ZlibError` (`too_large` / `invalid_data`) | raw DEFLATE decompression; `inflate_raw_sync` decodes a stripped `SYNC_FLUSH` message with an optional preset sliding-window dictionary |
 | `bytes.uncompress` | — | `Bytes \| ZlibError` | a `ZlibError` | |
 | `compress_into(buf)`, `uncompress_into(buf)` | `buf: Buf` | `Void \| ZlibError` | a `ZlibError` | write into a `Buf` |
 

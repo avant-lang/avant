@@ -797,8 +797,8 @@ fn z_inflate_block(src: Bytes, dst: Buf, lit_tbl: Array(Int32), dist_tbl: Array(
 
 // Returns new input byte position (byte-aligned after final block), -1 on
 // invalid data, or -2 when output would exceed max_out.
-fn z_inflate_raw(src: Bytes, start: Int, stop: Int, dst: Buf, max_out: Int, win_size: Int, dst_cap: Int): Int {
-  out_start = dst.size
+fn z_inflate_raw(src: Bytes, start: Int, stop: Int, dst: Buf, max_out: Int, win_size: Int, dst_cap: Int, dict_len: Int = 0, stop_at_sync: Bool = false): Int {
+  out_start = dst.size - dict_len
   pos = start
   bitbuf = 0u64
   bits = 0
@@ -834,6 +834,7 @@ fn z_inflate_raw(src: Bytes, start: Int, stop: Int, dst: Buf, max_out: Int, win_
       nlen = src[pos + 2] | (src[pos + 3] << 8)
       pos += 4
       if (blen ^ 0xffff) != nlen { return -1 }
+      if stop_at_sync && blen == 0 && pos == stop { return pos }
       if pos + blen > stop { return -1 }
       if dst.size - out_start + blen > max_out { return -2 }
       dst.push_slice(src, pos, pos + blen)
@@ -1339,11 +1340,19 @@ fn z_rle_lens(lit_lens: Array(Int), hlit: Int, dist_lens: Array(Int), hdist: Int
   }
 }
 
-fn z_deflate_raw(src: Bytes, dst: Buf) {
+fn z_deflate_raw(src: Bytes, dst: Buf, sync_flush: Bool = false, max_dist: Int = 32768) {
   n = src.size
   if n == 0 {
-    dst.push_byte(3)
-    dst.push_byte(0)
+    if sync_flush {
+      dst.push_byte(0)
+      dst.push_byte(0)
+      dst.push_byte(0)
+      dst.push_byte(255)
+      dst.push_byte(255)
+    } else {
+      dst.push_byte(3)
+      dst.push_byte(0)
+    }
     return
   }
   ht_bits = 15
@@ -1413,7 +1422,7 @@ fn z_deflate_raw(src: Bytes, dst: Buf) {
         steps = 0
         while cand >= 0 && steps < max_chain {
           dist = ip - cand
-          if dist <= 0 || dist > 32768 { break }
+          if dist <= 0 || dist > max_dist { break }
           if src.read_u32_le(cand) == v4 {
             mlen = 4
             while mlen + 8 <= max_m && src.read_u64_le(cand + mlen) == src.read_u64_le(ip + mlen) {
@@ -1475,7 +1484,7 @@ fn z_deflate_raw(src: Bytes, dst: Buf) {
       }
     }
     lit_freq[256] = 1
-    is_final = if ip >= n { 1u64 } else { 0u64 }
+    is_final = if !sync_flush && ip >= n { 1u64 } else { 0u64 }
     raw_len = ip - blk_start
 
     extra_bits = 0
@@ -1687,6 +1696,19 @@ fn z_deflate_raw(src: Bytes, dst: Buf) {
       bits -= 32
     }
   }
+  if sync_flush {
+    bits += 3
+    while bits > 0 {
+      dst.push_byte((bitbuf & 0xffu64).wrap_i())
+      bitbuf = bitbuf >> 8u64
+      bits -= 8
+    }
+    dst.push_byte(0)
+    dst.push_byte(0)
+    dst.push_byte(255)
+    dst.push_byte(255)
+    return
+  }
   while bits > 0 {
     dst.push_byte((bitbuf & 0xffu64).wrap_i())
     bitbuf = bitbuf >> 8u64
@@ -1888,4 +1910,85 @@ pub fn (b: Bytes) gzip_uncompress: Bytes | ZlibError {
     pos = end_pos + 8
   }
   dst.to_bytes()
+}
+
+// Raw DEFLATE compression (RFC 1951), with no zlib/gzip wrapper or checksum.
+pub fn (b: Bytes) deflate_raw(window_bits: Int = 15): Bytes | ZlibError {
+  if window_bits < 8 || window_bits > 15 { return ZlibError.invalid_data }
+  n = b.size
+  stored_blocks = if n == 0 { 1 } else { (n + z_block_cap - 1) / z_block_cap }
+  if n + stored_blocks * 5 + 8 > z_int32_max { return ZlibError.too_large }
+  dst = Buf.new(n / 2 + 64)
+  z_deflate_raw(b, dst, false, 1 << window_bits)
+  dst.to_bytes()
+}
+
+// Raw DEFLATE compression terminated by a non-final SYNC_FLUSH empty stored
+// block (ending in `0x00, 0x00, 0xff, 0xff`), as used by RFC 7692.
+pub fn (b: Bytes) deflate_raw_sync(window_bits: Int = 15): Bytes | ZlibError {
+  if window_bits < 8 || window_bits > 15 { return ZlibError.invalid_data }
+  n = b.size
+  stored_blocks = if n == 0 { 1 } else { (n + z_block_cap - 1) / z_block_cap }
+  if n + stored_blocks * 5 + 16 > z_int32_max { return ZlibError.too_large }
+  dst = Buf.new(n / 2 + 64)
+  z_deflate_raw(b, dst, true, 1 << window_bits)
+  dst.to_bytes()
+}
+
+// Raw DEFLATE decompression (RFC 1951), capping output at `max_size` bytes.
+pub fn (b: Bytes) inflate_raw(max_size: Int = 16777216, window_bits: Int = 15): Bytes | ZlibError {
+  if window_bits < 8 || window_bits > 15 || max_size < 0 { return ZlibError.invalid_data }
+  if max_size > z_int32_max { return ZlibError.too_large }
+  win_size = 1 << window_bits
+  init_cap = b.size * 2 + 64
+  if init_cap > max_size { init_cap = max_size }
+  ensure_cap = init_cap + 32
+  if ensure_cap > z_int32_max { ensure_cap = z_int32_max }
+  dst = Buf.new(ensure_cap)
+  zbuf.avant_bytes_ensure(dst, ensure_cap)
+  end_pos = z_inflate_raw(b, 0, b.size, dst, max_size, win_size, ensure_cap)
+  if end_pos == -2 { return ZlibError.too_large }
+  if end_pos < 0 || end_pos != b.size { return ZlibError.invalid_data }
+  dst.to_bytes()
+}
+
+// Raw DEFLATE decompression for a SYNC_FLUSH-terminated message with the
+// trailing `0x00, 0x00, 0xff, 0xff` stripped (RFC 7692) and an optional preset
+// sliding-window dictionary from prior messages on the same connection.
+pub fn (b: Bytes) inflate_raw_sync(dict: Bytes = "".bytes, max_size: Int = 16777216, window_bits: Int = 15): Bytes | ZlibError {
+  if window_bits < 8 || window_bits > 15 || max_size < 0 { return ZlibError.invalid_data }
+  win_size = 1 << window_bits
+  dict_start = 0
+  dlen = dict.size
+  if dlen > win_size {
+    dict_start = dlen - win_size
+    dlen = win_size
+  }
+  if max_size > z_int32_max - dlen { return ZlibError.too_large }
+  if b.size > z_int32_max - 4 { return ZlibError.too_large }
+  in_buf = Buf.new(b.size + 4)
+  if b.size > 0 {
+    in_buf.push_bytes(b)
+  }
+  in_buf.push_byte(0)
+  in_buf.push_byte(0)
+  in_buf.push_byte(255)
+  in_buf.push_byte(255)
+  src = in_buf.to_bytes()
+  init_cap = dlen + b.size * 2 + 64
+  if init_cap > dlen + max_size { init_cap = dlen + max_size }
+  ensure_cap = init_cap + 32
+  if ensure_cap > z_int32_max { ensure_cap = z_int32_max }
+  dst = Buf.new(ensure_cap)
+  if dlen > 0 {
+    dst.push_slice(dict, dict_start, dict.size)
+  }
+  zbuf.avant_bytes_ensure(dst, ensure_cap)
+  end_pos = z_inflate_raw(src, 0, src.size, dst, dlen + max_size, win_size, ensure_cap, dlen, true)
+  if end_pos == -2 { return ZlibError.too_large }
+  if end_pos < 0 || (end_pos != src.size && end_pos != src.size - 4) { return ZlibError.invalid_data }
+  if dlen == 0 {
+    return dst.to_bytes()
+  }
+  dst.to_bytes()[dlen..]
 }

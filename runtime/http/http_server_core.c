@@ -68,6 +68,14 @@ typedef struct AvantWsConn {
   uint8_t corking;
   uint8_t owner_out_pending;
   uint8_t owner_close_queued;
+  uint8_t deflate_on;
+  uint8_t deflate_client_no_ctx;
+  uint8_t deflate_client_wbits;
+  uint8_t deflate_server_no_ctx;
+  uint8_t deflate_server_wbits;
+  uint8_t frag_rsv1;
+  char *inflate_dict;
+  size_t inflate_dict_len;
   /* Set atomically to 1 once any non-owner thread touches this connection's
    * send/close queue; while 0, the owner thread skips qmu when idle. */
   int shared;
@@ -228,6 +236,7 @@ struct AvantHttpServer {
   int port;
   int32_t max_body;
   int32_t max_message;
+  int ws_deflate_enabled;
   /* The idle timeout in uSockets' clocks (idle_limit): idle_secs for its
    * 4-second ticks, or idle_mins for its minutes; both 0: none. */
   uint32_t idle_secs;

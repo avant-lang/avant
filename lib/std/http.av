@@ -1,3 +1,5 @@
+import std.zlib
+
 lib httpc {
   fun avant_http_take_status: Int
   fun avant_http_header_count(data: Bytes): Int
@@ -60,8 +62,20 @@ lib httpc {
   fun avant_ws_send_text_bytes_direct(handle: Ptr(Void), id: Int, data: Bytes): Int
   fun avant_ws_send_bytes_direct(handle: Ptr(Void), id: Int, data: Bytes): Int
   fun avant_ws_send_view_direct(handle: Ptr(Void), id: Int, ev: Ptr(Void), gen: Int): Int
+  fun avant_ws_send_compressed_direct(handle: Ptr(Void), id: Int, is_text: Int, data: Bytes): Int
+  fun avant_ws_send_compressed_by_id(id: Int, is_text: Int, data: Bytes): Int
+  fun avant_ws_server_wbits_direct(handle: Ptr(Void), id: Int): Int
+  fun avant_ws_server_wbits_by_id(id: Int): Int
+  fun avant_http_enable_ws_deflate(srv: Ptr(Void))
   fun avant_ws_close_direct(handle: Ptr(Void), id: Int, code: Int, reason: String): Int
   fun avant_ws_event_meta(ev: Ptr(Void)): Int
+  fun avant_ws_event_deflate_info(ev: Ptr(Void)): Int
+  fun avant_ws_event_max_message(ev: Ptr(Void)): Int
+  fun avant_ws_event_dict(ev: Ptr(Void)): Bytes
+  fun avant_ws_event_set_dict(ev: Ptr(Void), plain: Bytes, win_size: Int): Int
+  fun avant_ws_event_set_plain(ev: Ptr(Void), plain: Bytes): Int
+  fun avant_ws_utf8_valid_bytes(data: Bytes): Int
+  fun avant_ws_fail_direct(handle: Ptr(Void), id: Int, code: Int)
   fun avant_ws_event_kind(ev: Ptr(Void)): Int
   fun avant_ws_event_conn_id(ev: Ptr(Void)): Int
   fun avant_ws_event_route(ev: Ptr(Void)): Int
@@ -548,6 +562,32 @@ fn ws_failed(code: Int): WsSendError {
 //
 // Sends through a sender find the connection by id in the runtime and
 // behave exactly as sends through the WsConn.
+fn ws_deflate_strip(data: Bytes, wbits: Int): Bytes? {
+  if raw = data.deflate_raw_sync(wbits) {
+    if raw.size >= 4 {
+      return raw[..raw.size - 4]
+    }
+    return raw
+  }
+  nil
+}
+
+fn ws_send_compressed_by_id(conn_id: Int, is_text: Bool, data: Bytes): Int {
+  wb = httpc.avant_ws_server_wbits_by_id(conn_id)
+  if comp = ws_deflate_strip(data, wb) {
+    return httpc.avant_ws_send_compressed_by_id(conn_id, if is_text { 1 } else { 0 }, comp)
+  }
+  2
+}
+
+fn ws_send_compressed_direct(handle: Ptr(Void), conn_id: Int, is_text: Bool, data: Bytes): Int {
+  wb = httpc.avant_ws_server_wbits_direct(handle, conn_id)
+  if comp = ws_deflate_strip(data, wb) {
+    return httpc.avant_ws_send_compressed_direct(handle, conn_id, if is_text { 1 } else { 0 }, comp)
+  }
+  2
+}
+
 pub struct WsSender {
   conn_id: Int
 
@@ -557,6 +597,9 @@ pub struct WsSender {
 
   pub fn send_text(text: String): Void | WsSendError {
     sent = httpc.avant_ws_send_text_by_id(self.conn_id, text)
+    if sent == 3 {
+      sent = ws_send_compressed_by_id(self.conn_id, true, text.bytes)
+    }
     if sent != 1 {
       return ws_failed(sent)
     }
@@ -564,6 +607,9 @@ pub struct WsSender {
 
   pub fn send_bytes(data: Bytes): Void | WsSendError {
     sent = httpc.avant_ws_send_bytes_by_id(self.conn_id, data)
+    if sent == 3 {
+      sent = ws_send_compressed_by_id(self.conn_id, false, data)
+    }
     if sent != 1 {
       return ws_failed(sent)
     }
@@ -572,12 +618,18 @@ pub struct WsSender {
   pub fn send_message(msg: WsMessage): Void | WsSendError {
     if msg.is_text {
       sent = httpc.avant_ws_send_text_bytes_by_id(self.conn_id, msg.body)
+      if sent == 3 {
+        sent = ws_send_compressed_by_id(self.conn_id, true, msg.body)
+      }
       if sent != 1 {
         return ws_failed(sent)
       }
       return
     }
     sent = httpc.avant_ws_send_bytes_by_id(self.conn_id, msg.body)
+    if sent == 3 {
+      sent = ws_send_compressed_by_id(self.conn_id, false, msg.body)
+    }
     if sent != 1 {
       return ws_failed(sent)
     }
@@ -620,6 +672,9 @@ pub struct WsConn {
 
   pub fn send_text(text: String): Void | WsSendError {
     sent = httpc.avant_ws_send_text_direct(self.handle, self.conn_id, text)
+    if sent == 3 {
+      sent = ws_send_compressed_direct(self.handle, self.conn_id, true, text.bytes)
+    }
     if sent != 1 {
       return ws_failed(sent)
     }
@@ -627,6 +682,9 @@ pub struct WsConn {
 
   pub fn send_bytes(data: Bytes): Void | WsSendError {
     sent = httpc.avant_ws_send_bytes_direct(self.handle, self.conn_id, data)
+    if sent == 3 {
+      sent = ws_send_compressed_direct(self.handle, self.conn_id, false, data)
+    }
     if sent != 1 {
       return ws_failed(sent)
     }
@@ -637,12 +695,18 @@ pub struct WsConn {
   pub fn send_message(msg: WsMessage): Void | WsSendError {
     if msg.is_text {
       sent = httpc.avant_ws_send_text_bytes_direct(self.handle, self.conn_id, msg.body)
+      if sent == 3 {
+        sent = ws_send_compressed_direct(self.handle, self.conn_id, true, msg.body)
+      }
       if sent != 1 {
         return ws_failed(sent)
       }
       return
     }
     sent = httpc.avant_ws_send_bytes_direct(self.handle, self.conn_id, msg.body)
+    if sent == 3 {
+      sent = ws_send_compressed_direct(self.handle, self.conn_id, false, msg.body)
+    }
     if sent != 1 {
       return ws_failed(sent)
     }
@@ -654,6 +718,9 @@ pub struct WsConn {
   // is closed or the view has expired (kept past its handler return).
   pub fn send_view(view: WsView): Void | WsSendError {
     sent = httpc.avant_ws_send_view_direct(self.handle, self.conn_id, view.raw, view.gen)
+    if sent == 3 {
+      sent = ws_send_compressed_direct(self.handle, self.conn_id, httpc.avant_ws_event_is_text(view.raw) != 0, view.body())
+    }
     if sent != 1 {
       return ws_failed(sent)
     }
@@ -978,7 +1045,61 @@ fn ws_dispatch(state: HttpState, raw: Ptr(Void)) {
   whandle = httpc.avant_ws_event_conn(raw)
   conn = WsConn { conn_id: wid, handle: whandle }
   if kind == 1 {
-    i = (meta >> 3) - 1
+    rsv1 = (meta & 8) != 0
+    i = (meta >> 4) - 1
+    if rsv1 {
+      is_text = (meta & 4) != 0
+      dinfo = httpc.avant_ws_event_deflate_info(raw)
+      c_no_ctx = (dinfo & 1) != 0
+      c_wbits = (dinfo >> 1) & 31
+      if c_wbits < 8 || c_wbits > 15 {
+        c_wbits = 15
+      }
+      max_msg = httpc.avant_ws_event_max_message(raw)
+      dict = if c_no_ctx { "".bytes } else { httpc.avant_ws_event_dict(raw) }
+      compressed = httpc.avant_ws_event_data(raw)
+      plain = switch compressed.inflate_raw_sync(dict, max_msg, c_wbits) {
+        case b: Bytes { b }
+        case e: zlib.ZlibError {
+          code = if e == zlib.ZlibError.too_large { 1009 } else { 1007 }
+          httpc.avant_ws_fail_direct(whandle, wid, code)
+          return
+        }
+      }
+      if is_text && httpc.avant_ws_utf8_valid_bytes(plain) == 0 {
+        httpc.avant_ws_fail_direct(whandle, wid, 1007)
+        return
+      }
+      if !c_no_ctx {
+        if httpc.avant_ws_event_set_dict(raw, plain, 1 << c_wbits) == 0 {
+          httpc.avant_ws_fail_direct(whandle, wid, 1011)
+          return
+        }
+      }
+      if i < 0 {
+        return
+      }
+      plain_set = false
+      owned = WsMessage { is_text: is_text, body: plain }
+      while i >= 0 {
+        r = state.ws_routes[i]
+        if vh = r.view_handler {
+          if !plain_set {
+            if httpc.avant_ws_event_set_plain(raw, plain) == 0 {
+              httpc.avant_ws_fail_direct(whandle, wid, 1011)
+              return
+            }
+            plain_set = true
+          }
+          view = WsView { raw: raw, gen: httpc.avant_ws_event_gen(raw), is_text: is_text, size: plain.size }
+          vh(conn, view)
+        } else if h = r.handler {
+          h(conn, owned)
+        }
+        i = r.next
+      }
+      return
+    }
     if i >= 0 {
       is_text = (meta & 4) != 0
       r0 = state.ws_routes[i]
@@ -1813,6 +1934,7 @@ pub fn listen(port: Int, host: String = "127.0.0.1", max_body: Int = 1048576, lo
   if httpc.avant_http_take_status() != 0 {
     return HttpError.new("could not listen on ${host}:${port}")
   }
+  httpc.avant_http_enable_ws_deflate(handle)
   state = HttpState.new()
   state.bound_port = httpc.avant_http_port(handle)
   Server { handle: handle, state: state }
@@ -1828,6 +1950,7 @@ pub fn listen_unix(path: String, max_body: Int = 1048576, max_message: Int = 104
   if httpc.avant_http_take_status() != 0 {
     return HttpError.new("could not listen on unix:${path}")
   }
+  httpc.avant_http_enable_ws_deflate(handle)
   if mode > 0 {
     if httpc.avant_http_chmod_unix(path, mode.to_i32()) != 0 {
       _ = httpc.avant_http_close(handle)
