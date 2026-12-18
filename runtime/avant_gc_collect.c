@@ -505,11 +505,19 @@ static void young_start_end(void) {
   }
 }
 
-/* The start phase (YOUNG_BYTES_START): a young large object as large as
- * the budget ends it (gc_los_alloc). */
+/* The start phase (YOUNG_BYTES_START): a young large object at least as large
+ * as the budget raises it gradually to min(bytes * 1.25, dflt) (gc_los_alloc). */
 void gc_young_start_large(uint64_t bytes) {
   if (!gc_heap.set.young_fixed && bytes >= avant_young_bytes) {
-    young_start_end();
+    uint64_t dflt = TUNE(dflt, YOUNG_BYTES_DEFAULT);
+    uint64_t want = bytes >= dflt ? dflt : bytes + (bytes >> 2);
+    if (want < bytes || want > dflt) {
+      want = dflt;
+    }
+    if (want > avant_young_bytes) {
+      avant_young_bytes = want;
+      gc_heap.ctr.size.grows++;
+    }
   }
 }
 
@@ -545,7 +553,7 @@ static int young_start_size(uint64_t used, uint64_t surv, uint64_t h, int budget
     return 0;
   }
   if (budget && surv * 8 > used) {
-    uint64_t want = surv * 8;
+    uint64_t want = surv * 2 > used ? dflt : surv * 8;
     if (want < avant_young_bytes * 2) {
       want = avant_young_bytes * 2;
     }
@@ -1317,12 +1325,14 @@ void gc_maybe_collect_large(uint64_t need, int already_collected) {
   if (gc_thread.collecting || gc_thread.nogc || gc_thread.hold || gc_heap.set.nursery_off) {
     return;
   }
-  if (need < avant_young_bytes || gc_heap.large_bytes == 0) {
+  int yl_over = gc_heap.young_large >= (1024ull * 1024ull) &&
+                (gc_heap.young_large >= avant_young_bytes || need >= avant_young_bytes - gc_heap.young_large);
+  if (gc_heap.large_bytes == 0 || (need < avant_young_bytes && !yl_over)) {
     return;
   }
   if (gc_heap.mature_since_full > 0 && gc_heap.mature_since_full + need >= gc_heap.full_trigger) {
     gc_collect(GC_FULL, 1, GC_WHY_TRIGGER);
-  } else if (!already_collected && gc_heap.young_large > 0 && need >= avant_young_bytes) {
+  } else if (!already_collected && gc_heap.young_large > 0 && (need >= avant_young_bytes || yl_over)) {
     gc_collect(GC_YOUNG, 1, GC_WHY_BUDGET);
     if (gc_heap.mature_since_full > 0 && gc_heap.mature_since_full + need >= gc_heap.full_trigger) {
       gc_collect(GC_FULL, 1, GC_WHY_TRIGGER);

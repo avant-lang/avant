@@ -40,6 +40,45 @@ fn ensure_after_promoted(flag: Bool): String {
   local_buf.to_s()
 }
 
+fn push_local_promoted(n: Int): Int {
+  b = Buf.new(4)
+  i = 0
+  while i < n {
+    b.push_byte(i & 255)
+    i += 1
+  }
+  b.size
+}
+
+fn push_local_early(skip: Bool, n: Int): Int {
+  if skip {
+    return -1
+  }
+  b = Buf.new(2)
+  i = 0
+  while i < n {
+    b.push_byte(65)
+    i += 1
+  }
+  b.size
+}
+
+fn push_local_str_grow(n: Int): Int {
+  b = Buf.new(4)
+  i = 0
+  while i < n {
+    b.push_str("abcd")
+    i += 1
+  }
+  b.size
+}
+
+fn make_buf_ret: Buf {
+  b = Buf.new(8)
+  b.push_byte(1)
+  b
+}
+
 fn test_array_reverse_and_sort(c: Checks) {
   c.suite("tests/cases/test_core_internals_fast.av")
   // reverse: Int (8-byte SSE2 + scalar tail) across boundary lengths
@@ -269,6 +308,11 @@ fn test_buf_and_hash_walk(c: Checks) {
   sm[8] = 88
   c.expect(sm.size == 5 && (sm[4] ?? 0) == 44 && (sm[8] ?? 0) == 88, "hash_small_cap8_compact")
   c.eq_str(ensure_after_promoted(true), "alive_reference_payload", "buf_promo_reset_ensure")
+  c.expect(push_local_promoted(500) == 500, "buf_promo_local_grow")
+  c.expect(push_local_early(true, 10) == -1 && push_local_early(false, 100) == 100, "buf_promo_local_early")
+  c.expect(push_local_str_grow(50) == 200, "buf_promo_local_str_grow")
+  rb = make_buf_ret()
+  c.expect(rb.size == 1, "buf_promo_ret_slot")
 }
 
 fn test_zlib_parallel(c: Checks) {

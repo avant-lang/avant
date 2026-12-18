@@ -864,7 +864,10 @@ __attribute__((visibility("hidden"))) int avant_gc_large_extend(void *payload, u
    * after it, into the old storage, which a growth by copy leaves behind;
    * grown in place it would land in the live one, and the result would
    * hang on where the pages lie. */
+  size_t delta = (size_t)new_size - (size_t)h->size;
   if (atomic_load_explicit(&g_avant_shared, memory_order_acquire) == 0 && !gc_is_los_spare(h) &&
+      (gc_heap.young_large <= gc_large_bytes(h) ||
+       (gc_heap.young_large < avant_young_bytes && delta < avant_young_bytes - gc_heap.young_large)) &&
       !thread_roots_name((const uint8_t *)payload, (const uint8_t *)payload + h->size)) {
     done = extend_run(h, (size_t)new_size, nozero);
   }

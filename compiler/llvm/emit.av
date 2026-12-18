@@ -727,7 +727,7 @@ fn ll_function(e: LlEmit, f: MFunc) {
     e.store_local(i, "%a${i}")
     i += 1
   }
-  if e.buf_promo > 0 {
+  if e.buf_promo > 0 && e.buf_promo <= f.nparams {
     ll_buf_promo_load(e, "%a${e.buf_promo}")
   }
   if e.str_promo > 0 {
@@ -773,6 +773,9 @@ fn ll_stmt(e: LlEmit, st: MStmt) {
         val = ll_rvalue(e, rv, pt)
         if p.proj.size == 0 && e.ssa(p.local) {
           e.ssa_val[p.local] = val
+          if e.buf_promo > 0 && p.local == e.buf_promo && rv.kind == mrk_use {
+            ll_buf_promo_load(e, val)
+          }
           return
         }
         ptr = e.place_ptr(p)
@@ -780,6 +783,9 @@ fn ll_stmt(e: LlEmit, st: MStmt) {
         if p.proj.size == 0 && e.shadowed(p.local) {
           // The copy was stored; the slot the collector reads too.
           e.store_tagged(pt, val, e.local_addr(p.local), false, e.pa_tbaa)
+        }
+        if p.proj.size == 0 && e.buf_promo > 0 && p.local == e.buf_promo && rv.kind == mrk_use {
+          ll_buf_promo_load(e, val)
         }
       }
     }
@@ -1217,6 +1223,9 @@ fn ll_call(e: LlEmit, st: MStmt) {
   }
   if st.dest >= 0 {
     e.store_local(st.dest, result)
+    if e.buf_promo > 0 && st.dest == e.buf_promo {
+      ll_buf_promo_load(e, result)
+    }
   }
 }
 
@@ -2298,7 +2307,9 @@ fn ll_term(e: LlEmit, t: MTerm) {
       }
     }
     case mtk_return {
-      ll_buf_promo_flush(e)
+      if e.buf_promo > 0 && e.buf_promo <= e.f.nparams {
+        ll_buf_promo_flush(e)
+      }
       ll_arr_promo_flush(e)
       if e.f.has_ret() {
         ty = e.f.locals[0].ty

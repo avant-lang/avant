@@ -1493,8 +1493,8 @@ fn ll_is_dead_clear(f: MFunc, st: MStmt, loc: Int): Bool {
   false
 }
 
-// Promote a push-only Buf parameter's (data, size, cap) fields into local
-// allocas (promoted to CPU registers by mem2reg) across the function. Sound
+// Promote a push-only Buf parameter's (or single unescaped local Buf's)
+// (data, size, cap) fields into local allocas (promoted to CPU registers by
 // when no other local in the function has type Buf, only whitelisted Buf or
 // pure non-collecting runtime calls run, and cand is never otherwise read or
 // written (including dead-slot clears, because ll_buf_promo_flush reloads cand
@@ -1505,20 +1505,63 @@ pub fn ll_buf_promo_plan(e: LlEmit, f: MFunc) {
     return
   }
   cand = -1
+  buf_tmp = -1
+  b0 = -1
+  b1 = -1
   i = 0
   while i < f.locals.size {
     if f.valid_local(i) && ll_is_buf_ty(e, f.locals[i].ty) {
-      if i >= 1 && i <= f.nparams && i < f.nonnull.size && f.nonnull[i] && cand < 0 {
-        cand = i
+      if b0 < 0 {
+        b0 = i
+      } else if b1 < 0 {
+        b1 = i
       } else {
         return
       }
     }
     i += 1
   }
-  if cand < 0 {
+  if b0 <= 0 {
     return
   }
+  if b1 < 0 {
+    if b0 >= 1 && b0 <= f.nparams {
+      if b0 >= f.nonnull.size || !f.nonnull[b0] {
+        return
+      }
+    }
+    cand = b0
+  } else {
+    // Allow a single local Buf initialized via a single-def, single-use temp
+    // from avant_buf_new (the MIR shape for `b = Buf.new(n)`).
+    if b0 <= f.nparams || b1 <= f.nparams {
+      return
+    }
+    // Identify which of b0/b1 is written by avant_buf_new.
+    b0_new = false
+    b1_new = false
+    for blk in f.blocks {
+      for st in blk.stmts {
+        if st.kind == msk_call && st.indirect.is_nil() && st.callee == "avant_buf_new" && st.args.size == 1 {
+          if st.dest == b0 { b0_new = true }
+          if st.dest == b1 { b1_new = true }
+        }
+      }
+    }
+    if b0_new && !b1_new {
+      buf_tmp = b0
+      cand = b1
+    } else if b1_new && !b0_new {
+      buf_tmp = b1
+      cand = b0
+    } else {
+      return
+    }
+  }
+  is_param = cand >= 1 && cand <= f.nparams
+  inits = 0
+  tmp_writes = 0
+  tmp_reads = 0
   pushes = 0
   has_collect = false
   for blk in f.blocks {
@@ -1544,7 +1587,11 @@ pub fn ll_buf_promo_plan(e: LlEmit, f: MFunc) {
         ((cn == "avant_simd_buf_load_u8x16" || cn == "avant_simd_buf_load_u8x32") && st.args.size == 2)
         is_simd_buf = cn.starts_with("avant_simd_buf_") || cn.starts_with("av.std.simd/buf_")
         is_pure_rt = !st.collects && !is_simd_buf && (cn.starts_with("avant_trap_") || cn.starts_with("avant_bytes_read_") || cn == "avant_str_size" || cn == "avant_str_data" || cn == "avant_str_view_test" || cn.starts_with("avant_bits_") || cn.starts_with("avant_simd_") || cn.starts_with("av.std.simd/") || cn.starts_with("avant_array_fill_"))
-        if st.indirect.is_nil() && is_buf_op && ll_op_is_bare_local(st.args[0], cand) && st.dest != cand {
+        if buf_tmp > 0 && st.indirect.is_nil() && cn == "avant_buf_new" && st.args.size == 1 && st.dest == buf_tmp && !ll_args_use_local(st.args, cand) && !ll_args_use_local(st.args, buf_tmp) {
+          tmp_writes += 1
+        } else if st.indirect.is_nil() && !is_param && buf_tmp < 0 && cn == "avant_buf_new" && st.args.size == 1 && st.dest == cand && !ll_args_use_local(st.args, cand) {
+          inits += 1
+        } else if st.indirect.is_nil() && is_buf_op && ll_op_is_bare_local(st.args[0], cand) && st.dest != cand && (buf_tmp < 0 || (st.dest != buf_tmp && !ll_args_use_local(st.args, buf_tmp))) {
           ai = 1
           while ai < st.args.size {
             if ll_op_uses_local(st.args[ai], cand) {
@@ -1555,12 +1602,12 @@ pub fn ll_buf_promo_plan(e: LlEmit, f: MFunc) {
           if cn != "avant_buf_size" && cn != "avant_buf_ensure" && cn != "avant_bytes_ensure" && !cn.starts_with("avant_simd_buf_load_") && !cn.starts_with("av.std.simd/buf_load_") {
             pushes += 1
           }
-        } else if st.indirect.is_nil() && is_pure_rt && st.dest != cand {
-          if ll_args_use_local(st.args, cand) {
+        } else if st.indirect.is_nil() && is_pure_rt && st.dest != cand && (buf_tmp < 0 || st.dest != buf_tmp) {
+          if ll_args_use_local(st.args, cand) || (buf_tmp > 0 && ll_args_use_local(st.args, buf_tmp)) {
             return
           }
-        } else if st.indirect.is_nil() && st.dest != cand {
-          if g = e.m.func(cn), ll_is_pure_leaf(e, g) && !ll_args_use_local(st.args, cand) {
+        } else if st.indirect.is_nil() && st.dest != cand && (buf_tmp < 0 || st.dest != buf_tmp) {
+          if g = e.m.func(cn), ll_is_pure_leaf(e, g) && !ll_args_use_local(st.args, cand) && (buf_tmp < 0 || !ll_args_use_local(st.args, buf_tmp)) {
             continue
           }
           return
@@ -1568,26 +1615,46 @@ pub fn ll_buf_promo_plan(e: LlEmit, f: MFunc) {
           return
         }
       } else {
+        if !is_param && st.kind == msk_assign {
+          if p = st.place, rv = st.rv, p.local == cand && p.proj.size == 0 {
+            if rv.kind == mrk_zero {
+              continue
+            }
+            if buf_tmp > 0 && rv.kind == mrk_use {
+              if a = rv.a, ll_op_is_bare_local(a, buf_tmp) {
+                inits += 1
+                tmp_reads += 1
+                continue
+              }
+            }
+          }
+        }
         if st.dest == cand || ll_place_uses_local(st.place, cand) || ll_rvalue_uses_local(st.rv, cand) {
           return
         }
+        if buf_tmp > 0 && (st.dest == buf_tmp || ll_place_uses_local(st.place, buf_tmp) || ll_rvalue_uses_local(st.rv, buf_tmp)) {
+          return
+        }
         for arg in st.args {
-          if ll_op_uses_local(arg, cand) {
+          if ll_op_uses_local(arg, cand) || (buf_tmp > 0 && ll_op_uses_local(arg, buf_tmp)) {
             return
           }
         }
       }
     }
     if tm = blk.term {
-      if ll_op_uses_local(tm.cond, cand) {
+      if ll_op_uses_local(tm.cond, cand) || (buf_tmp > 0 && ll_op_uses_local(tm.cond, buf_tmp)) {
         return
       }
     }
   }
-  if has_collect && (!e.shadows_on || !f.locals[cand].slot) {
+  if (!is_param || has_collect) && (!e.shadows_on || !f.locals[cand].slot) {
     return
   }
-  if pushes < 2 && !(f.target_features.size > 0 && pushes >= 1) {
+  if !is_param && (inits == 0 || (buf_tmp > 0 && (tmp_writes != 1 || tmp_reads != 1))) {
+    return
+  }
+  if pushes < 1 || (pushes == 1 && f.blocks.size <= 2 && f.target_features.size == 0) {
     return
   }
   e.buf_promo = cand

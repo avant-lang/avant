@@ -20,6 +20,26 @@ fn make_keys_str(n: Int, pad: Int): Array(String) {
   out
 }
 
+fn push_byte_round(n: Int): Int {
+  b = Buf.new(n)
+  i = 0
+  while i < n {
+    b.push_byte(i & 255)
+    i += 1
+  }
+  b.size
+}
+
+fn push_str_round(chunk: String, n: Int): Int {
+  b = Buf.new(16384)
+  i = 0
+  while i < n {
+    b.push_str(chunk)
+    i += 1
+  }
+  b.size
+}
+
 fn run_case(name: String): UInt64 {
   if name == "hash_int_insert" {
     n = 200000
@@ -473,13 +493,7 @@ fn run_case(name: String): UInt64 {
     acc = 0u64
     r = 0
     while r < 50 {
-      b = Buf.new(200000)
-      i = 0
-      while i < 200000 {
-        b.push_byte(i & 255)
-        i += 1
-      }
-      acc = acc &+ b.size.wrap_u64()
+      acc = acc &+ push_byte_round(200000).wrap_u64()
       r += 1
     }
     dt = time.now().unix_ms() - t0
@@ -492,13 +506,7 @@ fn run_case(name: String): UInt64 {
     acc = 0u64
     r = 0
     while r < 200 {
-      b = Buf.new(16384)
-      i = 0
-      while i < 10000 {
-        b.push_str(chunk)
-        i += 1
-      }
-      acc = acc &+ b.size.wrap_u64()
+      acc = acc &+ push_str_round(chunk, 10000).wrap_u64()
       r += 1
     }
     dt = time.now().unix_ms() - t0

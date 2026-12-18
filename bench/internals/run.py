@@ -104,11 +104,14 @@ def main():
         print()
         print(f"### Core Internals: Peak RSS (MB, median of {args.rounds} rounds)")
         print()
-        print("| Case | Avant | C (Clang) | Rust | Go | Crystal |")
-        print("| --- | ---: | ---: | ---: | ---: | ---: |")
+        print("| Case | Avant | C (Clang) | Rust | Go | Crystal | Avant / Lowest RSS |")
+        print("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
         for c in cases:
+            av_r = rss_res[(c, "avant")]
+            best_r = max(1, min((rss_res[(c, l)] for l in LANGS if rss_res[(c, l)] > 0), default=0))
+            ratio_r = av_r / best_r
             row = " | ".join(f"{rss_res[(c,l)]/1024:.1f}" for l in LANGS)
-            print(f"| `{c}` | {row} |")
+            print(f"| `{c}` | {row} | {ratio_r:.2f}× |")
 
         if mismatches:
             print("\nCHECKSUM MISMATCHES:", file=sys.stderr)

@@ -172,10 +172,13 @@ when "str_join"
   dt = (Time.instant - t0).total_milliseconds.to_i64
   puts "ok #{name} #{dt} #{acc}"
 when "str_starts_ends"
-  src = "https://example.com/api/v1/resources/items/12345/details.json"
+  base = ARGV.size > 99 ? ARGV[0] : "https://example.com/api/v1/resources/items/12345/details.json"
+  slot = Pointer(String).malloc(1)
+  slot.value = base
   t0 = Time.instant
   acc = 0_u64
   5_000_000.times do
+    src = slot.value
     acc &+= 1 if src.starts_with?("https://")
     acc &+= 1 if src.ends_with?(".json")
   end

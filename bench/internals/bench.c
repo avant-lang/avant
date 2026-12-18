@@ -557,6 +557,7 @@ int main(int argc, char **argv) {
         memcpy(b + len, (const char *)vchunk, 16);
         len += 16;
       }
+      __asm__ volatile("" : : "r"(b) : "memory");
       acc += len;
       free(b);
     }
@@ -576,6 +577,7 @@ int main(int argc, char **argv) {
                      : snprintf(b + len, 48, "%lld\n", (long long)(i * 1234567));
         len += (size_t)k;
       }
+      __asm__ volatile("" : : "r"(b) : "memory");
       acc += len;
       free(b);
     }
