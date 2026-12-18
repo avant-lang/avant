@@ -4035,7 +4035,7 @@ The useful two: `AVANT_HEAP_MAX_MB` to cap a service, `AVANT_GC_STATS` to see wh
 
 ## C interop
 
-Declare C functions in a `lib` block and call them through its name; the standard library is built this way, on yyjson, PCRE2, zlib, SQLite, OpenSSL, and uSockets.
+Declare C functions in a `lib` block and call them through its name; the standard library uses this for PCRE2, SQLite, OpenSSL, and the built-in runtime helpers.
 
 ```avant
 lib c {
@@ -4442,7 +4442,7 @@ avant run app.av --lib z
 
 A project's own C, and the C a package wraps, can be named once in `avant.toml` instead ([C in a package](#c-in-a-package)).
 
-The C and math libraries need no flag; the standard library's C libraries (yyjson, PCRE2, zlib, a Base64 codec, uSockets, picohttpparser) are compiled into the runtime shipped with `avant`, while SQLite (vendored) and OpenSSL (`std.tls`) are linked on demand.
+The C and math libraries need no flag; the standard library's C libraries (PCRE2, picohttpparser) are compiled into the runtime shipped with `avant`, while SQLite (vendored) and OpenSSL (`std.tls`) are linked on demand.
 
 ### avant bind
 
@@ -4798,9 +4798,9 @@ Each module is imported on its own and links only its own C library: a program t
 
 | Module | Gives you | Stands on |
 | --- | --- | --- |
-| [`std.json`](#stdjson) | `json.Json.parse`, a document to walk, `JsonBuilder` | yyjson |
-| [`std.regex`](#stdregex) | `regex.Regex.compile`, `Match` values, replace and split | PCRE2, and re2c scanners for literal patterns |
-| [`std.http`](#stdhttp) | HTTP server and client (`http.listen`, `http.listen_unix`, `http.get`, `http.serve_workers`), WebSocket server | uSockets and picohttpparser |
+| [`std.json`](#stdjson) | `json.Json.parse`, a document to walk, `JsonBuilder` | pure Avant |
+| [`std.regex`](#stdregex) | `regex.Regex.compile`, `Match` values, replace and split | PCRE2, and built-in DFA/PikeVM scanners for literal patterns |
+| [`std.http`](#stdhttp) | HTTP server and client (`http.listen`, `http.listen_unix`, `http.get`, `http.serve_workers`), WebSocket server | built-in epoll transport and picohttpparser |
 | [`std.ws`](#websocket-client) | the WebSocket client, `ws.connect(url)` | `std.http` |
 | [`std.tls`](#stdtls) | TLS client and server (`tls.connect`, `tls.listen`), TCP + STARTTLS, HTTPS, and WSS | system OpenSSL (`-lssl -lcrypto`), linked on demand |
 | [`std.sqlite`](#stdsqlite) | embedded SQLite database (`sqlite.open`, prepared statements, transactions) | vendored SQLite 3.54.1 amalgamation, linked on demand |
@@ -4923,7 +4923,7 @@ fn main {
 
 | Call | Parameters | Result | Errors | Note |
 | --- | --- | --- | --- | --- |
-| `json.Json.parse(text, max_depth = 256, max_bytes: Int? = nil, max_entries: Int? = nil)` | `text: String`; the limits (below) | `Json \| JsonError` | a `JsonError` says what yyjson found and where: `invalid JSON at byte 7: trailing comma is not allowed`, with the byte offset in `e.offset`, an `Int?` (`nil` when there is none); a limit passed is a `JsonError` naming it; a limit below 1 traps | |
+| `json.Json.parse(text, max_depth = 256, max_bytes: Int? = nil, max_entries: Int? = nil)` | `text: String`; the limits (below) | `Json \| JsonError` | a `JsonError` says what the parser found and where: `invalid JSON at byte 7: trailing comma is not allowed`, with the byte offset in `e.offset`, an `Int?` (`nil` when there is none); a limit passed is a `JsonError` naming it; a limit below 1 traps | |
 | `get(key)`, `at(index)`, `first` | `key: String`, `index: Int` | `Json?`: a member by name; an array's element or an object's member value by position | `nil` when there is none, and on a value that is neither an array nor an object | on an object `at(i)` is member `i`'s value in the document's order, a repeated name too, and `key_at(i)` its name |
 | `len` | — | `Int`: the number of members or elements | — | |
 | `key_at(index)` | `index: Int` | `String?`: a member's key | `nil` when there is none | it walks from the first member: to read every member, `members` |
@@ -4941,7 +4941,7 @@ fn main {
 
 | Limit | Default | Refuses |
 | --- | --- | --- |
-| `max_depth` | `256` | arrays and objects nested deeper (the root's depth is 1): `JSON nested deeper than max_depth 256 at byte 4100`, `e.offset` the bracket's; checked by the reader as it goes, an increment and a compare per array or object (yyjson has no limit of its own; a document a million brackets deep used to parse, and any walk by recursion ran out of stack on it) |
+| `max_depth` | `256` | arrays and objects nested deeper (the root's depth is 1): `JSON nested deeper than max_depth 256 at byte 4100`, `e.offset` the bracket's; checked by the reader as it goes, an increment and a compare per array or object, so a document a million brackets deep is refused before recursive walks can exhaust the stack |
 | `max_bytes` | none | a longer text, before anything is allocated: `JSON text of 70000 bytes is over max_bytes 65536` |
 | `max_entries` | none | a document of more values, each array, object, member's name and scalar counted once: `JSON document of 1200 values is over max_entries 1000` |
 
@@ -4999,11 +4999,11 @@ Compiling it prints `re2c: pattern stays on PCRE2 (...)` on stderr (**Two engine
 
 **After close.** Any operation on a closed `Regex` traps (`avant runtime: regex.Regex used after close`), never "no match", as do a `Match`'s named groups and groups past the third (read from the pattern). A `Regex` that is dropped without `close` keeps its compiled pattern until the program ends (it does not register an automatic finalizer), but not its place in the cache: compiling new patterns stays cached.
 
-**Limits.** Each `Regex` has its own, set at `compile` (`regex.Regex.compile(p, match_limit: 100000, heap_limit: 1 << 20)`): `match_limit` bounds the backtracking steps of one match (the default, ten million, is reached in about 40 ms by `(a+)+$` on the JIT), `depth_limit` the interpreter's backtracking depth, and `heap_limit` the bytes one deep match may take (256 MiB by default: the JIT's larger stack and the interpreter's frames). Deep nesting alone (a group repeated many thousands of times) is not a failure: a larger stack, then PCRE2's interpreter, answers it within `heap_limit`. A limit past what PCRE2 holds (32 bits; `heap_limit` in KiB) is the largest it holds. A literal pattern on re2c's scanner never backtracks; its `count` runs on PCRE2 and keeps the limits. A pattern may have any number of groups PCRE2 accepts.
+**Limits.** Each `Regex` has its own, set at `compile` (`regex.Regex.compile(p, match_limit: 100000, heap_limit: 1 << 20)`): `match_limit` bounds the backtracking steps of one match (the default, ten million, is reached in about 40 ms by `(a+)+$` on the JIT), `depth_limit` the interpreter's backtracking depth, and `heap_limit` the bytes one deep match may take (256 MiB by default: the JIT's larger stack and the interpreter's frames). Deep nesting alone (a group repeated many thousands of times) is not a failure: a larger stack, then PCRE2's interpreter, answers it within `heap_limit`. A limit past what PCRE2 holds (32 bits; `heap_limit` in KiB) is the largest it holds. A literal pattern on the built-in DFA scanner never backtracks; its `count` runs on the runtime literal prefilter or PCRE2 and keeps the limits. A pattern may have any number of groups PCRE2 accepts.
 
 **At a limit a match is never "no match"**: `find`, `count`, `replace`, `split` and `matches` trap with the operation and PCRE2's reason (`avant runtime: regex.Regex.replace: match limit exceeded (PCRE2 error -47)`), and their `try_` twins (`try_find`, `try_count`, `try_replace`, `try_replace_into`, `try_split`, `try_matches`) return a `RegexError`. Server code, and any code that matches a pattern or a text from outside, sets the limits and uses the `try_` forms: one request must not end the program.
 
-**Two engines.** re2c compiles a string-literal pattern with at most one capture group and no named groups to a native scanner. Any other pattern runs on PCRE2's JIT, except a pattern whose compiled form is larger than 4 KiB or that holds a lookaround assertion under a repeat (`(?=a)+`, `(?:(?!x).)*`): PCRE2's interpreter matches those, with the same answers and limits, because the JIT's compile time grows faster than such patterns (a 22-byte one took 2.7 s), so a pattern from outside the program cannot hold `compile` for long. A literal one (with a literal `caseless`, if given) gets a note on stderr, so `avant run`'s stdout stays the program's. Both ship inside the release. Without a `re2c` binary literal patterns run on PCRE2 too; `AVANT_RE2C` names another binary. PCRE2 backtracks: adversarial patterns and texts can be catastrophic.
+**Two engines.** The compiler's built-in DFA/PikeVM scanner generator compiles a string-literal pattern with at most one capture group and no named groups directly to native C (no external `re2c` binary required). Any other pattern runs on PCRE2's JIT, except a pattern whose compiled form is larger than 4 KiB or that holds a lookaround assertion under a repeat (`(?=a)+`, `(?:(?!x).)*`): PCRE2's interpreter matches those, with the same answers and limits, because the JIT's compile time grows faster than such patterns (a 22-byte one took 2.7 s), so a pattern from outside the program cannot hold `compile` for long. A literal one (with a literal `caseless`, if given) that falls back gets a note on stderr, so `avant run`'s stdout stays the program's. PCRE2 backtracks: adversarial patterns and texts can be catastrophic.
 
 ### std.http
 
@@ -5093,7 +5093,7 @@ fn main {
 | `max_connections(n)`: the open connections | 10000, at most the file-descriptor limit less 64 and 8 a loop | the loop's longest idle connection is closed; with none idle, the new one |
 | `shutdown_timeout(ms)`: how long `close` waits for what it left to finish (an answer being sent, a WebSocket's closing handshake) | 30000 ms | those connections are closed and `serve` returns |
 | `websocket_idle_timeout(ms)`: how long a WebSocket connection may receive nothing before it is pinged, counted as `idle_timeout` (at most 14280000) | 30000 ms | a ping; a pong or anything else starts it again; when it passes again with nothing received, the connection is closed (1006 to its close handler) |
-| `idle_timeout(ms)`: how long an HTTP connection may stay idle, no request bytes in and no answer bytes out (at most 14280000) | 30000 ms | the connection is closed, no earlier than `ms` and less than 8 s after it (uSockets counts in 4-second ticks; past 952000 ms in minutes, less than 2 minutes after) |
+| `idle_timeout(ms)`: how long an HTTP connection may stay idle, no request bytes in and no answer bytes out (at most 14280000) | 30000 ms | the connection is closed, no earlier than `ms` and less than 8 s after it (the event loop counts in 4-second ticks; past 952000 ms in minutes, less than 2 minutes after) |
 
 <!-- check: compile -->
 ```avant
@@ -6251,7 +6251,7 @@ Run-time failures are [traps](#traps).
 
 ### Temporary files
 
-`compile`, `run`, `test`, `fetch` and `bind` keep every intermediate file (IR, objects, logs, test binaries) in one private directory, `avant-XXXXXX` under `$TMPDIR` (or `/tmp`), removed when the command exits, also on an error, Ctrl-C, `SIGTERM`, `SIGHUP`, a closed pipe (`SIGPIPE`, as in `avant test | head`) or a crash (`SIGSEGV`, `SIGBUS`, `SIGFPE`, `SIGILL`, `SIGABRT`), the process still dying by the signal; only `kill -9` leaves it behind. The tools the compiler runs (`cc`, `re2c`, `git`) and the programs `run` and `test` start get it as their `TMPDIR`.
+`compile`, `run`, `test`, `fetch` and `bind` keep every intermediate file (IR, objects, logs, test binaries) in one private directory, `avant-XXXXXX` under `$TMPDIR` (or `/tmp`), removed when the command exits, also on an error, Ctrl-C, `SIGTERM`, `SIGHUP`, a closed pipe (`SIGPIPE`, as in `avant test | head`) or a crash (`SIGSEGV`, `SIGBUS`, `SIGFPE`, `SIGILL`, `SIGABRT`), the process still dying by the signal; only `kill -9` leaves it behind. The tools the compiler runs (`cc`, `git`) and the programs `run` and `test` start get it as their `TMPDIR`.
 
 `--keep-tmp` keeps the directory for debugging and prints its path. A program run on its own keeps its directory with `AVANT_KEEP_TMP=1`.
 
@@ -6265,7 +6265,6 @@ Run-time failures are [traps](#traps).
 | `AVANT_KEEP_TMP=1` | a program keeps its temporary directory (`--keep-tmp` sets it for the processes a command starts) |
 | `AVANT_COMPILER` | the compiler that `run_golden` and `rejects` use in tests ([Golden files](#golden-files)); `avant test` passes a value you exported to the tests as it is, and its own path when there is none |
 | `AVANT_ROOT` | another place to find the runtime and the standard library, instead of beside the `avant` binary |
-| `AVANT_RE2C` | another `re2c` binary for regex literals |
 | `CC` | the C compiler (a path) that links a program and compiles its C, instead of `cc`; any linker works (GNU ld, mold, lld), since the compiler links the runtime's hot thread-locals' object last, and a program linked another way that misplaces them stops before `main` with a message |
 | `AVANT_VERIFY=1` | the verify mode: a compile also runs the compiler's verifier on the final MIR and LLVM's verifier on the generated IR, and refuses a program either rejects with its message (a compiler defect); `avant test` turns it on for what it compiles and runs |
 | `AVANT_HEAP_MAX_MB`, `AVANT_GC_STATS`, ... | the collector, read by your program ([Collector settings](#collector-settings)) |
@@ -6321,7 +6320,7 @@ What is missing, also said beside each feature it limits. **Decided**: designed,
 
 ## Benchmarks
 
-One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.77.0 `--release --cpu=v3` on 2026-12-16 (the other languages' LangArena runs 2026-11-14; other HTTP/WS/GC reference rows 2026-12-02); peak memory is `ru_maxrss`.
+One server (AMD EPYC 7351P, boost off at 2.4 GHz), Avant 0.79.0 `--release --cpu=v3` on 2026-12-17 (the other languages' LangArena runs 2026-11-14; other HTTP/WS/GC reference rows 2026-12-02); peak memory is `ru_maxrss`.
 
 How each number was taken, the per-task tables, where Avant loses, standard library (`std.sqlite`, `std.tls`) benchmarks, and every note: [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -6329,31 +6328,31 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Language | 50 tasks (s) | Average peak memory | time × Avant | peak memory × Avant | time, geometric mean × Avant |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Avant | **80.696** | 24.2 MB | 1.00× | 1.00× | 1.00× |
-| C (Clang) | 138.008 | **23.0 MB** | 1.71× | 0.95× | 1.77× |
-| C (GCC) | 143.231 | 23.0 MB | 1.77× | 0.95× | 1.83× |
-| Rust | 137.709 | 29.3 MB | 1.71× | 1.21× | 1.80× |
-| Crystal | 194.527 | 65.2 MB | 2.41× | 2.69× | 2.72× |
-| Go | 311.401 | 62.8 MB | 3.86× | 2.59× | 3.31× |
+| Avant | **80.829** | 24.4 MB | 1.00× | 1.00× | 1.00× |
+| C (Clang) | 138.008 | **23.0 MB** | 1.71× | 0.94× | 1.75× |
+| C (GCC) | 143.231 | 23.0 MB | 1.77× | 0.94× | 1.82× |
+| Rust | 137.709 | 29.3 MB | 1.70× | 1.20× | 1.78× |
+| Crystal | 194.527 | 65.2 MB | 2.41× | 2.68× | 2.69× |
+| Go | 311.401 | 62.8 MB | 3.85× | 2.58× | 3.27× |
 
 ### The second half (52 additional tasks)
 
-52 held-out tasks covering services, large long-lived heaps, indexes, databases, text/UTF-8, serialization, interpreters, simulation, media, and concurrency (Avant 0.77.0 on 2026-12-16, reference languages on 2026-12-15, median of 3 rounds; per-task table and combined 102-task totals in [BENCHMARKS.md](BENCHMARKS.md#the-second-half-52-additional-tasks)).
+52 held-out tasks covering services, large long-lived heaps, indexes, databases, text/UTF-8, serialization, interpreters, simulation, media, and concurrency (Avant 0.79.0 on 2026-12-17, reference languages on 2026-12-15, median of 3 rounds; per-task table and combined 102-task totals in [BENCHMARKS.md](BENCHMARKS.md#the-second-half-52-additional-tasks)).
 
 | Language | 52 tasks (s) | Average peak memory | time × Avant | peak memory × Avant | time, geometric mean × Avant | Combined 102 tasks (s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Avant | **84.235** | 44.4 MB | 1.00× | 1.00× | 1.00× | **164.931** |
-| C (Clang) | 89.566 | 40.5 MB | 1.06× | 0.91× | 1.03× | 227.574 |
-| Rust | 89.639 | **38.0 MB** | 1.06× | 0.86× | 1.02× | 227.348 |
-| C (GCC) | 91.268 | 40.5 MB | 1.08× | 0.91× | 1.05× | 234.499 |
-| Crystal | 116.457 | 56.4 MB | 1.38× | 1.27× | 1.33× | 310.984 |
-| Go | 121.751 | 54.2 MB | 1.45× | 1.22× | 1.36× | 433.152 |
+| Avant | **83.351** | 44.4 MB | 1.00× | 1.00× | 1.00× | **164.180** |
+| C (Clang) | 89.566 | 40.5 MB | 1.07× | 0.91× | 1.04× | 227.574 |
+| Rust | 89.639 | **38.0 MB** | 1.08× | 0.85× | 1.03× | 227.348 |
+| C (GCC) | 91.268 | 40.5 MB | 1.09× | 0.91× | 1.06× | 234.499 |
+| Crystal | 116.457 | 56.4 MB | 1.40× | 1.27× | 1.34× | 310.984 |
+| Go | 121.751 | 54.2 MB | 1.46× | 1.22× | 1.37× | 433.152 |
 
 ### HTTP servers
 
 | Server | No pipelining (requests per second) | Peak memory | 16 pipelined (requests per second) | Peak memory |
 | --- | ---: | ---: | ---: | ---: |
-| Avant (`std.http`) | 348,867 | 3.8 MB | **4,169,783** | 4.2 MB |
+| Avant (`std.http`) | 350,838 | 3.8 MB | **4,132,818** | 4.2 MB |
 | C (h2o) | 339,779 | 9.6 MB | 1,601,605 | 10.7 MB |
 | Rust (std, thread per connection) | 345,557 | 7.0 MB | 1,730,916 | 19.1 MB |
 | Rust (hyper) | **352,456** | 13.1 MB | 3,948,764 | 29.1 MB |
@@ -6366,7 +6365,7 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 | Server | Messages per second | Peak memory |
 | --- | ---: | ---: |
-| Avant (`std.http`) | 78,054 | 5.1 MB |
+| Avant (`std.http`) | 77,093 | 5.4 MB |
 | C (h2o) | 71,798 | 9.0 MB |
 | Rust (std, thread per connection) | **88,843** | 2.6 MB |
 | Go (`net/http`) | 53,492 | 11.4 MB |
@@ -6374,7 +6373,7 @@ How each number was taken, the per-task tables, where Avant loses, standard libr
 
 ### Garbage collector
 
-Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`, 2026-12-16, release 0.77.0), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 7 runs, the whole machine.
+Valk's collector suite (`bench/valk-gc/`), as Valk ships it for Valk, Go, D and C#, with Avant (`--release`, 2026-12-17, release 0.79.0), Crystal and Java ported: seven scenarios in one process, each scenario's own time, the median of 7 runs, the whole machine.
 
 | Language | 1 short-lived (ms) | 2 stable collects (ms) | 3 build chain (ms) | 4 free chain (ms) | 5 mutate links (ms) | 6 churn + live (ms) | 7 tree churn (ms) | whole process (s) | peak memory (MB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -6430,7 +6429,7 @@ Running it again updates in place. It refuses, with a message, anything but Linu
 
 ### Manual install
 
-Download `avant-linux-x86_64.tar.gz` from [Releases](https://github.com/avant-lang/avant/releases), extract it anywhere, and put the `avant-linux-x86_64` directory on your `PATH`. Keep its files together: the compiler finds `re2c`, the standard library and the runtime beside itself. `avant version` prints the release and commit, from the archive's `versions.txt`.
+Download `avant-linux-x86_64.tar.gz` from [Releases](https://github.com/avant-lang/avant/releases), extract it anywhere, and put the `avant-linux-x86_64` directory on your `PATH`. Keep its files together: the compiler finds the standard library and the runtime beside itself. `avant version` prints the release and commit, from the archive's `versions.txt`.
 
 ### Requirements
 
@@ -6441,7 +6440,7 @@ Download `avant-linux-x86_64.tar.gz` from [Releases](https://github.com/avant-la
 | `git` | `avant fetch` only | |
 | libclang 20 | `avant bind` only | `sudo apt install libclang1-20` |
 
-Nothing else, and no environment variable. The archive holds `avant` with LLVM 22 linked in (it links with `cc`), `re2c`, `avant-bind`, the standard library, the runtime with PCRE2, zlib and the other C libraries inside, `examples/` (the runnable programs this page points to), `versions.txt` (what `avant version` prints), Avant's `LICENSE`, and `third_party/` with those C libraries' notices and licenses.
+Nothing else, and no environment variable. The archive holds `avant` with LLVM 22 linked in (it links with `cc`), `avant-bind`, the standard library, the runtime with PCRE2 and the other C libraries inside, `examples/` (the runnable programs this page points to), `versions.txt` (what `avant version` prints), Avant's `LICENSE`, and `third_party/` with those C libraries' notices and licenses.
 
 ## Contributing
 

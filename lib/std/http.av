@@ -60,6 +60,7 @@ lib httpc {
   fun avant_ws_send_text_bytes_direct(handle: Ptr(Void), id: Int, data: Bytes): Int
   fun avant_ws_send_bytes_direct(handle: Ptr(Void), id: Int, data: Bytes): Int
   fun avant_ws_close_direct(handle: Ptr(Void), id: Int, code: Int, reason: String): Int
+  fun avant_ws_event_meta(ev: Ptr(Void)): Int
   fun avant_ws_event_kind(ev: Ptr(Void)): Int
   fun avant_ws_event_conn_id(ev: Ptr(Void)): Int
   fun avant_ws_event_route(ev: Ptr(Void)): Int
@@ -892,19 +893,15 @@ fn timer_dispatch(state: HttpState, raw: Ptr(Void)) {
 // upgrade time instead. The first getter is the collector's heap-goal
 // boundary for the message path, as avant_http_req_route is a batch's.
 fn ws_dispatch(state: HttpState, raw: Ptr(Void)) {
-  kind = httpc.avant_ws_event_kind(raw)
+  meta = httpc.avant_ws_event_meta(raw)
+  kind = meta & 3
   wid = httpc.avant_ws_event_conn_id(raw)
   whandle = httpc.avant_ws_event_conn(raw)
   conn = WsConn { conn_id: wid, handle: whandle }
   if kind == 1 {
-    // The route walk is inlined here rather than called as an
-    // HttpState method: each Avant call is a collector frame entry, and
-    // this path runs once per message. The first route comes from the
-    // connection's own C record (set at the upgrade), the rest by each
-    // route's next: no path is compared.
-    i = httpc.avant_ws_event_route(raw)
+    i = (meta >> 3) - 1
     if i >= 0 {
-      is_text = httpc.avant_ws_event_is_text(raw) != 0
+      is_text = (meta & 4) != 0
       data = httpc.avant_ws_event_data(raw)
       msg = WsMessage { is_text: is_text, body: data }
       while i >= 0 {

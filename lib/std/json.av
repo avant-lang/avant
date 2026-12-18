@@ -1,47 +1,6 @@
-lib jsonc {
-  fun avant_json_parse(text: String, max_depth: Int, max_bytes: Int, max_entries: Int): Ptr(Void)
-  fun avant_json_take_status: Int
-  fun avant_json_take_pool: Bytes
-  fun avant_json_root(doc: Ptr(Void)): Ptr(Void)
-  fun avant_json_kind(node: Ptr(Void)): Int
-  fun avant_json_get(node: Ptr(Void), key: String): Ptr(Void)?
-  fun avant_json_at(node: Ptr(Void), index: Int): Ptr(Void)?
-  fun avant_json_first(node: Ptr(Void)): Ptr(Void)?
-  fun avant_json_next(node: Ptr(Void)): Ptr(Void)?
-  fun avant_json_first_key(node: Ptr(Void)): Ptr(Void)?
-  fun avant_json_obj_size(node: Ptr(Void)): Int
-  fun avant_json_arr_size(node: Ptr(Void)): Int
-  fun avant_json_len(node: Ptr(Void)): Int
-  fun avant_json_as_int(node: Ptr(Void)): Int
-  fun avant_json_obj_int(node: Ptr(Void), key: String): Int
-  fun avant_json_as_f64(node: Ptr(Void)): Float64
-  fun avant_json_obj_f64(node: Ptr(Void), key: String): Float64
-  fun avant_json_as_bool(node: Ptr(Void)): Int
-  fun avant_json_obj_bool(node: Ptr(Void), key: String): Int
-  fun avant_json_as_str(node: Ptr(Void)): String?
-  fun avant_json_obj_str(node: Ptr(Void), key: String): String?
-  fun avant_json_key_at(node: Ptr(Void), index: Int): String?
-  fun avant_json_name(node: Ptr(Void)): String
-  fun avant_json_text(node: Ptr(Void)): String
-  fun avant_json_error_text: String
-  fun avant_json_error_offset: Int
-  fun avant_json_error_count: Int
-  fun avant_json_error_limit: Int
-  fun avant_json_write_str(buf: Buf, s: String)
-  fun avant_json_write_f64(buf: Buf, v: Float64): Int
-  fun avant_json_ord_begin(node: Ptr(Void)): Int
-  fun avant_json_ord_get(node: Ptr(Void), key: String): Ptr(Void)?
-  fun avant_json_ord_int(node: Ptr(Void), key: String): Int
-  fun avant_json_ord_f64(node: Ptr(Void), key: String): Float64
-  fun avant_json_ord_bool(node: Ptr(Void), key: String): Int
-  fun avant_json_ord_str(node: Ptr(Void), key: String): String?
-  fun avant_json_ord_mark(node: Ptr(Void)): Ptr(Void)
-  fun avant_json_ord_resume(node: Ptr(Void), cur: Ptr(Void))
-}
+import std.simd
 
-// What a JSON value is: Json.kind and JsonValue.kind. The values are
-// the runtime's codes (avant_json_kind), whose 0 is "no value": a
-// Json always holds one.
+// What a JSON value is: Json.kind and JsonValue.kind.
 pub enum JsonKind {
   null = 1
   bool
@@ -52,9 +11,9 @@ pub enum JsonKind {
   obj
 }
 
-// A document that does not parse: the message says what yyjson found
-// and where ("invalid JSON at byte 7: unexpected character"); offset is
-// that byte offset, nil when the error has none.
+// A document that does not parse: the message says what failed and where
+// ("invalid JSON at byte 7: unexpected character"); offset is that byte
+// offset, nil when the error has none.
 pub class JsonError: Error {
   pub message: String
   pub offset: Int? = nil
@@ -63,14 +22,6 @@ pub class JsonError: Error {
     self.message = message
     self.offset = offset
   }
-}
-
-fn json_error(code: Int): JsonError {
-  if code == 1 {
-    off = jsonc.avant_json_error_offset().to_i()
-    return JsonError.new("invalid JSON at byte ${off}: ${jsonc.avant_json_error_text()}", off)
-  }
-  limit_error(code)
 }
 
 // A JSON value copied out of its document (Json.to_value). An object's
@@ -91,24 +42,1153 @@ pub class JsonValue {
   }
 }
 
+// --- Flat-tape representation ---
+// Low 3 bits (tag = w & 7):
+//   1 = null (1 slot)
+//   2 = false (1 slot)
+//   3 = true (1 slot)
+//   4 = integer:
+//       (w & 8) == 0   -> inline signed 60-bit Int: w >> 4 (1 slot)
+//       (w & 24) == 8  -> full signed Int in tape[idx + 1] (2 slots)
+//       (w & 24) == 24 -> unsigned UInt64 in [2^63, 2^64-1] in tape[idx + 1] (2 slots)
+//   5 = float: IEEE-754 Float64 bits in tape[idx + 1] (2 slots)
+//   6 = string (bit 3 == has_escape):
+//       (w & 16) == 0  -> 1 slot: off = (w >> 32) & 0xffffffff, len = (w >> 5) & 0x7ffffff
+//       (w & 16) == 16 -> 2 slots: len = (w >> 5) & 0x7fffffff, off = tape[idx + 1]
+//   7 = container (bit 3 == is_obj): 2-slot header:
+//       slot 0: tag | (is_obj << 3) | (end_idx << 4)
+//       slot 1: count (element or member count)
+
+const j_pow10 = [
+  1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+  1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+]
+const j_hex_digits = "0123456789abcdef".bytes
+const j_short_str_max = 134217727
+
+fn j_push_str_tok(tape: Array(Int), off: Int, len: Int, escaped: Bool) {
+  esc_bit = if escaped { 8 } else { 0 }
+  if len <= j_short_str_max && off <= 0xffffffff {
+    tape.push(6 | esc_bit | (len << 5) | (off << 32))
+  } else {
+    tape.push(22 | esc_bit | (len << 5))
+    tape.push(off)
+  }
+}
+
+fn j_str_off(tape: Array(Int), idx: Int): Int {
+  w = tape[idx]
+  if (w & 16) == 0 {
+    return (w >> 32) & 0xffffffff
+  }
+  tape[idx &+ 1]
+}
+
+fn j_str_len(tape: Array(Int), idx: Int): Int {
+  w = tape[idx]
+  if (w & 16) == 0 {
+    return (w >> 5) & 0x7ffffff
+  }
+  (w >> 5) & 0x7fffffff
+}
+
+fn j_kind(tape: Array(Int), idx: Int): Int {
+  w = tape[idx]
+  t = w & 7
+  if t == 1 { return 1 }
+  if t == 2 || t == 3 { return 2 }
+  if t == 4 { return 3 }
+  if t == 5 { return 4 }
+  if t == 6 { return 5 }
+  if (w & 8) != 0 { return 7 }
+  6
+}
+
+fn j_next(tape: Array(Int), idx: Int): Int {
+  w = tape[idx]
+  t = w & 7
+  if t <= 3 { return idx &+ 1 }
+  if t == 4 { return if (w & 8) == 0 { idx &+ 1 } else { idx &+ 2 } }
+  if t == 5 { return idx &+ 2 }
+  if t == 6 { return if (w & 16) == 0 { idx &+ 1 } else { idx &+ 2 } }
+  w >> 4
+}
+
+fn j_len(tape: Array(Int), idx: Int): Int {
+  if (tape[idx] & 7) != 7 { return 0 }
+  tape[idx &+ 1]
+}
+
+fn j_arr_size(tape: Array(Int), idx: Int): Int {
+  w = tape[idx]
+  if (w & 15) != 7 { return -1 }
+  tape[idx &+ 1]
+}
+
+fn j_obj_size(tape: Array(Int), idx: Int): Int {
+  w = tape[idx]
+  if (w & 15) != 15 { return -1 }
+  tape[idx &+ 1]
+}
+
+fn j_first(tape: Array(Int), idx: Int): Int {
+  w = tape[idx]
+  if (w & 7) != 7 || tape[idx &+ 1] <= 0 { return -1 }
+  if (w & 8) != 0 {
+    return j_next(tape, idx &+ 2)
+  }
+  idx &+ 2
+}
+
+fn j_first_key(tape: Array(Int), idx: Int): Int {
+  if (tape[idx] & 15) != 15 || tape[idx &+ 1] <= 0 { return -1 }
+  idx &+ 2
+}
+
+fn j_hex_val(c: Int): Int {
+  if c >= 48 && c <= 57 { return c &- 48 }
+  if c >= 97 && c <= 102 { return c &- 87 }
+  if c >= 65 && c <= 70 { return c &- 55 }
+  -1
+}
+
+fn j_push_utf8(dst: Buf, cp: Int) {
+  if cp < 0x80 {
+    dst.push_byte(cp)
+  } else if cp < 0x800 {
+    dst.push_byte(0xc0 | (cp >> 6))
+    dst.push_byte(0x80 | (cp & 0x3f))
+  } else if cp < 0x10000 {
+    dst.push_byte(0xe0 | (cp >> 12))
+    dst.push_byte(0x80 | ((cp >> 6) & 0x3f))
+    dst.push_byte(0x80 | (cp & 0x3f))
+  } else {
+    dst.push_byte(0xf0 | (cp >> 18))
+    dst.push_byte(0x80 | ((cp >> 12) & 0x3f))
+    dst.push_byte(0x80 | ((cp >> 6) & 0x3f))
+    dst.push_byte(0x80 | (cp & 0x3f))
+  }
+}
+
+fn j_unescape(b: Bytes, off: Int, len: Int): String {
+  dst = Buf.new(len)
+  p = off
+  stop = off &+ len
+  while p < stop {
+    c = b[p]
+    if c != 92 {
+      run = p
+      p = p &+ 1
+      while p < stop && b[p] != 92 { p = p &+ 1 }
+      dst.push_slice(b, run, p)
+      continue
+    }
+    p = p &+ 1
+    e = b[p]
+    p = p &+ 1
+    if e == 34 || e == 92 || e == 47 {
+      dst.push_byte(e)
+    } else if e == 98 {
+      dst.push_byte(8)
+    } else if e == 102 {
+      dst.push_byte(12)
+    } else if e == 110 {
+      dst.push_byte(10)
+    } else if e == 114 {
+      dst.push_byte(13)
+    } else if e == 116 {
+      dst.push_byte(9)
+    } else {
+      // \uXXXX (already validated, including surrogate pairs)
+      u1 = (j_hex_val(b[p]) << 12) | (j_hex_val(b[p &+ 1]) << 8) | (j_hex_val(b[p &+ 2]) << 4) | j_hex_val(b[p &+ 3])
+      p = p &+ 4
+      if u1 >= 0xd800 && u1 <= 0xdbff {
+        u2 = (j_hex_val(b[p &+ 2]) << 12) | (j_hex_val(b[p &+ 3]) << 8) | (j_hex_val(b[p &+ 4]) << 4) | j_hex_val(b[p &+ 5])
+        p = p &+ 6
+        j_push_utf8(dst, 0x10000 &+ ((u1 &- 0xd800) << 10) &+ (u2 &- 0xdc00))
+      } else {
+        j_push_utf8(dst, u1)
+      }
+    }
+  }
+  dst.to_s()
+}
+
+fn j_read_str(src: String, tape: Array(Int), idx: Int): String {
+  w = tape[idx]
+  off = j_str_off(tape, idx)
+  len = j_str_len(tape, idx)
+  if (w & 8) == 0 {
+    return src.slice(off, off &+ len)
+  }
+  j_unescape(src.bytes, off, len)
+}
+
+fn j_key_eq(src: String, b: Bytes, tape: Array(Int), kidx: Int, kb: Bytes): Bool {
+  w = tape[kidx]
+  off = j_str_off(tape, kidx)
+  len = j_str_len(tape, kidx)
+  if (w & 8) == 0 {
+    kn = kb.size
+    if len != kn { return false }
+    i = 0
+    while i &+ 8 <= kn {
+      if b.read_u64_le(off &+ i) != kb.read_u64_le(i) { return false }
+      i = i &+ 8
+    }
+    while i < kn {
+      if b[off &+ i] != kb[i] { return false }
+      i = i &+ 1
+    }
+    return true
+  }
+  j_unescape(b, off, len).bytes == kb
+}
+
+fn j_get(src: String, tape: Array(Int), obj_idx: Int, key: String): Int {
+  w = tape[obj_idx]
+  if (w & 15) != 15 { return -1 }
+  end_idx = w >> 4
+  b = src.bytes
+  kb = key.bytes
+  k = obj_idx &+ 2
+  while k < end_idx {
+    v = j_next(tape, k)
+    if j_key_eq(src, b, tape, k, kb) {
+      return v
+    }
+    k = j_next(tape, v)
+  }
+  -1
+}
+
+fn j_at(tape: Array(Int), idx: Int, i: Int): Int {
+  w = tape[idx]
+  if (w & 7) != 7 || i < 0 || i >= tape[idx &+ 1] { return -1 }
+  is_obj = (w & 8) != 0
+  cur = idx &+ 2
+  at = 0
+  while at < i {
+    cur = j_next(tape, cur)
+    if is_obj { cur = j_next(tape, cur) }
+    at = at &+ 1
+  }
+  if is_obj { j_next(tape, cur) } else { cur }
+}
+
+fn j_key_at(src: String, tape: Array(Int), idx: Int, i: Int): String? {
+  w = tape[idx]
+  if (w & 15) != 15 || i < 0 || i >= tape[idx &+ 1] { return nil }
+  cur = idx &+ 2
+  at = 0
+  while at < i {
+    cur = j_next(tape, j_next(tape, cur))
+    at = at &+ 1
+  }
+  j_read_str(src, tape, cur)
+}
+
+fn j_as_int(tape: Array(Int), idx: Int): Int? {
+  w = tape[idx]
+  if (w & 7) != 4 { return nil }
+  if (w & 8) == 0 { return w >> 4 }
+  if (w & 16) == 0 { return tape[idx &+ 1] }
+  nil
+}
+
+fn j_as_f64(tape: Array(Int), idx: Int): Float64? {
+  w = tape[idx]
+  t = w & 7
+  if t == 5 { return Float64.from_bits(tape[idx &+ 1].wrap_u64()) }
+  if t == 4 {
+    if (w & 8) == 0 { return (w >> 4).to_f() }
+    if (w & 16) == 0 { return tape[idx &+ 1].to_f() }
+    return tape[idx &+ 1].wrap_u64().to_f()
+  }
+  nil
+}
+
+fn j_as_bool(tape: Array(Int), idx: Int): Bool? {
+  t = tape[idx] & 7
+  if t == 2 { return false }
+  if t == 3 { return true }
+  nil
+}
+
+fn j_as_str(src: String, tape: Array(Int), idx: Int): String? {
+  if (tape[idx] & 7) != 6 { return nil }
+  j_read_str(src, tape, idx)
+}
+
+// Local ordered-read cursor used by compiler-generated typed struct decoders.
+class JsonOrd {
+  cur: Int
+  end: Int
+  obj: Int
+
+  fn initialize(self.cur, self.end, self.obj) { }
+}
+
+fn j_ord_new(tape: Array(Int), obj_idx: Int): JsonOrd {
+  JsonOrd.new(obj_idx &+ 2, tape[obj_idx] >> 4, obj_idx)
+}
+
+fn j_ord_get(src: String, tape: Array(Int), ord: JsonOrd, key: String): Int {
+  b = src.bytes
+  kb = key.bytes
+  if ord.cur < ord.end {
+    k = ord.cur
+    if j_key_eq(src, b, tape, k, kb) {
+      v = j_next(tape, k)
+      ord.cur = j_next(tape, v)
+      return v
+    }
+  }
+  j_get(src, tape, ord.obj, key)
+}
+
+// --- Parser (RFC 8259 + UTF-8 + SIMD string scan) ---
+
+fn j_skip_ws(b: Bytes, pos: Int, n: Int): Int {
+  p = pos
+  while p < n {
+    c = b[p]
+    if c != 32 && c != 10 && c != 13 && c != 9 { return p }
+    p = p &+ 1
+  }
+  p
+}
+
+fn j_scan_str_scalar(b: Bytes, start: Int, n: Int): Int {
+  p = start
+  while p < n {
+    c = b[p]
+    if c == 34 || c == 92 || c < 32 || c > 127 { return p }
+    p = p &+ 1
+  }
+  n
+}
+
+@target_feature("avx2")
+fn j_scan_str_avx2(b: Bytes, start: Int, n: Int): Int {
+  q32 = simd.u8x32_splat(34)
+  bs32 = simd.u8x32_splat(92)
+  sp32 = simd.u8x32_splat(32)
+  hi_lim = simd.u8x32_splat(96)
+  p = start
+  while p &+ 32 <= n {
+    v = simd.u8x32_load(b, p)
+    m = v.eq(q32) | v.eq(bs32) | v.sub_u8(sp32).ge(hi_lim)
+    if m != 0u64 { return p &+ m.trailing_zeros().wrap_i() }
+    p = p &+ 32
+  }
+  j_scan_str_scalar(b, p, n)
+}
+
+// Validates remainder of a JSON string starting at q (the first ", \, ctrl, or >= 0x80).
+// Returns closing quote index on success; sets has_esc[0] = 1 if any '\' was seen.
+// On error, sets err_out = [code, offset] and returns -1.
+// code: 1 = unexpected end of data, 2 = unexpected character, 3 = invalid escape character
+fn j_parse_str_slow(b: Bytes, start: Int, n: Int, has_esc: Array(Int), err_out: Array(Int)): Int {
+  p = start
+  while p < n {
+    c = b[p]
+    if c == 34 { return p }
+    if c < 32 {
+      err_out[0] = 2
+      err_out[1] = p
+      return -1
+    }
+    if c == 92 {
+      has_esc[0] = 1
+      p = p &+ 1
+      if p >= n {
+        err_out[0] = 1
+        err_out[1] = n
+        return -1
+      }
+      e = b[p]
+      if e == 34 || e == 92 || e == 47 || e == 98 || e == 102 || e == 110 || e == 114 || e == 116 {
+        p = p &+ 1
+      } else if e == 117 {
+        if p &+ 4 >= n {
+          err_out[0] = 1
+          err_out[1] = n
+          return -1
+        }
+        h0 = j_hex_val(b[p &+ 1])
+        h1 = j_hex_val(b[p &+ 2])
+        h2 = j_hex_val(b[p &+ 3])
+        h3 = j_hex_val(b[p &+ 4])
+        if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 {
+          err_out[0] = 3
+          err_out[1] = p
+          return -1
+        }
+        u1 = (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+        p = p &+ 5
+        if u1 >= 0xdc00 && u1 <= 0xdfff {
+          err_out[0] = 3
+          err_out[1] = p &- 5
+          return -1
+        }
+        if u1 >= 0xd800 && u1 <= 0xdbff {
+          if p &+ 5 >= n || b[p] != 92 || b[p &+ 1] != 117 {
+            err_out[0] = if p >= n { 1 } else { 3 }
+            err_out[1] = p
+            return -1
+          }
+          g0 = j_hex_val(b[p &+ 2])
+          g1 = j_hex_val(b[p &+ 3])
+          g2 = j_hex_val(b[p &+ 4])
+          g3 = j_hex_val(b[p &+ 5])
+          if g0 < 0 || g1 < 0 || g2 < 0 || g3 < 0 {
+            err_out[0] = 3
+            err_out[1] = p
+            return -1
+          }
+          u2 = (g0 << 12) | (g1 << 8) | (g2 << 4) | g3
+          if u2 < 0xdc00 || u2 > 0xdfff {
+            err_out[0] = 3
+            err_out[1] = p
+            return -1
+          }
+          p = p &+ 6
+        }
+      } else {
+        err_out[0] = 3
+        err_out[1] = p
+        return -1
+      }
+      continue
+    }
+    if c < 128 {
+      p = p &+ 1
+      continue
+    }
+    if (c & 0xe0) == 0xc0 {
+      if p &+ 1 >= n {
+        err_out[0] = 1
+        err_out[1] = n
+        return -1
+      }
+      if (b[p &+ 1] & 0xc0) != 0x80 || c < 0xc2 {
+        err_out[0] = 2
+        err_out[1] = p
+        return -1
+      }
+      p = p &+ 2
+    } else if (c & 0xf0) == 0xe0 {
+      if p &+ 2 >= n {
+        err_out[0] = 1
+        err_out[1] = n
+        return -1
+      }
+      c1 = b[p &+ 1]
+      c2 = b[p &+ 2]
+      if (c1 & 0xc0) != 0x80 || (c2 & 0xc0) != 0x80 || (c == 0xe0 && c1 < 0xa0) || (c == 0xed && c1 >= 0xa0) {
+        err_out[0] = 2
+        err_out[1] = p
+        return -1
+      }
+      p = p &+ 3
+    } else if (c & 0xf8) == 0xf0 {
+      if p &+ 3 >= n {
+        err_out[0] = 1
+        err_out[1] = n
+        return -1
+      }
+      c1 = b[p &+ 1]
+      c2 = b[p &+ 2]
+      c3 = b[p &+ 3]
+      if (c1 & 0xc0) != 0x80 || (c2 & 0xc0) != 0x80 || (c3 & 0xc0) != 0x80 || (c == 0xf0 && c1 < 0x90) || (c == 0xf4 && c1 >= 0x90) || c > 0xf4 {
+        err_out[0] = 2
+        err_out[1] = p
+        return -1
+      }
+      p = p &+ 4
+    } else {
+      err_out[0] = 2
+      err_out[1] = p
+      return -1
+    }
+  }
+  err_out[0] = 1
+  err_out[1] = n
+  -1
+}
+
+// Parse a full JSON integer/float starting at num_start (slow/exact path for
+// large integers, negatives, and floats with exponents or > 15 digits).
+fn j_parse_num_slow(src: String, b: Bytes, num_start: Int, n: Int, tape: Array(Int), err_out: Array(Int)): Int {
+  p = num_start
+  neg = false
+  if b[p] == 45 {
+    neg = true
+    p = p &+ 1
+    if p >= n {
+      err_out[0] = 1
+      err_out[1] = n
+      return -1
+    }
+  }
+  c = b[p]
+  if c < 48 || c > 57 {
+    err_out[0] = 2
+    err_out[1] = p
+    return -1
+  }
+  dstart = p
+  if c == 48 {
+    p = p &+ 1
+  } else {
+    while p < n && b[p] >= 48 && b[p] <= 57 { p = p &+ 1 }
+  }
+  is_float = false
+  if p < n && b[p] == 46 {
+    is_float = true
+    p = p &+ 1
+    fstart = p
+    while p < n && b[p] >= 48 && b[p] <= 57 { p = p &+ 1 }
+    if p == fstart {
+      err_out[0] = if p >= n { 1 } else { 2 }
+      err_out[1] = p
+      return -1
+    }
+  }
+  if p < n && (b[p] == 101 || b[p] == 69) {
+    is_float = true
+    p = p &+ 1
+    if p < n && (b[p] == 43 || b[p] == 45) { p = p &+ 1 }
+    estart = p
+    while p < n && b[p] >= 48 && b[p] <= 57 { p = p &+ 1 }
+    if p == estart {
+      err_out[0] = if p >= n { 1 } else { 2 }
+      err_out[1] = p
+      return -1
+    }
+  }
+  if !is_float {
+    dlen = p &- dstart
+    if dlen <= 20 {
+      // Exact unsigned 64-bit accumulation with overflow detection.
+      u = 0u64
+      ov = false
+      i = dstart
+      while i < p {
+        d = (b[i] &- 48).wrap_u64()
+        if u > 1844674407370955161u64 || (u == 1844674407370955161u64 && d > 5u64) {
+          ov = true
+          break
+        }
+        u = u &* 10u64 &+ d
+        i = i &+ 1
+      }
+      if !ov {
+        if neg {
+          if u == 0u64 {
+            tape.push(4)
+            return p
+          }
+          if u <= 9223372036854775808u64 {
+            sv = 0 &- u.wrap_i()
+            tape.push(12)
+            tape.push(sv)
+            return p
+          }
+        } else {
+          if u <= 9223372036854775807u64 {
+            tape.push(12)
+            tape.push(u.wrap_i())
+            return p
+          }
+          tape.push(28)
+          tape.push(u.wrap_i())
+          return p
+        }
+      }
+    }
+  }
+  if fv = src.slice(num_start, p).to_f() {
+    if fv - fv != 0.0 {
+      err_out[0] = 2
+      err_out[1] = num_start
+      return -1
+    }
+    tape.push(5)
+    tape.push(fv.to_bits().wrap_i())
+    return p
+  }
+  err_out[0] = 2
+  err_out[1] = num_start
+  -1
+}
+
+// Encode parse error as negative Int: -((off << 3) | code).
+fn j_err(code: Int, off: Int): Int { 0 &- ((off << 3) | code) }
+
+// Slow/tail string parser for strings >= 32 bytes, near EOF, or with escapes/UTF-8.
+// Returns index right after closing '"' on success, or j_err(...) (< 0) on error.
+fn j_parse_str_tail(b: Bytes, s_start: Int, n: Int, tape: Array(Int), use_avx2: Bool): Int {
+  q = if use_avx2 && s_start <= n &- 32 {
+    j_scan_str_avx2(b, s_start, n)
+  } else {
+    j_scan_str_scalar(b, s_start, n)
+  }
+  if q < n && b[q] == 34 {
+    j_push_str_tok(tape, s_start, q &- s_start, false)
+    return q &+ 1
+  }
+  has_esc = [0]
+  err_out = [0, 0]
+  q2 = j_parse_str_slow(b, q, n, has_esc, err_out)
+  if q2 < 0 { return j_err(err_out[0], err_out[1]) }
+  j_push_str_tok(tape, s_start, q2 &- s_start, has_esc[0] != 0)
+  q2 &+ 1
+}
+
+// Slow number wrapper returning end index on success or j_err(...) (< 0) on error.
+fn j_parse_num_tail(src: String, b: Bytes, num_start: Int, n: Int, tape: Array(Int)): Int {
+  err_out = [0, 0]
+  np = j_parse_num_slow(src, b, num_start, n, tape, err_out)
+  if np < 0 { return j_err(err_out[0], err_out[1]) }
+  np
+}
+
+// Find the offset of the comma preceding a trailing-comma closing brace/bracket.
+fn j_find_prev_comma(b: Bytes, p: Int): Int {
+  i = p &- 1
+  while i >= 0 && b[i] <= 32 { i = i &- 1 }
+  i
+}
+
+// Returns total value count (including keys) on success, or j_err(code, offset) (< 0) on error.
+//   code 1 = unexpected end of data, 2 = unexpected character,
+//        3 = invalid escape character, 4 = trailing comma, 5 = max_depth
+// Open containers form an intrusive stack inside tape: while a container is open,
+// tape[open_idx] holds the parent's (open_idx << 1) | in_obj bit (or -1 at root)
+// and tape[open_idx + 1] holds its saved count while a child is active; both slots
+// are overwritten with the final header when the container closes.
+@target_feature("avx2")
+fn j_parse_core_avx2(src: String, b: Bytes, max_depth: Int, tape: Array(Int)): Int {
+  n = b.size
+  q32 = simd.u8x32_splat(34)
+  bs32 = simd.u8x32_splat(92)
+  sp32 = simd.u8x32_splat(32)
+  hi_lim = simd.u8x32_splat(96)
+  n32 = n &- 32
+  p = 0
+  in_obj = false
+  depth = 0
+  top = -1
+  cur_count = 0
+  entries = 0
+  if p < n && b[p] <= 32 { p = j_skip_ws(b, p, n) }
+  while true {
+    if p >= n { return j_err(1, n) }
+    c = b[p]
+    if in_obj {
+      if c != 34 {
+        if c == 125 && cur_count > 0 { return j_err(4, j_find_prev_comma(b, p)) }
+        return j_err(2, p)
+      }
+      s_start = p &+ 1
+      if s_start <= n32 {
+        sv = simd.u8x32_load(b, s_start)
+        qm = sv.eq(q32)
+        xm = sv.eq(bs32) | sv.sub_u8(sp32).ge(hi_lim)
+        if qm != 0u64 && ((qm ^ (qm &- 1u64)) & xm) == 0u64 {
+          slen = qm.trailing_zeros().wrap_i()
+          tape.push(6 | (slen << 5) | (s_start << 32))
+          p = s_start &+ slen &+ 1
+        } else {
+          np = j_parse_str_tail(b, s_start, n, tape, true)
+          if np < 0 { return np }
+          p = np
+        }
+      } else {
+        np = j_parse_str_tail(b, s_start, n, tape, false)
+        if np < 0 { return np }
+        p = np
+      }
+      entries = entries &+ 1
+      if p < n && b[p] == 58 {
+        p = p &+ 1
+      } else {
+        p = j_skip_ws(b, p, n)
+        if p >= n { return j_err(1, n) }
+        if b[p] != 58 { return j_err(2, p) }
+        p = p &+ 1
+      }
+      if p >= n { return j_err(1, n) }
+      c = b[p]
+      if c <= 32 {
+        p = j_skip_ws(b, p, n)
+        if p >= n { return j_err(1, n) }
+        c = b[p]
+      }
+    } else if c == 93 && depth > 0 && cur_count > 0 {
+      return j_err(4, j_find_prev_comma(b, p))
+    }
+
+    cur_count = cur_count &+ 1
+    entries = entries &+ 1
+
+    if c == 34 {
+      s_start = p &+ 1
+      if s_start <= n32 {
+        sv = simd.u8x32_load(b, s_start)
+        qm = sv.eq(q32)
+        xm = sv.eq(bs32) | sv.sub_u8(sp32).ge(hi_lim)
+        if qm != 0u64 && ((qm ^ (qm &- 1u64)) & xm) == 0u64 {
+          slen = qm.trailing_zeros().wrap_i()
+          tape.push(6 | (slen << 5) | (s_start << 32))
+          p = s_start &+ slen &+ 1
+        } else {
+          np = j_parse_str_tail(b, s_start, n, tape, true)
+          if np < 0 { return np }
+          p = np
+        }
+      } else {
+        np = j_parse_str_tail(b, s_start, n, tape, false)
+        if np < 0 { return np }
+        p = np
+      }
+      if p < n && b[p] == 44 && depth > 0 {
+        p = p &+ 1
+        if p < n && b[p] <= 32 { p = j_skip_ws(b, p, n) }
+        continue
+      }
+    } else if c == 123 {
+      if depth &+ 1 > max_depth { return j_err(5, p) }
+      p = p &+ 1
+      if p < n && b[p] <= 32 { p = j_skip_ws(b, p, n) }
+      open_idx = tape.size
+      if p < n && b[p] == 125 {
+        p = p &+ 1
+        tape.push(15 | ((open_idx &+ 2) << 4))
+        tape.push(0)
+      } else {
+        parent_word = -1
+        if depth > 0 {
+          tape[top &+ 1] = cur_count
+          parent_word = (top << 1) | (if in_obj { 1 } else { 0 })
+        }
+        depth = depth &+ 1
+        tape.push(parent_word)
+        tape.push(0)
+        top = open_idx
+        cur_count = 0
+        in_obj = true
+        continue
+      }
+    } else if c == 91 {
+      if depth &+ 1 > max_depth { return j_err(5, p) }
+      p = p &+ 1
+      if p < n && b[p] <= 32 { p = j_skip_ws(b, p, n) }
+      open_idx = tape.size
+      if p < n && b[p] == 93 {
+        p = p &+ 1
+        tape.push(7 | ((open_idx &+ 2) << 4))
+        tape.push(0)
+      } else {
+        parent_word = -1
+        if depth > 0 {
+          tape[top &+ 1] = cur_count
+          parent_word = (top << 1) | (if in_obj { 1 } else { 0 })
+        }
+        depth = depth &+ 1
+        tape.push(parent_word)
+        tape.push(0)
+        top = open_idx
+        cur_count = 0
+        in_obj = false
+        continue
+      }
+    } else if c >= 48 && c <= 57 {
+      num_start = p
+      mant = 0u64
+      if c == 48 {
+        p = p &+ 1
+      } else {
+        mant = (c &- 48).wrap_u64()
+        p = p &+ 1
+        while p < n {
+          d = b[p] &- 48
+          if d < 0 || d > 9 { break }
+          mant = mant &* 10u64 &+ d.wrap_u64()
+          p = p &+ 1
+        }
+      }
+      nc = if p < n { b[p] } else { 0 }
+      if p < n && (nc == 44 || nc == 125 || nc == 93) && p &- num_start <= 17 {
+        tape.push(4 | (mant.wrap_i() << 4))
+        if nc == 44 && depth > 0 {
+          p = p &+ 1
+          if p < n && b[p] <= 32 { p = j_skip_ws(b, p, n) }
+          continue
+        }
+      } else if p < n && nc == 46 {
+        p = p &+ 1
+        fstart = p
+        while p < n {
+          d = b[p] &- 48
+          if d < 0 || d > 9 { break }
+          mant = mant &* 10u64 &+ d.wrap_u64()
+          p = p &+ 1
+        }
+        flen = p &- fstart
+        if flen > 0 && flen <= 22 && p &- num_start <= 16 && (p >= n || (b[p] != 101 && b[p] != 69)) {
+          tape.push(5)
+          tape.push((mant.to_f() / j_pow10[flen]).to_bits().wrap_i())
+          if p < n && b[p] == 44 && depth > 0 {
+            p = p &+ 1
+            if p < n && b[p] <= 32 { p = j_skip_ws(b, p, n) }
+            continue
+          }
+        } else {
+          np = j_parse_num_tail(src, b, num_start, n, tape)
+          if np < 0 { return np }
+          p = np
+        }
+      } else {
+        np = j_parse_num_tail(src, b, num_start, n, tape)
+        if np < 0 { return np }
+        p = np
+      }
+    } else if c == 45 {
+      np = j_parse_num_tail(src, b, p, n, tape)
+      if np < 0 { return np }
+      p = np
+    } else if c == 116 {
+      if p &+ 4 <= n && b.read_u32_le(p).to_i() == 0x65757274 {
+        tape.push(3)
+        p = p &+ 4
+        if p < n && b[p] == 44 && depth > 0 {
+          p = p &+ 1
+          if p < n && b[p] <= 32 { p = j_skip_ws(b, p, n) }
+          continue
+        }
+      } else {
+        return if p &+ 4 > n { j_err(1, n) } else { j_err(2, p) }
+      }
+    } else if c == 102 {
+      if p &+ 5 <= n && b.read_u32_le(p).to_i() == 0x736c6166 && b[p &+ 4] == 101 {
+        tape.push(2)
+        p = p &+ 5
+        if p < n && b[p] == 44 && depth > 0 {
+          p = p &+ 1
+          if p < n && b[p] <= 32 { p = j_skip_ws(b, p, n) }
+          continue
+        }
+      } else {
+        return if p &+ 5 > n { j_err(1, n) } else { j_err(2, p) }
+      }
+    } else if c == 110 {
+      if p &+ 4 <= n && b.read_u32_le(p).to_i() == 0x6c6c756e {
+        tape.push(1)
+        p = p &+ 4
+        if p < n && b[p] == 44 && depth > 0 {
+          p = p &+ 1
+          if p < n && b[p] <= 32 { p = j_skip_ws(b, p, n) }
+          continue
+        }
+      } else {
+        return if p &+ 4 > n { j_err(1, n) } else { j_err(2, p) }
+      }
+    } else {
+      return j_err(2, p)
+    }
+
+    while true {
+      if p < n && b[p] <= 32 { p = j_skip_ws(b, p, n) }
+      if depth == 0 {
+        if p == n { return entries }
+        return j_err(2, p)
+      }
+      if p >= n { return j_err(1, n) }
+      cc = b[p]
+      if cc == 44 {
+        p = p &+ 1
+        if p < n && b[p] <= 32 { p = j_skip_ws(b, p, n) }
+        break
+      }
+      if (in_obj && cc == 125) || (!in_obj && cc == 93) {
+        p = p &+ 1
+        parent_word = tape[top]
+        tape[top] = 7 | (if in_obj { 8 } else { 0 }) | (tape.size << 4)
+        tape[top &+ 1] = cur_count
+        depth = depth &- 1
+        if depth > 0 {
+          top = parent_word >> 1
+          in_obj = (parent_word & 1) != 0
+          cur_count = tape[top &+ 1]
+        } else {
+          top = -1
+          in_obj = false
+        }
+        continue
+      }
+      return j_err(2, p)
+    }
+  }
+  j_err(2, n)
+}
+
+// Portable scalar fallback for CPUs without AVX2.
+fn j_parse_core_scalar(src: String, b: Bytes, max_depth: Int, tape: Array(Int), err_out: Array(Int)): Int {
+  n = b.size
+  stack: Array(Int) = []
+  stack.reserve(16)
+  counts: Array(Int) = []
+  counts.reserve(16)
+  has_esc = [0]
+  p = 0
+  in_obj = false
+  depth = 0
+  entries = 0
+  comma_pos = -1
+  if p < n && b[p] <= 32 { p = j_skip_ws(b, p, n) }
+  while true {
+    if p >= n {
+      err_out[0] = 1
+      err_out[1] = n
+      return -1
+    }
+    c = b[p]
+    if in_obj {
+      if c != 34 {
+        if c == 125 && comma_pos >= 0 {
+          err_out[0] = 4
+          err_out[1] = comma_pos
+          return -1
+        }
+        err_out[0] = 2
+        err_out[1] = p
+        return -1
+      }
+      comma_pos = -1
+      s_start = p &+ 1
+      q = j_scan_str_scalar(b, s_start, n)
+      if q < n && b[q] == 34 {
+        slen = q &- s_start
+        if slen <= j_short_str_max {
+          tape.push(6 | (slen << 5) | (s_start << 32))
+        } else {
+          j_push_str_tok(tape, s_start, slen, false)
+        }
+        p = q &+ 1
+      } else {
+        has_esc[0] = 0
+        q2 = j_parse_str_slow(b, q, n, has_esc, err_out)
+        if q2 < 0 { return -1 }
+        j_push_str_tok(tape, s_start, q2 &- s_start, has_esc[0] != 0)
+        p = q2 &+ 1
+      }
+      entries = entries &+ 1
+      p = j_skip_ws(b, p, n)
+      if p >= n {
+        err_out[0] = 1
+        err_out[1] = n
+        return -1
+      }
+      if b[p] != 58 {
+        err_out[0] = 2
+        err_out[1] = p
+        return -1
+      }
+      p = j_skip_ws(b, p &+ 1, n)
+      if p >= n {
+        err_out[0] = 1
+        err_out[1] = n
+        return -1
+      }
+      c = b[p]
+    } else if comma_pos >= 0 && c == 93 {
+      err_out[0] = 4
+      err_out[1] = comma_pos
+      return -1
+    }
+    comma_pos = -1
+
+    if depth > 0 { counts[depth &- 1] = counts[depth &- 1] &+ 1 }
+    entries = entries &+ 1
+
+    if c == 34 {
+      s_start = p &+ 1
+      q = j_scan_str_scalar(b, s_start, n)
+      if q < n && b[q] == 34 {
+        slen = q &- s_start
+        if slen <= j_short_str_max {
+          tape.push(6 | (slen << 5) | (s_start << 32))
+        } else {
+          j_push_str_tok(tape, s_start, slen, false)
+        }
+        p = q &+ 1
+      } else {
+        has_esc[0] = 0
+        q2 = j_parse_str_slow(b, q, n, has_esc, err_out)
+        if q2 < 0 { return -1 }
+        j_push_str_tok(tape, s_start, q2 &- s_start, has_esc[0] != 0)
+        p = q2 &+ 1
+      }
+    } else if c == 123 {
+      depth = depth &+ 1
+      if depth > max_depth {
+        err_out[0] = 5
+        err_out[1] = p
+        return -1
+      }
+      open_idx = tape.size
+      tape.push(15)
+      tape.push(0)
+      stack.push((open_idx << 1) | 1)
+      counts.push(0)
+      p = j_skip_ws(b, p &+ 1, n)
+      if p < n && b[p] == 125 {
+        p = p &+ 1
+        tape[open_idx] = 15 | (tape.size << 4)
+        depth = depth &- 1
+        _ = stack.pop()
+        _ = counts.pop()
+        in_obj = depth > 0 && (stack[depth &- 1] & 1) != 0
+      } else {
+        in_obj = true
+        continue
+      }
+    } else if c == 91 {
+      depth = depth &+ 1
+      if depth > max_depth {
+        err_out[0] = 5
+        err_out[1] = p
+        return -1
+      }
+      open_idx = tape.size
+      tape.push(7)
+      tape.push(0)
+      stack.push(open_idx << 1)
+      counts.push(0)
+      p = j_skip_ws(b, p &+ 1, n)
+      if p < n && b[p] == 93 {
+        p = p &+ 1
+        tape[open_idx] = 7 | (tape.size << 4)
+        depth = depth &- 1
+        _ = stack.pop()
+        _ = counts.pop()
+        in_obj = depth > 0 && (stack[depth &- 1] & 1) != 0
+      } else {
+        in_obj = false
+        continue
+      }
+    } else if (c >= 48 && c <= 57) || c == 45 {
+      np = j_parse_num_slow(src, b, p, n, tape, err_out)
+      if np < 0 { return -1 }
+      p = np
+    } else if c == 116 && p &+ 4 <= n && b.read_u32_le(p).to_i() == 0x65757274 {
+      tape.push(3)
+      p = p &+ 4
+    } else if c == 102 && p &+ 5 <= n && b.read_u32_le(p).to_i() == 0x736c6166 && b[p &+ 4] == 101 {
+      tape.push(2)
+      p = p &+ 5
+    } else if c == 110 && p &+ 4 <= n && b.read_u32_le(p).to_i() == 0x6c6c756e {
+      tape.push(1)
+      p = p &+ 4
+    } else {
+      err_out[0] = if (c == 116 && p &+ 4 > n) || (c == 102 && p &+ 5 > n) || (c == 110 && p &+ 4 > n) { 1 } else { 2 }
+      err_out[1] = if err_out[0] == 1 { n } else { p }
+      return -1
+    }
+
+    while true {
+      p = j_skip_ws(b, p, n)
+      if depth == 0 {
+        if p == n { return entries }
+        err_out[0] = 2
+        err_out[1] = p
+        return -1
+      }
+      if p >= n {
+        err_out[0] = 1
+        err_out[1] = n
+        return -1
+      }
+      cc = b[p]
+      if cc == 44 {
+        comma_pos = p
+        p = j_skip_ws(b, p &+ 1, n)
+        break
+      }
+      if (in_obj && cc == 125) || (!in_obj && cc == 93) {
+        p = p &+ 1
+        top = stack[depth &- 1]
+        open_idx = top >> 1
+        tape[open_idx] = 7 | (if in_obj { 8 } else { 0 }) | (tape.size << 4)
+        tape[open_idx &+ 1] = counts[depth &- 1]
+        depth = depth &- 1
+        _ = stack.pop()
+        _ = counts.pop()
+        in_obj = if depth > 0 { (stack[depth &- 1] & 1) != 0 } else { false }
+        continue
+      }
+      err_out[0] = 2
+      err_out[1] = p
+      return -1
+    }
+  }
+  -1
+}
+
+// --- Public Json DOM handle ---
+
 pub struct Json {
-  node: Ptr(Void)
-  pool: Bytes
+  idx: Int
+  tape: Array(Int)
+  src: String
 
   pub fn self.parse(text: String, max_depth: Int = 256, max_bytes: Int? = nil, max_entries: Int? = nil): Json | JsonError {
-    doc = jsonc.avant_json_parse(text, parse_limit("max_depth", max_depth), parse_limit_or_none("max_bytes", max_bytes), parse_limit_or_none("max_entries", max_entries))
-    code = jsonc.avant_json_take_status()
-    if code != 0 {
-      return json_error(code)
+    md = if max_depth >= 1 { max_depth } else { parse_limit("max_depth", max_depth) }
+    mb = if v = max_bytes { parse_limit("max_bytes", v) } else { -1 }
+    me = if v = max_entries { parse_limit("max_entries", v) } else { -1 }
+    b = text.bytes
+    n = b.size
+    if mb >= 0 && n > mb {
+      return JsonError.new("JSON text of ${n} bytes is over max_bytes ${mb}")
     }
-    pool = jsonc.avant_json_take_pool()
-    Json { node: jsonc.avant_json_root(doc), pool: pool }
+    tape: Array(Int) = []
+    init_cap = n / 4 + 16
+    if init_cap > 16777216 { init_cap = 16777216 }
+    tape.reserve(init_cap)
+    entries = if n >= 32 && simd.cpu_has_avx2() {
+      j_parse_core_avx2(text, b, md, tape)
+    } else {
+      err_out = [0, 0]
+      r = j_parse_core_scalar(text, b, md, tape, err_out)
+      if r < 0 { j_err(err_out[0], err_out[1]) } else { r }
+    }
+    if entries < 0 {
+      packed = 0 &- entries
+      code = packed & 7
+      off = packed >> 3
+      if code == 5 {
+        return JsonError.new("JSON nested deeper than max_depth ${md} at byte ${off}", off)
+      }
+      msg = if code == 1 {
+        "unexpected end of data"
+      } else if code == 3 {
+        "invalid escape character"
+      } else if code == 4 {
+        "trailing comma is not allowed"
+      } else {
+        "unexpected character"
+      }
+      return JsonError.new("invalid JSON at byte ${off}: ${msg}", off)
+    }
+    if me >= 0 && entries > me {
+      return JsonError.new("JSON document of ${entries} values is over max_entries ${me}")
+    }
+    Json { idx: 0, tape: tape, src: text }
   }
 
-  // A JsonBuilder with an object open (Json.object) or an array open
-  // (Json.array). The starts are not named obj and arr: arr is a parsed
-  // value's elements, and a type-level function cannot share a method's
-  // name and parameters.
   pub fn self.object: JsonBuilder {
     b = JsonBuilder.new()
     b.obj()
@@ -122,224 +1202,147 @@ pub struct Json {
   }
 
   pub fn kind: JsonKind {
-    // A Json's node is a value (get, at and the iterator give nil when
-    // the runtime finds no node), so the fallback is never taken.
-    JsonKind.from_i(jsonc.avant_json_kind(self.node)) ?? JsonKind.null
+    JsonKind.from_i(j_kind(self.tape, self.idx)) ?? JsonKind.null
   }
 
-  // The is_* tests compare the runtime's code with the member's value
-  // rather than build a JsonKind? through kind: measured on a JSON walk,
-  // +0.02% instructions this way against +6.7% through kind.
-  pub fn is_null: Bool {
-    jsonc.avant_json_kind(self.node) == JsonKind.null.to_i()
-  }
+  pub fn is_null: Bool { j_kind(self.tape, self.idx) == 1 }
+  pub fn is_bool: Bool { j_kind(self.tape, self.idx) == 2 }
+  pub fn is_int: Bool { j_kind(self.tape, self.idx) == 3 }
+  pub fn is_float: Bool { j_kind(self.tape, self.idx) == 4 }
+  pub fn is_str: Bool { j_kind(self.tape, self.idx) == 5 }
+  pub fn is_arr: Bool { j_kind(self.tape, self.idx) == 6 }
+  pub fn is_obj: Bool { j_kind(self.tape, self.idx) == 7 }
 
-  pub fn is_bool: Bool {
-    jsonc.avant_json_kind(self.node) == JsonKind.bool.to_i()
-  }
+  pub fn len: Int { j_len(self.tape, self.idx) }
 
-  pub fn is_int: Bool {
-    jsonc.avant_json_kind(self.node) == JsonKind.int.to_i()
-  }
-
-  pub fn is_float: Bool {
-    jsonc.avant_json_kind(self.node) == JsonKind.float.to_i()
-  }
-
-  pub fn is_str: Bool {
-    jsonc.avant_json_kind(self.node) == JsonKind.str.to_i()
-  }
-
-  pub fn is_arr: Bool {
-    jsonc.avant_json_kind(self.node) == JsonKind.arr.to_i()
-  }
-
-  pub fn is_obj: Bool {
-    jsonc.avant_json_kind(self.node) == JsonKind.obj.to_i()
-  }
-
-  pub fn len: Int {
-    jsonc.avant_json_len(self.node)
-  }
-
-  // The runtime gives a null node for a member, an element or a value
-  // that is not there: Ptr(Void)?, nil.
   pub fn get(key: String): Json? {
-    child_node = jsonc.avant_json_get(self.node, key) ?? return nil
-    Json { node: child_node, pool: self.pool }
+    ci = j_get(self.src, self.tape, self.idx, key)
+    if ci < 0 { return nil }
+    Json { idx: ci, tape: self.tape, src: self.src }
   }
 
   pub fn at(index: Int): Json? {
-    child_node = jsonc.avant_json_at(self.node, index) ?? return nil
-    Json { node: child_node, pool: self.pool }
+    ci = j_at(self.tape, self.idx, index)
+    if ci < 0 { return nil }
+    Json { idx: ci, tape: self.tape, src: self.src }
   }
 
   pub fn first: Json? {
-    child_node = jsonc.avant_json_first(self.node) ?? return nil
-    Json { node: child_node, pool: self.pool }
+    ci = j_first(self.tape, self.idx)
+    if ci < 0 { return nil }
+    Json { idx: ci, tape: self.tape, src: self.src }
   }
 
-  // The elements of this value, when it is an array; nil for any other
-  // value (an object, a string, a number, a Bool or null), so a walk
-  // over what is not a list is never an empty walk.
   pub fn arr: JsonIter? {
-    if jsonc.avant_json_kind(self.node) != JsonKind.arr.to_i() {
-      return nil
-    }
-    JsonIter.new(self.node, self.pool, self.len())
+    n = j_arr_size(self.tape, self.idx)
+    if n < 0 { return nil }
+    JsonIter.new(self.idx &+ 2, n, self.tape, self.src)
   }
 
-  // The elements of the member `key`, when it is there and is an array;
-  // nil otherwise.
   pub fn arr(key: String): JsonIter? {
-    child_node = jsonc.avant_json_get(self.node, key) ?? return nil
-    if jsonc.avant_json_kind(child_node) != JsonKind.arr.to_i() {
-      return nil
-    }
-    JsonIter.new(child_node, self.pool, jsonc.avant_json_len(child_node))
+    ci = j_get(self.src, self.tape, self.idx, key)
+    if ci < 0 { return nil }
+    n = j_arr_size(self.tape, ci)
+    if n < 0 { return nil }
+    JsonIter.new(ci &+ 2, n, self.tape, self.src)
   }
 
-  // The members of this value, when it is an object: each name with its
-  // value, in the document's order, one step per member (key_at(i) and
-  // at(i) each walk from the first member, so a loop over them reads
-  // n*n/2). A name given twice is given twice, where get reads its first.
-  // nil for any other value, as arr is.
   pub fn members: JsonMembers? {
-    n = jsonc.avant_json_obj_size(self.node)
-    if n < 0 {
-      return nil
-    }
-    JsonMembers.new(self.node, self.pool, n)
+    n = j_obj_size(self.tape, self.idx)
+    if n < 0 { return nil }
+    JsonMembers.new(self.idx &+ 2, n, self.tape, self.src)
   }
 
-  // The members of the member `key`, when it is there and is an object;
-  // nil otherwise.
   pub fn members(key: String): JsonMembers? {
-    child_node = jsonc.avant_json_get(self.node, key) ?? return nil
-    n = jsonc.avant_json_obj_size(child_node)
-    if n < 0 {
-      return nil
-    }
-    JsonMembers.new(child_node, self.pool, n)
+    ci = j_get(self.src, self.tape, self.idx, key)
+    if ci < 0 { return nil }
+    n = j_obj_size(self.tape, ci)
+    if n < 0 { return nil }
+    JsonMembers.new(ci &+ 2, n, self.tape, self.src)
   }
 
   pub fn key_at(index: Int): String? {
-    jsonc.avant_json_key_at(self.node, index)
+    j_key_at(self.src, self.tape, self.idx, index)
   }
 
-  // Each reader answers in one call: a string or nil, a Bool's 1 or 0 or
-  // -1 for nil, a number or NaN. An integer has no spare value, so the
-  // runtime answers Int.min for "not an integer" and the status is read
-  // only for that value, to tell it from a real Int.min.
-  pub fn int: Int? {
-    v = jsonc.avant_json_as_int(self.node)
-    if v == Int.min && jsonc.avant_json_take_status() != 0 {
-      return nil
-    }
-    v
-  }
+  pub fn int: Int? { j_as_int(self.tape, self.idx) }
 
   pub fn int(key: String): Int? {
-    v = jsonc.avant_json_obj_int(self.node, key)
-    if v == Int.min && jsonc.avant_json_take_status() != 0 {
-      return nil
-    }
-    v
+    ci = j_get(self.src, self.tape, self.idx, key)
+    if ci < 0 { return nil }
+    j_as_int(self.tape, ci)
   }
 
-  // The runtime gives NaN for a value that is not a number: a JSON
-  // number is never NaN (the reader refuses NaN and the infinities), so
-  // one call answers, with no status to take.
-  pub fn f64: Float64? {
-    v = jsonc.avant_json_as_f64(self.node)
-    if v.is_nan() {
-      return nil
-    }
-    v
-  }
+  pub fn f64: Float64? { j_as_f64(self.tape, self.idx) }
 
   pub fn f64(key: String): Float64? {
-    v = jsonc.avant_json_obj_f64(self.node, key)
-    if v.is_nan() {
-      return nil
-    }
-    v
+    ci = j_get(self.src, self.tape, self.idx, key)
+    if ci < 0 { return nil }
+    j_as_f64(self.tape, ci)
   }
 
-  pub fn str: String? {
-    jsonc.avant_json_as_str(self.node)
-  }
+  pub fn str: String? { j_as_str(self.src, self.tape, self.idx) }
 
   pub fn str(key: String): String? {
-    jsonc.avant_json_obj_str(self.node, key)
+    ci = j_get(self.src, self.tape, self.idx, key)
+    if ci < 0 { return nil }
+    j_as_str(self.src, self.tape, ci)
   }
 
-  pub fn bool: Bool? {
-    v = jsonc.avant_json_as_bool(self.node)
-    if v < 0 {
-      return nil
-    }
-    v != 0
-  }
+  pub fn bool: Bool? { j_as_bool(self.tape, self.idx) }
 
   pub fn bool(key: String): Bool? {
-    v = jsonc.avant_json_obj_bool(self.node, key)
-    if v < 0 {
-      return nil
-    }
-    v != 0
+    ci = j_get(self.src, self.tape, self.idx, key)
+    if ci < 0 { return nil }
+    j_as_bool(self.tape, ci)
   }
 
   pub fn text: String {
-    jsonc.avant_json_text(self.node)
+    dst = Buf.new()
+    j_write_node(self.src, self.tape, self.idx, dst)
+    dst.to_s()
   }
 
   pub fn to_value: JsonValue {
     v = JsonValue.new()
-    v.kind = self.kind()
-    if self.is_int() {
-      // An integer beyond Int keeps its value as a float.
-      if i = self.int() {
+    k = j_kind(self.tape, self.idx)
+    v.kind = JsonKind.from_i(k) ?? JsonKind.null
+    if k == 3 {
+      if i = j_as_int(self.tape, self.idx) {
         v.int_val = i
       } else {
         v.kind = JsonKind.float
-        v.f64_val = self.f64() ?? 0.0
+        v.f64_val = j_as_f64(self.tape, self.idx) ?? 0.0
       }
-    } else if self.is_float() {
-      v.f64_val = self.f64() ?? 0.0
-    } else if self.is_str() {
-      v.str_val = self.str() ?? ""
-    } else if self.is_bool() {
-      v.bool_val = self.bool() ?? false
-    } else if self.is_arr() {
-      // One sibling step per element: at(i) walks from the first element
-      // when the array holds containers, so a loop over i read n*n/2.
-      if elems = self.arr() {
-        for child in elems {
-          v.arr.push(child.to_value())
-        }
-      }
-    } else if self.is_obj() {
-      // One pass over the members, name then value, in the document's
-      // order: key_at(i) and get(key) each walked from the first member,
-      // so an object of n members (an untrusted request body) cost n*n
-      // steps. The first of a repeated name keeps its value and place.
-      n = self.len()
-      key = jsonc.avant_json_first_key(self.node)
+    } else if k == 4 {
+      v.f64_val = j_as_f64(self.tape, self.idx) ?? 0.0
+    } else if k == 5 {
+      v.str_val = j_read_str(self.src, self.tape, self.idx)
+    } else if k == 2 {
+      v.bool_val = j_as_bool(self.tape, self.idx) ?? false
+    } else if k == 6 {
+      n = self.tape[self.idx &+ 1]
+      cur = self.idx &+ 2
       i = 0
-      while kn = key {
-        name = jsonc.avant_json_name(kn)
-        key = nil
-        if vn = jsonc.avant_json_next(kn) {
-          if !v.members.has(name) {
-            child = Json { node: vn, pool: self.pool }
-            v.members[name] = child.to_value()
-          }
-          i += 1
-          if i < n {
-            key = jsonc.avant_json_next(vn)
-          }
+      while i < n {
+        child = Json { idx: cur, tape: self.tape, src: self.src }
+        v.arr.push(child.to_value())
+        cur = j_next(self.tape, cur)
+        i = i &+ 1
+      }
+    } else if k == 7 {
+      n = self.tape[self.idx &+ 1]
+      cur = self.idx &+ 2
+      i = 0
+      while i < n {
+        name = j_read_str(self.src, self.tape, cur)
+        vn = j_next(self.tape, cur)
+        if !v.members.has(name) {
+          child = Json { idx: vn, tape: self.tape, src: self.src }
+          v.members[name] = child.to_value()
         }
+        cur = j_next(self.tape, vn)
+        i = i &+ 1
       }
     }
     v
@@ -347,92 +1350,193 @@ pub struct Json {
 }
 
 pub class JsonIter {
-  arr: Ptr(Void)
-  cur: Ptr(Void)
-  idx: Int = 0
-  max: Int = 0
-  pool: Bytes
+  cur: Int
+  left: Int
+  tape: Array(Int)
+  src: String
 
-  fn initialize(self.arr, self.pool, self.max) {
-    self.cur = arr
-  }
+  fn initialize(self.cur, self.left, self.tape, self.src) { }
 
   pub fn next: Json? {
-    if self.idx >= self.max {
-      return nil
-    }
-    step: Ptr(Void)? = nil
-    if self.idx == 0 {
-      step = jsonc.avant_json_first(self.arr)
-    } else {
-      step = jsonc.avant_json_next(self.cur)
-    }
-    self.idx += 1
-    node = step ?? return nil
-    self.cur = node
-    Json { node: node, pool: self.pool }
+    if self.left <= 0 { return nil }
+    at = self.cur
+    self.cur = j_next(self.tape, at)
+    self.left = self.left &- 1
+    Json { idx: at, tape: self.tape, src: self.src }
   }
 }
 
-// One member of an object, as Json.members gives it.
 pub struct JsonMember {
   pub name: String
   pub value: Json
 }
 
-// An object's members in the document's order. The name node of the
-// next member is held (the node after a name is its value, the node
-// after that value the next name); the count of members left keeps the
-// walk from stepping past the object's last value.
 pub class JsonMembers {
-  cur: Ptr(Void)
-  left: Int = 0
-  pool: Bytes
+  cur: Int
+  left: Int
+  tape: Array(Int)
+  src: String
 
-  fn initialize(obj: Ptr(Void), self.pool, n: Int) {
-    self.cur = obj
-    self.left = n
-    if n > 0 {
-      if first = jsonc.avant_json_first_key(obj) {
-        self.cur = first
-      } else {
-        self.left = 0
-      }
-    }
-  }
+  fn initialize(self.cur, self.left, self.tape, self.src) { }
 
   pub fn next: JsonMember? {
-    if self.left <= 0 {
-      return nil
-    }
+    if self.left <= 0 { return nil }
     kn = self.cur
-    vn = jsonc.avant_json_next(kn) ?? return nil
-    self.left -= 1
-    if self.left > 0 {
-      if nk = jsonc.avant_json_next(vn) {
-        self.cur = nk
-      } else {
-        self.left = 0
-      }
-    }
-    JsonMember { name: jsonc.avant_json_name(kn), value: Json { node: vn, pool: self.pool } }
+    vn = j_next(self.tape, kn)
+    self.cur = j_next(self.tape, vn)
+    self.left = self.left &- 1
+    JsonMember { name: j_read_str(self.src, self.tape, kn), value: Json { idx: vn, tape: self.tape, src: self.src } }
   }
 }
 
-// s as a JSON string, quoted: " and \ escaped, \n, \r and \t by their
-// short escapes, any other byte below 0x20 as \u00XX, every other byte
-// as it is. The runtime scans s once and copies its runs whole.
+// --- Writers & escaping ---
+
+fn j_first_esc_scalar(b: Bytes, start: Int, n: Int): Int {
+  i = start
+  while i < n {
+    c = b[i]
+    if c == 34 || c == 92 || c < 32 { return i }
+    i = i &+ 1
+  }
+  n
+}
+
+@target_feature("avx2")
+fn j_first_esc_avx2(b: Bytes, start: Int, n: Int): Int {
+  q32 = simd.u8x32_splat(34)
+  bs32 = simd.u8x32_splat(92)
+  sp32 = simd.u8x32_splat(32)
+  i = start
+  while i &+ 32 <= n {
+    v = simd.u8x32_load(b, i)
+    m = v.eq(q32) | v.eq(bs32) | v.lt(sp32)
+    if m != 0u64 { return i &+ m.trailing_zeros().wrap_i() }
+    i = i &+ 32
+  }
+  j_first_esc_scalar(b, i, n)
+}
+
 fn builder_escape(buf: Buf, s: String) {
-  jsonc.avant_json_write_str(buf, s)
+  b = s.bytes
+  n = b.size
+  buf.push_byte(34)
+  use_avx2 = n >= 32 && simd.cpu_has_avx2()
+  first = if use_avx2 { j_first_esc_avx2(b, 0, n) } else { j_first_esc_scalar(b, 0, n) }
+  if first == n {
+    if n > 0 { buf.push_str(s) }
+    buf.push_byte(34)
+    return
+  }
+  run = 0
+  i = first
+  while i < n {
+    if i > run { buf.push_slice(b, run, i) }
+    c = b[i]
+    buf.push_byte(92)
+    if c == 34 || c == 92 {
+      buf.push_byte(c)
+    } else if c == 10 {
+      buf.push_byte(110)
+    } else if c == 13 {
+      buf.push_byte(114)
+    } else if c == 9 {
+      buf.push_byte(116)
+    } else {
+      buf.push_byte(117)
+      buf.push_byte(48)
+      buf.push_byte(48)
+      buf.push_byte(j_hex_digits[c >> 4])
+      buf.push_byte(j_hex_digits[c & 15])
+    }
+    run = i &+ 1
+    i = if use_avx2 { j_first_esc_avx2(b, run, n) } else { j_first_esc_scalar(b, run, n) }
+  }
+  if n > run { buf.push_slice(b, run, n) }
+  buf.push_byte(34)
+}
+
+fn j_write_node(src: String, tape: Array(Int), root_idx: Int, dst: Buf) {
+  b = src.bytes
+  wstack: Array(Int) = []
+  idx = root_idx
+  wdepth = 0
+  while true {
+    if wdepth > 0 {
+      top = wstack[wdepth &- 1]
+      end_idx = top >> 2
+      if idx >= end_idx {
+        dst.push_byte(if (top & 2) != 0 { 125 } else { 93 })
+        wdepth = wdepth &- 1
+        _ = wstack.pop()
+        if wdepth == 0 { return }
+        continue
+      }
+      if (top & 1) != 0 {
+        dst.push_byte(44)
+      } else {
+        wstack[wdepth &- 1] = top | 1
+      }
+      if (top & 2) != 0 {
+        kw = tape[idx]
+        if (kw & 8) == 0 {
+          koff = j_str_off(tape, idx)
+          klen = j_str_len(tape, idx)
+          dst.push_slice(b, koff &- 1, koff &+ klen &+ 1)
+        } else {
+          builder_escape(dst, j_read_str(src, tape, idx))
+        }
+        dst.push_byte(58)
+        idx = j_next(tape, idx)
+      }
+    }
+    w = tape[idx]
+    t = w & 7
+    if t == 6 {
+      if (w & 8) == 0 {
+        off = j_str_off(tape, idx)
+        len = j_str_len(tape, idx)
+        dst.push_slice(b, off &- 1, off &+ len &+ 1)
+      } else {
+        builder_escape(dst, j_read_str(src, tape, idx))
+      }
+      idx = j_next(tape, idx)
+    } else if t == 4 {
+      if (w & 8) == 0 {
+        dst.push_str("${w >> 4}")
+        idx = idx &+ 1
+      } else if (w & 16) == 0 {
+        dst.push_str("${tape[idx &+ 1]}")
+        idx = idx &+ 2
+      } else {
+        dst.push_str("${tape[idx &+ 1].wrap_u64()}")
+        idx = idx &+ 2
+      }
+    } else if t == 5 {
+      dst.push_float(Float64.from_bits(tape[idx &+ 1].wrap_u64()))
+      idx = idx &+ 2
+    } else if t == 3 {
+      dst.push_i32_le(0x65757274)
+      idx = idx &+ 1
+    } else if t == 2 {
+      dst.push_i32_le(0x736c6166)
+      dst.push_byte(101)
+      idx = idx &+ 1
+    } else if t == 1 {
+      dst.push_i32_le(0x6c6c756e)
+      idx = idx &+ 1
+    } else {
+      is_obj = (w & 8) != 0
+      dst.push_byte(if is_obj { 123 } else { 91 })
+      wstack.push(((w >> 4) << 2) | (if is_obj { 2 } else { 0 }))
+      wdepth = wdepth &+ 1
+      idx = idx &+ 2
+    }
+    if wdepth == 0 { return }
+  }
 }
 
 pub class JsonBuilder {
   buf: Buf = Buf.new()
-  // The open containers, innermost last, each as its JsonKind's code
-  // (JsonKind.obj or JsonKind.arr, to_i), and how many values each holds
-  // so far. An Array(JsonKind) reads the same, but its push takes the
-  // collector's write-barrier test that an Int's push does not: +0.8%
-  // instructions on a builder loop.
   stack: Array(Int) = []
   counts: Array(Int) = []
   pending: Bool = false
@@ -521,11 +1625,6 @@ pub class JsonBuilder {
     self
   }
 
-  // A value of any type json.encode writes (an Int, a Float64, a String,
-  // a Bool, nil, an optional, an Array, a Hash(String, V), a struct or a
-  // class by its pub fields, an enum, a Json, a JsonValue, another
-  // JsonBuilder), written as json.encode writes it, into this builder's
-  // text; nil writes null (`set(name, nil)`, `add(nil)`).
   pub fn value(v: T): JsonBuilder {
     self.before_value()
     encode_into(self.buf, v)
@@ -549,7 +1648,6 @@ pub class JsonBuilder {
   }
 }
 
-// A parse's limit, checked (1 or more) and given to the runtime.
 fn parse_limit(name: String, n: Int): Int {
   if n < 1 {
     panic("json.Json.parse: ${name} ${n} is below 1")
@@ -557,68 +1655,26 @@ fn parse_limit(name: String, n: Int): Int {
   n
 }
 
-// An optional limit: -1, none, when it is nil.
 fn parse_limit_or_none(name: String, n: Int?): Int {
-  if v = n {
-    return parse_limit(name, v)
-  }
+  if v = n { return parse_limit(name, v) }
   -1
 }
 
-// A parse refused for a limit, or out of memory (json_error's codes 2
-// to 5, the runtime's).
-fn limit_error(code: Int): JsonError {
-  limit = jsonc.avant_json_error_limit()
-  if code == 3 {
-    off = jsonc.avant_json_error_offset().to_i()
-    return JsonError.new("JSON nested deeper than max_depth ${limit} at byte ${off}", off)
-  }
-  if code == 4 {
-    return JsonError.new("JSON document of ${jsonc.avant_json_error_count()} values is over max_entries ${limit}")
-  }
-  if code == 5 {
-    return JsonError.new("JSON text of ${jsonc.avant_json_error_count()} bytes is over max_bytes ${limit}")
-  }
-  JsonError.new("JSON parse ran out of memory")
+// --- Typed decode/encode helpers (called by compiler-generated codecs) ---
+
+fn codec_found(src: String, tape: Array(Int), idx: Int): String {
+  k = j_kind(tape, idx)
+  if k == 5 { return "a string" }
+  if k == 6 { return "an array" }
+  if k == 7 { return "an object" }
+  dst = Buf.new()
+  j_write_node(src, tape, idx, dst)
+  dst.to_s()
 }
 
-// The typed decode and encode (json.decode, json.encode and
-// json.encode_into) are written by the compiler for each type from its
-// fields, in this module; these are the pieces that code calls. A
-// function of this module named codec_* is lowered only when a call
-// reaches it, so a program that never decodes nor encodes pays nothing
-// for them.
-//
-
-// A decode error is built from the inside out: the value that fails
-// gives ": expected an integer, found \"7\"", each container on the way
-// up puts its step in front (".age", "[2]", ".items"), and the call's
-// own function adds "at $": "at $.items[2].age: expected an integer,
-// found a string". Nothing of the path is built until something fails.
-
-// What a node holds, for a message: a scalar as its JSON text, a string,
-// an array and an object by kind.
-fn codec_found(n: Ptr(Void)): String {
-  k = jsonc.avant_json_kind(n)
-  if k == JsonKind.str.to_i() {
-    return "a string"
-  }
-  if k == JsonKind.arr.to_i() {
-    return "an array"
-  }
-  if k == JsonKind.obj.to_i() {
-    return "an object"
-  }
-  jsonc.avant_json_text(n)
-}
-
-fn codec_wrong(n: Ptr(Void), want: String): JsonError {
-  // An integer of the document past Int's range is read as a real, whose
-  // text (-9223372036854776000.0 for -9223372036854775809) is not the
-  // document's: said as what it is. The real rounds, so a number at Int's
-  // edge written as a real reads the same and is said so too.
-  if want == "an integer" && jsonc.avant_json_kind(n) == JsonKind.float.to_i() {
-    v = jsonc.avant_json_as_f64(n)
+fn codec_wrong(src: String, tape: Array(Int), idx: Int, want: String): JsonError {
+  if want == "an integer" && j_kind(tape, idx) == 4 {
+    v = j_as_f64(tape, idx) ?? 0.0
     if v <= -9223372036854775808.0 {
       return JsonError.new(": expected an integer, found a number at or below Int's least value")
     }
@@ -626,11 +1682,9 @@ fn codec_wrong(n: Ptr(Void), want: String): JsonError {
       return JsonError.new(": expected an integer, found a number at or above Int's greatest value")
     }
   }
-  JsonError.new(": expected ${want}, found ${codec_found(n)}")
+  JsonError.new(": expected ${want}, found ${codec_found(src, tape, idx)}")
 }
 
-// A member's step in a path: `.name` for a name that reads as one,
-// `["a b"]` (escaped as JSON) for any other.
 fn codec_step(key: String): String {
   plain = key.size > 0
   for c in key.bytes {
@@ -662,24 +1716,17 @@ fn codec_missing(key: String): JsonError {
   JsonError.new("${codec_step(key)}: missing member")
 }
 
-// The first member of the object j whose name is not one of known, as
-// an error; nil when every name is known (a name given twice: the first
-// is the one read, as get reads it).
 fn codec_unknown(j: Json, known: Array(String)): JsonError? {
-  key = jsonc.avant_json_first_key(j.node)
+  n = j_obj_size(j.tape, j.idx)
+  kn = j.idx &+ 2
   i = 0
-  while kn = key {
-    k = jsonc.avant_json_name(kn)
+  while i < n {
+    k = j_read_str(j.src, j.tape, kn)
     if !known.has(k) {
       return JsonError.new("${codec_step(k)}: unknown member (ignore_unknown: true skips unknown members)")
     }
-    i += 1
-    key = nil
-    if i < jsonc.avant_json_len(j.node) {
-      if vn = jsonc.avant_json_next(kn) {
-        key = jsonc.avant_json_next(vn)
-      }
-    }
+    kn = j_next(j.tape, j_next(j.tape, kn))
+    i = i &+ 1
   }
   nil
 }
@@ -690,66 +1737,42 @@ fn codec_bad_member(s: String, names: String): JsonError {
   JsonError.new(": expected one of ${names}, found ${b.to_s()}")
 }
 
-// The error of a decode, as the program reads it.
 fn codec_done(e: JsonError): JsonError {
   e.message = "at $" + e.message
   e
 }
 
 fn codec_dec_int(j: Json): Int | JsonError {
-  v = jsonc.avant_json_as_int(j.node)
-  if v == Int.min && jsonc.avant_json_take_status() != 0 {
-    return codec_wrong(j.node, "an integer")
-  }
-  v
+  j_as_int(j.tape, j.idx) ?? return codec_wrong(j.src, j.tape, j.idx, "an integer")
 }
 
 fn codec_dec_f64(j: Json): Float64 | JsonError {
-  v = jsonc.avant_json_as_f64(j.node)
-  if v.is_nan() {
-    return codec_wrong(j.node, "a number")
-  }
-  v
+  j_as_f64(j.tape, j.idx) ?? return codec_wrong(j.src, j.tape, j.idx, "a number")
 }
 
 fn codec_dec_str(j: Json): String | JsonError {
-  jsonc.avant_json_as_str(j.node) ?? return codec_wrong(j.node, "a string")
+  j_as_str(j.src, j.tape, j.idx) ?? return codec_wrong(j.src, j.tape, j.idx, "a string")
 }
 
 fn codec_dec_bool(j: Json): Bool | JsonError {
-  v = jsonc.avant_json_as_bool(j.node)
-  if v < 0 {
-    return codec_wrong(j.node, "true or false")
-  }
-  v != 0
+  j_as_bool(j.tape, j.idx) ?? return codec_wrong(j.src, j.tape, j.idx, "true or false")
 }
 
-fn codec_dec_json(j: Json): Json | JsonError {
-  j
-}
+fn codec_dec_json(j: Json): Json | JsonError { j }
 
-fn codec_dec_value(j: Json): JsonValue | JsonError {
-  j.to_value()
-}
+fn codec_dec_value(j: Json): JsonValue | JsonError { j.to_value() }
 
-// The float's text written into b by the runtime, with no String made
-// for it; NaN and the infinities have no JSON text, as for a JsonBuilder.
 fn codec_enc_f64(b: Buf, v: Float64) {
-  if jsonc.avant_json_write_f64(b, v) != 0 {
+  if v - v != 0.0 {
     panic("json.encode: ${v} is not a JSON number; write null or a string for it")
   }
+  b.push_float(v)
 }
 
 fn codec_enc_bool(b: Buf, v: Bool) {
-  if v {
-    b.push_str("true")
-  } else {
-    b.push_str("false")
-  }
+  if v { b.push_str("true") } else { b.push_str("false") }
 }
 
-// A JsonValue tree written as JSON text, an object's members in their
-// order.
 fn codec_enc_value(b: Buf, v: JsonValue) {
   switch v.kind {
     case null { b.push_str("null") }
@@ -761,9 +1784,7 @@ fn codec_enc_value(b: Buf, v: JsonValue) {
       b.push_str("[")
       i = 0
       for e in v.arr {
-        if i > 0 {
-          b.push_str(",")
-        }
+        if i > 0 { b.push_str(",") }
         codec_enc_value(b, e)
         i += 1
       }
@@ -773,9 +1794,7 @@ fn codec_enc_value(b: Buf, v: JsonValue) {
       b.push_str("{")
       first = true
       for k, m in v.members {
-        if !first {
-          b.push_str(",")
-        }
+        if !first { b.push_str(",") }
         first = false
         builder_escape(b, k)
         b.push_str(":")
@@ -786,17 +1805,14 @@ fn codec_enc_value(b: Buf, v: JsonValue) {
   }
 }
 
-// Writes s as a JSON-escaped, quoted string directly into buf.
 pub fn write_escaped(buf: Buf, s: String) {
   builder_escape(buf, s)
 }
 
-// Writes a JsonValue tree directly into buf as compact JSON text.
 pub fn write_value(buf: Buf, v: JsonValue) {
   codec_enc_value(buf, v)
 }
 
-// Encodes a JsonValue tree to compact JSON text.
 pub fn encode_value(v: JsonValue): String {
   b = Buf.new()
   codec_enc_value(b, v)

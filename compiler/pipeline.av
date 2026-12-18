@@ -14,6 +14,7 @@ import expand
 import checker
 import typed_ir
 import re2c_pat
+import regex_dfa
 import mir.ir
 import mir.lower
 import mir.lower_stmt
@@ -595,10 +596,6 @@ pub fn fill_std_link(program: Program, box: IrBox) {
       os = true
       box.std_objects.push("${root}/runtime/build/avant_os.o")
     }
-    if mod.name == "std.zlib" {
-      // zlib is vendored inside avant_zlib.o: no -lz.
-      box.std_objects.push("${root}/runtime/build/avant_zlib.o")
-    }
     if mod.name == "std.sqlite" {
       // SQLite amalgamation is vendored inside avant_sqlite.o.
       box.std_objects.push("${root}/runtime/build/avant_sqlite.o")
@@ -623,11 +620,6 @@ pub fn fill_std_link(program: Program, box: IrBox) {
     }
     if mod.name == "std.base64" {
       box.std_objects.push("${root}/runtime/build/avant_base64.o")
-      box.std_objects.push("${root}/runtime/build/libbase64.o")
-    }
-    if mod.name == "std.json" {
-      box.std_objects.push("${root}/runtime/build/avant_json.o")
-      box.std_objects.push("${root}/runtime/build/yyjson.o")
     }
     if mod.name == "std.regex" {
       // PCRE2 is vendored inside avant_re.o: no -lpcre2-8.
@@ -635,12 +627,6 @@ pub fn fill_std_link(program: Program, box: IrBox) {
     }
     if mod.name == "std.http" {
       box.std_objects.push("${root}/runtime/build/avant_http.o")
-      box.std_objects.push("${root}/runtime/build/us_bsd.o")
-      box.std_objects.push("${root}/runtime/build/us_context.o")
-      box.std_objects.push("${root}/runtime/build/us_loop.o")
-      box.std_objects.push("${root}/runtime/build/us_socket.o")
-      box.std_objects.push("${root}/runtime/build/us_udp.o")
-      box.std_objects.push("${root}/runtime/build/us_epoll_kqueue.o")
     }
   }
 }
@@ -1124,25 +1110,6 @@ pub fn run_cc(args: Array(String)): Int {
   tool_run("/usr/bin/env", wrapped)
 }
 
-// re2c, in this order: AVANT_RE2C, the re2c beside the compiler's own
-// executable (a release ships one), then the system's.
-pub fn re2c_bin: String {
-  if v = process.env("AVANT_RE2C"), fs.exists(v) {
-    return v
-  }
-  exe = self_exe_path()
-  if exe.contains("/") {
-    beside = "${path_dirname(exe)}/re2c"
-    if fs.exists(beside) {
-      return beside
-    }
-  }
-  if fs.exists("/usr/bin/re2c") {
-    return "/usr/bin/re2c"
-  }
-  "re2c"
-}
-
 // What compile_re2c made: the scanners' object ("" when there is none),
 // and the scanners re2c warned about, by id, with its first message.
 pub class Re2cBuild {
@@ -1208,31 +1175,16 @@ pub fn re2c_read_warnings(text: String, re_path: String, owners: Array(Int), bui
 pub fn compile_re2c(plan: Re2cPlan): Re2cBuild {
   build = Re2cBuild.new()
   src = plan.src
-  base = "${tmp_new_dir()}/re2c"
-  re_path = "${base}.re"
+  base = "${tmp_new_dir()}/regex_scan"
+  re_path = "${base}.in"
   c_path = "${base}.c"
-  log_path = "${base}.log"
   _ = fs.write(re_path, src) else e {
     diag_puts("re2c: ${e.message()}")
     return build
   }
-  // No --bit-vectors: re2c's end-of-input rule, which lets a text hold
-  // NUL bytes (the scanner's own comment), cannot be used with it.
-  // Every warning on: a warning has meant a generator mistake (a NUL
-  // sentinel inside a rule made a scanner read past its text), so a
-  // scanner re2c warns about is not used and its pattern stays on PCRE2.
-  // Except that a rule matches the empty string: every scanner's
-  // end-of-input rule (`$`) does by design, and a pattern that matches
-  // it is an ordinary regex (re2c reports the end-of-input rule it then
-  // shadows as an error of its own, which still keeps that pattern off).
-  args: Array(String) = []
-  args.push("-W")
-  args.push("-Wno-match-empty-string")
-  args.push("-o")
-  args.push(c_path)
-  args.push(re_path)
-  code = tool_run_out(re2c_bin(), args, log_path)
-  text = fs.read(log_path) ?? ""
+  err_buf = Buf.new()
+  c_src = regex_dfa_generate(src, re_path, err_buf)
+  text = err_buf.to_s()
   if text.contains(": warning: ") || text.contains(": error: ") {
     if re2c_read_warnings(text, re_path, re2c_line_owners(src), build) && build.bad.size > 0 {
       return build
@@ -1242,11 +1194,12 @@ pub fn compile_re2c(plan: Re2cPlan): Re2cBuild {
     build.bad.clear()
     return build
   }
-  if code != 0 {
+  if c_src.size == 0 {
     diag_puts("re2c: generator failed, pattern stays on PCRE2")
-    if text.size > 0 {
-      diag_puts(text)
-    }
+    return build
+  }
+  _ = fs.write(c_path, c_src) else e {
+    diag_puts("re2c: ${e.message()}")
     return build
   }
   obj = "${base}.o"

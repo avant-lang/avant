@@ -714,9 +714,48 @@ fn test_std_regex(c: Checks) {
     warned = "import std.regex\nfn main {\n  if re = regex.Regex.compile(\"x*\") {\n    if m = re.find(\"abxx\") {\n      puts(\"\${m.start} \${m.end}\")\n    }\n    puts(re.count(\"axxb\"))\n    re.close()\n  }\n  if re = regex.Regex.compile(\"a+\") {\n    if m = re.find(\"xxaa\") {\n      puts(\"\${m.start} \${m.end}\")\n    }\n    re.close()\n  }\n}\n"
     regex_child(c, compiler, stamp, "regex-warned", warned, "re2c: pattern stays on PCRE2 (re2c error: unreachable end-of-input rule", "", "0 0\n4\n2 4\n")
     if wl = fs.read("${scratch()}/regex-${stamp}-regex-warned.log") {
-      c.expect(wl.contains("[-Werror-deprecated-eof-rule]): x*"), "regex-warned: the note names x*")
+      c.expect(wl.contains("unreachable end-of-input rule): x*"), "regex-warned: the note names x*")
       c.expect(!wl.contains("): a+"), "regex-warned: a+ stays on re2c")
     }
+    // Literal alternation with >= 10 distinct first bytes (exceeds SSE2 8-byte prefilter table).
+    if r10 = regex.Regex.compile("a|b|c|d|e|f|g|h|i|j") {
+      c.eq_int(r10.count("zzazjzbzz"), 3, "10-alt literal count beyond SSE2 first-byte cap")
+      r10.close()
+    } else {
+      c.expect(false, "10-alt literal compiled")
+    }
+    if r10_2 = regex.Regex.compile("aa|bb|cc|dd|ee|ff|gg|hh|ii|jj") {
+      c.eq_int(r10_2.count("xxaaxjjxbbx"), 3, "10-alt 2-byte literal count beyond SSE2 cap")
+      r10_2.close()
+    } else {
+      c.expect(false, "10-alt 2-byte literal compiled")
+    }
+    // Patterns containing `*/` inside literals or character classes stay valid scanners.
+    if rcm = regex.Regex.compile("\\*/") {
+      if m = rcm.find("ab */ cd") {
+        c.eq_int(m.start, 3, "literal */ start")
+        c.eq_int(m.end, 5, "literal */ end")
+      } else {
+        c.expect(false, "literal */ matched")
+      }
+      rcm.close()
+    } else {
+      c.expect(false, "literal */ compiled")
+    }
+    if rcl = regex.Regex.compile("[*/]+") {
+      if m = rcl.find("ab /*/ cd") {
+        c.eq_int(m.start, 3, "class [*/]+ start")
+        c.eq_int(m.end, 6, "class [*/]+ end")
+      } else {
+        c.expect(false, "class [*/]+ matched")
+      }
+      rcl.close()
+    } else {
+      c.expect(false, "class [*/]+ compiled")
+    }
+    // Nested bounded repeats are capped during AST expansion and fall back to PCRE2 quickly.
+    nested = "import std.regex\nfn main {\n  if re = regex.Regex.compile(\"(?:(?:(?:a{64}){64}){64}){64}\") {\n    puts(if _ = re.find(\"aaa\") { \"hit\" } else { \"miss\" })\n    re.close()\n  } else {\n    puts(\"err\")\n  }\n}\n"
+    regex_child(c, compiler, stamp, "regex-nested-repeat", nested, "stays on PCRE2", "", "err\n")
   }
 }
 

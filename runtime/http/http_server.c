@@ -1257,6 +1257,15 @@ static struct us_socket_t *srv_on_data(struct us_socket_t *s, char *data,
     conn->ws->ping_sent = 0;
     idle_arm(s, conn->srv->ws_idle_secs, conn->srv->ws_idle_mins);
   }
+  if (conn->ws && conn->len == 0) {
+    /* Zero-copy WS fast path: unmask and dispatch directly out of the loop's
+     * shared receive buffer, copying only an unfinished trailing fragment. */
+    ws_process_buf(conn, s, (unsigned char *)data, (size_t)length, 1);
+    if (conn->ws && (conn->len || conn->ws->frag_opcode >= 0 || conn->body_at)) {
+      ws_watch_in(conn, s);
+    }
+    return s;
+  }
   if (!conn->ws && conn->len == 0 && !conn->reply && !conn_out_pending(conn)) {
     /* Nothing waits in the connection's buffer: the requests are parsed
      * where the read put them, and only an unfinished tail is copied

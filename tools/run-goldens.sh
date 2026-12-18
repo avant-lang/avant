@@ -215,6 +215,7 @@ flags_of() { # PATH -> the extra compile flags the suite uses
     tests/fixtures/ffi/drop_wait.av) echo "--cc $root/tests/fixtures/ffi/drop_wait.c" ;;
     tests/fixtures/ffi/callback_pthread_stress.av) echo "--cc $root/tests/fixtures/ffi/callback_pthread_stress.c" ;;
     tests/fixtures/ffi/*) echo "--cc $root/tests/fixtures/ffi/ffi.c" ;;
+    tests/fixtures/threads/runtime_roots.av) echo "--cc $root/tests/fixtures/ffi/ffi.c" ;;
     tests/fixtures/os/callback_loop.av) echo "--cc $root/tests/fixtures/os/callback_loop.c" ;;
     tests/fixtures/os/held_deep.av) echo "--cc $root/tests/fixtures/os/held_deep.c" ;;
     tests/fixtures/os/callback_run.av) echo "--cc $root/tests/fixtures/os/callback_run.c" ;;

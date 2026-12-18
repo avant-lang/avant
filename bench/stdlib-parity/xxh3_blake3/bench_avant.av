@@ -1,0 +1,48 @@
+import std.digest
+
+fn make_buf(n: Int): Bytes {
+  b = Buf.new(n)
+  x = 0x9e3779b97f4a7c15u64
+  i = 0
+  while i < n {
+    x = x ^ (x >> 12u64)
+    x = x ^ (x << 25u64)
+    x = x ^ (x >> 27u64)
+    b.push_byte(((x &* 0x2545f4914f6cdd1du64) >> 56u64).wrap_i())
+    i += 1
+  }
+  b.to_bytes()
+}
+
+fn bench_xxh3(label: String, data: Bytes, iters: Int) {
+  t0 = now_us()
+  acc = 0u64
+  for i in 0..iters { acc ^= digest.xxh3_64(data) }
+  dt = (now_us() - t0).to_f() / 1e6
+  mb = data.size.to_f() * iters.to_f() / (1048576.0 * dt)
+  puts("xxh3-64 ${label}: std.digest(pure)=${mb} MB/s  acc=${acc}")
+}
+
+fn bench_b3(label: String, data: Bytes, iters: Int) {
+  t0 = now_us()
+  acc = 0
+  for i in 0..iters { acc ^= digest.blake3(data)[0] }
+  dt = (now_us() - t0).to_f() / 1e6
+  mb = data.size.to_f() * iters.to_f() / (1048576.0 * dt)
+  puts("blake3  ${label}: std.digest(pure)=${mb} MB/s  acc=${acc}")
+}
+
+fn main {
+  b64 = make_buf(64)
+  b4k = make_buf(4096)
+  b64k = make_buf(65536)
+  b1m = make_buf(1048576)
+  bench_xxh3("64B  ", b64, 5000000)
+  bench_xxh3("4KB  ", b4k, 500000)
+  bench_xxh3("64KB ", b64k, 50000)
+  bench_xxh3("1MB  ", b1m, 4000)
+  bench_b3("64B  ", b64, 1000000)
+  bench_b3("4KB  ", b4k, 100000)
+  bench_b3("64KB ", b64k, 15000)
+  bench_b3("1MB  ", b1m, 1000)
+}

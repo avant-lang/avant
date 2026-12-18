@@ -79,7 +79,7 @@ if ! "$cc" $san -o "$out/probe" "$out/probe.c" > "$out/probe.log" 2>&1; then
   echo "http-seam.sh: $cc cannot link with $san: the drivers are built without sanitizers" >&2
   san=
 fi
-inc="-I$rt -I$rt/third_party/yyjson -I$rt/third_party/uSockets/src -I$rt/third_party/picohttpparser -DLIBUS_NO_SSL"
+inc="-I$rt -I$rt/third_party/picohttpparser"
 cflags="-O1 -g -std=c11 -pthread -fno-omit-frame-pointer"
 
 for o in avant_rt.o avant_tls.o; do

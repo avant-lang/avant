@@ -72,17 +72,9 @@ fn test_tools(c: Checks) {
   // Two packages of one compiler are the same archive.
   if compiler = process.env("AVANT_COMPILER") {
     compiler = compiler_abs("tools", compiler)
-    slash = 0
-    for i in 0..compiler.size {
-      if compiler[i] == 47 {
-        slash = i
-      }
-    }
-    re2c = "${compiler[..slash]}/re2c"
-    c.expect(fs.exists(re2c), "package: the re2c beside the compiler under test exists (${re2c})")
     c.expect(fs.exists("${root}/runtime/build/avant-bind"), "package: runtime/build/avant-bind exists (sh runtime/build.sh)")
     w = "${scratch_dir()}/package"
-    jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/package-repro.sh", compiler, re2c, w], "${w}.log"))
+    jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/package-repro.sh", compiler, w], "${w}.log"))
     whats.push("package.sh")
     names.push(["packaged", "same-sha256", "same-bytes", "sha256-file", "commit-time", "source-date-epoch", "epoch-changes-sha256", "bad-epoch"])
     // A layout that needs a newer x86-64 than the baseline is refused.
@@ -213,12 +205,6 @@ fn test_tools(c: Checks) {
   jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/gate-docs.sh", gd], "${gd}.log"))
   whats.push("gate.sh's document checks")
   names.push(["gate-links-readme", "gate-links-contributing", "gate-links-design", "gate-links-benchmarks", "design-links-pass", "design-renamed-heading-fails", "benchmarks-links-pass", "benchmarks-renamed-heading-fails"])
-  // The static re2c's build on a stub download: a caller's RM, a configure
-  // that fails or leaves no Makefile.
-  r2 = "${scratch_dir()}/build-re2c"
-  jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/build-re2c.sh", r2], "${r2}.log"))
-  whats.push("build-re2c.sh")
-  names.push(["re2c-rm", "re2c-configure-failed", "re2c-no-makefile"])
   // The runtime object's globals against the exports list, counted.
   ec = "${scratch_dir()}/exports-count"
   jobs.push(HJob.new("/bin/sh", ["${root}/tests/tools/exports-count.sh", ec], "${ec}.log"))

@@ -1,0 +1,80 @@
+import harness
+
+// Array field promotion in the LLVM backend: verify that promoting a
+// scalar-element Array parameter's (data, size, cap) fields across pushes
+// preserves exact semantics across buffer growth, collecting helper calls,
+// in-place element updates, GC churn, and aliased parameters.
+
+fn helper_append(a: Array(Int), v: Int) {
+  a.push(v)
+  a.push(v + 1)
+}
+
+fn fill_and_patch(out: Array(Int), n: Int): Int {
+  i = 0
+  while i < n {
+    idx = out.size
+    out.push(-1)
+    out.push(i)
+    if (i & 63) == 0 {
+      helper_append(out, i * 10)
+    }
+    out[idx] = i * 2 + 1
+    i += 1
+  }
+  out.size
+}
+
+fn fill_i32(out: Array(Int32), n: Int): Int {
+  i = 0
+  while i < n {
+    out.push(i.to_i32())
+    out.push((i + 100).to_i32())
+    i += 1
+  }
+  out.size
+}
+
+fn aliased_push(a: Array(Int), b: Array(Int)): Int {
+  a.push(1)
+  s1 = b.size
+  b.push(2)
+  s2 = a.size
+  a.push(3)
+  s1 * 100 + s2 * 10 + b.size
+}
+
+fn main: Int {
+  if list_only() {
+    return 0
+  }
+  c = Checks.new()
+  c.started = now_ms()
+  c.suite("tests/cases/test_arr_promo.av")
+
+  a: Array(Int) = []
+  sz = fill_and_patch(a, 500)
+  expected_extra = ((499 / 64) + 1) * 2
+  c.eq_int(sz, 500 * 2 + expected_extra, "fill_and_patch returned final size")
+  c.eq_int(a.size, sz, "fill_and_patch flushed final size to array header")
+  c.eq_int(a[0], 1, "first patched element")
+  c.eq_int(a[1], 0, "first pushed element")
+  c.eq_int(a[2], 0, "helper first element")
+  c.eq_int(a[3], 1, "helper second element")
+  c.eq_int(a[4], 3, "second patched element after helper")
+  c.eq_int(a[sz - 2], 499 * 2 + 1, "last patched element")
+  c.eq_int(a[sz - 1], 499, "last pushed element")
+
+  a32: Array(Int32) = []
+  sz32 = fill_i32(a32, 300)
+  c.eq_int(sz32, 600, "fill_i32 size")
+  c.eq_int(a32[0].to_i(), 0, "fill_i32 first")
+  c.eq_int(a32[599].to_i(), 399, "fill_i32 last")
+
+  shared: Array(Int) = []
+  code = aliased_push(shared, shared)
+  c.eq_int(code, 123, "aliased Array(Int) params stay coherent")
+  c.eq_int(shared.size, 3, "aliased final size")
+
+  c.finish()
+}

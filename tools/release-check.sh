@@ -204,14 +204,13 @@ def lines_of(path):
 # confirmation run on the release's code. The instruments of a final (the
 # sanitizer passes, coverage, the checked mode, the suite's rounds, ...)
 # are not carried: they run on the release's code.
-HTTP_SERVER = ["runtime/avant_http.c", "runtime/http/", "runtime/third_party/picohttpparser", "runtime/third_party/uSockets"]
+HTTP_SERVER = ["runtime/avant_http.c", "runtime/http/", "runtime/third_party/picohttpparser"]
 FUZZ_C = {
-    "json": ["runtime/avant_json.c", "runtime/third_party/yyjson"],
-    "json_decode": ["runtime/avant_json.c", "runtime/third_party/yyjson", "compiler/checker/json_codec.av"],
-    "regex": ["runtime/avant_re.c", "runtime/third_party/pcre2", "compiler/re2c_pat.av"],
-    "regex_diff": ["runtime/avant_re.c", "runtime/third_party/pcre2", "compiler/re2c_pat.av"],
-    "base64": ["runtime/avant_base64.c", "runtime/third_party/base64"],
-    "zlib": ["runtime/avant_zlib.c", "runtime/third_party/zlib", "runtime/third_party/crc32-chromium"],
+    "json": ["lib/std/json.av"],
+    "json_decode": ["lib/std/json.av", "compiler/checker/json_codec.av"],
+    "regex": ["runtime/avant_re.c", "runtime/third_party/pcre2", "compiler/re2c_pat.av", "compiler/regex_dfa.av"],
+    "regex_diff": ["runtime/avant_re.c", "runtime/third_party/pcre2", "compiler/re2c_pat.av", "compiler/regex_dfa.av"],
+    "zlib": ["lib/std/zlib.av"],
     "utf8": ["runtime/avant_str.c"],
 }
 HTTP_TARGETS = ("request", "stream", "ws", "response")

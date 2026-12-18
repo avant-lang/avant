@@ -174,6 +174,27 @@ fn main: Int {
       server.get("/", (req) {
         http.Response.text("root")
       })
+    } else if mode == "cork_chunk" {
+      big = bytes_of(3000)
+      server.websocket("/ws", (conn, msg) {
+        _ = conn.send_bytes(big)
+      })
+    } else if mode == "cork_trap" {
+      server.websocket("/ws", (conn, msg) {
+        _ = conn.send_text("ok")
+        if (msg.text() ?? "") == "boom" {
+          xs: Array(Int) = []
+          _ = xs[0]
+        }
+      })
+    } else if mode == "utf8_failfast" {
+      server.websocket("/ws", (conn, msg) {
+        _ = conn.send_text("echo")
+      })
+    } else if mode == "many_frags" {
+      server.websocket("/ws", (conn, msg) {
+        _ = conn.send_message(msg)
+      })
     } else {
       server.get("/", (req) {
         http.Response.text("ok")

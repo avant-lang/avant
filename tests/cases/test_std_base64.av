@@ -151,6 +151,65 @@ fn test_base64_url(c: Checks) {
     else { c.expect(false, "url: decode_into refuses /") }
   }
   c.eq_str(keep.to_s(), "k", "url: a failed decode_into keeps the buffer")
+  // Non-zero trailing padding bits (RFC 4648 section 3.5) and high-bit/invalid
+  // bytes across SIMD lane boundaries, including rollback after a valid prefix.
+  for bad_pad in ["YR==", "YZ==", "YWF=", "YWG="] {
+    if _ = bad_pad.bytes.from_base64() {
+      c.expect(false, "std rejects non-zero pad bits: ${bad_pad}")
+    } else {
+      c.expect(true, "std rejects non-zero pad bits: ${bad_pad}")
+    }
+    if _ = bad_pad.bytes.from_base64_url() {
+      c.expect(false, "url rejects non-zero pad bits: ${bad_pad}")
+    } else {
+      c.expect(true, "url rejects non-zero pad bits: ${bad_pad}")
+    }
+  }
+  for bad_unpad in ["YR", "YZ", "YWF", "YWG"] {
+    if _ = bad_unpad.bytes.from_base64_url() {
+      c.expect(false, "url rejects unpadded non-zero bits: ${bad_unpad}")
+    } else {
+      c.expect(true, "url rejects unpadded non-zero bits: ${bad_unpad}")
+    }
+  }
+  src48 = Buf.new(48)
+  for i in 0..48 {
+    src48.push_byte((i * 53 + 7) & 255)
+  }
+  v64_std = src48.to_bytes().to_base64().bytes
+  v64_url = src48.to_bytes().to_base64_url().bytes
+  bad_ok = true
+  for pos in 0..64 {
+    for bad_byte in [0, 32, 33, 61, 127, 128, 255] {
+      mut_s = Buf.new(64)
+      mut_s.push_slice(v64_std, 0, pos)
+      mut_s.push_byte(bad_byte)
+      mut_s.push_slice(v64_std, pos + 1, 64)
+      out_s = Buf.new(64)
+      out_s.push_str("pre")
+      switch mut_s.to_bytes().from_base64_into(out_s) {
+        case base64.Base64Error { }
+        else { bad_ok = false }
+      }
+      if out_s.to_s() != "pre" {
+        bad_ok = false
+      }
+      mut_u = Buf.new(64)
+      mut_u.push_slice(v64_url, 0, pos)
+      mut_u.push_byte(bad_byte)
+      mut_u.push_slice(v64_url, pos + 1, 64)
+      out_u = Buf.new(64)
+      out_u.push_str("pre")
+      switch mut_u.to_bytes().from_base64_url_into(out_u) {
+        case base64.Base64Error { }
+        else { bad_ok = false }
+      }
+      if out_u.to_s() != "pre" {
+        bad_ok = false
+      }
+    }
+  }
+  c.expect(bad_ok, "invalid/high-bit bytes rejected with rollback at all 64 SIMD lane offsets")
 }
 
 fn main: Int {

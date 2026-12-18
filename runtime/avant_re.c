@@ -7,6 +7,9 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 /* std.regex backing (PCRE2, plus re2c scanners for literal patterns).
  * A compiled pattern is a cache entry: entries are keyed by pattern text
@@ -270,6 +273,7 @@ __attribute__((weak)) int32_t avant_re2c_find_into(void *re, const char *s,
  * (std.regex compiles without PCRE2_UTF, so caseless is pure ASCII). */
 #define RE_LIT_MAX 16
 #define RE_LIT_LEN 32
+#define RE_LIT_SIMD_MAX 8
 
 typedef struct {
   uint16_t first_mask[256];
@@ -278,6 +282,10 @@ typedef struct {
   int32_t n_lits;
   int32_t caseless;
   int32_t single_first; /* >= 0 when all literals share one exact first byte */
+  uint8_t first_bytes[RE_LIT_SIMD_MAX];
+  uint8_t second_bytes[RE_LIT_SIMD_MAX];
+  int32_t n_first;  /* 1..RE_LIT_SIMD_MAX when SIMD first-byte prefilter applies, else 0 */
+  int32_t n_second; /* 1..RE_LIT_SIMD_MAX when all literals have len >= 2 and <= 8 unique second bytes */
 } ReLitAlt;
 
 static inline uint8_t re_ascii_lower(uint8_t c) {
@@ -362,6 +370,55 @@ static ReLitAlt *re_lit_compile(const char *pat, int32_t flags) {
   if (!multi_first && unique_first >= 0) {
     tmp.single_first = unique_first;
   }
+  /* Collect distinct (case-folded when caseless) first and second bytes for
+   * baseline SSE2 16-byte prefiltering. */
+  int nf = 0;
+  int ns = 0;
+  int all_ge2 = 1;
+  int fold = caseless ? 0x20 : 0;
+  for (int i = 0; i < n; i++) {
+    uint8_t b0 = (uint8_t)(tmp.lits[i][0] | fold);
+    int seen0 = 0;
+    for (int k = 0; k < nf; k++) {
+      if (tmp.first_bytes[k] == b0) {
+        seen0 = 1;
+        break;
+      }
+    }
+    if (!seen0) {
+      if (nf < RE_LIT_SIMD_MAX) {
+        tmp.first_bytes[nf++] = b0;
+      } else {
+        nf = RE_LIT_SIMD_MAX + 1;
+        break;
+      }
+    }
+    if (tmp.lens[i] < 2) {
+      all_ge2 = 0;
+    } else if (all_ge2 && ns <= RE_LIT_SIMD_MAX) {
+      uint8_t b1 = (uint8_t)(tmp.lits[i][1] | fold);
+      int seen1 = 0;
+      for (int k = 0; k < ns; k++) {
+        if (tmp.second_bytes[k] == b1) {
+          seen1 = 1;
+          break;
+        }
+      }
+      if (!seen1) {
+        if (ns < RE_LIT_SIMD_MAX) {
+          tmp.second_bytes[ns++] = b1;
+        } else {
+          ns = RE_LIT_SIMD_MAX + 1;
+        }
+      }
+    }
+  }
+  if (nf >= 1 && nf <= RE_LIT_SIMD_MAX) {
+    tmp.n_first = nf;
+    if (all_ge2 && ns >= 1 && ns <= RE_LIT_SIMD_MAX) {
+      tmp.n_second = ns;
+    }
+  }
   ReLitAlt *out = (ReLitAlt *)malloc(sizeof(ReLitAlt));
   if (!out) {
     return NULL;
@@ -377,7 +434,55 @@ static avant_int re_lit_count(const ReLitAlt *la, const char *s, size_t slen) {
   avant_int total = 0;
   int single = la->single_first;
   int caseless = la->caseless;
+#if defined(__SSE2__)
+  int use_simd = la->n_first > 0 && (la->n_second > 0 || single < 0);
+  int nf = la->n_first;
+  int ns = la->n_second;
+  __m128i vfold = _mm_set1_epi8(caseless ? 0x20 : 0);
+  __m128i vf[RE_LIT_SIMD_MAX];
+  __m128i vs[RE_LIT_SIMD_MAX];
+  if (use_simd) {
+    for (int k = 0; k < nf; k++) {
+      vf[k] = _mm_set1_epi8((char)la->first_bytes[k]);
+    }
+    for (int k = 0; k < ns; k++) {
+      vs[k] = _mm_set1_epi8((char)la->second_bytes[k]);
+    }
+  }
+#endif
   while (p < end) {
+#if defined(__SSE2__)
+    if (use_simd && ns > 0) {
+      while ((size_t)(end - p) >= 17) {
+        __m128i v0 = _mm_or_si128(_mm_loadu_si128((const __m128i *)p), vfold);
+        __m128i m0 = _mm_cmpeq_epi8(v0, vf[0]);
+        for (int k = 1; k < nf; k++) {
+          m0 = _mm_or_si128(m0, _mm_cmpeq_epi8(v0, vf[k]));
+        }
+        if (_mm_movemask_epi8(m0)) {
+          __m128i v1 = _mm_or_si128(_mm_loadu_si128((const __m128i *)(p + 1)), vfold);
+          __m128i m1 = _mm_cmpeq_epi8(v1, vs[0]);
+          for (int k = 1; k < ns; k++) {
+            m1 = _mm_or_si128(m1, _mm_cmpeq_epi8(v1, vs[k]));
+          }
+          int mm = _mm_movemask_epi8(_mm_and_si128(m0, m1));
+          if (mm) {
+            p += __builtin_ctz((unsigned)mm);
+            break;
+          }
+        }
+        p += 16;
+      }
+      if ((size_t)(end - p) < 17) {
+        while (p < end && !fm[*p]) {
+          p++;
+        }
+        if (p >= end) {
+          break;
+        }
+      }
+    } else
+#endif
     if (single >= 0) {
       const uint8_t *q = (const uint8_t *)memchr(p, single, (size_t)(end - p));
       if (!q) {
@@ -385,6 +490,23 @@ static avant_int re_lit_count(const ReLitAlt *la, const char *s, size_t slen) {
       }
       p = q;
     } else {
+#if defined(__SSE2__)
+      if (use_simd) {
+        while ((size_t)(end - p) >= 16) {
+          __m128i v0 = _mm_or_si128(_mm_loadu_si128((const __m128i *)p), vfold);
+          __m128i m0 = _mm_cmpeq_epi8(v0, vf[0]);
+          for (int k = 1; k < nf; k++) {
+            m0 = _mm_or_si128(m0, _mm_cmpeq_epi8(v0, vf[k]));
+          }
+          int mm = _mm_movemask_epi8(m0);
+          if (mm) {
+            p += __builtin_ctz((unsigned)mm);
+            break;
+          }
+          p += 16;
+        }
+      }
+#endif
       while (p + 4 <= end && !(fm[p[0]] | fm[p[1]] | fm[p[2]] | fm[p[3]])) {
         p += 4;
       }

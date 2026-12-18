@@ -17,7 +17,7 @@
 #
 # The static checks, each failing with the file's name:
 #   - the "x86 ISA needed" property (readelf -n) of DIR/avant,
-#     DIR/avant-bind, DIR/re2c, every DIR/runtime/build/*.o and each ELF
+#     DIR/avant-bind, every DIR/runtime/build/*.o and each ELF
 #     given is at most x86-64-baseline (no property at all is baseline);
 #   - no function of a runtime object holds a VEX or EVEX instruction (its
 #     mnemonic starts with v; mask registers' with k), BMI1/BMI2, ADX,
@@ -67,7 +67,7 @@ check_note() { # FILE
 }
 
 n=0
-for f in "$dir/avant" "$dir/avant-bind" "$dir/re2c" "$dir"/runtime/build/*.o "$@"; do
+for f in "$dir/avant" "$dir/avant-bind" "$dir"/runtime/build/*.o "$@"; do
   [ -e "$f" ] || continue
   check_note "$f"
   n=$((n + 1))

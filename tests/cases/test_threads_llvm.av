@@ -83,7 +83,12 @@ fn test_threads_llvm(c: Checks, compiler: String, root: String, dir: String) {
   i = 0
   while i < np.size {
     k = key_of(np[i])
-    jobs.push(compile_job("AVANT_BACKEND=llvm", compiler, "${root}/${np[i]}", "${dir}/${k}.new", "${dir}/${k}.new.log"))
+    if np[i].ends_with("runtime_roots.av") {
+      a: Array(String) = ["compile", "${root}/${np[i]}", "${dir}/${k}.new", "--cc", "${root}/tests/fixtures/ffi/ffi.c"]
+      jobs.push(env_job("AVANT_BACKEND=llvm", compiler, a, "${dir}/${k}.new.log"))
+    } else {
+      jobs.push(compile_job("AVANT_BACKEND=llvm", compiler, "${root}/${np[i]}", "${dir}/${k}.new", "${dir}/${k}.new.log"))
+    }
     i += 1
   }
   i = 0

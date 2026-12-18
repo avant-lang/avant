@@ -62,6 +62,15 @@ typedef struct AvantWsConn {
   size_t frag_cap;
   int frag_opcode;
   uint32_t frag_frames;
+  /* Incremental UTF-8 validator carry state (1..3 trailing bytes across fragments). */
+  uint8_t utf8_carry[4];
+  uint8_t utf8_carry_len;
+  uint8_t corking;
+  uint8_t owner_out_pending;
+  uint8_t owner_close_queued;
+  /* Set atomically to 1 once any non-owner thread touches this connection's
+   * send/close queue; while 0, the owner thread skips qmu when idle. */
+  int shared;
   WsOut *out_head;
   WsOut *out_tail;
   size_t out_bytes;
@@ -733,12 +742,15 @@ static __thread char *t_cork;
 static __thread size_t t_cork_cap;
 static __thread Conn *t_cork_owner;
 
-/* A loop thread's batch buffer is given back when its loop ends. */
+static void ws_cork_release(void);
+
+/* A loop thread's batch buffers are given back when its loop ends. */
 static void cork_release(void) {
   free(t_cork);
   t_cork = NULL;
   t_cork_cap = 0;
   t_cork_owner = NULL;
+  ws_cork_release();
 }
 
 

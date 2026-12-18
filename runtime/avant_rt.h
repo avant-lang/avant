@@ -409,21 +409,7 @@ int32_t avant_buf_starts(void *buf, const char *s);
 avant_int avant_seq_find(void *hay, int32_t hay_kind, void *needle, int32_t needle_kind, avant_int from, int32_t mode);
 avant_int avant_seq_find_byte(void *hay, int32_t hay_kind, avant_int byte, avant_int from, int32_t mode);
 
-char *avant_base64_encode(const char *s);
-char *avant_base64_decode(const char *s);
-avant_int avant_base64_encode_into(const char *s, void *buf);
-char *avant_base64url_encode(const char *s);
-char *avant_base64url_decode(const char *s);
-avant_int avant_base64url_encode_into(const char *s, void *buf);
-avant_int avant_base64url_decode_into(const char *s, void *buf);
-avant_int avant_base64_decode_into(const char *s, void *buf);
-avant_int avant_base64_take_status(void);
 avant_int avant_base64_codec(void);
-char *avant_zlib_compress(const char *s);
-char *avant_zlib_uncompress(const char *s);
-avant_int avant_zlib_compress_into(const char *s, void *buf);
-avant_int avant_zlib_uncompress_into(const char *s, void *buf);
-avant_int avant_zlib_take_status(void);
 
 void *avant_re_compile(const char *pat, int32_t flags);
 int32_t avant_re_find(void *re, const char *s, int32_t from);
@@ -911,31 +897,6 @@ avant_int avant_job_maxrss_kb(void);
 
 void avant_cov_init(const char *map_path);
 void avant_cov_hit(int32_t slot);
-
-void *avant_json_parse(const char *s, avant_int max_depth, avant_int max_bytes, avant_int max_entries);
-avant_int avant_json_take_status(void);
-char *avant_json_take_pool(void);
-void *avant_json_root(void *doc);
-avant_int avant_json_kind(void *node);
-void *avant_json_get(void *node, const char *key);
-void *avant_json_at(void *node, avant_int i);
-void *avant_json_first(void *node);
-void *avant_json_next(void *node);
-avant_int avant_json_len(void *node);
-avant_int avant_json_as_int(void *node);
-avant_int avant_json_obj_int(void *node, const char *key);
-double avant_json_as_f64(void *node);
-double avant_json_obj_f64(void *node, const char *key);
-avant_int avant_json_as_bool(void *node);
-avant_int avant_json_obj_bool(void *node, const char *key);
-char *avant_json_as_str(void *node);
-char *avant_json_obj_str(void *node, const char *key);
-char *avant_json_key_at(void *node, avant_int i);
-char *avant_json_name(void *node);
-char *avant_json_text(void *node);
-void *avant_json_first_key(void *node);
-avant_int avant_json_obj_size(void *node);
-avant_int avant_json_arr_size(void *node);
 
 avant_int avant_http_take_status(void);
 avant_int avant_http_header_count(const char *data);

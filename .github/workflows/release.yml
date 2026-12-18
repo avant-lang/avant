@@ -39,8 +39,8 @@ env:
   # The verify mode (the MIR verifier at stage final and LLVM's
   # verifier) for every compile CI makes.
   AVANT_VERIFY: "1"
-  AVANT_SEED_VERSION: v0.77.0
-  AVANT_SEED_SHA256: 8def86e32769e76653a7ae600c990f6b27d750adf162193081cfad1c3a8df71b
+  AVANT_SEED_VERSION: v0.78.0
+  AVANT_SEED_SHA256: e33ff9864e359a4c4bfd6a14740c20b3664db6259d19187d15aac2c4d9123175
 
 "on":
   push:
@@ -132,13 +132,8 @@ jobs:
       - name: Build runtime objects
         run: sh runtime/build.sh
 
-      - name: Build the bundled re2c
-        # The static re2c a release ships (tools/build-re2c.sh), beside
-        # bin/avant-b so the suite uses it.
-        # It is also the runner's speed reference: .github/runner-speed.sh
-        # prints the CPU model and count and the re2c make's seconds, by
-        # which tools/ci-steps.py reads every step's time.
-        run: sh .github/runner-speed.sh bin/re2c
+      - name: Runner environment
+        run: sh .github/runner-env.sh
 
       - name: Download ${{ env.AVANT_SEED_VERSION }} compiler
         run: |
@@ -192,10 +187,9 @@ jobs:
             echo "seed: yes"
             echo "binary: avant"
             echo "bundled: avant-bind (tools/bind.c, libclang $(llvm-config-20 --version)) beside avant"
-            echo "bundled: re2c ($(bin/re2c --version), static, tools/build-re2c.sh) beside avant"
           } | tee dist/versions.txt
           # The layout is tools/package.sh's, the same script local proofs use.
-          sh tools/package.sh dist bin/avant-c-release bin/re2c dist/versions.txt
+          sh tools/package.sh dist bin/avant-c-release dist/versions.txt
           cat dist/avant-linux-x86_64.tar.gz.sha256
           # The glibc floor: every symbol the shipped binaries need exists
           # in glibc 2.38 (tools/package.sh measures it).
@@ -206,7 +200,7 @@ jobs:
             echo
             echo "Install: \`curl -fsSL https://github.com/avant-lang/avant/releases/latest/download/install.sh | bash\` (or extract this archive and put its directory on PATH)."
             echo
-            echo "Built from the ${AVANT_SEED_VERSION} seed through B. The archive carries \`avant\` (LLVM linked in: no \`myc-llvm\` and no other backend process), \`re2c\`, the \`avant-bind\` helper, the standard library, and the runtime (PCRE2 and zlib inside)."
+            echo "Built from the ${AVANT_SEED_VERSION} seed through B. The archive carries \`avant\` (LLVM linked in: no \`myc-llvm\` and no other backend process), the \`avant-bind\` helper, the standard library, and the runtime (PCRE2 inside)."
             echo "Compiling a program needs a C compiler and the C library development files (Debian/Ubuntu: gcc libc6-dev; Fedora: gcc glibc-devel), and glibc at or above the \`glibc-floor\` below. \`avant bind\` also needs libclang 20."
             echo "This asset can be the next compiler pin after it is published. It is not the oracle."
             echo

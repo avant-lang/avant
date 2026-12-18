@@ -706,18 +706,16 @@ fn test_json_limits(c: Checks) {
   c.eq_str(parse_says("[1, 2", 256, 9, 100), "invalid JSON at byte 5: unexpected end of data", "a text within the limits that does not parse")
 }
 
-// A parse's pool is sized by yyjson's own bound and not zeroed: a
-// 51-byte document's is the smallest large object, two pages (it was
-// three, zeroed), and the values read back are the text's in every
-// collector mode, after a large document's pages were freed (and
-// poisoned, in the check modes) too.
+// The pure-Avant flat-tape DOM uses a small young Array(Int) per document
+// instead of an 8 KiB large-object pool, so 1,000 parses of a 51-byte
+// document make zero large-object allocations; values read back identically
+// across every collector mode.
 fn test_json_pool(c: Checks) {
   if compiler = process.env("AVANT_COMPILER") {
     dir = scratch_dir()
     bin = "${dir}/json_pool.bin"
     c.eq_int(compile_av(compiler, "${avant_test_root()}/tests/fixtures/heap/json_pool.av", bin, "${dir}/json_pool.clog"), 0, "json_pool.av compiles")
     clean = "env -u AVANT_YOUNG_MB -u AVANT_HEAP_MAX_MB -u AVANT_NURSERY -u AVANT_GC_DEFRAG -u AVANT_GC_VERIFY -u AVANT_GC_STRESS -u AVANT_GC_STATS"
-    // In the collector mode this file runs in (the gate runs it in each).
     out = "${dir}/json_pool"
     _ = process.run("/bin/sh", ["-c", "'${bin}' > '${out}.out' 2> '${out}.err'; echo $? > '${out}.rc'"])
     c.eq_str(fs.read("${out}.rc") ?? "", "0\n", "json_pool.av: exit 0")
@@ -726,10 +724,65 @@ fn test_json_pool(c: Checks) {
     st = "${dir}/json_pool.stats"
     _ = process.run("/bin/sh", ["-c", "${clean} AVANT_GC_STATS=1 '${bin}' small > /dev/null 2> '${st}'"])
     text = fs.read(st) ?? ""
-    c.expect(text.contains(" los_allocs=1000 los_bytes=8192000 "), "a small document's pool is two pages, 1000 parses: ${text.size} bytes of statistics")
+    c.expect(text.contains(" los_allocs=0 los_bytes=0 "), "a small document allocates zero large objects, 1000 parses: ${text.size} bytes of statistics")
   } else {
     c.expect(false, "AVANT_COMPILER")
   }
+}
+
+fn test_json_rfc_edges(c: Checks) {
+  // Surrogate pair decoding & lone surrogate rejection
+  if d = Json.parse("\"\\uD83D\\uDE00\"") {
+    c.eq_str(d.str() ?? "", "😀", "surrogate pair decoded to UTF-8")
+  } else {
+    c.expect(false, "surrogate pair decoded to UTF-8")
+  }
+  if _ = Json.parse("\"\\uD800\"") {
+    c.expect(false, "lone high surrogate rejected")
+  } else {
+    c.expect(true, "lone high surrogate rejected")
+  }
+  if _ = Json.parse("\"\\uDC00\"") {
+    c.expect(false, "lone low surrogate rejected")
+  } else {
+    c.expect(true, "lone low surrogate rejected")
+  }
+  // Escaped key lookup & NUL byte inside key/value
+  if d = Json.parse("{\"a\\nb\": 42, \"x\\u0000y\": \"p\\u0000q\"}") {
+    c.eq_int(d.int("a\nb") ?? -1, 42, "escaped key lookup")
+    c.eq_int((d.str("x\0y") ?? "").size, 3, "NUL byte preserved in key and value")
+  } else {
+    c.expect(false, "escaped key lookup")
+  }
+  // Float overflow to infinity rejected
+  if _ = Json.parse("1e309") {
+    c.expect(false, "1e309 overflow rejected")
+  } else {
+    c.expect(true, "1e309 overflow rejected")
+  }
+  // Trailing comma in array and trailing garbage after root
+  if _ = Json.parse("[1,]") {
+    c.expect(false, "trailing comma in array rejected")
+  } else e {
+    c.eq_str(e.message, "invalid JSON at byte 2: trailing comma is not allowed", "trailing comma in array offset")
+  }
+  if _ = Json.parse("1 2") {
+    c.expect(false, "trailing content after root rejected")
+  } else {
+    c.expect(true, "trailing content after root rejected")
+  }
+  // Invalid leading zero
+  if _ = Json.parse("01") {
+    c.expect(false, "leading zero rejected")
+  } else {
+    c.expect(true, "leading zero rejected")
+  }
+  // AVX2-length (>= 32 B) trailing comma offsets and malformed containers.
+  c.eq_str(parse_says("{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\": 1,   }", 256, nil, nil), "invalid JSON at byte 36: trailing comma is not allowed", "avx2 trailing comma in object offset")
+  c.eq_str(parse_says("[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",   ]", 256, nil, nil), "invalid JSON at byte 33: trailing comma is not allowed", "avx2 trailing comma in array offset")
+  c.eq_str(parse_says("{, \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\": 1}", 256, nil, nil), "invalid JSON at byte 1: unexpected character", "avx2 leading comma in object")
+  c.eq_str(parse_says("{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\": ]}", 256, nil, nil), "invalid JSON at byte 37: unexpected character", "avx2 mismatched bracket after colon")
+  c.eq_str(parse_says("[[], {}, \"aaaaaaaaaaaaaaaaaaaaaaaaaaaa\", ]", 256, nil, nil), "invalid JSON at byte 39: trailing comma is not allowed", "avx2 trailing comma after empty containers")
 }
 
 fn main: Int {
@@ -748,5 +801,6 @@ fn main: Int {
   test_json_limits(c)
   test_builder_values(c)
   test_json_pool(c)
+  test_json_rfc_edges(c)
   c.finish()
 }

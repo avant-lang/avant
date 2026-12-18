@@ -121,7 +121,7 @@ prefix="-ffile-prefix-map=$root=runtime"
 # An instrumented build (--sanitize) adds its instrumentation here, so the
 # vendored libraries take it too.
 harden="-fstack-protector-strong -fstack-clash-protection -fcf-protection=full -D_FORTIFY_SOURCE=3 -Wformat -Wformat-security${san_cflags:+ $san_cflags}"
-cflags="-O3 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix -I$root -I$root/third_party/yyjson -I$root/third_party/zmij -I$root/third_party/base64/include -I$root/third_party/uSockets/src -I$root/third_party/picohttpparser -DLIBUS_NO_SSL"
+cflags="-O3 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix -I$root -I$root/third_party/zmij -I$root/third_party/picohttpparser"
 
 # The translation units compile at once: par starts a command in the
 # background, par_wait waits for every one started and stops the build when
@@ -247,54 +247,16 @@ build_core "$out"
 # The seed-ABI copy an older build made (a 32-bit avant_int for the
 # v0.40.0 seed's B) is gone; a checkout built before keeps none.
 rm -rf "$root/build/seed-abi"
-for name in avant_json.c avant_http.c avant_base64.c avant_sys.c avant_os.c avant_net.c; do
+for name in avant_http.c avant_base64.c avant_sys.c avant_os.c avant_net.c; do
   compile "$root/$name" "$out/${name%.c}.o"
 done
 
-# Digest runtime (CRC-32, SHA-256, HMAC/PBKDF2, xxHash3, BLAKE3):
-# xxHash v0.8.3 and BLAKE3 1.8.9 (SSE2 + portable, baseline x86-64 clean)
-# folded into avant_digest.o with only avant_* symbols global.
-xxh="$root/third_party/xxhash"
-b3="$root/third_party/blake3"
-dig_out="$out/digest"
-rm -rf "$dig_out"
-mkdir -p "$dig_out"
-# shellcheck disable=SC2086
-par "$cc" -c -O3 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix \
-  -DXXH_NAMESPACE=AVANT_DIGEST_ -I"$xxh" -o "$dig_out/xxhash.o" "$xxh/xxhash.c"
-for f in blake3 blake3_dispatch blake3_portable blake3_sse2; do
-  # shellcheck disable=SC2086
-  par "$cc" -c -O3 -std=c11 -pthread -fno-omit-frame-pointer $harden $place $prefix \
-    -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512 \
-    -I"$b3" -o "$dig_out/$f.o" "$b3/$f.c"
-done
-# shellcheck disable=SC2086
-par "$cc" -c $cflags -DXXH_NAMESPACE=AVANT_DIGEST_ -I"$xxh" -I"$b3" -o "$dig_out/avant_digest_own.o" "$root/avant_digest.c"
-par_wait
-ld -r -o "$out/avant_digest.o" "$dig_out/avant_digest_own.o" "$dig_out/xxhash.o" \
-  "$dig_out/blake3.o" "$dig_out/blake3_dispatch.o" "$dig_out/blake3_portable.o" "$dig_out/blake3_sse2.o"
-objcopy -w --keep-global-symbol='avant_*' "$out/avant_digest.o"
-rm -rf "$dig_out"
+# Digest/crypto runtime (CPUID path reporting, HMAC-SHA256, PBKDF2, and the
+# bootstrap SHA-256 hex shim); CRC-32, SHA-256, XXH3, and BLAKE3 are pure Avant.
+compile "$root/avant_digest.c" "$out/avant_digest.o"
 
-# zlib, vendored at the pin in third_party/zlib/PIN: the library
-# files compress and uncompress need, built as zlib's own configure builds
-# them (-O3 -D_LARGEFILE64_SOURCE=1 -DHAVE_HIDDEN). It folds into
-# avant_zlib.o, the object the compiler's std.zlib row names, so a program
-# needs no -lz; only the avant_* symbols stay global, so a program that
-# binds a system zlib itself (examples/zlib.av) cannot clash.
-zl="$root/third_party/zlib"
-zl_out="$out/zlib"
-rm -rf "$zl_out"
-mkdir -p "$zl_out"
-for f in adler32 compress crc32 deflate inffast inflate inftrees trees uncompr zutil; do
-  par "$cc" -c -O3 -pthread -fno-omit-frame-pointer $harden -D_LARGEFILE64_SOURCE=1 -DHAVE_HIDDEN \
-    -I"$zl" -o "$zl_out/$f.o" "$zl/$f.c"
-done
-par "$cc" -c $cflags -I"$zl" -o "$out/avant_zlib_own.o" "$root/avant_zlib.c"
-par_wait
-ld -r -o "$out/avant_zlib.o" "$out/avant_zlib_own.o" "$zl_out"/*.o
-objcopy -w --keep-global-symbol='avant_*' "$out/avant_zlib.o"
-rm -rf "$zl_out" "$out/avant_zlib_own.o"
+# std.zlib (RFC 1950/1951/1952 DEFLATE/zlib/gzip) is implemented in pure Avant.
+rm -f "$out/avant_zlib.o"
 
 # SQLite amalgamation, vendored at the pin in third_party/sqlite/PIN:
 # compiled with SQLITE_THREADSAFE=1 and SQLITE_OMIT_LOAD_EXTENSION=1,
@@ -363,9 +325,10 @@ do
     -DHEAP_LIMIT=262144 -I"$pcre/src" -o "$pcre_out/pcre2_$f.o" "$pcre/src/pcre2_$f.c"
 done
 par "$cc" -c $cflags -DPCRE2_STATIC -I"$pcre/src" -o "$out/avant_re_own.o" "$root/avant_re.c"
-# yyjson, the longest unit, and picohttpparser compile beside PCRE2;
+# picohttpparser compiles beside PCRE2;
 # avant_http.o's merge below reads them.
-compile "$root/third_party/yyjson/yyjson.c" "$out/yyjson.o"
+# std.json is implemented in pure Avant; remove any stale object files.
+rm -f "$out/avant_json.o" "$out/yyjson.o"
 compile "$root/third_party/picohttpparser/picohttpparser.c" "$out/picohttpparser.o"
 par_wait
 ld -r -o "$out/avant_re.o" "$out/avant_re_own.o" "$pcre_out"/*.o
@@ -379,40 +342,11 @@ rm -rf "$pcre_out" "$out/avant_re_own.o"
 par_wait
 ld -r -o "$out/avant_http_merged.o" "$out/avant_http.o" "$out/picohttpparser.o"
 mv "$out/avant_http_merged.o" "$out/avant_http.o"
-rm -f "$out/picohttpparser.o"
+rm -f "$out/picohttpparser.o" "$out/libbase64.o"
 
-# aklomp/base64 e4cc438. LangArena's C port calls this library.
-# x86_64 builds the SIMD codecs; other machines get the plain codec.
-# The runtime picks a codec from CPUID on first use. The AVX-512 codec is
-# left out on purpose (no AVX512_CFLAGS: the library's config.h then says
-# HAVE_AVX512 0), so a machine with AVX-512 runs the AVX2 codec; adding it
-# is a speed change, measured first, with "avx512" added to the suite's
-# forced codecs.
-b64="$root/third_party/base64"
-rm -f "$b64/lib/config.h" "$b64/lib/libbase64.o" "$b64/lib/exports.build.txt"
-simd=""
-case "$(uname -m)" in
-  x86_64|amd64)
-    simd="AVX2_CFLAGS=-mavx2 SSSE3_CFLAGS=-mssse3 SSE41_CFLAGS=-msse4.1 SSE42_CFLAGS=-msse4.2 AVX_CFLAGS=-mavx"
-    ;;
-esac
-# shellcheck disable=SC2086
-# The library's Makefile adds its own flags to CFLAGS; function sections,
-# so its hot codecs can be placed (runtime/hot.txt, place_hot below).
-( cd "$b64" && env CC="$cc" CFLAGS="$harden -ffunction-sections" $simd make -j"$(nproc 2> /dev/null || echo 1)" lib/libbase64.o )
-cp "$b64/lib/libbase64.o" "$out/libbase64.o"
-# The aklomp object stays separate: the compiler links it only for a
-# program that imports std.base64. The SIMD codecs need their own -m
-# flags, so they cannot be one translation unit with avant_base64.c.
-
-us="$root/third_party/uSockets/src"
-compile "$us/bsd.c" "$out/us_bsd.o"
-compile "$us/context.c" "$out/us_context.o"
-compile "$us/loop.c" "$out/us_loop.o"
-compile "$us/socket.c" "$out/us_socket.o"
-compile "$us/udp.c" "$out/us_udp.o"
-compile "$us/eventing/epoll_kqueue.c" "$out/us_epoll_kqueue.o"
-par_wait
+# The HTTP/WebSocket transport lives in runtime/http/http_transport.c (folded
+# into avant_http.o); remove any stale uSockets objects.
+rm -f "$out"/us_*.o
 
 # The hot functions' own place. A function of runtime/hot.txt (the
 # runtime's functions that take a large share of some benchmark program's
@@ -456,10 +390,8 @@ place_hot() {
   # padding between functions.
   printf 'SECTIONS\n{\n  .text.unlikely : { *(.text.unlikely .text.unlikely.*) }\n  .text.exit : { *(.text.exit .text.exit.*) }\n  .text.startup : { *(.text.startup .text.startup.*) }\n  .text.hot : { *(.text.hot .text.hot.*) }\n  .text : { *(.text .text.*) }\n}\n' > "$out/text_merge.ld"
   for o in "$out"/*.o; do
-    # avant_llvm.o is the compiler's alone; libbase64.o's functions keep
-    # their library's 16-byte alignment, so one .text would place them
-    # otherwise (and it holds a few dozen).
-    case "$o" in */avant_llvm.o|*/libbase64.o) continue ;; esac
+    # avant_llvm.o is the compiler's alone.
+    case "$o" in */avant_llvm.o) continue ;; esac
     ld -r -T "$out/text_merge.ld" -o "$o.merged" "$o" || exit 1
     mv "$o.merged" "$o"
   done

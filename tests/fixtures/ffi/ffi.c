@@ -271,18 +271,25 @@ double cs_pix_total(const CsPix *p) {
 }
 
 /* rereg.av: a C thread calls the callback (it
- * registers implicitly, and the callback leaves a JSON parse's pool in
- * the runtime's thread-local pool slot), unregisters itself
- * (avant_gc_unregister_thread), waits while the main thread collects, and
- * calls the callback again (it registers again). Unregistering clears the
- * thread's runtime-root slots: before, the slot kept naming the pool the
+ * registers implicitly, and the callback stores a fresh String in a
+ * thread-local root slot registered with avant_gc_add_root), unregisters
+ * itself (avant_gc_unregister_thread), waits while the main thread collects,
+ * and calls the callback again (it registers again). Unregistering clears the
+ * thread's runtime-root slots: before, the slot kept naming the object the
  * main thread's collections had freed, and the second registration's
  * collections read it. */
 void avant_gc_unregister_thread(void);
+void avant_gc_add_root(void **slot);
+static __thread void *rereg_tls_slot;
 static pthread_t rereg_th;
 static foreign_cb_t rereg_cb;
 static int32_t rereg_bad;
 static int rereg_phase;
+
+void rereg_hold_tls(void *p) {
+  avant_gc_add_root(&rereg_tls_slot);
+  rereg_tls_slot = p;
+}
 
 static void *rereg_run(void *arg) {
   (void)arg;

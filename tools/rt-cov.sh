@@ -111,9 +111,7 @@ do_step() {
         # C′'s record of the library and the runtime it reads, as the
         # letters write one beside each compiler: a test that runs the
         # compiler outside the checkout, AVANT_ROOT unset, finds them.
-        cp bin/avant-c-llvm.versions.txt "$out/compiler/avant-cov.versions.txt" &&
-        # and the re2c a compiler finds beside itself, as bin/ holds one.
-        { [ ! -x bin/re2c ] || cp bin/re2c "$out/compiler/re2c"; } ;;
+        cp bin/avant-c-llvm.versions.txt "$out/compiler/avant-cov.versions.txt" ;;
     plain)
       env -u AVANT_BACKEND -u AVANT_COVERAGE TMPDIR="$t" "$prof" AVANT_RUNTIME_SANITIZE=coverage AVANT_COMPILER="$out/compiler/avant-cov" \
         AVANT_COVERAGE_LCOV=0 AVANT_COVERAGE_REPORT=0 \

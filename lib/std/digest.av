@@ -1,81 +1,3024 @@
-// std.digest: CRC-32 and SHA-256 of bytes, on the fastest code the
-// machine runs (runtime/avant_digest.c): a carry-less-multiply fold for
-// CRC-32 and the CPU's SHA instructions for SHA-256 where it has them,
-// table-driven and portable C otherwise. A String's bytes are s.bytes
-// (no copy).
+import std.simd
+
+// std.digest: CRC-32, SHA-256, XXH3-64/128, and BLAKE3 implemented in pure
+// Avant with runtime CPUID dispatch and portable fallbacks. A String's bytes
+// are s.bytes (no copy).
 lib digestc {
-  fun avant_digest_crc32(crc: UInt32, data: Bytes): UInt32
-  fun avant_digest_sha256(data: Bytes): Bytes
-  fun avant_digest_sha256_hex(data: Bytes): String
-  fun avant_digest_xxh3_64(data: Bytes): UInt64
-  fun avant_digest_xxh3_64_seeded(data: Bytes, seed: UInt64): UInt64
-  fun avant_digest_xxh3_128(data: Bytes): Bytes
-  fun avant_digest_xxh3_128_hex(data: Bytes): String
-  fun avant_digest_blake3(data: Bytes): Bytes
-  fun avant_digest_blake3_hex(data: Bytes): String
-  fun avant_digest_blake3_keyed(key: Bytes, data: Bytes): Bytes?
-  fun avant_digest_blake3_derive_key(context: String, material: Bytes): Bytes
+  fun avant_digest_paths: Int
 }
 
-// The CRC-32 of data (zlib's, gzip's and PNG's: the reflected
-// polynomial 0xEDB88320); crc32("123456789".bytes) is 0xCBF43926.
-pub fn crc32(data: Bytes): UInt32 {
-  digestc.avant_digest_crc32(0, data)
+// Pure-Avant CRC-32 (IEEE 802.3, reflected polynomial 0xEDB88320) using
+// PCLMULQDQ folding with a portable 256-entry table fallback, and SHA-256
+// (FIPS 180-4) using SHA-NI with a portable scalar fallback.
+
+fn make_crc32_table: Array(UInt32) {
+  tbl: Array(UInt32) = []
+  tbl.reserve(256)
+  i = 0u64
+  while i < 256u64 {
+    c = i
+    b = 0
+    while b < 8 {
+      if (c & 1u64) != 0u64 {
+        c = (c >> 1u64) ^ 0xedb88320u64
+      } else {
+        c = c >> 1u64
+      }
+      b += 1
+    }
+    tbl.push(c.wrap_i().wrap_u32())
+    i += 1u64
+  }
+  tbl
 }
 
-// The CRC-32 of the bytes before data (crc, their crc32) and data
-// together: a stream's CRC, a piece at a time.
+const crc32_tbl = make_crc32_table()
+
+fn crc32_scalar_range(crc_inv: UInt64, data: Bytes, start: Int, stop: Int): UInt64 {
+  c = crc_inv & 0xffffffffu64
+  i = start
+  while i < stop {
+    idx = ((c ^ data[i].wrap_u64()) & 0xffu64).wrap_i()
+    c = crc32_tbl[idx].to_i().wrap_u64() ^ (c >> 8u64)
+    i += 1
+  }
+  c
+}
+
+@target_feature("pclmul,avx")
+fn crc32_pclmul_avx_blocks(crc_inv: UInt64, data: Bytes, blocks_len: Int): UInt64 {
+  if blocks_len < 64 || blocks_len > data.size {
+    return crc_inv & 0xffffffffu64
+  }
+  k1k2 = simd.u8x16_from_words(0x0154442bd4u64, 0x01c6e41596u64)
+  k3k4 = simd.u8x16_from_words(0x01751997d0u64, 0x00ccaa009eu64)
+  k5k0 = simd.u8x16_from_words(0x0163cd6124u64, 0u64)
+  poly = simd.u8x16_from_words(0x01db710641u64, 0x01f7011641u64)
+  mask32 = simd.u8x16_from_words(0xffffffffu64, 0xffffffffu64)
+
+  x1 = simd.u8x16_load(data, 0).bit_xor(simd.u8x16_from_words(crc_inv & 0xffffffffu64, 0u64))
+  x2 = simd.u8x16_load(data, 16)
+  x3 = simd.u8x16_load(data, 32)
+  x4 = simd.u8x16_load(data, 48)
+
+  off = 64
+  while off + 64 <= blocks_len {
+    x5 = simd.clmul_00(x1, k1k2)
+    x6 = simd.clmul_00(x2, k1k2)
+    x7 = simd.clmul_00(x3, k1k2)
+    x8 = simd.clmul_00(x4, k1k2)
+
+    x1 = simd.clmul_11(x1, k1k2).bit_xor(x5).bit_xor(simd.u8x16_load(data, off))
+    x2 = simd.clmul_11(x2, k1k2).bit_xor(x6).bit_xor(simd.u8x16_load(data, off + 16))
+    x3 = simd.clmul_11(x3, k1k2).bit_xor(x7).bit_xor(simd.u8x16_load(data, off + 32))
+    x4 = simd.clmul_11(x4, k1k2).bit_xor(x8).bit_xor(simd.u8x16_load(data, off + 48))
+
+    off += 64
+  }
+
+  x1 = simd.clmul_11(x1, k3k4).bit_xor(simd.clmul_00(x1, k3k4)).bit_xor(x2)
+  x1 = simd.clmul_11(x1, k3k4).bit_xor(simd.clmul_00(x1, k3k4)).bit_xor(x3)
+  x1 = simd.clmul_11(x1, k3k4).bit_xor(simd.clmul_00(x1, k3k4)).bit_xor(x4)
+
+  while off + 16 <= blocks_len {
+    y = simd.u8x16_load(data, off)
+    x1 = simd.clmul_11(x1, k3k4).bit_xor(simd.clmul_00(x1, k3k4)).bit_xor(y)
+    off += 16
+  }
+
+  t2 = simd.clmul_10(x1, k3k4)
+  x1 = simd.u8x16_from_words(x1.hi, 0u64).bit_xor(t2)
+
+  s4 = simd.u8x16_from_words((x1.lo >> 32u64) | (x1.hi << 32u64), x1.hi >> 32u64)
+  x1 = simd.clmul_00(x1.bit_and(mask32), k5k0).bit_xor(s4)
+
+  b2 = simd.clmul_10(x1.bit_and(mask32), poly).bit_and(mask32)
+  b2 = simd.clmul_00(b2, poly)
+  x1 = x1.bit_xor(b2)
+  (x1.lo >> 32u64) & 0xffffffffu64
+}
+
+@target_feature("pclmul,sse4.2")
+fn crc32_pclmul_blocks(crc_inv: UInt64, data: Bytes, blocks_len: Int): UInt64 {
+  if blocks_len < 64 || blocks_len > data.size {
+    return crc_inv & 0xffffffffu64
+  }
+  k1k2 = simd.u8x16_from_words(0x0154442bd4u64, 0x01c6e41596u64)
+  k3k4 = simd.u8x16_from_words(0x01751997d0u64, 0x00ccaa009eu64)
+  k5k0 = simd.u8x16_from_words(0x0163cd6124u64, 0u64)
+  poly = simd.u8x16_from_words(0x01db710641u64, 0x01f7011641u64)
+  mask32 = simd.u8x16_from_words(0xffffffffu64, 0xffffffffu64)
+
+  x1 = simd.u8x16_load(data, 0).bit_xor(simd.u8x16_from_words(crc_inv & 0xffffffffu64, 0u64))
+  x2 = simd.u8x16_load(data, 16)
+  x3 = simd.u8x16_load(data, 32)
+  x4 = simd.u8x16_load(data, 48)
+
+  off = 64
+  while off + 64 <= blocks_len {
+    x5 = simd.clmul_00(x1, k1k2)
+    x6 = simd.clmul_00(x2, k1k2)
+    x7 = simd.clmul_00(x3, k1k2)
+    x8 = simd.clmul_00(x4, k1k2)
+
+    x1 = simd.clmul_11(x1, k1k2).bit_xor(x5).bit_xor(simd.u8x16_load(data, off))
+    x2 = simd.clmul_11(x2, k1k2).bit_xor(x6).bit_xor(simd.u8x16_load(data, off + 16))
+    x3 = simd.clmul_11(x3, k1k2).bit_xor(x7).bit_xor(simd.u8x16_load(data, off + 32))
+    x4 = simd.clmul_11(x4, k1k2).bit_xor(x8).bit_xor(simd.u8x16_load(data, off + 48))
+
+    off += 64
+  }
+
+  x1 = simd.clmul_11(x1, k3k4).bit_xor(simd.clmul_00(x1, k3k4)).bit_xor(x2)
+  x1 = simd.clmul_11(x1, k3k4).bit_xor(simd.clmul_00(x1, k3k4)).bit_xor(x3)
+  x1 = simd.clmul_11(x1, k3k4).bit_xor(simd.clmul_00(x1, k3k4)).bit_xor(x4)
+
+  while off + 16 <= blocks_len {
+    y = simd.u8x16_load(data, off)
+    x1 = simd.clmul_11(x1, k3k4).bit_xor(simd.clmul_00(x1, k3k4)).bit_xor(y)
+    off += 16
+  }
+
+  // Fold 128 bits to 64 bits.
+  t2 = simd.clmul_10(x1, k3k4)
+  x1 = simd.u8x16_from_words(x1.hi, 0u64).bit_xor(t2)
+
+  s4 = simd.u8x16_from_words((x1.lo >> 32u64) | (x1.hi << 32u64), x1.hi >> 32u64)
+  x1 = simd.clmul_00(x1.bit_and(mask32), k5k0).bit_xor(s4)
+
+  // Barrett reduction to 32 bits.
+  b2 = simd.clmul_10(x1.bit_and(mask32), poly).bit_and(mask32)
+  b2 = simd.clmul_00(b2, poly)
+  x1 = x1.bit_xor(b2)
+  (x1.lo >> 32u64) & 0xffffffffu64
+}
+
 pub fn crc32_update(crc: UInt32, data: Bytes): UInt32 {
-  digestc.avant_digest_crc32(crc, data)
+  n = data.size
+  c = crc.to_i().wrap_u64() ^ 0xffffffffu64
+  if n >= 64 && (digestc.avant_digest_paths() & 2) != 0 && simd.cpu_has_pclmul() && simd.cpu_has_avx() {
+    blocks = n & -16
+    c = crc32_pclmul_avx_blocks(c, data, blocks)
+    if blocks < n {
+      c = crc32_scalar_range(c, data, blocks, n)
+    }
+  } else if n >= 64 && (digestc.avant_digest_paths() & 2) != 0 && simd.cpu_has_pclmul() && simd.cpu_has_sse42() {
+    blocks = n & -16
+    c = crc32_pclmul_blocks(c, data, blocks)
+    if blocks < n {
+      c = crc32_scalar_range(c, data, blocks, n)
+    }
+  } else if n > 0 {
+    c = crc32_scalar_range(c, data, 0, n)
+  }
+  ((c ^ 0xffffffffu64) & 0xffffffffu64).wrap_i().wrap_u32()
 }
 
-// The SHA-256 digest of data, 32 bytes.
+pub fn crc32(data: Bytes): UInt32 {
+  crc32_update(0.wrap_u32(), data)
+}
+
+// ---- SHA-256 ----
+
+struct Sha256State {
+  s0: simd.U8x16
+  s1: simd.U8x16
+}
+
+fn alignr4(a: simd.U8x16, b: simd.U8x16): simd.U8x16 {
+  simd.u8x16_from_words((b.lo >> 32u64) | (b.hi << 32u64), (b.hi >> 32u64) | (a.lo << 32u64))
+}
+
+@target_feature("sha,sse4.1,ssse3")
+fn sha256_ni_block(st0_in: simd.U8x16, st1_in: simd.U8x16, m0_in: simd.U8x16, m1_in: simd.U8x16, m2_in: simd.U8x16, m3_in: simd.U8x16): Sha256State {
+  state0 = st0_in
+  state1 = st1_in
+  msg0 = m0_in
+  msg1 = m1_in
+  msg2 = m2_in
+  msg3 = m3_in
+
+  // Rounds 0-3
+  msg = msg0.add_u32(simd.u8x16_from_words(0x71374491428a2f98u64, 0xe9b5dba5b5c0fbcfu64))
+  state1 = simd.sha256_rnds2(state1, state0, msg)
+  state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+
+  // Rounds 4-7
+  msg = msg1.add_u32(simd.u8x16_from_words(0x59f111f13956c25bu64, 0xab1c5ed5923f82a4u64))
+  state1 = simd.sha256_rnds2(state1, state0, msg)
+  state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+  msg0 = simd.sha256_msg1(msg0, msg1)
+
+  // Rounds 8-11
+  msg = msg2.add_u32(simd.u8x16_from_words(0x12835b01d807aa98u64, 0x550c7dc3243185beu64))
+  state1 = simd.sha256_rnds2(state1, state0, msg)
+  state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+  msg1 = simd.sha256_msg1(msg1, msg2)
+
+  // Rounds 12-15
+  msg = msg3.add_u32(simd.u8x16_from_words(0x80deb1fe72be5d74u64, 0xc19bf1749bdc06a7u64))
+  state1 = simd.sha256_rnds2(state1, state0, msg)
+  msg0 = simd.sha256_msg2(msg0.add_u32(alignr4(msg3, msg2)), msg3)
+  state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+  msg2 = simd.sha256_msg1(msg2, msg3)
+
+  // Rounds 16-19
+  msg = msg0.add_u32(simd.u8x16_from_words(0xefbe4786e49b69c1u64, 0x240ca1cc0fc19dc6u64))
+  state1 = simd.sha256_rnds2(state1, state0, msg)
+  msg1 = simd.sha256_msg2(msg1.add_u32(alignr4(msg0, msg3)), msg0)
+  state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+  msg3 = simd.sha256_msg1(msg3, msg0)
+
+  // Rounds 20-23
+  msg = msg1.add_u32(simd.u8x16_from_words(0x4a7484aa2de92c6fu64, 0x76f988da5cb0a9dcu64))
+  state1 = simd.sha256_rnds2(state1, state0, msg)
+  msg2 = simd.sha256_msg2(msg2.add_u32(alignr4(msg1, msg0)), msg1)
+  state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+  msg0 = simd.sha256_msg1(msg0, msg1)
+
+  // Rounds 24-27
+  msg = msg2.add_u32(simd.u8x16_from_words(0xa831c66d983e5152u64, 0xbf597fc7b00327c8u64))
+  state1 = simd.sha256_rnds2(state1, state0, msg)
+  msg3 = simd.sha256_msg2(msg3.add_u32(alignr4(msg2, msg1)), msg2)
+  state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+  msg1 = simd.sha256_msg1(msg1, msg2)
+
+  // Rounds 28-31
+  msg = msg3.add_u32(simd.u8x16_from_words(0xd5a79147c6e00bf3u64, 0x1429296706ca6351u64))
+  state1 = simd.sha256_rnds2(state1, state0, msg)
+  msg0 = simd.sha256_msg2(msg0.add_u32(alignr4(msg3, msg2)), msg3)
+  state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+  msg2 = simd.sha256_msg1(msg2, msg3)
+
+  // Rounds 32-35
+  msg = msg0.add_u32(simd.u8x16_from_words(0x2e1b213827b70a85u64, 0x53380d134d2c6dfcu64))
+  state1 = simd.sha256_rnds2(state1, state0, msg)
+  msg1 = simd.sha256_msg2(msg1.add_u32(alignr4(msg0, msg3)), msg0)
+  state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+  msg3 = simd.sha256_msg1(msg3, msg0)
+
+  // Rounds 36-39
+  msg = msg1.add_u32(simd.u8x16_from_words(0x766a0abb650a7354u64, 0x92722c8581c2c92eu64))
+  state1 = simd.sha256_rnds2(state1, state0, msg)
+  msg2 = simd.sha256_msg2(msg2.add_u32(alignr4(msg1, msg0)), msg1)
+  state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+  msg0 = simd.sha256_msg1(msg0, msg1)
+
+  // Rounds 40-43
+  msg = msg2.add_u32(simd.u8x16_from_words(0xa81a664ba2bfe8a1u64, 0xc76c51a3c24b8b70u64))
+  state1 = simd.sha256_rnds2(state1, state0, msg)
+  msg3 = simd.sha256_msg2(msg3.add_u32(alignr4(msg2, msg1)), msg2)
+  state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+  msg1 = simd.sha256_msg1(msg1, msg2)
+
+  // Rounds 44-47
+  msg = msg3.add_u32(simd.u8x16_from_words(0xd6990624d192e819u64, 0x106aa070f40e3585u64))
+  state1 = simd.sha256_rnds2(state1, state0, msg)
+  msg0 = simd.sha256_msg2(msg0.add_u32(alignr4(msg3, msg2)), msg3)
+  state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+  msg2 = simd.sha256_msg1(msg2, msg3)
+
+  // Rounds 48-51
+  msg = msg0.add_u32(simd.u8x16_from_words(0x1e376c0819a4c116u64, 0x34b0bcb52748774cu64))
+  state1 = simd.sha256_rnds2(state1, state0, msg)
+  msg1 = simd.sha256_msg2(msg1.add_u32(alignr4(msg0, msg3)), msg0)
+  state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+  msg3 = simd.sha256_msg1(msg3, msg0)
+
+  // Rounds 52-55
+  msg = msg1.add_u32(simd.u8x16_from_words(0x4ed8aa4a391c0cb3u64, 0x682e6ff35b9cca4fu64))
+  state1 = simd.sha256_rnds2(state1, state0, msg)
+  msg2 = simd.sha256_msg2(msg2.add_u32(alignr4(msg1, msg0)), msg1)
+  state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+
+  // Rounds 56-59
+  msg = msg2.add_u32(simd.u8x16_from_words(0x78a5636f748f82eeu64, 0x8cc7020884c87814u64))
+  state1 = simd.sha256_rnds2(state1, state0, msg)
+  msg3 = simd.sha256_msg2(msg3.add_u32(alignr4(msg2, msg1)), msg2)
+  state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+
+  // Rounds 60-63
+  msg = msg3.add_u32(simd.u8x16_from_words(0xa4506ceb90befffau64, 0xc67178f2bef9a3f7u64))
+  state1 = simd.sha256_rnds2(state1, state0, msg)
+  state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+
+  Sha256State { s0: state0.add_u32(st0_in), s1: state1.add_u32(st1_in) }
+}
+
+fn pad_byte(data: Bytes, base: Int, rem: Int, idx: Int): UInt64 {
+  if idx < rem {
+    return data[base + idx].wrap_u64()
+  }
+  if idx == rem {
+    return 0x80u64
+  }
+  0u64
+}
+
+fn pad_vec16(data: Bytes, base: Int, rem: Int, start: Int): simd.U8x16 {
+  w0 = (pad_byte(data, base, rem, start) << 24u64) | (pad_byte(data, base, rem, start + 1) << 16u64) | (pad_byte(data, base, rem, start + 2) << 8u64) | pad_byte(data, base, rem, start + 3)
+  w1 = (pad_byte(data, base, rem, start + 4) << 24u64) | (pad_byte(data, base, rem, start + 5) << 16u64) | (pad_byte(data, base, rem, start + 6) << 8u64) | pad_byte(data, base, rem, start + 7)
+  w2 = (pad_byte(data, base, rem, start + 8) << 24u64) | (pad_byte(data, base, rem, start + 9) << 16u64) | (pad_byte(data, base, rem, start + 10) << 8u64) | pad_byte(data, base, rem, start + 11)
+  w3 = (pad_byte(data, base, rem, start + 12) << 24u64) | (pad_byte(data, base, rem, start + 13) << 16u64) | (pad_byte(data, base, rem, start + 14) << 8u64) | pad_byte(data, base, rem, start + 15)
+  simd.u8x16_from_words(w0 | (w1 << 32u64), w2 | (w3 << 32u64))
+}
+
+@target_feature("sha,sse4.1,ssse3")
+fn sha256_ni_hash(data: Bytes, n: Int): Sha256State {
+  st0 = simd.u8x16_from_words(0x510e527f9b05688cu64, 0x6a09e667bb67ae85u64)
+  st1 = simd.u8x16_from_words(0x1f83d9ab5be0cd19u64, 0x3c6ef372a54ff53au64)
+  if n < 0 || n > data.size {
+    return Sha256State { s0: st0, s1: st1 }
+  }
+  off = 0
+  while off + 64 <= n {
+    va = simd.u8x32_load(data, off)
+    vb = simd.u8x32_load(data, off + 32)
+    state0 = st0
+    state1 = st1
+    msg0 = va.low16().bswap_u32()
+    msg1 = va.high16().bswap_u32()
+    msg2 = vb.low16().bswap_u32()
+    msg3 = vb.high16().bswap_u32()
+
+    msg = msg0.add_u32(simd.u8x16_from_words(0x71374491428a2f98u64, 0xe9b5dba5b5c0fbcfu64))
+    state1 = simd.sha256_rnds2(state1, state0, msg)
+    state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+
+    msg = msg1.add_u32(simd.u8x16_from_words(0x59f111f13956c25bu64, 0xab1c5ed5923f82a4u64))
+    state1 = simd.sha256_rnds2(state1, state0, msg)
+    state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+    msg0 = simd.sha256_msg1(msg0, msg1)
+
+    msg = msg2.add_u32(simd.u8x16_from_words(0x12835b01d807aa98u64, 0x550c7dc3243185beu64))
+    state1 = simd.sha256_rnds2(state1, state0, msg)
+    state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+    msg1 = simd.sha256_msg1(msg1, msg2)
+
+    msg = msg3.add_u32(simd.u8x16_from_words(0x80deb1fe72be5d74u64, 0xc19bf1749bdc06a7u64))
+    state1 = simd.sha256_rnds2(state1, state0, msg)
+    msg0 = simd.sha256_msg2(msg0.add_u32(alignr4(msg3, msg2)), msg3)
+    state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+    msg2 = simd.sha256_msg1(msg2, msg3)
+
+    msg = msg0.add_u32(simd.u8x16_from_words(0xefbe4786e49b69c1u64, 0x240ca1cc0fc19dc6u64))
+    state1 = simd.sha256_rnds2(state1, state0, msg)
+    msg1 = simd.sha256_msg2(msg1.add_u32(alignr4(msg0, msg3)), msg0)
+    state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+    msg3 = simd.sha256_msg1(msg3, msg0)
+
+    msg = msg1.add_u32(simd.u8x16_from_words(0x4a7484aa2de92c6fu64, 0x76f988da5cb0a9dcu64))
+    state1 = simd.sha256_rnds2(state1, state0, msg)
+    msg2 = simd.sha256_msg2(msg2.add_u32(alignr4(msg1, msg0)), msg1)
+    state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+    msg0 = simd.sha256_msg1(msg0, msg1)
+
+    msg = msg2.add_u32(simd.u8x16_from_words(0xa831c66d983e5152u64, 0xbf597fc7b00327c8u64))
+    state1 = simd.sha256_rnds2(state1, state0, msg)
+    msg3 = simd.sha256_msg2(msg3.add_u32(alignr4(msg2, msg1)), msg2)
+    state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+    msg1 = simd.sha256_msg1(msg1, msg2)
+
+    msg = msg3.add_u32(simd.u8x16_from_words(0xd5a79147c6e00bf3u64, 0x1429296706ca6351u64))
+    state1 = simd.sha256_rnds2(state1, state0, msg)
+    msg0 = simd.sha256_msg2(msg0.add_u32(alignr4(msg3, msg2)), msg3)
+    state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+    msg2 = simd.sha256_msg1(msg2, msg3)
+
+    msg = msg0.add_u32(simd.u8x16_from_words(0x2e1b213827b70a85u64, 0x53380d134d2c6dfcu64))
+    state1 = simd.sha256_rnds2(state1, state0, msg)
+    msg1 = simd.sha256_msg2(msg1.add_u32(alignr4(msg0, msg3)), msg0)
+    state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+    msg3 = simd.sha256_msg1(msg3, msg0)
+
+    msg = msg1.add_u32(simd.u8x16_from_words(0x766a0abb650a7354u64, 0x92722c8581c2c92eu64))
+    state1 = simd.sha256_rnds2(state1, state0, msg)
+    msg2 = simd.sha256_msg2(msg2.add_u32(alignr4(msg1, msg0)), msg1)
+    state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+    msg0 = simd.sha256_msg1(msg0, msg1)
+
+    msg = msg2.add_u32(simd.u8x16_from_words(0xa81a664ba2bfe8a1u64, 0xc76c51a3c24b8b70u64))
+    state1 = simd.sha256_rnds2(state1, state0, msg)
+    msg3 = simd.sha256_msg2(msg3.add_u32(alignr4(msg2, msg1)), msg2)
+    state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+    msg1 = simd.sha256_msg1(msg1, msg2)
+
+    msg = msg3.add_u32(simd.u8x16_from_words(0xd6990624d192e819u64, 0x106aa070f40e3585u64))
+    state1 = simd.sha256_rnds2(state1, state0, msg)
+    msg0 = simd.sha256_msg2(msg0.add_u32(alignr4(msg3, msg2)), msg3)
+    state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+    msg2 = simd.sha256_msg1(msg2, msg3)
+
+    msg = msg0.add_u32(simd.u8x16_from_words(0x1e376c0819a4c116u64, 0x34b0bcb52748774cu64))
+    state1 = simd.sha256_rnds2(state1, state0, msg)
+    msg1 = simd.sha256_msg2(msg1.add_u32(alignr4(msg0, msg3)), msg0)
+    state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+    msg3 = simd.sha256_msg1(msg3, msg0)
+
+    msg = msg1.add_u32(simd.u8x16_from_words(0x4ed8aa4a391c0cb3u64, 0x682e6ff35b9cca4fu64))
+    state1 = simd.sha256_rnds2(state1, state0, msg)
+    msg2 = simd.sha256_msg2(msg2.add_u32(alignr4(msg1, msg0)), msg1)
+    state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+
+    msg = msg2.add_u32(simd.u8x16_from_words(0x78a5636f748f82eeu64, 0x8cc7020884c87814u64))
+    state1 = simd.sha256_rnds2(state1, state0, msg)
+    msg3 = simd.sha256_msg2(msg3.add_u32(alignr4(msg2, msg1)), msg2)
+    state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+
+    msg = msg3.add_u32(simd.u8x16_from_words(0xa4506ceb90befffau64, 0xc67178f2bef9a3f7u64))
+    state1 = simd.sha256_rnds2(state1, state0, msg)
+    state0 = simd.sha256_rnds2(state0, state1, simd.u8x16_from_words(msg.hi, 0u64))
+
+    st0 = state0.add_u32(st0)
+    st1 = state1.add_u32(st1)
+    off += 64
+  }
+  rem = n - off
+  bit_len = n.wrap_u64() << 3u64
+  len_hi = bit_len >> 32u64
+  len_lo = bit_len & 0xffffffffu64
+  if rem == 0 {
+    z = simd.u8x16_zero()
+    return sha256_ni_block(st0, st1, simd.u8x16_from_words(0x80000000u64, 0u64), z, z, simd.u8x16_from_words(0u64, len_hi | (len_lo << 32u64)))
+  }
+  m0 = if rem >= 16 { simd.u8x16_load(data, off).bswap_u32() } else { pad_vec16(data, off, rem, 0) }
+  m1 = if rem >= 32 { simd.u8x16_load(data, off + 16).bswap_u32() } else { pad_vec16(data, off, rem, 16) }
+  m2 = if rem >= 48 { simd.u8x16_load(data, off + 32).bswap_u32() } else { pad_vec16(data, off, rem, 32) }
+  if rem < 56 {
+    m3p = pad_vec16(data, off, rem, 48)
+    m3 = simd.u8x16_from_words(m3p.lo, len_hi | (len_lo << 32u64))
+    return sha256_ni_block(st0, st1, m0, m1, m2, m3)
+  }
+  m3 = pad_vec16(data, off, rem, 48)
+  st = sha256_ni_block(st0, st1, m0, m1, m2, m3)
+  z = simd.u8x16_zero()
+  sha256_ni_block(st.s0, st.s1, z, z, z, simd.u8x16_from_words(0u64, len_hi | (len_lo << 32u64)))
+}
+
+const sha256_k = [
+  0x428a2f98u64, 0x71374491u64, 0xb5c0fbcfu64, 0xe9b5dba5u64, 0x3956c25bu64, 0x59f111f1u64, 0x923f82a4u64, 0xab1c5ed5u64,
+  0xd807aa98u64, 0x12835b01u64, 0x243185beu64, 0x550c7dc3u64, 0x72be5d74u64, 0x80deb1feu64, 0x9bdc06a7u64, 0xc19bf174u64,
+  0xe49b69c1u64, 0xefbe4786u64, 0x0fc19dc6u64, 0x240ca1ccu64, 0x2de92c6fu64, 0x4a7484aau64, 0x5cb0a9dcu64, 0x76f988dau64,
+  0x983e5152u64, 0xa831c66du64, 0xb00327c8u64, 0xbf597fc7u64, 0xc6e00bf3u64, 0xd5a79147u64, 0x06ca6351u64, 0x14292967u64,
+  0x27b70a85u64, 0x2e1b2138u64, 0x4d2c6dfcu64, 0x53380d13u64, 0x650a7354u64, 0x766a0abbu64, 0x81c2c92eu64, 0x92722c85u64,
+  0xa2bfe8a1u64, 0xa81a664bu64, 0xc24b8b70u64, 0xc76c51a3u64, 0xd192e819u64, 0xd6990624u64, 0xf40e3585u64, 0x106aa070u64,
+  0x19a4c116u64, 0x1e376c08u64, 0x2748774cu64, 0x34b0bcb5u64, 0x391c0cb3u64, 0x4ed8aa4au64, 0x5b9cca4fu64, 0x682e6ff3u64,
+  0x748f82eeu64, 0x78a5636fu64, 0x84c87814u64, 0x8cc70208u64, 0x90befffau64, 0xa4506cebu64, 0xbef9a3f7u64, 0xc67178f2u64
+]
+
+fn rotr32(x: UInt64, n: UInt64): UInt64 {
+  ((x >> n) | (x << (32u64 - n))) & 0xffffffffu64
+}
+
+fn sha256_scalar_blocks(h: Array(UInt64), data: Bytes, blocks_len: Int, w: Array(UInt64)) {
+  off = 0
+  while off + 64 <= blocks_len {
+    i = 0
+    while i < 16 {
+      w[i] = data.read_u32_be(off + i * 4).wrap_u64() & 0xffffffffu64
+      i += 1
+    }
+    while i < 64 {
+      w15 = w[i - 15]
+      w2 = w[i - 2]
+      s0 = rotr32(w15, 7u64) ^ rotr32(w15, 18u64) ^ (w15 >> 3u64)
+      s1 = rotr32(w2, 17u64) ^ rotr32(w2, 19u64) ^ (w2 >> 10u64)
+      w[i] = (w[i - 16] &+ s0 &+ w[i - 7] &+ s1) & 0xffffffffu64
+      i += 1
+    }
+    a = h[0]
+    b = h[1]
+    c = h[2]
+    d = h[3]
+    e = h[4]
+    f = h[5]
+    g = h[6]
+    hh = h[7]
+    i = 0
+    while i < 64 {
+      s1 = rotr32(e, 6u64) ^ rotr32(e, 11u64) ^ rotr32(e, 25u64)
+      ch = (e & f) ^ ((~e) & g)
+      temp1 = (hh &+ s1 &+ ch &+ sha256_k[i] &+ w[i]) & 0xffffffffu64
+      s0 = rotr32(a, 2u64) ^ rotr32(a, 13u64) ^ rotr32(a, 22u64)
+      maj = (a & b) ^ (a & c) ^ (b & c)
+      temp2 = (s0 &+ maj) & 0xffffffffu64
+      hh = g
+      g = f
+      f = e
+      e = (d &+ temp1) & 0xffffffffu64
+      d = c
+      c = b
+      b = a
+      a = (temp1 &+ temp2) & 0xffffffffu64
+      i += 1
+    }
+    h[0] = (h[0] &+ a) & 0xffffffffu64
+    h[1] = (h[1] &+ b) & 0xffffffffu64
+    h[2] = (h[2] &+ c) & 0xffffffffu64
+    h[3] = (h[3] &+ d) & 0xffffffffu64
+    h[4] = (h[4] &+ e) & 0xffffffffu64
+    h[5] = (h[5] &+ f) & 0xffffffffu64
+    h[6] = (h[6] &+ g) & 0xffffffffu64
+    h[7] = (h[7] &+ hh) & 0xffffffffu64
+    off += 64
+  }
+}
+
+fn push_u32_be(out: Buf, v: UInt64) {
+  out.push_i32_be(v.wrap_i())
+}
+
+fn build_sha256_pad(data: Bytes, blocks: Int, n: Int): Bytes {
+  rem = n - blocks
+  pad_len = if rem < 56 { 64 } else { 128 }
+  pb = Buf.new(pad_len)
+  if rem > 0 {
+    pb.push_slice(data, blocks, n)
+  }
+  pb.push_byte(0x80)
+  while pb.size < pad_len - 8 {
+    pb.push_byte(0)
+  }
+  bit_len = n.wrap_u64() << 3u64
+  push_u32_be(pb, bit_len >> 32u64)
+  push_u32_be(pb, bit_len & 0xffffffffu64)
+  pb.to_bytes()
+}
+
 pub fn sha256(data: Bytes): Bytes {
-  digestc.avant_digest_sha256(data)
+  n = data.size
+  out = Buf.new(32)
+  if (digestc.avant_digest_paths() & 4) != 0 && simd.cpu_has_sha() && simd.cpu_has_sse41() && simd.cpu_has_ssse3() {
+    sf = sha256_ni_hash(data, n)
+    push_u32_be(out, sf.s0.hi >> 32u64)
+    push_u32_be(out, sf.s0.hi & 0xffffffffu64)
+    push_u32_be(out, sf.s1.hi >> 32u64)
+    push_u32_be(out, sf.s1.hi & 0xffffffffu64)
+    push_u32_be(out, sf.s0.lo >> 32u64)
+    push_u32_be(out, sf.s0.lo & 0xffffffffu64)
+    push_u32_be(out, sf.s1.lo >> 32u64)
+    push_u32_be(out, sf.s1.lo & 0xffffffffu64)
+    return out.to_bytes()
+  }
+  blocks = n & -64
+  pad = build_sha256_pad(data, blocks, n)
+  h = [0x6a09e667u64, 0xbb67ae85u64, 0x3c6ef372u64, 0xa54ff53au64, 0x510e527fu64, 0x9b05688cu64, 0x1f83d9abu64, 0x5be0cd19u64]
+  w: Array(UInt64) = []
+  w.reserve(64)
+  i = 0
+  while i < 64 {
+    w.push(0u64)
+    i += 1
+  }
+  if blocks > 0 {
+    sha256_scalar_blocks(h, data, blocks, w)
+  }
+  sha256_scalar_blocks(h, pad, pad.size, w)
+  for v in h {
+    push_u32_be(out, v)
+  }
+  out.to_bytes()
 }
 
-// The SHA-256 digest of data as 64 lower-case hexadecimal digits.
+fn digest_to_hex(d: Bytes): String {
+  hex = "0123456789abcdef".bytes
+  n = d.size
+  out = Buf.new(n * 2)
+  i = 0
+  while i < n {
+    b = d[i]
+    out.push_byte(hex[b >> 4])
+    out.push_byte(hex[b & 15])
+    i += 1
+  }
+  out.to_s()
+}
+
 pub fn sha256_hex(data: Bytes): String {
-  digestc.avant_digest_sha256_hex(data)
+  digest_to_hex(sha256(data))
+}
+
+// Pure-Avant XXH3-64 and XXH3-128 (AVX2 + baseline SSE2).
+const xxh_p32_1 = 0x9e3779b1u64
+const xxh_p32_2 = 0x85ebca77u64
+const xxh_p32_3 = 0xc2b2ae3du64
+const xxh_p64_1 = 0x9e3779b185ebca87u64
+const xxh_p64_2 = 0xc2b2ae3d27d4eb4fu64
+const xxh_p64_3 = 0x165667b19e3779f9u64
+const xxh_p64_4 = 0x85ebca77c2b2ae63u64
+const xxh_p64_5 = 0x27d4eb2f165667c5u64
+const xxh_pmx1 = 0x165667919e3779f9u64
+const xxh_pmx2 = 0x9fb21c651e98df25u64
+
+fn xxh_make_secret: Bytes {
+  words = [
+    0xbe4ba423396cfeb8u64, 0x1cad21f72c81017cu64, 0xdb979083e96dd4deu64, 0x1f67b3b7a4a44072u64,
+    0x78e5c0cc4ee679cbu64, 0x2172ffcc7dd05a82u64, 0x8e2443f7744608b8u64, 0x4c263a81e69035e0u64,
+    0xcb00c391bb52283cu64, 0xa32e531b8b65d088u64, 0x4ef90da297486471u64, 0xd8acdea946ef1938u64,
+    0x3f349ce33f76faa8u64, 0x1d4f0bc7c7bbdcf9u64, 0x3159b4cd4be0518au64, 0x647378d9c97e9fc8u64,
+    0xc3ebd33483acc5eau64, 0xeb6313faffa081c5u64, 0x49daf0b751dd0d17u64, 0x9e68d429265516d3u64,
+    0xfca1477d58be162bu64, 0xce31d07ad1b8f88fu64, 0x280416958f3acb45u64, 0x7e404bbbcafbd7afu64
+  ]
+  b = Buf.new(192)
+  for w in words {
+    b.push_i64_le(w.wrap_i())
+  }
+  b.to_bytes()
+}
+
+const xxh3_secret = xxh_make_secret()
+
+fn xxh_custom_secret(seed: UInt64): Bytes {
+  b = Buf.new(192)
+  i = 0
+  while i < 192 {
+    lo = xxh3_secret.read_u64_le(i) &+ seed
+    hi = xxh3_secret.read_u64_le(i + 8) &- seed
+    b.push_i64_le(lo.wrap_i())
+    b.push_i64_le(hi.wrap_i())
+    i += 16
+  }
+  b.to_bytes()
+}
+
+struct Xxh128 {
+  lo: UInt64
+  hi: UInt64
+}
+
+fn xxh_swap32(x: UInt64): UInt64 {
+  v = x & 0xffffffffu64
+  ((v & 0xffu64) << 24u64) | ((v & 0xff00u64) << 8u64) | ((v >> 8u64) & 0xff00u64) | (v >> 24u64)
+}
+
+fn xxh_swap64(x: UInt64): UInt64 {
+  (xxh_swap32(x) << 32u64) | xxh_swap32(x >> 32u64)
+}
+
+fn xxh_rotl32(x: UInt64, r: UInt64): UInt64 {
+  v = x & 0xffffffffu64
+  ((v << r) | (v >> (32u64 &- r))) & 0xffffffffu64
+}
+
+fn xxh_rotl64(x: UInt64, r: UInt64): UInt64 {
+  (x << r) | (x >> (64u64 &- r))
+}
+
+fn xxh_mult64to128(lhs: UInt64, rhs: UInt64): Xxh128 {
+  lo_lo = (lhs & 0xffffffffu64) &* (rhs & 0xffffffffu64)
+  hi_lo = (lhs >> 32u64) &* (rhs & 0xffffffffu64)
+  lo_hi = (lhs & 0xffffffffu64) &* (rhs >> 32u64)
+  hi_hi = (lhs >> 32u64) &* (rhs >> 32u64)
+  cross = (lo_lo >> 32u64) &+ (hi_lo & 0xffffffffu64) &+ lo_hi
+  upper = (hi_lo >> 32u64) &+ (cross >> 32u64) &+ hi_hi
+  lower = (cross << 32u64) | (lo_lo & 0xffffffffu64)
+  Xxh128 { lo: lower, hi: upper }
+}
+
+fn xxh_mul128_fold64(lhs: UInt64, rhs: UInt64): UInt64 {
+  p = xxh_mult64to128(lhs, rhs)
+  p.lo ^ p.hi
+}
+
+fn xxh64_avalanche(h0: UInt64): UInt64 {
+  h = h0 ^ (h0 >> 33u64)
+  h = h &* xxh_p64_2
+  h = h ^ (h >> 29u64)
+  h = h &* xxh_p64_3
+  h ^ (h >> 32u64)
+}
+
+fn xxh3_avalanche(h0: UInt64): UInt64 {
+  h = h0 ^ (h0 >> 37u64)
+  h = h &* xxh_pmx1
+  h ^ (h >> 32u64)
+}
+
+fn xxh3_rrmxmx(h0: UInt64, len: UInt64): UInt64 {
+  h = h0 ^ xxh_rotl64(h0, 49u64) ^ xxh_rotl64(h0, 24u64)
+  h = h &* xxh_pmx2
+  h = h ^ ((h >> 35u64) &+ len)
+  h = h &* xxh_pmx2
+  h ^ (h >> 28u64)
+}
+
+fn xxh3_mix16b(data: Bytes, doff: Int, secret: Bytes, soff: Int, seed: UInt64): UInt64 {
+  ilo = data.read_u64_le(doff)
+  ihi = data.read_u64_le(doff + 8)
+  xxh_mul128_fold64(ilo ^ (secret.read_u64_le(soff) &+ seed), ihi ^ (secret.read_u64_le(soff + 8) &- seed))
+}
+
+fn xxh3_len_0to16_64b(data: Bytes, len: Int, secret: Bytes, seed: UInt64): UInt64 {
+  if len > 8 {
+    bf1 = (secret.read_u64_le(24) ^ secret.read_u64_le(32)) &+ seed
+    bf2 = (secret.read_u64_le(40) ^ secret.read_u64_le(48)) &- seed
+    ilo = data.read_u64_le(0) ^ bf1
+    ihi = data.read_u64_le(len - 8) ^ bf2
+    acc = len.wrap_u64() &+ xxh_swap64(ilo) &+ ihi &+ xxh_mul128_fold64(ilo, ihi)
+    return xxh3_avalanche(acc)
+  }
+  if len >= 4 {
+    s = seed ^ (xxh_swap32(seed) << 32u64)
+    i1 = data.read_u32_le(0).to_i().wrap_u64() & 0xffffffffu64
+    i2 = data.read_u32_le(len - 4).to_i().wrap_u64() & 0xffffffffu64
+    bf = (secret.read_u64_le(8) ^ secret.read_u64_le(16)) &- s
+    keyed = (i2 &+ (i1 << 32u64)) ^ bf
+    return xxh3_rrmxmx(keyed, len.wrap_u64())
+  }
+  if len > 0 {
+    c1 = data[0].wrap_u64()
+    c2 = data[len >> 1].wrap_u64()
+    c3 = data[len - 1].wrap_u64()
+    comb = (c1 << 16u64) | (c2 << 24u64) | c3 | (len.wrap_u64() << 8u64)
+    s0 = secret.read_u32_le(0).to_i().wrap_u64() & 0xffffffffu64
+    s1 = secret.read_u32_le(4).to_i().wrap_u64() & 0xffffffffu64
+    bf = (s0 ^ s1) &+ seed
+    return xxh64_avalanche(comb ^ bf)
+  }
+  xxh64_avalanche(seed ^ (secret.read_u64_le(56) ^ secret.read_u64_le(64)))
+}
+
+fn xxh3_len_17to128_64b(data: Bytes, len: Int, secret: Bytes, seed: UInt64): UInt64 {
+  acc = len.wrap_u64() &* xxh_p64_1
+  if len > 32 {
+    if len > 64 {
+      if len > 96 {
+        acc = acc &+ xxh3_mix16b(data, 48, secret, 96, seed)
+        acc = acc &+ xxh3_mix16b(data, len - 64, secret, 112, seed)
+      }
+      acc = acc &+ xxh3_mix16b(data, 32, secret, 64, seed)
+      acc = acc &+ xxh3_mix16b(data, len - 48, secret, 80, seed)
+    }
+    acc = acc &+ xxh3_mix16b(data, 16, secret, 32, seed)
+    acc = acc &+ xxh3_mix16b(data, len - 32, secret, 48, seed)
+  }
+  acc = acc &+ xxh3_mix16b(data, 0, secret, 0, seed)
+  acc = acc &+ xxh3_mix16b(data, len - 16, secret, 16, seed)
+  xxh3_avalanche(acc)
+}
+
+fn xxh3_len_129to240_64b(data: Bytes, len: Int, secret: Bytes, seed: UInt64): UInt64 {
+  acc = len.wrap_u64() &* xxh_p64_1
+  nb = len / 16
+  i = 0
+  while i < 8 {
+    acc = acc &+ xxh3_mix16b(data, 16 * i, secret, 16 * i, seed)
+    i += 1
+  }
+  acc_end = xxh3_mix16b(data, len - 16, secret, 119, seed)
+  acc = xxh3_avalanche(acc)
+  while i < nb {
+    acc_end = acc_end &+ xxh3_mix16b(data, 16 * i, secret, 16 * (i - 8) + 3, seed)
+    i += 1
+  }
+  xxh3_avalanche(acc &+ acc_end)
+}
+
+struct Xxh3Acc {
+  a0: simd.U8x32
+  a1: simd.U8x32
+}
+
+@target_feature("avx2")
+fn xxh3_accum_avx2_default(data: Bytes): Xxh3Acc {
+  len = data.size
+  a0 = simd.u8x32_from_words(xxh_p32_3, xxh_p64_1, xxh_p64_2, xxh_p64_3)
+  a1 = simd.u8x32_from_words(xxh_p64_4, xxh_p32_2, xxh_p64_5, xxh_p32_1)
+  p32 = simd.u8x32_from_words(xxh_p32_1, xxh_p32_1, xxh_p32_1, xxh_p32_1)
+  nb_blocks = (len - 1) / 1024
+  base = 0
+  blk = 0
+  while blk < nb_blocks {
+    d0_0 = simd.u8x32_load(data, base + 0)
+    d1_0 = simd.u8x32_load(data, base + 32)
+    dk0_0 = d0_0.bit_xor(simd.u8x32_from_words(0xbe4ba423396cfeb8u64, 0x1cad21f72c81017cu64, 0xdb979083e96dd4deu64, 0x1f67b3b7a4a44072u64))
+    dk1_0 = d1_0.bit_xor(simd.u8x32_from_words(0x78e5c0cc4ee679cbu64, 0x2172ffcc7dd05a82u64, 0x8e2443f7744608b8u64, 0x4c263a81e69035e0u64))
+    a0 = a0.add_u64(d0_0.swap_u64()).add_u64(dk0_0.mul_epu32(dk0_0.shr32_u64()))
+    a1 = a1.add_u64(d1_0.swap_u64()).add_u64(dk1_0.mul_epu32(dk1_0.shr32_u64()))
+    d0_1 = simd.u8x32_load(data, base + 64)
+    d1_1 = simd.u8x32_load(data, base + 96)
+    dk0_1 = d0_1.bit_xor(simd.u8x32_from_words(0x1cad21f72c81017cu64, 0xdb979083e96dd4deu64, 0x1f67b3b7a4a44072u64, 0x78e5c0cc4ee679cbu64))
+    dk1_1 = d1_1.bit_xor(simd.u8x32_from_words(0x2172ffcc7dd05a82u64, 0x8e2443f7744608b8u64, 0x4c263a81e69035e0u64, 0xcb00c391bb52283cu64))
+    a0 = a0.add_u64(d0_1.swap_u64()).add_u64(dk0_1.mul_epu32(dk0_1.shr32_u64()))
+    a1 = a1.add_u64(d1_1.swap_u64()).add_u64(dk1_1.mul_epu32(dk1_1.shr32_u64()))
+    d0_2 = simd.u8x32_load(data, base + 128)
+    d1_2 = simd.u8x32_load(data, base + 160)
+    dk0_2 = d0_2.bit_xor(simd.u8x32_from_words(0xdb979083e96dd4deu64, 0x1f67b3b7a4a44072u64, 0x78e5c0cc4ee679cbu64, 0x2172ffcc7dd05a82u64))
+    dk1_2 = d1_2.bit_xor(simd.u8x32_from_words(0x8e2443f7744608b8u64, 0x4c263a81e69035e0u64, 0xcb00c391bb52283cu64, 0xa32e531b8b65d088u64))
+    a0 = a0.add_u64(d0_2.swap_u64()).add_u64(dk0_2.mul_epu32(dk0_2.shr32_u64()))
+    a1 = a1.add_u64(d1_2.swap_u64()).add_u64(dk1_2.mul_epu32(dk1_2.shr32_u64()))
+    d0_3 = simd.u8x32_load(data, base + 192)
+    d1_3 = simd.u8x32_load(data, base + 224)
+    dk0_3 = d0_3.bit_xor(simd.u8x32_from_words(0x1f67b3b7a4a44072u64, 0x78e5c0cc4ee679cbu64, 0x2172ffcc7dd05a82u64, 0x8e2443f7744608b8u64))
+    dk1_3 = d1_3.bit_xor(simd.u8x32_from_words(0x4c263a81e69035e0u64, 0xcb00c391bb52283cu64, 0xa32e531b8b65d088u64, 0x4ef90da297486471u64))
+    a0 = a0.add_u64(d0_3.swap_u64()).add_u64(dk0_3.mul_epu32(dk0_3.shr32_u64()))
+    a1 = a1.add_u64(d1_3.swap_u64()).add_u64(dk1_3.mul_epu32(dk1_3.shr32_u64()))
+    d0_4 = simd.u8x32_load(data, base + 256)
+    d1_4 = simd.u8x32_load(data, base + 288)
+    dk0_4 = d0_4.bit_xor(simd.u8x32_from_words(0x78e5c0cc4ee679cbu64, 0x2172ffcc7dd05a82u64, 0x8e2443f7744608b8u64, 0x4c263a81e69035e0u64))
+    dk1_4 = d1_4.bit_xor(simd.u8x32_from_words(0xcb00c391bb52283cu64, 0xa32e531b8b65d088u64, 0x4ef90da297486471u64, 0xd8acdea946ef1938u64))
+    a0 = a0.add_u64(d0_4.swap_u64()).add_u64(dk0_4.mul_epu32(dk0_4.shr32_u64()))
+    a1 = a1.add_u64(d1_4.swap_u64()).add_u64(dk1_4.mul_epu32(dk1_4.shr32_u64()))
+    d0_5 = simd.u8x32_load(data, base + 320)
+    d1_5 = simd.u8x32_load(data, base + 352)
+    dk0_5 = d0_5.bit_xor(simd.u8x32_from_words(0x2172ffcc7dd05a82u64, 0x8e2443f7744608b8u64, 0x4c263a81e69035e0u64, 0xcb00c391bb52283cu64))
+    dk1_5 = d1_5.bit_xor(simd.u8x32_from_words(0xa32e531b8b65d088u64, 0x4ef90da297486471u64, 0xd8acdea946ef1938u64, 0x3f349ce33f76faa8u64))
+    a0 = a0.add_u64(d0_5.swap_u64()).add_u64(dk0_5.mul_epu32(dk0_5.shr32_u64()))
+    a1 = a1.add_u64(d1_5.swap_u64()).add_u64(dk1_5.mul_epu32(dk1_5.shr32_u64()))
+    d0_6 = simd.u8x32_load(data, base + 384)
+    d1_6 = simd.u8x32_load(data, base + 416)
+    dk0_6 = d0_6.bit_xor(simd.u8x32_from_words(0x8e2443f7744608b8u64, 0x4c263a81e69035e0u64, 0xcb00c391bb52283cu64, 0xa32e531b8b65d088u64))
+    dk1_6 = d1_6.bit_xor(simd.u8x32_from_words(0x4ef90da297486471u64, 0xd8acdea946ef1938u64, 0x3f349ce33f76faa8u64, 0x1d4f0bc7c7bbdcf9u64))
+    a0 = a0.add_u64(d0_6.swap_u64()).add_u64(dk0_6.mul_epu32(dk0_6.shr32_u64()))
+    a1 = a1.add_u64(d1_6.swap_u64()).add_u64(dk1_6.mul_epu32(dk1_6.shr32_u64()))
+    d0_7 = simd.u8x32_load(data, base + 448)
+    d1_7 = simd.u8x32_load(data, base + 480)
+    dk0_7 = d0_7.bit_xor(simd.u8x32_from_words(0x4c263a81e69035e0u64, 0xcb00c391bb52283cu64, 0xa32e531b8b65d088u64, 0x4ef90da297486471u64))
+    dk1_7 = d1_7.bit_xor(simd.u8x32_from_words(0xd8acdea946ef1938u64, 0x3f349ce33f76faa8u64, 0x1d4f0bc7c7bbdcf9u64, 0x3159b4cd4be0518au64))
+    a0 = a0.add_u64(d0_7.swap_u64()).add_u64(dk0_7.mul_epu32(dk0_7.shr32_u64()))
+    a1 = a1.add_u64(d1_7.swap_u64()).add_u64(dk1_7.mul_epu32(dk1_7.shr32_u64()))
+    d0_8 = simd.u8x32_load(data, base + 512)
+    d1_8 = simd.u8x32_load(data, base + 544)
+    dk0_8 = d0_8.bit_xor(simd.u8x32_from_words(0xcb00c391bb52283cu64, 0xa32e531b8b65d088u64, 0x4ef90da297486471u64, 0xd8acdea946ef1938u64))
+    dk1_8 = d1_8.bit_xor(simd.u8x32_from_words(0x3f349ce33f76faa8u64, 0x1d4f0bc7c7bbdcf9u64, 0x3159b4cd4be0518au64, 0x647378d9c97e9fc8u64))
+    a0 = a0.add_u64(d0_8.swap_u64()).add_u64(dk0_8.mul_epu32(dk0_8.shr32_u64()))
+    a1 = a1.add_u64(d1_8.swap_u64()).add_u64(dk1_8.mul_epu32(dk1_8.shr32_u64()))
+    d0_9 = simd.u8x32_load(data, base + 576)
+    d1_9 = simd.u8x32_load(data, base + 608)
+    dk0_9 = d0_9.bit_xor(simd.u8x32_from_words(0xa32e531b8b65d088u64, 0x4ef90da297486471u64, 0xd8acdea946ef1938u64, 0x3f349ce33f76faa8u64))
+    dk1_9 = d1_9.bit_xor(simd.u8x32_from_words(0x1d4f0bc7c7bbdcf9u64, 0x3159b4cd4be0518au64, 0x647378d9c97e9fc8u64, 0xc3ebd33483acc5eau64))
+    a0 = a0.add_u64(d0_9.swap_u64()).add_u64(dk0_9.mul_epu32(dk0_9.shr32_u64()))
+    a1 = a1.add_u64(d1_9.swap_u64()).add_u64(dk1_9.mul_epu32(dk1_9.shr32_u64()))
+    d0_10 = simd.u8x32_load(data, base + 640)
+    d1_10 = simd.u8x32_load(data, base + 672)
+    dk0_10 = d0_10.bit_xor(simd.u8x32_from_words(0x4ef90da297486471u64, 0xd8acdea946ef1938u64, 0x3f349ce33f76faa8u64, 0x1d4f0bc7c7bbdcf9u64))
+    dk1_10 = d1_10.bit_xor(simd.u8x32_from_words(0x3159b4cd4be0518au64, 0x647378d9c97e9fc8u64, 0xc3ebd33483acc5eau64, 0xeb6313faffa081c5u64))
+    a0 = a0.add_u64(d0_10.swap_u64()).add_u64(dk0_10.mul_epu32(dk0_10.shr32_u64()))
+    a1 = a1.add_u64(d1_10.swap_u64()).add_u64(dk1_10.mul_epu32(dk1_10.shr32_u64()))
+    d0_11 = simd.u8x32_load(data, base + 704)
+    d1_11 = simd.u8x32_load(data, base + 736)
+    dk0_11 = d0_11.bit_xor(simd.u8x32_from_words(0xd8acdea946ef1938u64, 0x3f349ce33f76faa8u64, 0x1d4f0bc7c7bbdcf9u64, 0x3159b4cd4be0518au64))
+    dk1_11 = d1_11.bit_xor(simd.u8x32_from_words(0x647378d9c97e9fc8u64, 0xc3ebd33483acc5eau64, 0xeb6313faffa081c5u64, 0x49daf0b751dd0d17u64))
+    a0 = a0.add_u64(d0_11.swap_u64()).add_u64(dk0_11.mul_epu32(dk0_11.shr32_u64()))
+    a1 = a1.add_u64(d1_11.swap_u64()).add_u64(dk1_11.mul_epu32(dk1_11.shr32_u64()))
+    d0_12 = simd.u8x32_load(data, base + 768)
+    d1_12 = simd.u8x32_load(data, base + 800)
+    dk0_12 = d0_12.bit_xor(simd.u8x32_from_words(0x3f349ce33f76faa8u64, 0x1d4f0bc7c7bbdcf9u64, 0x3159b4cd4be0518au64, 0x647378d9c97e9fc8u64))
+    dk1_12 = d1_12.bit_xor(simd.u8x32_from_words(0xc3ebd33483acc5eau64, 0xeb6313faffa081c5u64, 0x49daf0b751dd0d17u64, 0x9e68d429265516d3u64))
+    a0 = a0.add_u64(d0_12.swap_u64()).add_u64(dk0_12.mul_epu32(dk0_12.shr32_u64()))
+    a1 = a1.add_u64(d1_12.swap_u64()).add_u64(dk1_12.mul_epu32(dk1_12.shr32_u64()))
+    d0_13 = simd.u8x32_load(data, base + 832)
+    d1_13 = simd.u8x32_load(data, base + 864)
+    dk0_13 = d0_13.bit_xor(simd.u8x32_from_words(0x1d4f0bc7c7bbdcf9u64, 0x3159b4cd4be0518au64, 0x647378d9c97e9fc8u64, 0xc3ebd33483acc5eau64))
+    dk1_13 = d1_13.bit_xor(simd.u8x32_from_words(0xeb6313faffa081c5u64, 0x49daf0b751dd0d17u64, 0x9e68d429265516d3u64, 0xfca1477d58be162bu64))
+    a0 = a0.add_u64(d0_13.swap_u64()).add_u64(dk0_13.mul_epu32(dk0_13.shr32_u64()))
+    a1 = a1.add_u64(d1_13.swap_u64()).add_u64(dk1_13.mul_epu32(dk1_13.shr32_u64()))
+    d0_14 = simd.u8x32_load(data, base + 896)
+    d1_14 = simd.u8x32_load(data, base + 928)
+    dk0_14 = d0_14.bit_xor(simd.u8x32_from_words(0x3159b4cd4be0518au64, 0x647378d9c97e9fc8u64, 0xc3ebd33483acc5eau64, 0xeb6313faffa081c5u64))
+    dk1_14 = d1_14.bit_xor(simd.u8x32_from_words(0x49daf0b751dd0d17u64, 0x9e68d429265516d3u64, 0xfca1477d58be162bu64, 0xce31d07ad1b8f88fu64))
+    a0 = a0.add_u64(d0_14.swap_u64()).add_u64(dk0_14.mul_epu32(dk0_14.shr32_u64()))
+    a1 = a1.add_u64(d1_14.swap_u64()).add_u64(dk1_14.mul_epu32(dk1_14.shr32_u64()))
+    d0_15 = simd.u8x32_load(data, base + 960)
+    d1_15 = simd.u8x32_load(data, base + 992)
+    dk0_15 = d0_15.bit_xor(simd.u8x32_from_words(0x647378d9c97e9fc8u64, 0xc3ebd33483acc5eau64, 0xeb6313faffa081c5u64, 0x49daf0b751dd0d17u64))
+    dk1_15 = d1_15.bit_xor(simd.u8x32_from_words(0x9e68d429265516d3u64, 0xfca1477d58be162bu64, 0xce31d07ad1b8f88fu64, 0x280416958f3acb45u64))
+    a0 = a0.add_u64(d0_15.swap_u64()).add_u64(dk0_15.mul_epu32(dk0_15.shr32_u64()))
+    a1 = a1.add_u64(d1_15.swap_u64()).add_u64(dk1_15.mul_epu32(dk1_15.shr32_u64()))
+    x0 = a0.bit_xor(a0.shr47_u64()).bit_xor(simd.u8x32_from_words(0xc3ebd33483acc5eau64, 0xeb6313faffa081c5u64, 0x49daf0b751dd0d17u64, 0x9e68d429265516d3u64))
+    x1 = a1.bit_xor(a1.shr47_u64()).bit_xor(simd.u8x32_from_words(0xfca1477d58be162bu64, 0xce31d07ad1b8f88fu64, 0x280416958f3acb45u64, 0x7e404bbbcafbd7afu64))
+    a0 = x0.mul_epu32(p32).add_u64(x0.shr32_u64().mul_epu32(p32).shl32_u64())
+    a1 = x1.mul_epu32(p32).add_u64(x1.shr32_u64().mul_epu32(p32).shl32_u64())
+    base += 1024
+    blk += 1
+  }
+  nb_stripes = (len - 1 - base) / 64
+  s = 0
+  while s < nb_stripes {
+    d0 = simd.u8x32_load(data, base + s * 64)
+    d1 = simd.u8x32_load(data, base + s * 64 + 32)
+    dk0 = d0.bit_xor(simd.u8x32_load(xxh3_secret, s * 8))
+    dk1 = d1.bit_xor(simd.u8x32_load(xxh3_secret, s * 8 + 32))
+    a0 = a0.add_u64(d0.swap_u64()).add_u64(dk0.mul_epu32(dk0.shr32_u64()))
+    a1 = a1.add_u64(d1.swap_u64()).add_u64(dk1.mul_epu32(dk1.shr32_u64()))
+    s += 1
+  }
+  ld0 = simd.u8x32_load(data, len - 64)
+  ld1 = simd.u8x32_load(data, len - 32)
+  ldk0 = ld0.bit_xor(simd.u8x32_load(xxh3_secret, 121))
+  ldk1 = ld1.bit_xor(simd.u8x32_load(xxh3_secret, 153))
+  a0 = a0.add_u64(ld0.swap_u64()).add_u64(ldk0.mul_epu32(ldk0.shr32_u64()))
+  a1 = a1.add_u64(ld1.swap_u64()).add_u64(ldk1.mul_epu32(ldk1.shr32_u64()))
+  Xxh3Acc { a0: a0, a1: a1 }
+}
+
+@target_feature("avx2")
+fn xxh3_accum_avx2(data: Bytes, secret: Bytes): Xxh3Acc {
+  len = data.size
+  a0 = simd.u8x32_from_words(xxh_p32_3, xxh_p64_1, xxh_p64_2, xxh_p64_3)
+  a1 = simd.u8x32_from_words(xxh_p64_4, xxh_p32_2, xxh_p64_5, xxh_p32_1)
+  p32 = simd.u8x32_from_words(xxh_p32_1, xxh_p32_1, xxh_p32_1, xxh_p32_1)
+  sc0 = simd.u8x32_load(secret, 128)
+  sc1 = simd.u8x32_load(secret, 160)
+  nb_blocks = (len - 1) / 1024
+  base = 0
+  blk = 0
+  while blk < nb_blocks {
+    s = 0
+    while s < 16 {
+      d0 = simd.u8x32_load(data, base + s * 64)
+      d1 = simd.u8x32_load(data, base + s * 64 + 32)
+      dk0 = d0.bit_xor(simd.u8x32_load(secret, s * 8))
+      dk1 = d1.bit_xor(simd.u8x32_load(secret, s * 8 + 32))
+      a0 = a0.add_u64(d0.swap_u64()).add_u64(dk0.mul_epu32(dk0.shr32_u64()))
+      a1 = a1.add_u64(d1.swap_u64()).add_u64(dk1.mul_epu32(dk1.shr32_u64()))
+      s += 1
+    }
+    x0 = a0.bit_xor(a0.shr47_u64()).bit_xor(sc0)
+    x1 = a1.bit_xor(a1.shr47_u64()).bit_xor(sc1)
+    a0 = x0.mul_epu32(p32).add_u64(x0.shr32_u64().mul_epu32(p32).shl32_u64())
+    a1 = x1.mul_epu32(p32).add_u64(x1.shr32_u64().mul_epu32(p32).shl32_u64())
+    base += 1024
+    blk += 1
+  }
+  nb_stripes = (len - 1 - base) / 64
+  s = 0
+  while s < nb_stripes {
+    d0 = simd.u8x32_load(data, base + s * 64)
+    d1 = simd.u8x32_load(data, base + s * 64 + 32)
+    dk0 = d0.bit_xor(simd.u8x32_load(secret, s * 8))
+    dk1 = d1.bit_xor(simd.u8x32_load(secret, s * 8 + 32))
+    a0 = a0.add_u64(d0.swap_u64()).add_u64(dk0.mul_epu32(dk0.shr32_u64()))
+    a1 = a1.add_u64(d1.swap_u64()).add_u64(dk1.mul_epu32(dk1.shr32_u64()))
+    s += 1
+  }
+  ld0 = simd.u8x32_load(data, len - 64)
+  ld1 = simd.u8x32_load(data, len - 32)
+  ldk0 = ld0.bit_xor(simd.u8x32_load(secret, 121))
+  ldk1 = ld1.bit_xor(simd.u8x32_load(secret, 153))
+  a0 = a0.add_u64(ld0.swap_u64()).add_u64(ldk0.mul_epu32(ldk0.shr32_u64()))
+  a1 = a1.add_u64(ld1.swap_u64()).add_u64(ldk1.mul_epu32(ldk1.shr32_u64()))
+  Xxh3Acc { a0: a0, a1: a1 }
+}
+fn xxh3_accum_sse2(data: Bytes, secret: Bytes): Xxh3Acc {
+  len = data.size
+  a0 = simd.u8x16_from_words(xxh_p32_3, xxh_p64_1)
+  a1 = simd.u8x16_from_words(xxh_p64_2, xxh_p64_3)
+  a2 = simd.u8x16_from_words(xxh_p64_4, xxh_p32_2)
+  a3 = simd.u8x16_from_words(xxh_p64_5, xxh_p32_1)
+  p32 = simd.u8x16_from_words(xxh_p32_1, xxh_p32_1)
+  sc0 = simd.u8x16_load(secret, 128)
+  sc1 = simd.u8x16_load(secret, 144)
+  sc2 = simd.u8x16_load(secret, 160)
+  sc3 = simd.u8x16_load(secret, 176)
+  nb_blocks = (len - 1) / 1024
+  blk = 0
+  while blk < nb_blocks {
+    base = blk * 1024
+    s = 0
+    while s < 16 {
+      d0 = simd.u8x16_load(data, base + s * 64)
+      d1 = simd.u8x16_load(data, base + s * 64 + 16)
+      d2 = simd.u8x16_load(data, base + s * 64 + 32)
+      d3 = simd.u8x16_load(data, base + s * 64 + 48)
+      dk0 = d0.bit_xor(simd.u8x16_load(secret, s * 8))
+      dk1 = d1.bit_xor(simd.u8x16_load(secret, s * 8 + 16))
+      dk2 = d2.bit_xor(simd.u8x16_load(secret, s * 8 + 32))
+      dk3 = d3.bit_xor(simd.u8x16_load(secret, s * 8 + 48))
+      a0 = a0.add_u64(d0.swap_u64()).add_u64(dk0.mul_epu32(dk0.shr32_u64()))
+      a1 = a1.add_u64(d1.swap_u64()).add_u64(dk1.mul_epu32(dk1.shr32_u64()))
+      a2 = a2.add_u64(d2.swap_u64()).add_u64(dk2.mul_epu32(dk2.shr32_u64()))
+      a3 = a3.add_u64(d3.swap_u64()).add_u64(dk3.mul_epu32(dk3.shr32_u64()))
+      s += 1
+    }
+    x0 = a0.bit_xor(a0.shr47_u64()).bit_xor(sc0)
+    x1 = a1.bit_xor(a1.shr47_u64()).bit_xor(sc1)
+    x2 = a2.bit_xor(a2.shr47_u64()).bit_xor(sc2)
+    x3 = a3.bit_xor(a3.shr47_u64()).bit_xor(sc3)
+    a0 = x0.mul_epu32(p32).add_u64(x0.shr32_u64().mul_epu32(p32).shl32_u64())
+    a1 = x1.mul_epu32(p32).add_u64(x1.shr32_u64().mul_epu32(p32).shl32_u64())
+    a2 = x2.mul_epu32(p32).add_u64(x2.shr32_u64().mul_epu32(p32).shl32_u64())
+    a3 = x3.mul_epu32(p32).add_u64(x3.shr32_u64().mul_epu32(p32).shl32_u64())
+    blk += 1
+  }
+  base = nb_blocks * 1024
+  nb_stripes = (len - 1 - base) / 64
+  s = 0
+  while s < nb_stripes {
+    d0 = simd.u8x16_load(data, base + s * 64)
+    d1 = simd.u8x16_load(data, base + s * 64 + 16)
+    d2 = simd.u8x16_load(data, base + s * 64 + 32)
+    d3 = simd.u8x16_load(data, base + s * 64 + 48)
+    dk0 = d0.bit_xor(simd.u8x16_load(secret, s * 8))
+    dk1 = d1.bit_xor(simd.u8x16_load(secret, s * 8 + 16))
+    dk2 = d2.bit_xor(simd.u8x16_load(secret, s * 8 + 32))
+    dk3 = d3.bit_xor(simd.u8x16_load(secret, s * 8 + 48))
+    a0 = a0.add_u64(d0.swap_u64()).add_u64(dk0.mul_epu32(dk0.shr32_u64()))
+    a1 = a1.add_u64(d1.swap_u64()).add_u64(dk1.mul_epu32(dk1.shr32_u64()))
+    a2 = a2.add_u64(d2.swap_u64()).add_u64(dk2.mul_epu32(dk2.shr32_u64()))
+    a3 = a3.add_u64(d3.swap_u64()).add_u64(dk3.mul_epu32(dk3.shr32_u64()))
+    s += 1
+  }
+  ld0 = simd.u8x16_load(data, len - 64)
+  ld1 = simd.u8x16_load(data, len - 48)
+  ld2 = simd.u8x16_load(data, len - 32)
+  ld3 = simd.u8x16_load(data, len - 16)
+  ldk0 = ld0.bit_xor(simd.u8x16_load(secret, 121))
+  ldk1 = ld1.bit_xor(simd.u8x16_load(secret, 137))
+  ldk2 = ld2.bit_xor(simd.u8x16_load(secret, 153))
+  ldk3 = ld3.bit_xor(simd.u8x16_load(secret, 169))
+  a0 = a0.add_u64(ld0.swap_u64()).add_u64(ldk0.mul_epu32(ldk0.shr32_u64()))
+  a1 = a1.add_u64(ld1.swap_u64()).add_u64(ldk1.mul_epu32(ldk1.shr32_u64()))
+  a2 = a2.add_u64(ld2.swap_u64()).add_u64(ldk2.mul_epu32(ldk2.shr32_u64()))
+  a3 = a3.add_u64(ld3.swap_u64()).add_u64(ldk3.mul_epu32(ldk3.shr32_u64()))
+  Xxh3Acc {
+    a0: simd.u8x32_from_words(a0.lo, a0.hi, a1.lo, a1.hi),
+    a1: simd.u8x32_from_words(a2.lo, a2.hi, a3.lo, a3.hi)
+  }
+}
+
+fn xxh3_merge_accs(acc: Xxh3Acc, secret: Bytes, soff: Int, start: UInt64): UInt64 {
+  r = start
+  r = r &+ xxh_mul128_fold64(acc.a0.w0 ^ secret.read_u64_le(soff), acc.a0.w1 ^ secret.read_u64_le(soff + 8))
+  r = r &+ xxh_mul128_fold64(acc.a0.w2 ^ secret.read_u64_le(soff + 16), acc.a0.w3 ^ secret.read_u64_le(soff + 24))
+  r = r &+ xxh_mul128_fold64(acc.a1.w0 ^ secret.read_u64_le(soff + 32), acc.a1.w1 ^ secret.read_u64_le(soff + 40))
+  r = r &+ xxh_mul128_fold64(acc.a1.w2 ^ secret.read_u64_le(soff + 48), acc.a1.w3 ^ secret.read_u64_le(soff + 56))
+  xxh3_avalanche(r)
+}
+
+fn xxh3_64_seeded_impl(data: Bytes, seed: UInt64, use_avx2: Bool): UInt64 {
+  len = data.size
+  if len <= 16 {
+    return xxh3_len_0to16_64b(data, len, xxh3_secret, seed)
+  }
+  if len <= 128 {
+    return xxh3_len_17to128_64b(data, len, xxh3_secret, seed)
+  }
+  if len <= 240 {
+    return xxh3_len_129to240_64b(data, len, xxh3_secret, seed)
+  }
+  secret = if seed == 0u64 { xxh3_secret } else { xxh_custom_secret(seed) }
+  acc = if use_avx2 { if seed == 0u64 { xxh3_accum_avx2_default(data) } else { xxh3_accum_avx2(data, secret) } } else { xxh3_accum_sse2(data, secret) }
+  xxh3_merge_accs(acc, secret, 11, len.wrap_u64() &* xxh_p64_1)
+}
+
+fn xxh128_mix32b(acc: Xxh128, data: Bytes, o1: Int, o2: Int, secret: Bytes, soff: Int, seed: UInt64): Xxh128 {
+  lo = acc.lo &+ xxh3_mix16b(data, o1, secret, soff, seed)
+  lo = lo ^ (data.read_u64_le(o2) &+ data.read_u64_le(o2 + 8))
+  hi = acc.hi &+ xxh3_mix16b(data, o2, secret, soff + 16, seed)
+  hi = hi ^ (data.read_u64_le(o1) &+ data.read_u64_le(o1 + 8))
+  Xxh128 { lo: lo, hi: hi }
+}
+
+fn xxh3_128_impl(data: Bytes, use_avx2: Bool): Xxh128 {
+  len = data.size
+  if len <= 16 {
+    if len > 8 {
+      bfl = xxh3_secret.read_u64_le(32) ^ xxh3_secret.read_u64_le(40)
+      bfh = xxh3_secret.read_u64_le(48) ^ xxh3_secret.read_u64_le(56)
+      ilo = data.read_u64_le(0)
+      ihi = data.read_u64_le(len - 8)
+      m = xxh_mult64to128(ilo ^ ihi ^ bfl, xxh_p64_1)
+      mlo = m.lo &+ ((len - 1).wrap_u64() << 54u64)
+      ihi2 = ihi ^ bfh
+      mhi = m.hi &+ (ihi2 & 0xffffffff00000000u64) &+ ((ihi2 & 0xffffffffu64) &* xxh_p32_2)
+      mlo = mlo ^ xxh_swap64(mhi)
+      h = xxh_mult64to128(mlo, xxh_p64_2)
+      return Xxh128 { lo: xxh3_avalanche(h.lo), hi: xxh3_avalanche(h.hi &+ (mhi &* xxh_p64_2)) }
+    }
+    if len >= 4 {
+      ilo = data.read_u32_le(0).to_i().wrap_u64() & 0xffffffffu64
+      ihi = data.read_u32_le(len - 4).to_i().wrap_u64() & 0xffffffffu64
+      bf = xxh3_secret.read_u64_le(16) ^ xxh3_secret.read_u64_le(24)
+      keyed = (ilo &+ (ihi << 32u64)) ^ bf
+      m = xxh_mult64to128(keyed, xxh_p64_1 &+ (len.wrap_u64() << 2u64))
+      mhi = m.hi &+ (m.lo << 1u64)
+      mlo = m.lo ^ (mhi >> 3u64)
+      mlo = mlo ^ (mlo >> 35u64)
+      mlo = mlo &* xxh_pmx2
+      mlo = mlo ^ (mlo >> 28u64)
+      return Xxh128 { lo: mlo, hi: xxh3_avalanche(mhi) }
+    }
+    if len > 0 {
+      c1 = data[0].wrap_u64()
+      c2 = data[len >> 1].wrap_u64()
+      c3 = data[len - 1].wrap_u64()
+      combl = (c1 << 16u64) | (c2 << 24u64) | c3 | (len.wrap_u64() << 8u64)
+      combh = xxh_rotl32(xxh_swap32(combl), 13u64)
+      bfl = (xxh3_secret.read_u32_le(0).to_i().wrap_u64() & 0xffffffffu64) ^ (xxh3_secret.read_u32_le(4).to_i().wrap_u64() & 0xffffffffu64)
+      bfh = (xxh3_secret.read_u32_le(8).to_i().wrap_u64() & 0xffffffffu64) ^ (xxh3_secret.read_u32_le(12).to_i().wrap_u64() & 0xffffffffu64)
+      return Xxh128 { lo: xxh64_avalanche(combl ^ bfl), hi: xxh64_avalanche(combh ^ bfh) }
+    }
+    return Xxh128 {
+      lo: xxh64_avalanche(xxh3_secret.read_u64_le(64) ^ xxh3_secret.read_u64_le(72)),
+      hi: xxh64_avalanche(xxh3_secret.read_u64_le(80) ^ xxh3_secret.read_u64_le(88))
+    }
+  }
+  if len <= 128 {
+    acc = Xxh128 { lo: len.wrap_u64() &* xxh_p64_1, hi: 0u64 }
+    if len > 32 {
+      if len > 64 {
+        if len > 96 {
+          acc = xxh128_mix32b(acc, data, 48, len - 64, xxh3_secret, 96, 0u64)
+        }
+        acc = xxh128_mix32b(acc, data, 32, len - 48, xxh3_secret, 64, 0u64)
+      }
+      acc = xxh128_mix32b(acc, data, 16, len - 32, xxh3_secret, 32, 0u64)
+    }
+    acc = xxh128_mix32b(acc, data, 0, len - 16, xxh3_secret, 0, 0u64)
+    lo = acc.lo &+ acc.hi
+    hi = (acc.lo &* xxh_p64_1) &+ (acc.hi &* xxh_p64_4) &+ (len.wrap_u64() &* xxh_p64_2)
+    return Xxh128 { lo: xxh3_avalanche(lo), hi: 0u64 &- xxh3_avalanche(hi) }
+  }
+  if len <= 240 {
+    acc = Xxh128 { lo: len.wrap_u64() &* xxh_p64_1, hi: 0u64 }
+    i = 32
+    while i < 160 {
+      acc = xxh128_mix32b(acc, data, i - 32, i - 16, xxh3_secret, i - 32, 0u64)
+      i += 32
+    }
+    acc = Xxh128 { lo: xxh3_avalanche(acc.lo), hi: xxh3_avalanche(acc.hi) }
+    while i <= len {
+      acc = xxh128_mix32b(acc, data, i - 32, i - 16, xxh3_secret, 3 + i - 160, 0u64)
+      i += 32
+    }
+    acc = xxh128_mix32b(acc, data, len - 16, len - 32, xxh3_secret, 103, 0u64)
+    lo = acc.lo &+ acc.hi
+    hi = (acc.lo &* xxh_p64_1) &+ (acc.hi &* xxh_p64_4) &+ (len.wrap_u64() &* xxh_p64_2)
+    return Xxh128 { lo: xxh3_avalanche(lo), hi: 0u64 &- xxh3_avalanche(hi) }
+  }
+  acc = if use_avx2 { xxh3_accum_avx2_default(data) } else { xxh3_accum_sse2(data, xxh3_secret) }
+  lo = xxh3_merge_accs(acc, xxh3_secret, 11, len.wrap_u64() &* xxh_p64_1)
+  hi = xxh3_merge_accs(acc, xxh3_secret, 117, ~(len.wrap_u64() &* xxh_p64_2))
+  Xxh128 { lo: lo, hi: hi }
+}
+
+// Pure-Avant BLAKE3 (AVX2 8-way + SSSE3 4-way + scalar).
+const b3_iv0 = 0x6a09e667u64
+const b3_iv1 = 0xbb67ae85u64
+const b3_iv2 = 0x3c6ef372u64
+const b3_iv3 = 0xa54ff53au64
+const b3_iv4 = 0x510e527fu64
+const b3_iv5 = 0x9b05688cu64
+const b3_iv6 = 0x1f83d9abu64
+const b3_iv7 = 0x5be0cd19u64
+const b3_iv = simd.u8x32_from_words(b3_iv0 | (b3_iv1 << 32u64), b3_iv2 | (b3_iv3 << 32u64), b3_iv4 | (b3_iv5 << 32u64), b3_iv6 | (b3_iv7 << 32u64))
+
+const b3_chunk_start = 1u64
+const b3_chunk_end = 2u64
+const b3_parent = 4u64
+const b3_root = 8u64
+const b3_keyed_hash = 16u64
+const b3_derive_ctx = 32u64
+const b3_derive_mat = 64u64
+const b3_mask = 0xffffffffu64
+
+fn b3_rotr(x: UInt64, n: UInt64): UInt64 {
+  v = x & b3_mask
+  ((v >> n) | (v << (32u64 &- n))) & b3_mask
+}
+
+fn b3_compress(cv: simd.U8x32, m0: UInt64, m1: UInt64, m2: UInt64, m3: UInt64, m4: UInt64, m5: UInt64, m6: UInt64, m7: UInt64, m8: UInt64, m9: UInt64, m10: UInt64, m11: UInt64, m12: UInt64, m13: UInt64, m14: UInt64, m15: UInt64, block_len: UInt64, counter: UInt64, flags: UInt64): simd.U8x32 {
+  v0 = cv.w0 & b3_mask
+  v1 = cv.w0 >> 32u64
+  v2 = cv.w1 & b3_mask
+  v3 = cv.w1 >> 32u64
+  v4 = cv.w2 & b3_mask
+  v5 = cv.w2 >> 32u64
+  v6 = cv.w3 & b3_mask
+  v7 = cv.w3 >> 32u64
+  v8 = b3_iv0
+  v9 = b3_iv1
+  v10 = b3_iv2
+  v11 = b3_iv3
+  v12 = counter & b3_mask
+  v13 = (counter >> 32u64) & b3_mask
+  v14 = block_len & b3_mask
+  v15 = flags & b3_mask
+  v0 = (v0 &+ v4 &+ m0) & b3_mask
+  v12 = b3_rotr(v12 ^ v0, 16u64)
+  v8 = (v8 &+ v12) & b3_mask
+  v4 = b3_rotr(v4 ^ v8, 12u64)
+  v0 = (v0 &+ v4 &+ m1) & b3_mask
+  v12 = b3_rotr(v12 ^ v0, 8u64)
+  v8 = (v8 &+ v12) & b3_mask
+  v4 = b3_rotr(v4 ^ v8, 7u64)
+  v1 = (v1 &+ v5 &+ m2) & b3_mask
+  v13 = b3_rotr(v13 ^ v1, 16u64)
+  v9 = (v9 &+ v13) & b3_mask
+  v5 = b3_rotr(v5 ^ v9, 12u64)
+  v1 = (v1 &+ v5 &+ m3) & b3_mask
+  v13 = b3_rotr(v13 ^ v1, 8u64)
+  v9 = (v9 &+ v13) & b3_mask
+  v5 = b3_rotr(v5 ^ v9, 7u64)
+  v2 = (v2 &+ v6 &+ m4) & b3_mask
+  v14 = b3_rotr(v14 ^ v2, 16u64)
+  v10 = (v10 &+ v14) & b3_mask
+  v6 = b3_rotr(v6 ^ v10, 12u64)
+  v2 = (v2 &+ v6 &+ m5) & b3_mask
+  v14 = b3_rotr(v14 ^ v2, 8u64)
+  v10 = (v10 &+ v14) & b3_mask
+  v6 = b3_rotr(v6 ^ v10, 7u64)
+  v3 = (v3 &+ v7 &+ m6) & b3_mask
+  v15 = b3_rotr(v15 ^ v3, 16u64)
+  v11 = (v11 &+ v15) & b3_mask
+  v7 = b3_rotr(v7 ^ v11, 12u64)
+  v3 = (v3 &+ v7 &+ m7) & b3_mask
+  v15 = b3_rotr(v15 ^ v3, 8u64)
+  v11 = (v11 &+ v15) & b3_mask
+  v7 = b3_rotr(v7 ^ v11, 7u64)
+  v0 = (v0 &+ v5 &+ m8) & b3_mask
+  v15 = b3_rotr(v15 ^ v0, 16u64)
+  v10 = (v10 &+ v15) & b3_mask
+  v5 = b3_rotr(v5 ^ v10, 12u64)
+  v0 = (v0 &+ v5 &+ m9) & b3_mask
+  v15 = b3_rotr(v15 ^ v0, 8u64)
+  v10 = (v10 &+ v15) & b3_mask
+  v5 = b3_rotr(v5 ^ v10, 7u64)
+  v1 = (v1 &+ v6 &+ m10) & b3_mask
+  v12 = b3_rotr(v12 ^ v1, 16u64)
+  v11 = (v11 &+ v12) & b3_mask
+  v6 = b3_rotr(v6 ^ v11, 12u64)
+  v1 = (v1 &+ v6 &+ m11) & b3_mask
+  v12 = b3_rotr(v12 ^ v1, 8u64)
+  v11 = (v11 &+ v12) & b3_mask
+  v6 = b3_rotr(v6 ^ v11, 7u64)
+  v2 = (v2 &+ v7 &+ m12) & b3_mask
+  v13 = b3_rotr(v13 ^ v2, 16u64)
+  v8 = (v8 &+ v13) & b3_mask
+  v7 = b3_rotr(v7 ^ v8, 12u64)
+  v2 = (v2 &+ v7 &+ m13) & b3_mask
+  v13 = b3_rotr(v13 ^ v2, 8u64)
+  v8 = (v8 &+ v13) & b3_mask
+  v7 = b3_rotr(v7 ^ v8, 7u64)
+  v3 = (v3 &+ v4 &+ m14) & b3_mask
+  v14 = b3_rotr(v14 ^ v3, 16u64)
+  v9 = (v9 &+ v14) & b3_mask
+  v4 = b3_rotr(v4 ^ v9, 12u64)
+  v3 = (v3 &+ v4 &+ m15) & b3_mask
+  v14 = b3_rotr(v14 ^ v3, 8u64)
+  v9 = (v9 &+ v14) & b3_mask
+  v4 = b3_rotr(v4 ^ v9, 7u64)
+  v0 = (v0 &+ v4 &+ m2) & b3_mask
+  v12 = b3_rotr(v12 ^ v0, 16u64)
+  v8 = (v8 &+ v12) & b3_mask
+  v4 = b3_rotr(v4 ^ v8, 12u64)
+  v0 = (v0 &+ v4 &+ m6) & b3_mask
+  v12 = b3_rotr(v12 ^ v0, 8u64)
+  v8 = (v8 &+ v12) & b3_mask
+  v4 = b3_rotr(v4 ^ v8, 7u64)
+  v1 = (v1 &+ v5 &+ m3) & b3_mask
+  v13 = b3_rotr(v13 ^ v1, 16u64)
+  v9 = (v9 &+ v13) & b3_mask
+  v5 = b3_rotr(v5 ^ v9, 12u64)
+  v1 = (v1 &+ v5 &+ m10) & b3_mask
+  v13 = b3_rotr(v13 ^ v1, 8u64)
+  v9 = (v9 &+ v13) & b3_mask
+  v5 = b3_rotr(v5 ^ v9, 7u64)
+  v2 = (v2 &+ v6 &+ m7) & b3_mask
+  v14 = b3_rotr(v14 ^ v2, 16u64)
+  v10 = (v10 &+ v14) & b3_mask
+  v6 = b3_rotr(v6 ^ v10, 12u64)
+  v2 = (v2 &+ v6 &+ m0) & b3_mask
+  v14 = b3_rotr(v14 ^ v2, 8u64)
+  v10 = (v10 &+ v14) & b3_mask
+  v6 = b3_rotr(v6 ^ v10, 7u64)
+  v3 = (v3 &+ v7 &+ m4) & b3_mask
+  v15 = b3_rotr(v15 ^ v3, 16u64)
+  v11 = (v11 &+ v15) & b3_mask
+  v7 = b3_rotr(v7 ^ v11, 12u64)
+  v3 = (v3 &+ v7 &+ m13) & b3_mask
+  v15 = b3_rotr(v15 ^ v3, 8u64)
+  v11 = (v11 &+ v15) & b3_mask
+  v7 = b3_rotr(v7 ^ v11, 7u64)
+  v0 = (v0 &+ v5 &+ m1) & b3_mask
+  v15 = b3_rotr(v15 ^ v0, 16u64)
+  v10 = (v10 &+ v15) & b3_mask
+  v5 = b3_rotr(v5 ^ v10, 12u64)
+  v0 = (v0 &+ v5 &+ m11) & b3_mask
+  v15 = b3_rotr(v15 ^ v0, 8u64)
+  v10 = (v10 &+ v15) & b3_mask
+  v5 = b3_rotr(v5 ^ v10, 7u64)
+  v1 = (v1 &+ v6 &+ m12) & b3_mask
+  v12 = b3_rotr(v12 ^ v1, 16u64)
+  v11 = (v11 &+ v12) & b3_mask
+  v6 = b3_rotr(v6 ^ v11, 12u64)
+  v1 = (v1 &+ v6 &+ m5) & b3_mask
+  v12 = b3_rotr(v12 ^ v1, 8u64)
+  v11 = (v11 &+ v12) & b3_mask
+  v6 = b3_rotr(v6 ^ v11, 7u64)
+  v2 = (v2 &+ v7 &+ m9) & b3_mask
+  v13 = b3_rotr(v13 ^ v2, 16u64)
+  v8 = (v8 &+ v13) & b3_mask
+  v7 = b3_rotr(v7 ^ v8, 12u64)
+  v2 = (v2 &+ v7 &+ m14) & b3_mask
+  v13 = b3_rotr(v13 ^ v2, 8u64)
+  v8 = (v8 &+ v13) & b3_mask
+  v7 = b3_rotr(v7 ^ v8, 7u64)
+  v3 = (v3 &+ v4 &+ m15) & b3_mask
+  v14 = b3_rotr(v14 ^ v3, 16u64)
+  v9 = (v9 &+ v14) & b3_mask
+  v4 = b3_rotr(v4 ^ v9, 12u64)
+  v3 = (v3 &+ v4 &+ m8) & b3_mask
+  v14 = b3_rotr(v14 ^ v3, 8u64)
+  v9 = (v9 &+ v14) & b3_mask
+  v4 = b3_rotr(v4 ^ v9, 7u64)
+  v0 = (v0 &+ v4 &+ m3) & b3_mask
+  v12 = b3_rotr(v12 ^ v0, 16u64)
+  v8 = (v8 &+ v12) & b3_mask
+  v4 = b3_rotr(v4 ^ v8, 12u64)
+  v0 = (v0 &+ v4 &+ m4) & b3_mask
+  v12 = b3_rotr(v12 ^ v0, 8u64)
+  v8 = (v8 &+ v12) & b3_mask
+  v4 = b3_rotr(v4 ^ v8, 7u64)
+  v1 = (v1 &+ v5 &+ m10) & b3_mask
+  v13 = b3_rotr(v13 ^ v1, 16u64)
+  v9 = (v9 &+ v13) & b3_mask
+  v5 = b3_rotr(v5 ^ v9, 12u64)
+  v1 = (v1 &+ v5 &+ m12) & b3_mask
+  v13 = b3_rotr(v13 ^ v1, 8u64)
+  v9 = (v9 &+ v13) & b3_mask
+  v5 = b3_rotr(v5 ^ v9, 7u64)
+  v2 = (v2 &+ v6 &+ m13) & b3_mask
+  v14 = b3_rotr(v14 ^ v2, 16u64)
+  v10 = (v10 &+ v14) & b3_mask
+  v6 = b3_rotr(v6 ^ v10, 12u64)
+  v2 = (v2 &+ v6 &+ m2) & b3_mask
+  v14 = b3_rotr(v14 ^ v2, 8u64)
+  v10 = (v10 &+ v14) & b3_mask
+  v6 = b3_rotr(v6 ^ v10, 7u64)
+  v3 = (v3 &+ v7 &+ m7) & b3_mask
+  v15 = b3_rotr(v15 ^ v3, 16u64)
+  v11 = (v11 &+ v15) & b3_mask
+  v7 = b3_rotr(v7 ^ v11, 12u64)
+  v3 = (v3 &+ v7 &+ m14) & b3_mask
+  v15 = b3_rotr(v15 ^ v3, 8u64)
+  v11 = (v11 &+ v15) & b3_mask
+  v7 = b3_rotr(v7 ^ v11, 7u64)
+  v0 = (v0 &+ v5 &+ m6) & b3_mask
+  v15 = b3_rotr(v15 ^ v0, 16u64)
+  v10 = (v10 &+ v15) & b3_mask
+  v5 = b3_rotr(v5 ^ v10, 12u64)
+  v0 = (v0 &+ v5 &+ m5) & b3_mask
+  v15 = b3_rotr(v15 ^ v0, 8u64)
+  v10 = (v10 &+ v15) & b3_mask
+  v5 = b3_rotr(v5 ^ v10, 7u64)
+  v1 = (v1 &+ v6 &+ m9) & b3_mask
+  v12 = b3_rotr(v12 ^ v1, 16u64)
+  v11 = (v11 &+ v12) & b3_mask
+  v6 = b3_rotr(v6 ^ v11, 12u64)
+  v1 = (v1 &+ v6 &+ m0) & b3_mask
+  v12 = b3_rotr(v12 ^ v1, 8u64)
+  v11 = (v11 &+ v12) & b3_mask
+  v6 = b3_rotr(v6 ^ v11, 7u64)
+  v2 = (v2 &+ v7 &+ m11) & b3_mask
+  v13 = b3_rotr(v13 ^ v2, 16u64)
+  v8 = (v8 &+ v13) & b3_mask
+  v7 = b3_rotr(v7 ^ v8, 12u64)
+  v2 = (v2 &+ v7 &+ m15) & b3_mask
+  v13 = b3_rotr(v13 ^ v2, 8u64)
+  v8 = (v8 &+ v13) & b3_mask
+  v7 = b3_rotr(v7 ^ v8, 7u64)
+  v3 = (v3 &+ v4 &+ m8) & b3_mask
+  v14 = b3_rotr(v14 ^ v3, 16u64)
+  v9 = (v9 &+ v14) & b3_mask
+  v4 = b3_rotr(v4 ^ v9, 12u64)
+  v3 = (v3 &+ v4 &+ m1) & b3_mask
+  v14 = b3_rotr(v14 ^ v3, 8u64)
+  v9 = (v9 &+ v14) & b3_mask
+  v4 = b3_rotr(v4 ^ v9, 7u64)
+  v0 = (v0 &+ v4 &+ m10) & b3_mask
+  v12 = b3_rotr(v12 ^ v0, 16u64)
+  v8 = (v8 &+ v12) & b3_mask
+  v4 = b3_rotr(v4 ^ v8, 12u64)
+  v0 = (v0 &+ v4 &+ m7) & b3_mask
+  v12 = b3_rotr(v12 ^ v0, 8u64)
+  v8 = (v8 &+ v12) & b3_mask
+  v4 = b3_rotr(v4 ^ v8, 7u64)
+  v1 = (v1 &+ v5 &+ m12) & b3_mask
+  v13 = b3_rotr(v13 ^ v1, 16u64)
+  v9 = (v9 &+ v13) & b3_mask
+  v5 = b3_rotr(v5 ^ v9, 12u64)
+  v1 = (v1 &+ v5 &+ m9) & b3_mask
+  v13 = b3_rotr(v13 ^ v1, 8u64)
+  v9 = (v9 &+ v13) & b3_mask
+  v5 = b3_rotr(v5 ^ v9, 7u64)
+  v2 = (v2 &+ v6 &+ m14) & b3_mask
+  v14 = b3_rotr(v14 ^ v2, 16u64)
+  v10 = (v10 &+ v14) & b3_mask
+  v6 = b3_rotr(v6 ^ v10, 12u64)
+  v2 = (v2 &+ v6 &+ m3) & b3_mask
+  v14 = b3_rotr(v14 ^ v2, 8u64)
+  v10 = (v10 &+ v14) & b3_mask
+  v6 = b3_rotr(v6 ^ v10, 7u64)
+  v3 = (v3 &+ v7 &+ m13) & b3_mask
+  v15 = b3_rotr(v15 ^ v3, 16u64)
+  v11 = (v11 &+ v15) & b3_mask
+  v7 = b3_rotr(v7 ^ v11, 12u64)
+  v3 = (v3 &+ v7 &+ m15) & b3_mask
+  v15 = b3_rotr(v15 ^ v3, 8u64)
+  v11 = (v11 &+ v15) & b3_mask
+  v7 = b3_rotr(v7 ^ v11, 7u64)
+  v0 = (v0 &+ v5 &+ m4) & b3_mask
+  v15 = b3_rotr(v15 ^ v0, 16u64)
+  v10 = (v10 &+ v15) & b3_mask
+  v5 = b3_rotr(v5 ^ v10, 12u64)
+  v0 = (v0 &+ v5 &+ m0) & b3_mask
+  v15 = b3_rotr(v15 ^ v0, 8u64)
+  v10 = (v10 &+ v15) & b3_mask
+  v5 = b3_rotr(v5 ^ v10, 7u64)
+  v1 = (v1 &+ v6 &+ m11) & b3_mask
+  v12 = b3_rotr(v12 ^ v1, 16u64)
+  v11 = (v11 &+ v12) & b3_mask
+  v6 = b3_rotr(v6 ^ v11, 12u64)
+  v1 = (v1 &+ v6 &+ m2) & b3_mask
+  v12 = b3_rotr(v12 ^ v1, 8u64)
+  v11 = (v11 &+ v12) & b3_mask
+  v6 = b3_rotr(v6 ^ v11, 7u64)
+  v2 = (v2 &+ v7 &+ m5) & b3_mask
+  v13 = b3_rotr(v13 ^ v2, 16u64)
+  v8 = (v8 &+ v13) & b3_mask
+  v7 = b3_rotr(v7 ^ v8, 12u64)
+  v2 = (v2 &+ v7 &+ m8) & b3_mask
+  v13 = b3_rotr(v13 ^ v2, 8u64)
+  v8 = (v8 &+ v13) & b3_mask
+  v7 = b3_rotr(v7 ^ v8, 7u64)
+  v3 = (v3 &+ v4 &+ m1) & b3_mask
+  v14 = b3_rotr(v14 ^ v3, 16u64)
+  v9 = (v9 &+ v14) & b3_mask
+  v4 = b3_rotr(v4 ^ v9, 12u64)
+  v3 = (v3 &+ v4 &+ m6) & b3_mask
+  v14 = b3_rotr(v14 ^ v3, 8u64)
+  v9 = (v9 &+ v14) & b3_mask
+  v4 = b3_rotr(v4 ^ v9, 7u64)
+  v0 = (v0 &+ v4 &+ m12) & b3_mask
+  v12 = b3_rotr(v12 ^ v0, 16u64)
+  v8 = (v8 &+ v12) & b3_mask
+  v4 = b3_rotr(v4 ^ v8, 12u64)
+  v0 = (v0 &+ v4 &+ m13) & b3_mask
+  v12 = b3_rotr(v12 ^ v0, 8u64)
+  v8 = (v8 &+ v12) & b3_mask
+  v4 = b3_rotr(v4 ^ v8, 7u64)
+  v1 = (v1 &+ v5 &+ m9) & b3_mask
+  v13 = b3_rotr(v13 ^ v1, 16u64)
+  v9 = (v9 &+ v13) & b3_mask
+  v5 = b3_rotr(v5 ^ v9, 12u64)
+  v1 = (v1 &+ v5 &+ m11) & b3_mask
+  v13 = b3_rotr(v13 ^ v1, 8u64)
+  v9 = (v9 &+ v13) & b3_mask
+  v5 = b3_rotr(v5 ^ v9, 7u64)
+  v2 = (v2 &+ v6 &+ m15) & b3_mask
+  v14 = b3_rotr(v14 ^ v2, 16u64)
+  v10 = (v10 &+ v14) & b3_mask
+  v6 = b3_rotr(v6 ^ v10, 12u64)
+  v2 = (v2 &+ v6 &+ m10) & b3_mask
+  v14 = b3_rotr(v14 ^ v2, 8u64)
+  v10 = (v10 &+ v14) & b3_mask
+  v6 = b3_rotr(v6 ^ v10, 7u64)
+  v3 = (v3 &+ v7 &+ m14) & b3_mask
+  v15 = b3_rotr(v15 ^ v3, 16u64)
+  v11 = (v11 &+ v15) & b3_mask
+  v7 = b3_rotr(v7 ^ v11, 12u64)
+  v3 = (v3 &+ v7 &+ m8) & b3_mask
+  v15 = b3_rotr(v15 ^ v3, 8u64)
+  v11 = (v11 &+ v15) & b3_mask
+  v7 = b3_rotr(v7 ^ v11, 7u64)
+  v0 = (v0 &+ v5 &+ m7) & b3_mask
+  v15 = b3_rotr(v15 ^ v0, 16u64)
+  v10 = (v10 &+ v15) & b3_mask
+  v5 = b3_rotr(v5 ^ v10, 12u64)
+  v0 = (v0 &+ v5 &+ m2) & b3_mask
+  v15 = b3_rotr(v15 ^ v0, 8u64)
+  v10 = (v10 &+ v15) & b3_mask
+  v5 = b3_rotr(v5 ^ v10, 7u64)
+  v1 = (v1 &+ v6 &+ m5) & b3_mask
+  v12 = b3_rotr(v12 ^ v1, 16u64)
+  v11 = (v11 &+ v12) & b3_mask
+  v6 = b3_rotr(v6 ^ v11, 12u64)
+  v1 = (v1 &+ v6 &+ m3) & b3_mask
+  v12 = b3_rotr(v12 ^ v1, 8u64)
+  v11 = (v11 &+ v12) & b3_mask
+  v6 = b3_rotr(v6 ^ v11, 7u64)
+  v2 = (v2 &+ v7 &+ m0) & b3_mask
+  v13 = b3_rotr(v13 ^ v2, 16u64)
+  v8 = (v8 &+ v13) & b3_mask
+  v7 = b3_rotr(v7 ^ v8, 12u64)
+  v2 = (v2 &+ v7 &+ m1) & b3_mask
+  v13 = b3_rotr(v13 ^ v2, 8u64)
+  v8 = (v8 &+ v13) & b3_mask
+  v7 = b3_rotr(v7 ^ v8, 7u64)
+  v3 = (v3 &+ v4 &+ m6) & b3_mask
+  v14 = b3_rotr(v14 ^ v3, 16u64)
+  v9 = (v9 &+ v14) & b3_mask
+  v4 = b3_rotr(v4 ^ v9, 12u64)
+  v3 = (v3 &+ v4 &+ m4) & b3_mask
+  v14 = b3_rotr(v14 ^ v3, 8u64)
+  v9 = (v9 &+ v14) & b3_mask
+  v4 = b3_rotr(v4 ^ v9, 7u64)
+  v0 = (v0 &+ v4 &+ m9) & b3_mask
+  v12 = b3_rotr(v12 ^ v0, 16u64)
+  v8 = (v8 &+ v12) & b3_mask
+  v4 = b3_rotr(v4 ^ v8, 12u64)
+  v0 = (v0 &+ v4 &+ m14) & b3_mask
+  v12 = b3_rotr(v12 ^ v0, 8u64)
+  v8 = (v8 &+ v12) & b3_mask
+  v4 = b3_rotr(v4 ^ v8, 7u64)
+  v1 = (v1 &+ v5 &+ m11) & b3_mask
+  v13 = b3_rotr(v13 ^ v1, 16u64)
+  v9 = (v9 &+ v13) & b3_mask
+  v5 = b3_rotr(v5 ^ v9, 12u64)
+  v1 = (v1 &+ v5 &+ m5) & b3_mask
+  v13 = b3_rotr(v13 ^ v1, 8u64)
+  v9 = (v9 &+ v13) & b3_mask
+  v5 = b3_rotr(v5 ^ v9, 7u64)
+  v2 = (v2 &+ v6 &+ m8) & b3_mask
+  v14 = b3_rotr(v14 ^ v2, 16u64)
+  v10 = (v10 &+ v14) & b3_mask
+  v6 = b3_rotr(v6 ^ v10, 12u64)
+  v2 = (v2 &+ v6 &+ m12) & b3_mask
+  v14 = b3_rotr(v14 ^ v2, 8u64)
+  v10 = (v10 &+ v14) & b3_mask
+  v6 = b3_rotr(v6 ^ v10, 7u64)
+  v3 = (v3 &+ v7 &+ m15) & b3_mask
+  v15 = b3_rotr(v15 ^ v3, 16u64)
+  v11 = (v11 &+ v15) & b3_mask
+  v7 = b3_rotr(v7 ^ v11, 12u64)
+  v3 = (v3 &+ v7 &+ m1) & b3_mask
+  v15 = b3_rotr(v15 ^ v3, 8u64)
+  v11 = (v11 &+ v15) & b3_mask
+  v7 = b3_rotr(v7 ^ v11, 7u64)
+  v0 = (v0 &+ v5 &+ m13) & b3_mask
+  v15 = b3_rotr(v15 ^ v0, 16u64)
+  v10 = (v10 &+ v15) & b3_mask
+  v5 = b3_rotr(v5 ^ v10, 12u64)
+  v0 = (v0 &+ v5 &+ m3) & b3_mask
+  v15 = b3_rotr(v15 ^ v0, 8u64)
+  v10 = (v10 &+ v15) & b3_mask
+  v5 = b3_rotr(v5 ^ v10, 7u64)
+  v1 = (v1 &+ v6 &+ m0) & b3_mask
+  v12 = b3_rotr(v12 ^ v1, 16u64)
+  v11 = (v11 &+ v12) & b3_mask
+  v6 = b3_rotr(v6 ^ v11, 12u64)
+  v1 = (v1 &+ v6 &+ m10) & b3_mask
+  v12 = b3_rotr(v12 ^ v1, 8u64)
+  v11 = (v11 &+ v12) & b3_mask
+  v6 = b3_rotr(v6 ^ v11, 7u64)
+  v2 = (v2 &+ v7 &+ m2) & b3_mask
+  v13 = b3_rotr(v13 ^ v2, 16u64)
+  v8 = (v8 &+ v13) & b3_mask
+  v7 = b3_rotr(v7 ^ v8, 12u64)
+  v2 = (v2 &+ v7 &+ m6) & b3_mask
+  v13 = b3_rotr(v13 ^ v2, 8u64)
+  v8 = (v8 &+ v13) & b3_mask
+  v7 = b3_rotr(v7 ^ v8, 7u64)
+  v3 = (v3 &+ v4 &+ m4) & b3_mask
+  v14 = b3_rotr(v14 ^ v3, 16u64)
+  v9 = (v9 &+ v14) & b3_mask
+  v4 = b3_rotr(v4 ^ v9, 12u64)
+  v3 = (v3 &+ v4 &+ m7) & b3_mask
+  v14 = b3_rotr(v14 ^ v3, 8u64)
+  v9 = (v9 &+ v14) & b3_mask
+  v4 = b3_rotr(v4 ^ v9, 7u64)
+  v0 = (v0 &+ v4 &+ m11) & b3_mask
+  v12 = b3_rotr(v12 ^ v0, 16u64)
+  v8 = (v8 &+ v12) & b3_mask
+  v4 = b3_rotr(v4 ^ v8, 12u64)
+  v0 = (v0 &+ v4 &+ m15) & b3_mask
+  v12 = b3_rotr(v12 ^ v0, 8u64)
+  v8 = (v8 &+ v12) & b3_mask
+  v4 = b3_rotr(v4 ^ v8, 7u64)
+  v1 = (v1 &+ v5 &+ m5) & b3_mask
+  v13 = b3_rotr(v13 ^ v1, 16u64)
+  v9 = (v9 &+ v13) & b3_mask
+  v5 = b3_rotr(v5 ^ v9, 12u64)
+  v1 = (v1 &+ v5 &+ m0) & b3_mask
+  v13 = b3_rotr(v13 ^ v1, 8u64)
+  v9 = (v9 &+ v13) & b3_mask
+  v5 = b3_rotr(v5 ^ v9, 7u64)
+  v2 = (v2 &+ v6 &+ m1) & b3_mask
+  v14 = b3_rotr(v14 ^ v2, 16u64)
+  v10 = (v10 &+ v14) & b3_mask
+  v6 = b3_rotr(v6 ^ v10, 12u64)
+  v2 = (v2 &+ v6 &+ m9) & b3_mask
+  v14 = b3_rotr(v14 ^ v2, 8u64)
+  v10 = (v10 &+ v14) & b3_mask
+  v6 = b3_rotr(v6 ^ v10, 7u64)
+  v3 = (v3 &+ v7 &+ m8) & b3_mask
+  v15 = b3_rotr(v15 ^ v3, 16u64)
+  v11 = (v11 &+ v15) & b3_mask
+  v7 = b3_rotr(v7 ^ v11, 12u64)
+  v3 = (v3 &+ v7 &+ m6) & b3_mask
+  v15 = b3_rotr(v15 ^ v3, 8u64)
+  v11 = (v11 &+ v15) & b3_mask
+  v7 = b3_rotr(v7 ^ v11, 7u64)
+  v0 = (v0 &+ v5 &+ m14) & b3_mask
+  v15 = b3_rotr(v15 ^ v0, 16u64)
+  v10 = (v10 &+ v15) & b3_mask
+  v5 = b3_rotr(v5 ^ v10, 12u64)
+  v0 = (v0 &+ v5 &+ m10) & b3_mask
+  v15 = b3_rotr(v15 ^ v0, 8u64)
+  v10 = (v10 &+ v15) & b3_mask
+  v5 = b3_rotr(v5 ^ v10, 7u64)
+  v1 = (v1 &+ v6 &+ m2) & b3_mask
+  v12 = b3_rotr(v12 ^ v1, 16u64)
+  v11 = (v11 &+ v12) & b3_mask
+  v6 = b3_rotr(v6 ^ v11, 12u64)
+  v1 = (v1 &+ v6 &+ m12) & b3_mask
+  v12 = b3_rotr(v12 ^ v1, 8u64)
+  v11 = (v11 &+ v12) & b3_mask
+  v6 = b3_rotr(v6 ^ v11, 7u64)
+  v2 = (v2 &+ v7 &+ m3) & b3_mask
+  v13 = b3_rotr(v13 ^ v2, 16u64)
+  v8 = (v8 &+ v13) & b3_mask
+  v7 = b3_rotr(v7 ^ v8, 12u64)
+  v2 = (v2 &+ v7 &+ m4) & b3_mask
+  v13 = b3_rotr(v13 ^ v2, 8u64)
+  v8 = (v8 &+ v13) & b3_mask
+  v7 = b3_rotr(v7 ^ v8, 7u64)
+  v3 = (v3 &+ v4 &+ m7) & b3_mask
+  v14 = b3_rotr(v14 ^ v3, 16u64)
+  v9 = (v9 &+ v14) & b3_mask
+  v4 = b3_rotr(v4 ^ v9, 12u64)
+  v3 = (v3 &+ v4 &+ m13) & b3_mask
+  v14 = b3_rotr(v14 ^ v3, 8u64)
+  v9 = (v9 &+ v14) & b3_mask
+  v4 = b3_rotr(v4 ^ v9, 7u64)
+  simd.u8x32_from_words((v0 ^ v8) | ((v1 ^ v9) << 32u64), (v2 ^ v10) | ((v3 ^ v11) << 32u64), (v4 ^ v12) | ((v5 ^ v13) << 32u64), (v6 ^ v14) | ((v7 ^ v15) << 32u64))
+}
+
+fn b3_parent_cv(key: simd.U8x32, left: simd.U8x32, right: simd.U8x32, flags: UInt64): simd.U8x32 {
+  b3_compress(key, left.w0 & b3_mask, left.w0 >> 32u64, left.w1 & b3_mask, left.w1 >> 32u64, left.w2 & b3_mask, left.w2 >> 32u64, left.w3 & b3_mask, left.w3 >> 32u64, right.w0 & b3_mask, right.w0 >> 32u64, right.w1 & b3_mask, right.w1 >> 32u64, right.w2 & b3_mask, right.w2 >> 32u64, right.w3 & b3_mask, right.w3 >> 32u64, 64u64, 0u64, flags | b3_parent)
+}
+
+fn b3_read_u32(data: Bytes, off: Int): UInt64 {
+  data.read_u32_le(off).to_i().wrap_u64() & b3_mask
+}
+
+fn b3_chunk_scalar(data: Bytes, off: Int, clen: Int, key: simd.U8x32, counter: UInt64, flags: UInt64, is_root: Bool): simd.U8x32 {
+  if clen == 0 {
+    fl = flags | b3_chunk_start | b3_chunk_end | (if is_root { b3_root } else { 0u64 })
+    return b3_compress(key, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, counter, fl)
+  }
+  cv = key
+  pos = 0
+  while pos + 64 <= clen {
+    bo = off + pos
+    fl = flags | (if pos == 0 { b3_chunk_start } else { 0u64 }) | (if pos + 64 == clen { b3_chunk_end | (if is_root { b3_root } else { 0u64 }) } else { 0u64 })
+    cv = b3_compress(cv, b3_read_u32(data, bo), b3_read_u32(data, bo + 4), b3_read_u32(data, bo + 8), b3_read_u32(data, bo + 12), b3_read_u32(data, bo + 16), b3_read_u32(data, bo + 20), b3_read_u32(data, bo + 24), b3_read_u32(data, bo + 28), b3_read_u32(data, bo + 32), b3_read_u32(data, bo + 36), b3_read_u32(data, bo + 40), b3_read_u32(data, bo + 44), b3_read_u32(data, bo + 48), b3_read_u32(data, bo + 52), b3_read_u32(data, bo + 56), b3_read_u32(data, bo + 60), 64u64, counter, fl)
+    pos += 64
+  }
+  if pos < clen {
+    blen = clen - pos
+    pad = Buf.new(64)
+    pad.push_slice(data, off + pos, off + clen)
+    while pad.size < 64 { pad.push_byte(0) }
+    pb = pad.to_bytes()
+    fl = flags | (if pos == 0 { b3_chunk_start } else { 0u64 }) | b3_chunk_end | (if is_root { b3_root } else { 0u64 })
+    cv = b3_compress(cv, b3_read_u32(pb, 0), b3_read_u32(pb, 4), b3_read_u32(pb, 8), b3_read_u32(pb, 12), b3_read_u32(pb, 16), b3_read_u32(pb, 20), b3_read_u32(pb, 24), b3_read_u32(pb, 28), b3_read_u32(pb, 32), b3_read_u32(pb, 36), b3_read_u32(pb, 40), b3_read_u32(pb, 44), b3_read_u32(pb, 48), b3_read_u32(pb, 52), b3_read_u32(pb, 56), b3_read_u32(pb, 60), blen.wrap_u64(), counter, fl)
+  }
+  cv
+}
+
+fn b3_sp32(x: UInt64): simd.U8x32 {
+  w = (x & b3_mask) | ((x & b3_mask) << 32u64)
+  simd.u8x32_from_words(w, w, w, w)
+}
+
+fn b3_sp16(x: UInt64): simd.U8x16 {
+  w = (x & b3_mask) | ((x & b3_mask) << 32u64)
+  simd.u8x16_from_words(w, w)
+}
+
+@target_feature("avx2")
+fn b3_hash8_avx2(data: Bytes, base: Int, key: simd.U8x32, ctr: UInt64, flags: UInt64, out: Buf) {
+  cv0 = b3_sp32(key.w0)
+  cv1 = b3_sp32(key.w0 >> 32u64)
+  cv2 = b3_sp32(key.w1)
+  cv3 = b3_sp32(key.w1 >> 32u64)
+  cv4 = b3_sp32(key.w2)
+  cv5 = b3_sp32(key.w2 >> 32u64)
+  cv6 = b3_sp32(key.w3)
+  cv7 = b3_sp32(key.w3 >> 32u64)
+  iv0 = b3_sp32(b3_iv0)
+  iv1 = b3_sp32(b3_iv1)
+  iv2 = b3_sp32(b3_iv2)
+  iv3 = b3_sp32(b3_iv3)
+  c0 = ctr
+  c1 = ctr &+ 1u64
+  c2 = ctr &+ 2u64
+  c3 = ctr &+ 3u64
+  c4 = ctr &+ 4u64
+  c5 = ctr &+ 5u64
+  c6 = ctr &+ 6u64
+  c7 = ctr &+ 7u64
+  clo = simd.u8x32_from_words((c0 & b3_mask) | ((c1 & b3_mask) << 32u64), (c2 & b3_mask) | ((c3 & b3_mask) << 32u64), (c4 & b3_mask) | ((c5 & b3_mask) << 32u64), (c6 & b3_mask) | ((c7 & b3_mask) << 32u64))
+  chi = simd.u8x32_from_words((c0 >> 32u64) | ((c1 >> 32u64) << 32u64), (c2 >> 32u64) | ((c3 >> 32u64) << 32u64), (c4 >> 32u64) | ((c5 >> 32u64) << 32u64), (c6 >> 32u64) | ((c7 >> 32u64) << 32u64))
+  blen = b3_sp32(64u64)
+  blk = 0
+  while blk < 16 {
+    bo = base + blk * 64
+    r0 = simd.u8x32_load(data, bo + 0)
+    r1 = simd.u8x32_load(data, bo + 1024)
+    r2 = simd.u8x32_load(data, bo + 2048)
+    r3 = simd.u8x32_load(data, bo + 3072)
+    r4 = simd.u8x32_load(data, bo + 4096)
+    r5 = simd.u8x32_load(data, bo + 5120)
+    r6 = simd.u8x32_load(data, bo + 6144)
+    r7 = simd.u8x32_load(data, bo + 7168)
+    t0 = r0.unpacklo_u32(r1)
+    t1 = r0.unpackhi_u32(r1)
+    t2 = r2.unpacklo_u32(r3)
+    t3 = r2.unpackhi_u32(r3)
+    t4 = r4.unpacklo_u32(r5)
+    t5 = r4.unpackhi_u32(r5)
+    t6 = r6.unpacklo_u32(r7)
+    t7 = r6.unpackhi_u32(r7)
+    u0 = t0.unpacklo_u64(t2)
+    u1 = t0.unpackhi_u64(t2)
+    u2 = t1.unpacklo_u64(t3)
+    u3 = t1.unpackhi_u64(t3)
+    u4 = t4.unpacklo_u64(t6)
+    u5 = t4.unpackhi_u64(t6)
+    u6 = t5.unpacklo_u64(t7)
+    u7 = t5.unpackhi_u64(t7)
+    m0 = u0.lo128_pair(u4)
+    m4 = u0.hi128_pair(u4)
+    m1 = u1.lo128_pair(u5)
+    m5 = u1.hi128_pair(u5)
+    m2 = u2.lo128_pair(u6)
+    m6 = u2.hi128_pair(u6)
+    m3 = u3.lo128_pair(u7)
+    m7 = u3.hi128_pair(u7)
+    s0 = simd.u8x32_load(data, bo + 32)
+    s1 = simd.u8x32_load(data, bo + 1056)
+    s2 = simd.u8x32_load(data, bo + 2080)
+    s3 = simd.u8x32_load(data, bo + 3104)
+    s4 = simd.u8x32_load(data, bo + 4128)
+    s5 = simd.u8x32_load(data, bo + 5152)
+    s6 = simd.u8x32_load(data, bo + 6176)
+    s7 = simd.u8x32_load(data, bo + 7200)
+    p0 = s0.unpacklo_u32(s1)
+    p1 = s0.unpackhi_u32(s1)
+    p2 = s2.unpacklo_u32(s3)
+    p3 = s2.unpackhi_u32(s3)
+    p4 = s4.unpacklo_u32(s5)
+    p5 = s4.unpackhi_u32(s5)
+    p6 = s6.unpacklo_u32(s7)
+    p7 = s6.unpackhi_u32(s7)
+    q0 = p0.unpacklo_u64(p2)
+    q1 = p0.unpackhi_u64(p2)
+    q2 = p1.unpacklo_u64(p3)
+    q3 = p1.unpackhi_u64(p3)
+    q4 = p4.unpacklo_u64(p6)
+    q5 = p4.unpackhi_u64(p6)
+    q6 = p5.unpacklo_u64(p7)
+    q7 = p5.unpackhi_u64(p7)
+    mh0 = q0.lo128_pair(q4)
+    mh4 = q0.hi128_pair(q4)
+    mh1 = q1.lo128_pair(q5)
+    mh5 = q1.hi128_pair(q5)
+    mh2 = q2.lo128_pair(q6)
+    mh6 = q2.hi128_pair(q6)
+    mh3 = q3.lo128_pair(q7)
+    mh7 = q3.hi128_pair(q7)
+    m8 = mh0
+    m9 = mh1
+    m10 = mh2
+    m11 = mh3
+    m12 = mh4
+    m13 = mh5
+    m14 = mh6
+    m15 = mh7
+    v0 = cv0
+    v1 = cv1
+    v2 = cv2
+    v3 = cv3
+    v4 = cv4
+    v5 = cv5
+    v6 = cv6
+    v7 = cv7
+    v8 = iv0
+    v9 = iv1
+    v10 = iv2
+    v11 = iv3
+    v12 = clo
+    v13 = chi
+    v14 = blen
+    v15 = b3_sp32(flags | (if blk == 0 { b3_chunk_start } else { 0u64 }) | (if blk == 15 { b3_chunk_end } else { 0u64 }))
+    v0 = v0.add_u32(v4).add_u32(m0)
+    v12 = v12.bit_xor(v0).rotr16_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr12_u32()
+    v0 = v0.add_u32(v4).add_u32(m1)
+    v12 = v12.bit_xor(v0).rotr8_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr7_u32()
+    v1 = v1.add_u32(v5).add_u32(m2)
+    v13 = v13.bit_xor(v1).rotr16_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr12_u32()
+    v1 = v1.add_u32(v5).add_u32(m3)
+    v13 = v13.bit_xor(v1).rotr8_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr7_u32()
+    v2 = v2.add_u32(v6).add_u32(m4)
+    v14 = v14.bit_xor(v2).rotr16_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr12_u32()
+    v2 = v2.add_u32(v6).add_u32(m5)
+    v14 = v14.bit_xor(v2).rotr8_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr7_u32()
+    v3 = v3.add_u32(v7).add_u32(m6)
+    v15 = v15.bit_xor(v3).rotr16_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr12_u32()
+    v3 = v3.add_u32(v7).add_u32(m7)
+    v15 = v15.bit_xor(v3).rotr8_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr7_u32()
+    v0 = v0.add_u32(v5).add_u32(m8)
+    v15 = v15.bit_xor(v0).rotr16_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr12_u32()
+    v0 = v0.add_u32(v5).add_u32(m9)
+    v15 = v15.bit_xor(v0).rotr8_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr7_u32()
+    v1 = v1.add_u32(v6).add_u32(m10)
+    v12 = v12.bit_xor(v1).rotr16_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr12_u32()
+    v1 = v1.add_u32(v6).add_u32(m11)
+    v12 = v12.bit_xor(v1).rotr8_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr7_u32()
+    v2 = v2.add_u32(v7).add_u32(m12)
+    v13 = v13.bit_xor(v2).rotr16_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr12_u32()
+    v2 = v2.add_u32(v7).add_u32(m13)
+    v13 = v13.bit_xor(v2).rotr8_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr7_u32()
+    v3 = v3.add_u32(v4).add_u32(m14)
+    v14 = v14.bit_xor(v3).rotr16_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr12_u32()
+    v3 = v3.add_u32(v4).add_u32(m15)
+    v14 = v14.bit_xor(v3).rotr8_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr7_u32()
+    v0 = v0.add_u32(v4).add_u32(m2)
+    v12 = v12.bit_xor(v0).rotr16_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr12_u32()
+    v0 = v0.add_u32(v4).add_u32(m6)
+    v12 = v12.bit_xor(v0).rotr8_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr7_u32()
+    v1 = v1.add_u32(v5).add_u32(m3)
+    v13 = v13.bit_xor(v1).rotr16_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr12_u32()
+    v1 = v1.add_u32(v5).add_u32(m10)
+    v13 = v13.bit_xor(v1).rotr8_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr7_u32()
+    v2 = v2.add_u32(v6).add_u32(m7)
+    v14 = v14.bit_xor(v2).rotr16_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr12_u32()
+    v2 = v2.add_u32(v6).add_u32(m0)
+    v14 = v14.bit_xor(v2).rotr8_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr7_u32()
+    v3 = v3.add_u32(v7).add_u32(m4)
+    v15 = v15.bit_xor(v3).rotr16_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr12_u32()
+    v3 = v3.add_u32(v7).add_u32(m13)
+    v15 = v15.bit_xor(v3).rotr8_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr7_u32()
+    v0 = v0.add_u32(v5).add_u32(m1)
+    v15 = v15.bit_xor(v0).rotr16_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr12_u32()
+    v0 = v0.add_u32(v5).add_u32(m11)
+    v15 = v15.bit_xor(v0).rotr8_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr7_u32()
+    v1 = v1.add_u32(v6).add_u32(m12)
+    v12 = v12.bit_xor(v1).rotr16_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr12_u32()
+    v1 = v1.add_u32(v6).add_u32(m5)
+    v12 = v12.bit_xor(v1).rotr8_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr7_u32()
+    v2 = v2.add_u32(v7).add_u32(m9)
+    v13 = v13.bit_xor(v2).rotr16_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr12_u32()
+    v2 = v2.add_u32(v7).add_u32(m14)
+    v13 = v13.bit_xor(v2).rotr8_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr7_u32()
+    v3 = v3.add_u32(v4).add_u32(m15)
+    v14 = v14.bit_xor(v3).rotr16_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr12_u32()
+    v3 = v3.add_u32(v4).add_u32(m8)
+    v14 = v14.bit_xor(v3).rotr8_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr7_u32()
+    v0 = v0.add_u32(v4).add_u32(m3)
+    v12 = v12.bit_xor(v0).rotr16_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr12_u32()
+    v0 = v0.add_u32(v4).add_u32(m4)
+    v12 = v12.bit_xor(v0).rotr8_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr7_u32()
+    v1 = v1.add_u32(v5).add_u32(m10)
+    v13 = v13.bit_xor(v1).rotr16_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr12_u32()
+    v1 = v1.add_u32(v5).add_u32(m12)
+    v13 = v13.bit_xor(v1).rotr8_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr7_u32()
+    v2 = v2.add_u32(v6).add_u32(m13)
+    v14 = v14.bit_xor(v2).rotr16_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr12_u32()
+    v2 = v2.add_u32(v6).add_u32(m2)
+    v14 = v14.bit_xor(v2).rotr8_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr7_u32()
+    v3 = v3.add_u32(v7).add_u32(m7)
+    v15 = v15.bit_xor(v3).rotr16_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr12_u32()
+    v3 = v3.add_u32(v7).add_u32(m14)
+    v15 = v15.bit_xor(v3).rotr8_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr7_u32()
+    v0 = v0.add_u32(v5).add_u32(m6)
+    v15 = v15.bit_xor(v0).rotr16_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr12_u32()
+    v0 = v0.add_u32(v5).add_u32(m5)
+    v15 = v15.bit_xor(v0).rotr8_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr7_u32()
+    v1 = v1.add_u32(v6).add_u32(m9)
+    v12 = v12.bit_xor(v1).rotr16_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr12_u32()
+    v1 = v1.add_u32(v6).add_u32(m0)
+    v12 = v12.bit_xor(v1).rotr8_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr7_u32()
+    v2 = v2.add_u32(v7).add_u32(m11)
+    v13 = v13.bit_xor(v2).rotr16_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr12_u32()
+    v2 = v2.add_u32(v7).add_u32(m15)
+    v13 = v13.bit_xor(v2).rotr8_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr7_u32()
+    v3 = v3.add_u32(v4).add_u32(m8)
+    v14 = v14.bit_xor(v3).rotr16_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr12_u32()
+    v3 = v3.add_u32(v4).add_u32(m1)
+    v14 = v14.bit_xor(v3).rotr8_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr7_u32()
+    v0 = v0.add_u32(v4).add_u32(m10)
+    v12 = v12.bit_xor(v0).rotr16_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr12_u32()
+    v0 = v0.add_u32(v4).add_u32(m7)
+    v12 = v12.bit_xor(v0).rotr8_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr7_u32()
+    v1 = v1.add_u32(v5).add_u32(m12)
+    v13 = v13.bit_xor(v1).rotr16_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr12_u32()
+    v1 = v1.add_u32(v5).add_u32(m9)
+    v13 = v13.bit_xor(v1).rotr8_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr7_u32()
+    v2 = v2.add_u32(v6).add_u32(m14)
+    v14 = v14.bit_xor(v2).rotr16_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr12_u32()
+    v2 = v2.add_u32(v6).add_u32(m3)
+    v14 = v14.bit_xor(v2).rotr8_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr7_u32()
+    v3 = v3.add_u32(v7).add_u32(m13)
+    v15 = v15.bit_xor(v3).rotr16_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr12_u32()
+    v3 = v3.add_u32(v7).add_u32(m15)
+    v15 = v15.bit_xor(v3).rotr8_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr7_u32()
+    v0 = v0.add_u32(v5).add_u32(m4)
+    v15 = v15.bit_xor(v0).rotr16_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr12_u32()
+    v0 = v0.add_u32(v5).add_u32(m0)
+    v15 = v15.bit_xor(v0).rotr8_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr7_u32()
+    v1 = v1.add_u32(v6).add_u32(m11)
+    v12 = v12.bit_xor(v1).rotr16_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr12_u32()
+    v1 = v1.add_u32(v6).add_u32(m2)
+    v12 = v12.bit_xor(v1).rotr8_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr7_u32()
+    v2 = v2.add_u32(v7).add_u32(m5)
+    v13 = v13.bit_xor(v2).rotr16_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr12_u32()
+    v2 = v2.add_u32(v7).add_u32(m8)
+    v13 = v13.bit_xor(v2).rotr8_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr7_u32()
+    v3 = v3.add_u32(v4).add_u32(m1)
+    v14 = v14.bit_xor(v3).rotr16_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr12_u32()
+    v3 = v3.add_u32(v4).add_u32(m6)
+    v14 = v14.bit_xor(v3).rotr8_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr7_u32()
+    v0 = v0.add_u32(v4).add_u32(m12)
+    v12 = v12.bit_xor(v0).rotr16_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr12_u32()
+    v0 = v0.add_u32(v4).add_u32(m13)
+    v12 = v12.bit_xor(v0).rotr8_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr7_u32()
+    v1 = v1.add_u32(v5).add_u32(m9)
+    v13 = v13.bit_xor(v1).rotr16_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr12_u32()
+    v1 = v1.add_u32(v5).add_u32(m11)
+    v13 = v13.bit_xor(v1).rotr8_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr7_u32()
+    v2 = v2.add_u32(v6).add_u32(m15)
+    v14 = v14.bit_xor(v2).rotr16_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr12_u32()
+    v2 = v2.add_u32(v6).add_u32(m10)
+    v14 = v14.bit_xor(v2).rotr8_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr7_u32()
+    v3 = v3.add_u32(v7).add_u32(m14)
+    v15 = v15.bit_xor(v3).rotr16_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr12_u32()
+    v3 = v3.add_u32(v7).add_u32(m8)
+    v15 = v15.bit_xor(v3).rotr8_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr7_u32()
+    v0 = v0.add_u32(v5).add_u32(m7)
+    v15 = v15.bit_xor(v0).rotr16_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr12_u32()
+    v0 = v0.add_u32(v5).add_u32(m2)
+    v15 = v15.bit_xor(v0).rotr8_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr7_u32()
+    v1 = v1.add_u32(v6).add_u32(m5)
+    v12 = v12.bit_xor(v1).rotr16_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr12_u32()
+    v1 = v1.add_u32(v6).add_u32(m3)
+    v12 = v12.bit_xor(v1).rotr8_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr7_u32()
+    v2 = v2.add_u32(v7).add_u32(m0)
+    v13 = v13.bit_xor(v2).rotr16_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr12_u32()
+    v2 = v2.add_u32(v7).add_u32(m1)
+    v13 = v13.bit_xor(v2).rotr8_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr7_u32()
+    v3 = v3.add_u32(v4).add_u32(m6)
+    v14 = v14.bit_xor(v3).rotr16_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr12_u32()
+    v3 = v3.add_u32(v4).add_u32(m4)
+    v14 = v14.bit_xor(v3).rotr8_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr7_u32()
+    v0 = v0.add_u32(v4).add_u32(m9)
+    v12 = v12.bit_xor(v0).rotr16_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr12_u32()
+    v0 = v0.add_u32(v4).add_u32(m14)
+    v12 = v12.bit_xor(v0).rotr8_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr7_u32()
+    v1 = v1.add_u32(v5).add_u32(m11)
+    v13 = v13.bit_xor(v1).rotr16_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr12_u32()
+    v1 = v1.add_u32(v5).add_u32(m5)
+    v13 = v13.bit_xor(v1).rotr8_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr7_u32()
+    v2 = v2.add_u32(v6).add_u32(m8)
+    v14 = v14.bit_xor(v2).rotr16_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr12_u32()
+    v2 = v2.add_u32(v6).add_u32(m12)
+    v14 = v14.bit_xor(v2).rotr8_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr7_u32()
+    v3 = v3.add_u32(v7).add_u32(m15)
+    v15 = v15.bit_xor(v3).rotr16_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr12_u32()
+    v3 = v3.add_u32(v7).add_u32(m1)
+    v15 = v15.bit_xor(v3).rotr8_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr7_u32()
+    v0 = v0.add_u32(v5).add_u32(m13)
+    v15 = v15.bit_xor(v0).rotr16_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr12_u32()
+    v0 = v0.add_u32(v5).add_u32(m3)
+    v15 = v15.bit_xor(v0).rotr8_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr7_u32()
+    v1 = v1.add_u32(v6).add_u32(m0)
+    v12 = v12.bit_xor(v1).rotr16_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr12_u32()
+    v1 = v1.add_u32(v6).add_u32(m10)
+    v12 = v12.bit_xor(v1).rotr8_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr7_u32()
+    v2 = v2.add_u32(v7).add_u32(m2)
+    v13 = v13.bit_xor(v2).rotr16_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr12_u32()
+    v2 = v2.add_u32(v7).add_u32(m6)
+    v13 = v13.bit_xor(v2).rotr8_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr7_u32()
+    v3 = v3.add_u32(v4).add_u32(m4)
+    v14 = v14.bit_xor(v3).rotr16_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr12_u32()
+    v3 = v3.add_u32(v4).add_u32(m7)
+    v14 = v14.bit_xor(v3).rotr8_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr7_u32()
+    v0 = v0.add_u32(v4).add_u32(m11)
+    v12 = v12.bit_xor(v0).rotr16_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr12_u32()
+    v0 = v0.add_u32(v4).add_u32(m15)
+    v12 = v12.bit_xor(v0).rotr8_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr7_u32()
+    v1 = v1.add_u32(v5).add_u32(m5)
+    v13 = v13.bit_xor(v1).rotr16_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr12_u32()
+    v1 = v1.add_u32(v5).add_u32(m0)
+    v13 = v13.bit_xor(v1).rotr8_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr7_u32()
+    v2 = v2.add_u32(v6).add_u32(m1)
+    v14 = v14.bit_xor(v2).rotr16_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr12_u32()
+    v2 = v2.add_u32(v6).add_u32(m9)
+    v14 = v14.bit_xor(v2).rotr8_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr7_u32()
+    v3 = v3.add_u32(v7).add_u32(m8)
+    v15 = v15.bit_xor(v3).rotr16_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr12_u32()
+    v3 = v3.add_u32(v7).add_u32(m6)
+    v15 = v15.bit_xor(v3).rotr8_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr7_u32()
+    v0 = v0.add_u32(v5).add_u32(m14)
+    v15 = v15.bit_xor(v0).rotr16_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr12_u32()
+    v0 = v0.add_u32(v5).add_u32(m10)
+    v15 = v15.bit_xor(v0).rotr8_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr7_u32()
+    v1 = v1.add_u32(v6).add_u32(m2)
+    v12 = v12.bit_xor(v1).rotr16_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr12_u32()
+    v1 = v1.add_u32(v6).add_u32(m12)
+    v12 = v12.bit_xor(v1).rotr8_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr7_u32()
+    v2 = v2.add_u32(v7).add_u32(m3)
+    v13 = v13.bit_xor(v2).rotr16_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr12_u32()
+    v2 = v2.add_u32(v7).add_u32(m4)
+    v13 = v13.bit_xor(v2).rotr8_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr7_u32()
+    v3 = v3.add_u32(v4).add_u32(m7)
+    v14 = v14.bit_xor(v3).rotr16_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr12_u32()
+    v3 = v3.add_u32(v4).add_u32(m13)
+    v14 = v14.bit_xor(v3).rotr8_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr7_u32()
+    cv0 = v0.bit_xor(v8)
+    cv1 = v1.bit_xor(v9)
+    cv2 = v2.bit_xor(v10)
+    cv3 = v3.bit_xor(v11)
+    cv4 = v4.bit_xor(v12)
+    cv5 = v5.bit_xor(v13)
+    cv6 = v6.bit_xor(v14)
+    cv7 = v7.bit_xor(v15)
+    blk += 1
+  }
+  ot0 = cv0.unpacklo_u32(cv1)
+  ot1 = cv0.unpackhi_u32(cv1)
+  ot2 = cv2.unpacklo_u32(cv3)
+  ot3 = cv2.unpackhi_u32(cv3)
+  ot4 = cv4.unpacklo_u32(cv5)
+  ot5 = cv4.unpackhi_u32(cv5)
+  ot6 = cv6.unpacklo_u32(cv7)
+  ot7 = cv6.unpackhi_u32(cv7)
+  ou0 = ot0.unpacklo_u64(ot2)
+  ou1 = ot0.unpackhi_u64(ot2)
+  ou2 = ot1.unpacklo_u64(ot3)
+  ou3 = ot1.unpackhi_u64(ot3)
+  ou4 = ot4.unpacklo_u64(ot6)
+  ou5 = ot4.unpackhi_u64(ot6)
+  ou6 = ot5.unpacklo_u64(ot7)
+  ou7 = ot5.unpackhi_u64(ot7)
+  w0 = ou0.lo128_pair(ou4)
+  w1 = ou1.lo128_pair(ou5)
+  w2 = ou2.lo128_pair(ou6)
+  w3 = ou3.lo128_pair(ou7)
+  w4 = ou0.hi128_pair(ou4)
+  w5 = ou1.hi128_pair(ou5)
+  w6 = ou2.hi128_pair(ou6)
+  w7 = ou3.hi128_pair(ou7)
+  simd.buf_store_u8x32(out, w0, 32)
+  simd.buf_store_u8x32(out, w1, 32)
+  simd.buf_store_u8x32(out, w2, 32)
+  simd.buf_store_u8x32(out, w3, 32)
+  simd.buf_store_u8x32(out, w4, 32)
+  simd.buf_store_u8x32(out, w5, 32)
+  simd.buf_store_u8x32(out, w6, 32)
+  simd.buf_store_u8x32(out, w7, 32)
+}
+
+@target_feature("ssse3")
+fn b3_hash4_sse(data: Bytes, base: Int, key: simd.U8x32, ctr: UInt64, flags: UInt64, out: Buf) {
+  cv0 = b3_sp16(key.w0)
+  cv1 = b3_sp16(key.w0 >> 32u64)
+  cv2 = b3_sp16(key.w1)
+  cv3 = b3_sp16(key.w1 >> 32u64)
+  cv4 = b3_sp16(key.w2)
+  cv5 = b3_sp16(key.w2 >> 32u64)
+  cv6 = b3_sp16(key.w3)
+  cv7 = b3_sp16(key.w3 >> 32u64)
+  iv0 = b3_sp16(b3_iv0)
+  iv1 = b3_sp16(b3_iv1)
+  iv2 = b3_sp16(b3_iv2)
+  iv3 = b3_sp16(b3_iv3)
+  c0 = ctr
+  c1 = ctr &+ 1u64
+  c2 = ctr &+ 2u64
+  c3 = ctr &+ 3u64
+  clo = simd.u8x16_from_words((c0 & b3_mask) | ((c1 & b3_mask) << 32u64), (c2 & b3_mask) | ((c3 & b3_mask) << 32u64))
+  chi = simd.u8x16_from_words((c0 >> 32u64) | ((c1 >> 32u64) << 32u64), (c2 >> 32u64) | ((c3 >> 32u64) << 32u64))
+  blen = b3_sp16(64u64)
+  blk = 0
+  while blk < 16 {
+    bo = base + blk * 64
+    ra0 = simd.u8x16_load(data, bo + 0)
+    ra1 = simd.u8x16_load(data, bo + 1024)
+    ra2 = simd.u8x16_load(data, bo + 2048)
+    ra3 = simd.u8x16_load(data, bo + 3072)
+    ta0 = ra0.unpacklo_u32(ra1)
+    ta1 = ra0.unpackhi_u32(ra1)
+    ta2 = ra2.unpacklo_u32(ra3)
+    ta3 = ra2.unpackhi_u32(ra3)
+    m0 = ta0.unpacklo_u64(ta2)
+    m1 = ta0.unpackhi_u64(ta2)
+    m2 = ta1.unpacklo_u64(ta3)
+    m3 = ta1.unpackhi_u64(ta3)
+    rb0 = simd.u8x16_load(data, bo + 16)
+    rb1 = simd.u8x16_load(data, bo + 1040)
+    rb2 = simd.u8x16_load(data, bo + 2064)
+    rb3 = simd.u8x16_load(data, bo + 3088)
+    tb0 = rb0.unpacklo_u32(rb1)
+    tb1 = rb0.unpackhi_u32(rb1)
+    tb2 = rb2.unpacklo_u32(rb3)
+    tb3 = rb2.unpackhi_u32(rb3)
+    m4 = tb0.unpacklo_u64(tb2)
+    m5 = tb0.unpackhi_u64(tb2)
+    m6 = tb1.unpacklo_u64(tb3)
+    m7 = tb1.unpackhi_u64(tb3)
+    rc0 = simd.u8x16_load(data, bo + 32)
+    rc1 = simd.u8x16_load(data, bo + 1056)
+    rc2 = simd.u8x16_load(data, bo + 2080)
+    rc3 = simd.u8x16_load(data, bo + 3104)
+    tc0 = rc0.unpacklo_u32(rc1)
+    tc1 = rc0.unpackhi_u32(rc1)
+    tc2 = rc2.unpacklo_u32(rc3)
+    tc3 = rc2.unpackhi_u32(rc3)
+    m8 = tc0.unpacklo_u64(tc2)
+    m9 = tc0.unpackhi_u64(tc2)
+    m10 = tc1.unpacklo_u64(tc3)
+    m11 = tc1.unpackhi_u64(tc3)
+    rd0 = simd.u8x16_load(data, bo + 48)
+    rd1 = simd.u8x16_load(data, bo + 1072)
+    rd2 = simd.u8x16_load(data, bo + 2096)
+    rd3 = simd.u8x16_load(data, bo + 3120)
+    td0 = rd0.unpacklo_u32(rd1)
+    td1 = rd0.unpackhi_u32(rd1)
+    td2 = rd2.unpacklo_u32(rd3)
+    td3 = rd2.unpackhi_u32(rd3)
+    m12 = td0.unpacklo_u64(td2)
+    m13 = td0.unpackhi_u64(td2)
+    m14 = td1.unpacklo_u64(td3)
+    m15 = td1.unpackhi_u64(td3)
+    v0 = cv0
+    v1 = cv1
+    v2 = cv2
+    v3 = cv3
+    v4 = cv4
+    v5 = cv5
+    v6 = cv6
+    v7 = cv7
+    v8 = iv0
+    v9 = iv1
+    v10 = iv2
+    v11 = iv3
+    v12 = clo
+    v13 = chi
+    v14 = blen
+    v15 = b3_sp16(flags | (if blk == 0 { b3_chunk_start } else { 0u64 }) | (if blk == 15 { b3_chunk_end } else { 0u64 }))
+    v0 = v0.add_u32(v4).add_u32(m0)
+    v12 = v12.bit_xor(v0).rotr16_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr12_u32()
+    v0 = v0.add_u32(v4).add_u32(m1)
+    v12 = v12.bit_xor(v0).rotr8_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr7_u32()
+    v1 = v1.add_u32(v5).add_u32(m2)
+    v13 = v13.bit_xor(v1).rotr16_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr12_u32()
+    v1 = v1.add_u32(v5).add_u32(m3)
+    v13 = v13.bit_xor(v1).rotr8_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr7_u32()
+    v2 = v2.add_u32(v6).add_u32(m4)
+    v14 = v14.bit_xor(v2).rotr16_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr12_u32()
+    v2 = v2.add_u32(v6).add_u32(m5)
+    v14 = v14.bit_xor(v2).rotr8_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr7_u32()
+    v3 = v3.add_u32(v7).add_u32(m6)
+    v15 = v15.bit_xor(v3).rotr16_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr12_u32()
+    v3 = v3.add_u32(v7).add_u32(m7)
+    v15 = v15.bit_xor(v3).rotr8_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr7_u32()
+    v0 = v0.add_u32(v5).add_u32(m8)
+    v15 = v15.bit_xor(v0).rotr16_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr12_u32()
+    v0 = v0.add_u32(v5).add_u32(m9)
+    v15 = v15.bit_xor(v0).rotr8_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr7_u32()
+    v1 = v1.add_u32(v6).add_u32(m10)
+    v12 = v12.bit_xor(v1).rotr16_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr12_u32()
+    v1 = v1.add_u32(v6).add_u32(m11)
+    v12 = v12.bit_xor(v1).rotr8_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr7_u32()
+    v2 = v2.add_u32(v7).add_u32(m12)
+    v13 = v13.bit_xor(v2).rotr16_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr12_u32()
+    v2 = v2.add_u32(v7).add_u32(m13)
+    v13 = v13.bit_xor(v2).rotr8_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr7_u32()
+    v3 = v3.add_u32(v4).add_u32(m14)
+    v14 = v14.bit_xor(v3).rotr16_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr12_u32()
+    v3 = v3.add_u32(v4).add_u32(m15)
+    v14 = v14.bit_xor(v3).rotr8_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr7_u32()
+    v0 = v0.add_u32(v4).add_u32(m2)
+    v12 = v12.bit_xor(v0).rotr16_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr12_u32()
+    v0 = v0.add_u32(v4).add_u32(m6)
+    v12 = v12.bit_xor(v0).rotr8_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr7_u32()
+    v1 = v1.add_u32(v5).add_u32(m3)
+    v13 = v13.bit_xor(v1).rotr16_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr12_u32()
+    v1 = v1.add_u32(v5).add_u32(m10)
+    v13 = v13.bit_xor(v1).rotr8_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr7_u32()
+    v2 = v2.add_u32(v6).add_u32(m7)
+    v14 = v14.bit_xor(v2).rotr16_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr12_u32()
+    v2 = v2.add_u32(v6).add_u32(m0)
+    v14 = v14.bit_xor(v2).rotr8_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr7_u32()
+    v3 = v3.add_u32(v7).add_u32(m4)
+    v15 = v15.bit_xor(v3).rotr16_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr12_u32()
+    v3 = v3.add_u32(v7).add_u32(m13)
+    v15 = v15.bit_xor(v3).rotr8_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr7_u32()
+    v0 = v0.add_u32(v5).add_u32(m1)
+    v15 = v15.bit_xor(v0).rotr16_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr12_u32()
+    v0 = v0.add_u32(v5).add_u32(m11)
+    v15 = v15.bit_xor(v0).rotr8_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr7_u32()
+    v1 = v1.add_u32(v6).add_u32(m12)
+    v12 = v12.bit_xor(v1).rotr16_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr12_u32()
+    v1 = v1.add_u32(v6).add_u32(m5)
+    v12 = v12.bit_xor(v1).rotr8_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr7_u32()
+    v2 = v2.add_u32(v7).add_u32(m9)
+    v13 = v13.bit_xor(v2).rotr16_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr12_u32()
+    v2 = v2.add_u32(v7).add_u32(m14)
+    v13 = v13.bit_xor(v2).rotr8_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr7_u32()
+    v3 = v3.add_u32(v4).add_u32(m15)
+    v14 = v14.bit_xor(v3).rotr16_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr12_u32()
+    v3 = v3.add_u32(v4).add_u32(m8)
+    v14 = v14.bit_xor(v3).rotr8_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr7_u32()
+    v0 = v0.add_u32(v4).add_u32(m3)
+    v12 = v12.bit_xor(v0).rotr16_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr12_u32()
+    v0 = v0.add_u32(v4).add_u32(m4)
+    v12 = v12.bit_xor(v0).rotr8_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr7_u32()
+    v1 = v1.add_u32(v5).add_u32(m10)
+    v13 = v13.bit_xor(v1).rotr16_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr12_u32()
+    v1 = v1.add_u32(v5).add_u32(m12)
+    v13 = v13.bit_xor(v1).rotr8_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr7_u32()
+    v2 = v2.add_u32(v6).add_u32(m13)
+    v14 = v14.bit_xor(v2).rotr16_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr12_u32()
+    v2 = v2.add_u32(v6).add_u32(m2)
+    v14 = v14.bit_xor(v2).rotr8_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr7_u32()
+    v3 = v3.add_u32(v7).add_u32(m7)
+    v15 = v15.bit_xor(v3).rotr16_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr12_u32()
+    v3 = v3.add_u32(v7).add_u32(m14)
+    v15 = v15.bit_xor(v3).rotr8_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr7_u32()
+    v0 = v0.add_u32(v5).add_u32(m6)
+    v15 = v15.bit_xor(v0).rotr16_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr12_u32()
+    v0 = v0.add_u32(v5).add_u32(m5)
+    v15 = v15.bit_xor(v0).rotr8_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr7_u32()
+    v1 = v1.add_u32(v6).add_u32(m9)
+    v12 = v12.bit_xor(v1).rotr16_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr12_u32()
+    v1 = v1.add_u32(v6).add_u32(m0)
+    v12 = v12.bit_xor(v1).rotr8_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr7_u32()
+    v2 = v2.add_u32(v7).add_u32(m11)
+    v13 = v13.bit_xor(v2).rotr16_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr12_u32()
+    v2 = v2.add_u32(v7).add_u32(m15)
+    v13 = v13.bit_xor(v2).rotr8_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr7_u32()
+    v3 = v3.add_u32(v4).add_u32(m8)
+    v14 = v14.bit_xor(v3).rotr16_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr12_u32()
+    v3 = v3.add_u32(v4).add_u32(m1)
+    v14 = v14.bit_xor(v3).rotr8_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr7_u32()
+    v0 = v0.add_u32(v4).add_u32(m10)
+    v12 = v12.bit_xor(v0).rotr16_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr12_u32()
+    v0 = v0.add_u32(v4).add_u32(m7)
+    v12 = v12.bit_xor(v0).rotr8_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr7_u32()
+    v1 = v1.add_u32(v5).add_u32(m12)
+    v13 = v13.bit_xor(v1).rotr16_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr12_u32()
+    v1 = v1.add_u32(v5).add_u32(m9)
+    v13 = v13.bit_xor(v1).rotr8_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr7_u32()
+    v2 = v2.add_u32(v6).add_u32(m14)
+    v14 = v14.bit_xor(v2).rotr16_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr12_u32()
+    v2 = v2.add_u32(v6).add_u32(m3)
+    v14 = v14.bit_xor(v2).rotr8_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr7_u32()
+    v3 = v3.add_u32(v7).add_u32(m13)
+    v15 = v15.bit_xor(v3).rotr16_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr12_u32()
+    v3 = v3.add_u32(v7).add_u32(m15)
+    v15 = v15.bit_xor(v3).rotr8_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr7_u32()
+    v0 = v0.add_u32(v5).add_u32(m4)
+    v15 = v15.bit_xor(v0).rotr16_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr12_u32()
+    v0 = v0.add_u32(v5).add_u32(m0)
+    v15 = v15.bit_xor(v0).rotr8_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr7_u32()
+    v1 = v1.add_u32(v6).add_u32(m11)
+    v12 = v12.bit_xor(v1).rotr16_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr12_u32()
+    v1 = v1.add_u32(v6).add_u32(m2)
+    v12 = v12.bit_xor(v1).rotr8_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr7_u32()
+    v2 = v2.add_u32(v7).add_u32(m5)
+    v13 = v13.bit_xor(v2).rotr16_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr12_u32()
+    v2 = v2.add_u32(v7).add_u32(m8)
+    v13 = v13.bit_xor(v2).rotr8_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr7_u32()
+    v3 = v3.add_u32(v4).add_u32(m1)
+    v14 = v14.bit_xor(v3).rotr16_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr12_u32()
+    v3 = v3.add_u32(v4).add_u32(m6)
+    v14 = v14.bit_xor(v3).rotr8_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr7_u32()
+    v0 = v0.add_u32(v4).add_u32(m12)
+    v12 = v12.bit_xor(v0).rotr16_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr12_u32()
+    v0 = v0.add_u32(v4).add_u32(m13)
+    v12 = v12.bit_xor(v0).rotr8_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr7_u32()
+    v1 = v1.add_u32(v5).add_u32(m9)
+    v13 = v13.bit_xor(v1).rotr16_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr12_u32()
+    v1 = v1.add_u32(v5).add_u32(m11)
+    v13 = v13.bit_xor(v1).rotr8_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr7_u32()
+    v2 = v2.add_u32(v6).add_u32(m15)
+    v14 = v14.bit_xor(v2).rotr16_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr12_u32()
+    v2 = v2.add_u32(v6).add_u32(m10)
+    v14 = v14.bit_xor(v2).rotr8_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr7_u32()
+    v3 = v3.add_u32(v7).add_u32(m14)
+    v15 = v15.bit_xor(v3).rotr16_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr12_u32()
+    v3 = v3.add_u32(v7).add_u32(m8)
+    v15 = v15.bit_xor(v3).rotr8_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr7_u32()
+    v0 = v0.add_u32(v5).add_u32(m7)
+    v15 = v15.bit_xor(v0).rotr16_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr12_u32()
+    v0 = v0.add_u32(v5).add_u32(m2)
+    v15 = v15.bit_xor(v0).rotr8_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr7_u32()
+    v1 = v1.add_u32(v6).add_u32(m5)
+    v12 = v12.bit_xor(v1).rotr16_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr12_u32()
+    v1 = v1.add_u32(v6).add_u32(m3)
+    v12 = v12.bit_xor(v1).rotr8_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr7_u32()
+    v2 = v2.add_u32(v7).add_u32(m0)
+    v13 = v13.bit_xor(v2).rotr16_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr12_u32()
+    v2 = v2.add_u32(v7).add_u32(m1)
+    v13 = v13.bit_xor(v2).rotr8_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr7_u32()
+    v3 = v3.add_u32(v4).add_u32(m6)
+    v14 = v14.bit_xor(v3).rotr16_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr12_u32()
+    v3 = v3.add_u32(v4).add_u32(m4)
+    v14 = v14.bit_xor(v3).rotr8_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr7_u32()
+    v0 = v0.add_u32(v4).add_u32(m9)
+    v12 = v12.bit_xor(v0).rotr16_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr12_u32()
+    v0 = v0.add_u32(v4).add_u32(m14)
+    v12 = v12.bit_xor(v0).rotr8_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr7_u32()
+    v1 = v1.add_u32(v5).add_u32(m11)
+    v13 = v13.bit_xor(v1).rotr16_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr12_u32()
+    v1 = v1.add_u32(v5).add_u32(m5)
+    v13 = v13.bit_xor(v1).rotr8_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr7_u32()
+    v2 = v2.add_u32(v6).add_u32(m8)
+    v14 = v14.bit_xor(v2).rotr16_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr12_u32()
+    v2 = v2.add_u32(v6).add_u32(m12)
+    v14 = v14.bit_xor(v2).rotr8_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr7_u32()
+    v3 = v3.add_u32(v7).add_u32(m15)
+    v15 = v15.bit_xor(v3).rotr16_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr12_u32()
+    v3 = v3.add_u32(v7).add_u32(m1)
+    v15 = v15.bit_xor(v3).rotr8_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr7_u32()
+    v0 = v0.add_u32(v5).add_u32(m13)
+    v15 = v15.bit_xor(v0).rotr16_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr12_u32()
+    v0 = v0.add_u32(v5).add_u32(m3)
+    v15 = v15.bit_xor(v0).rotr8_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr7_u32()
+    v1 = v1.add_u32(v6).add_u32(m0)
+    v12 = v12.bit_xor(v1).rotr16_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr12_u32()
+    v1 = v1.add_u32(v6).add_u32(m10)
+    v12 = v12.bit_xor(v1).rotr8_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr7_u32()
+    v2 = v2.add_u32(v7).add_u32(m2)
+    v13 = v13.bit_xor(v2).rotr16_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr12_u32()
+    v2 = v2.add_u32(v7).add_u32(m6)
+    v13 = v13.bit_xor(v2).rotr8_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr7_u32()
+    v3 = v3.add_u32(v4).add_u32(m4)
+    v14 = v14.bit_xor(v3).rotr16_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr12_u32()
+    v3 = v3.add_u32(v4).add_u32(m7)
+    v14 = v14.bit_xor(v3).rotr8_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr7_u32()
+    v0 = v0.add_u32(v4).add_u32(m11)
+    v12 = v12.bit_xor(v0).rotr16_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr12_u32()
+    v0 = v0.add_u32(v4).add_u32(m15)
+    v12 = v12.bit_xor(v0).rotr8_u32()
+    v8 = v8.add_u32(v12)
+    v4 = v4.bit_xor(v8).rotr7_u32()
+    v1 = v1.add_u32(v5).add_u32(m5)
+    v13 = v13.bit_xor(v1).rotr16_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr12_u32()
+    v1 = v1.add_u32(v5).add_u32(m0)
+    v13 = v13.bit_xor(v1).rotr8_u32()
+    v9 = v9.add_u32(v13)
+    v5 = v5.bit_xor(v9).rotr7_u32()
+    v2 = v2.add_u32(v6).add_u32(m1)
+    v14 = v14.bit_xor(v2).rotr16_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr12_u32()
+    v2 = v2.add_u32(v6).add_u32(m9)
+    v14 = v14.bit_xor(v2).rotr8_u32()
+    v10 = v10.add_u32(v14)
+    v6 = v6.bit_xor(v10).rotr7_u32()
+    v3 = v3.add_u32(v7).add_u32(m8)
+    v15 = v15.bit_xor(v3).rotr16_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr12_u32()
+    v3 = v3.add_u32(v7).add_u32(m6)
+    v15 = v15.bit_xor(v3).rotr8_u32()
+    v11 = v11.add_u32(v15)
+    v7 = v7.bit_xor(v11).rotr7_u32()
+    v0 = v0.add_u32(v5).add_u32(m14)
+    v15 = v15.bit_xor(v0).rotr16_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr12_u32()
+    v0 = v0.add_u32(v5).add_u32(m10)
+    v15 = v15.bit_xor(v0).rotr8_u32()
+    v10 = v10.add_u32(v15)
+    v5 = v5.bit_xor(v10).rotr7_u32()
+    v1 = v1.add_u32(v6).add_u32(m2)
+    v12 = v12.bit_xor(v1).rotr16_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr12_u32()
+    v1 = v1.add_u32(v6).add_u32(m12)
+    v12 = v12.bit_xor(v1).rotr8_u32()
+    v11 = v11.add_u32(v12)
+    v6 = v6.bit_xor(v11).rotr7_u32()
+    v2 = v2.add_u32(v7).add_u32(m3)
+    v13 = v13.bit_xor(v2).rotr16_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr12_u32()
+    v2 = v2.add_u32(v7).add_u32(m4)
+    v13 = v13.bit_xor(v2).rotr8_u32()
+    v8 = v8.add_u32(v13)
+    v7 = v7.bit_xor(v8).rotr7_u32()
+    v3 = v3.add_u32(v4).add_u32(m7)
+    v14 = v14.bit_xor(v3).rotr16_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr12_u32()
+    v3 = v3.add_u32(v4).add_u32(m13)
+    v14 = v14.bit_xor(v3).rotr8_u32()
+    v9 = v9.add_u32(v14)
+    v4 = v4.bit_xor(v9).rotr7_u32()
+    cv0 = v0.bit_xor(v8)
+    cv1 = v1.bit_xor(v9)
+    cv2 = v2.bit_xor(v10)
+    cv3 = v3.bit_xor(v11)
+    cv4 = v4.bit_xor(v12)
+    cv5 = v5.bit_xor(v13)
+    cv6 = v6.bit_xor(v14)
+    cv7 = v7.bit_xor(v15)
+    blk += 1
+  }
+  a0 = cv0.unpacklo_u32(cv1)
+  a1 = cv0.unpackhi_u32(cv1)
+  a2 = cv2.unpacklo_u32(cv3)
+  a3 = cv2.unpackhi_u32(cv3)
+  b0 = cv4.unpacklo_u32(cv5)
+  b1 = cv4.unpackhi_u32(cv5)
+  b2 = cv6.unpacklo_u32(cv7)
+  b3 = cv6.unpackhi_u32(cv7)
+  l0 = a0.unpacklo_u64(a2)
+  h0 = b0.unpacklo_u64(b2)
+  l1 = a0.unpackhi_u64(a2)
+  h1 = b0.unpackhi_u64(b2)
+  l2 = a1.unpacklo_u64(a3)
+  h2 = b1.unpacklo_u64(b3)
+  l3 = a1.unpackhi_u64(a3)
+  h3 = b1.unpackhi_u64(b3)
+  simd.buf_store_u8x16(out, l0, 16)
+  simd.buf_store_u8x16(out, h0, 16)
+  simd.buf_store_u8x16(out, l1, 16)
+  simd.buf_store_u8x16(out, h1, 16)
+  simd.buf_store_u8x16(out, l2, 16)
+  simd.buf_store_u8x16(out, h2, 16)
+  simd.buf_store_u8x16(out, l3, 16)
+  simd.buf_store_u8x16(out, h3, 16)
+}
+
+fn b3_push_cv(stack: Array(simd.U8x32), cv0: simd.U8x32, total_chunks0: Int, key: simd.U8x32, flags: UInt64) {
+  cv = cv0
+  tc = total_chunks0
+  while (tc & 1) == 0 {
+    left = stack.pop() ?? key
+    cv = b3_parent_cv(key, left, cv, flags)
+    tc = tc >> 1
+  }
+  stack.push(cv)
+}
+
+fn b3_cv_bytes(cv: simd.U8x32): Bytes {
+  out = Buf.new(32)
+  simd.buf_store_u8x32(out, cv, 32)
+  out.to_bytes()
+}
+
+fn blake3_raw_impl(data: Bytes, key: simd.U8x32, flags: UInt64, use_avx2: Bool): Bytes {
+  n = data.size
+  if n <= 1024 {
+    return b3_cv_bytes(b3_chunk_scalar(data, 0, n, key, 0u64, flags, true))
+  }
+  final_chunks = (n + 1023) / 1024
+  cur = key
+  has_cur = false
+  stack: Array(simd.U8x32) = []
+  total = 0
+  off = 0
+  batch = Buf.new(256)
+  if use_avx2 && n >= 8192 {
+    while off + 8192 <= n {
+      batch.clear()
+      b3_hash8_avx2(data, off, key, total.wrap_u64(), flags, batch)
+      bb = batch.to_bytes()
+      k = 0
+      while k < 8 {
+        cv = simd.u8x32_load(bb, k * 32)
+        total += 1
+        if total < final_chunks {
+          b3_push_cv(stack, cv, total, key, flags)
+        } else {
+          cur = cv
+          has_cur = true
+        }
+        k += 1
+      }
+      off += 8192
+    }
+  }
+  if use_avx2 || simd.cpu_has_ssse3() {
+    while off + 4096 <= n {
+      batch.clear()
+      b3_hash4_sse(data, off, key, total.wrap_u64(), flags, batch)
+      bb = batch.to_bytes()
+      k = 0
+      while k < 4 {
+        cv = simd.u8x32_load(bb, k * 32)
+        total += 1
+        if total < final_chunks {
+          b3_push_cv(stack, cv, total, key, flags)
+        } else {
+          cur = cv
+          has_cur = true
+        }
+        k += 1
+      }
+      off += 4096
+    }
+  }
+  while off < n {
+    clen = n - off
+    if clen > 1024 { clen = 1024 }
+    cv = b3_chunk_scalar(data, off, clen, key, total.wrap_u64(), flags, false)
+    total += 1
+    if total < final_chunks {
+      b3_push_cv(stack, cv, total, key, flags)
+    } else {
+      cur = cv
+      has_cur = true
+    }
+    off += clen
+  }
+  if !has_cur {
+    cur = stack.pop() ?? key
+  }
+  while stack.size > 1 {
+    left = stack.pop() ?? key
+    cur = b3_parent_cv(key, left, cur, flags)
+  }
+  left = stack.pop() ?? key
+  b3_cv_bytes(b3_parent_cv(key, left, cur, flags | b3_root))
+}
+
+fn blake3_impl(data: Bytes, use_avx2: Bool): Bytes {
+  blake3_raw_impl(data, b3_iv, 0u64, use_avx2)
+}
+
+fn blake3_keyed_impl(key: Bytes, data: Bytes, use_avx2: Bool): Bytes? {
+  if key.size != 32 {
+    return nil
+  }
+  blake3_raw_impl(data, simd.u8x32_load(key, 0), b3_keyed_hash, use_avx2)
+}
+
+fn blake3_derive_key_impl(context: String, material: Bytes, use_avx2: Bool): Bytes {
+  ck = blake3_raw_impl(context.bytes, b3_iv, b3_derive_ctx, use_avx2)
+  blake3_raw_impl(material, simd.u8x32_load(ck, 0), b3_derive_mat, use_avx2)
 }
 
 // Non-cryptographic 64-bit XXH3 hash of data (seed 0).
 pub fn xxh3_64(data: Bytes): UInt64 {
-  digestc.avant_digest_xxh3_64(data)
+  xxh3_64_seeded_impl(data, 0u64, simd.cpu_has_avx2())
 }
 
 // Non-cryptographic 64-bit XXH3 hash of data with an explicit 64-bit seed.
 pub fn xxh3_64_seeded(data: Bytes, seed: UInt64): UInt64 {
-  digestc.avant_digest_xxh3_64_seeded(data, seed)
+  xxh3_64_seeded_impl(data, seed, simd.cpu_has_avx2())
 }
 
 // Non-cryptographic 128-bit XXH3 hash of data, 16 canonical big-endian bytes.
 pub fn xxh3_128(data: Bytes): Bytes {
-  digestc.avant_digest_xxh3_128(data)
+  h = xxh3_128_impl(data, simd.cpu_has_avx2())
+  out = Buf.new(16)
+  out.push_i64_be(h.hi.wrap_i())
+  out.push_i64_be(h.lo.wrap_i())
+  out.to_bytes()
 }
 
 // Non-cryptographic 128-bit XXH3 hash of data as 32 lower-case hex digits.
 pub fn xxh3_128_hex(data: Bytes): String {
-  digestc.avant_digest_xxh3_128_hex(data)
+  digest_to_hex(xxh3_128(data))
 }
 
 // Cryptographic BLAKE3 digest of data, 32 bytes.
 pub fn blake3(data: Bytes): Bytes {
-  digestc.avant_digest_blake3(data)
+  blake3_impl(data, simd.cpu_has_avx2())
 }
 
 // Cryptographic BLAKE3 digest of data as 64 lower-case hexadecimal digits.
 pub fn blake3_hex(data: Bytes): String {
-  digestc.avant_digest_blake3_hex(data)
+  digest_to_hex(blake3(data))
 }
 
 // Cryptographic BLAKE3 keyed MAC (32 bytes); returns nil if key.size != 32.
 pub fn blake3_keyed(key: Bytes, data: Bytes): Bytes? {
-  digestc.avant_digest_blake3_keyed(key, data)
+  blake3_keyed_impl(key, data, simd.cpu_has_avx2())
 }
 
 // Cryptographic BLAKE3 key derivation (32 bytes) from a domain-separation
 // context string and input key material.
 pub fn blake3_derive_key(context: String, material: Bytes): Bytes {
-  digestc.avant_digest_blake3_derive_key(context, material)
+  blake3_derive_key_impl(context, material, simd.cpu_has_avx2())
 }

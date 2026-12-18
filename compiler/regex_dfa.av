@@ -1,0 +1,1411 @@
+// In-compiler regex DFA/PikeVM scanner generator.
+//
+// Translates the re2c-format scanner source produced by re2c_pat.av into
+// direct-coded C scanners without invoking an external re2c binary:
+//   - Parses each scanner rule into an AST (literals, caseless literals,
+//     character classes, '.', non-capturing/capturing groups, alternation,
+//     concatenation, *, +, ?, and bounded {m,n} repetition).
+//   - Builds a Thompson NFA, compresses bytes into equivalence classes, and
+//     runs subset construction into a DFA (capped at 512 states).
+//   - Emits direct-coded C with start-state memchr / 2-byte prefilters,
+//     tight negated self-loop scans, and fixed-offset group-1 captures
+//     (start + prefix_len, end - suffix_len) when the capture sits between
+//     fixed-length prefix and suffix.
+//   - For variable-offset group-1 captures, emits a compact, bounded,
+//     non-recursive leftmost-first PikeVM that runs over the exact DFA match
+//     span [start, end) to extract group 1 with zero heap allocation and
+//     guaranteed linear time.
+
+const rda_lit = 1 // single byte class (256-bit mask in 4 UInt64 words)
+const rda_cat = 2 // left, right
+const rda_alt = 3 // left, right
+const rda_star = 4 // left (0 or more)
+const rda_plus = 5 // left (1 or more)
+const rda_opt = 6 // left (0 or 1)
+const rda_cap = 7 // left (capturing group 1)
+const rda_eps = 8 // empty
+
+// NFA instruction kinds
+const rdn_split = 0
+const rdn_lit = 1
+const rdn_match = 2
+const rdn_save0 = 3
+const rdn_save1 = 4
+
+class RdAst {
+  pub kinds: Array(Int) = []
+  pub lefts: Array(Int) = []
+  pub rights: Array(Int) = []
+  pub sizes: Array(Int) = []
+  pub m0: Array(UInt64) = []
+  pub m1: Array(UInt64) = []
+  pub m2: Array(UInt64) = []
+  pub m3: Array(UInt64) = []
+
+  pub fn add(k: Int, l: Int, r: Int, b0: UInt64, b1: UInt64, b2: UInt64, b3: UInt64): Int {
+    id = self.kinds.size
+    sz = if k == rda_lit || k == rda_eps {
+      1
+    } else if k == rda_cat {
+      self.sizes[l] + self.sizes[r]
+    } else if k == rda_alt {
+      self.sizes[l] + self.sizes[r] + 1
+    } else if k == rda_cap {
+      self.sizes[l] + 2
+    } else {
+      self.sizes[l] + 1
+    }
+    if sz > 2048 {
+      sz = 2048
+    }
+    self.kinds.push(k)
+    self.lefts.push(l)
+    self.rights.push(r)
+    self.sizes.push(sz)
+    self.m0.push(b0)
+    self.m1.push(b1)
+    self.m2.push(b2)
+    self.m3.push(b3)
+    id
+  }
+
+  pub fn add_byte(b: Int): Int {
+    w = b >> 6
+    bit = 1u64 << (b & 63).wrap_u64()
+    b0 = if w == 0 { bit } else { 0u64 }
+    b1 = if w == 1 { bit } else { 0u64 }
+    b2 = if w == 2 { bit } else { 0u64 }
+    b3 = if w == 3 { bit } else { 0u64 }
+    self.add(rda_lit, -1, -1, b0, b1, b2, b3)
+  }
+
+  pub fn add_ci_byte(b: Int): Int {
+    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) {
+      lo = b | 32
+      hi = b & 223
+      b1 = (1u64 << (hi & 63).wrap_u64()) | (1u64 << (lo & 63).wrap_u64())
+      return self.add(rda_lit, -1, -1, 0u64, b1, 0u64, 0u64)
+    }
+    self.add_byte(b)
+  }
+}
+
+fn rd_hex_val(c: Int): Int {
+  if c >= 48 && c <= 57 {
+    return c - 48
+  }
+  if c >= 65 && c <= 70 {
+    return c - 55
+  }
+  if c >= 97 && c <= 102 {
+    return c - 87
+  }
+  -1
+}
+
+fn rd_hex_byte(b: Int): String {
+  digits = "0123456789abcdef"
+  buf = Buf.new(2)
+  buf.push_byte(digits[(b >> 4) & 15])
+  buf.push_byte(digits[b & 15])
+  buf.to_s()
+}
+
+fn rd_fmt_c_byte(b: Int): String {
+  if b >= 32 && b <= 126 && b != 39 && b != 92 {
+    buf = Buf.new(3)
+    buf.push_byte(39)
+    buf.push_byte(b)
+    buf.push_byte(39)
+    return buf.to_s()
+  }
+  if b == 10 {
+    return "'\\n'"
+  }
+  if b == 13 {
+    return "'\\r'"
+  }
+  if b == 9 {
+    return "'\\t'"
+  }
+  "0x${rd_hex_byte(b)}"
+}
+
+class RdParser {
+  pub b: Bytes
+  pub n: Int
+  pub p: Int = 0
+  pub ast: RdAst = RdAst.new()
+  pub err: String = ""
+  pub caps: Int = 0
+  pub depth: Int = 0
+
+  pub fn initialize(s: String) {
+    self.b = s.bytes
+    self.n = s.bytes.size
+  }
+
+  pub fn skip_ws {
+    while self.p < self.n {
+      c = self.b[self.p]
+      if c == 32 || c == 9 || c == 10 || c == 13 {
+        self.p += 1
+      } else {
+        break
+      }
+    }
+  }
+
+  pub fn read_esc: Int {
+    if self.p >= self.n {
+      self.err = "unterminated escape"
+      return -1
+    }
+    c = self.b[self.p]
+    self.p += 1
+    if c == 110 {
+      return 10
+    }
+    if c == 114 {
+      return 13
+    }
+    if c == 116 {
+      return 9
+    }
+    if c == 102 {
+      return 12
+    }
+    if c == 118 {
+      return 11
+    }
+    if c == 48 {
+      return 0
+    }
+    if c == 120 {
+      if self.p + 1 >= self.n {
+        self.err = "short hex escape"
+        return -1
+      }
+      h1 = rd_hex_val(self.b[self.p])
+      h2 = rd_hex_val(self.b[self.p + 1])
+      if h1 < 0 || h2 < 0 {
+        self.err = "bad hex escape"
+        return -1
+      }
+      self.p += 2
+      return (h1 << 4) | h2
+    }
+    c
+  }
+
+  pub fn parse_str(qch: Int, ci: Bool): Int {
+    self.p += 1
+    node = -1
+    while self.p < self.n {
+      c = self.b[self.p]
+      if c == qch {
+        self.p += 1
+        if node < 0 {
+          return self.ast.add(rda_eps, -1, -1, 0u64, 0u64, 0u64, 0u64)
+        }
+        return node
+      }
+      ch = c
+      if c == 92 {
+        self.p += 1
+        ch = self.read_esc()
+        if ch < 0 {
+          return -1
+        }
+      } else {
+        self.p += 1
+      }
+      leaf = if ci { self.ast.add_ci_byte(ch) } else { self.ast.add_byte(ch) }
+      node = if node < 0 { leaf } else { self.ast.add(rda_cat, node, leaf, 0u64, 0u64, 0u64, 0u64) }
+    }
+    self.err = "unterminated string literal"
+    -1
+  }
+
+  pub fn parse_class: Int {
+    self.p += 1
+    neg = false
+    if self.p < self.n && self.b[self.p] == 94 {
+      neg = true
+      self.p += 1
+    }
+    m = [0u64, 0u64, 0u64, 0u64]
+    first = true
+    while self.p < self.n {
+      c = self.b[self.p]
+      if c == 93 && !first {
+        self.p += 1
+        if neg {
+          all = 0xffffffffffffffffu64
+          m[0] = m[0] ^ all
+          m[1] = m[1] ^ all
+          m[2] = m[2] ^ all
+          m[3] = m[3] ^ all
+        }
+        return self.ast.add(rda_lit, -1, -1, m[0], m[1], m[2], m[3])
+      }
+      first = false
+      lo = c
+      if c == 92 {
+        self.p += 1
+        lo = self.read_esc()
+        if lo < 0 {
+          return -1
+        }
+      } else {
+        self.p += 1
+      }
+      hi = lo
+      if self.p + 1 < self.n && self.b[self.p] == 45 && self.b[self.p + 1] != 93 {
+        self.p += 1
+        c2 = self.b[self.p]
+        if c2 == 92 {
+          self.p += 1
+          hi = self.read_esc()
+          if hi < 0 {
+            return -1
+          }
+        } else {
+          hi = c2
+          self.p += 1
+        }
+      }
+      if hi < lo {
+        self.err = "reversed range"
+        return -1
+      }
+      v = lo
+      while v <= hi {
+        w = v >> 6
+        m[w] = m[w] | (1u64 << (v & 63).wrap_u64())
+        v += 1
+      }
+    }
+    self.err = "unterminated class"
+    -1
+  }
+
+  pub fn read_uint: Int {
+    if self.p >= self.n || self.b[self.p] < 48 || self.b[self.p] > 57 {
+      return -1
+    }
+    v = 0
+    while self.p < self.n && self.b[self.p] >= 48 && self.b[self.p] <= 57 {
+      v = v * 10 + (self.b[self.p] - 48)
+      if v > 1000 {
+        return 1001
+      }
+      self.p += 1
+    }
+    v
+  }
+
+  pub fn parse_atom: Int {
+    self.skip_ws()
+    if self.p >= self.n {
+      return -1
+    }
+    c = self.b[self.p]
+    if c == 34 {
+      return self.parse_str(34, false)
+    }
+    if c == 39 {
+      return self.parse_str(39, true)
+    }
+    if c == 91 {
+      return self.parse_class()
+    }
+    if c == 46 {
+      self.p += 1
+      all = 0xffffffffffffffffu64
+      return self.ast.add(rda_lit, -1, -1, all ^ (1u64 << 10u64), all, all, all)
+    }
+    if c == 40 {
+      if self.depth >= 64 {
+        self.err = "group nesting too deep"
+        return -1
+      }
+      self.depth += 1
+      self.p += 1
+      noncap = false
+      if self.p < self.n && self.b[self.p] == 33 {
+        noncap = true
+        self.p += 1
+      }
+      inner = self.parse_expr()
+      self.depth -= 1
+      if inner < 0 {
+        return -1
+      }
+      self.skip_ws()
+      if self.p >= self.n || self.b[self.p] != 41 {
+        self.err = "expected )"
+        return -1
+      }
+      self.p += 1
+      if !noncap {
+        self.caps += 1
+        return self.ast.add(rda_cap, inner, -1, 0u64, 0u64, 0u64, 0u64)
+      }
+      return inner
+    }
+    -1
+  }
+
+  pub fn parse_rep: Int {
+    node = self.parse_atom()
+    if node < 0 {
+      return -1
+    }
+    while true {
+      self.skip_ws()
+      if self.p >= self.n {
+        break
+      }
+      c = self.b[self.p]
+      if c == 42 {
+        self.p += 1
+        node = self.ast.add(rda_star, node, -1, 0u64, 0u64, 0u64, 0u64)
+      } else if c == 43 {
+        self.p += 1
+        node = self.ast.add(rda_plus, node, -1, 0u64, 0u64, 0u64, 0u64)
+      } else if c == 63 {
+        self.p += 1
+        node = self.ast.add(rda_opt, node, -1, 0u64, 0u64, 0u64, 0u64)
+      } else if c == 123 {
+        self.p += 1
+        lo = self.read_uint()
+        if lo < 0 {
+          self.err = "bad repeat"
+          return -1
+        }
+        hi = lo
+        if self.p < self.n && self.b[self.p] == 44 {
+          self.p += 1
+          if self.p < self.n && self.b[self.p] == 125 {
+            hi = -1
+          } else {
+            hi = self.read_uint()
+            if hi < lo {
+              self.err = "bad repeat range"
+              return -1
+            }
+          }
+        }
+        if self.p >= self.n || self.b[self.p] != 125 {
+          self.err = "expected }"
+          return -1
+        }
+        self.p += 1
+        if lo > 64 || hi > 64 {
+          self.err = "repeat too large"
+          return -1
+        }
+        base = node
+        reps = if hi < 0 { lo + 1 } else { hi }
+        if reps > 0 && self.ast.sizes[base] * reps > 1024 {
+          self.err = "repeat expansion too large"
+          return -1
+        }
+        res = -1
+        for k in 0..lo {
+          _ = k
+          res = if res < 0 { base } else { self.ast.add(rda_cat, res, base, 0u64, 0u64, 0u64, 0u64) }
+        }
+        if hi < 0 {
+          st = self.ast.add(rda_star, base, -1, 0u64, 0u64, 0u64, 0u64)
+          res = if res < 0 { st } else { self.ast.add(rda_cat, res, st, 0u64, 0u64, 0u64, 0u64) }
+        } else {
+          for k in lo..hi {
+            _ = k
+            op = self.ast.add(rda_opt, base, -1, 0u64, 0u64, 0u64, 0u64)
+            res = if res < 0 { op } else { self.ast.add(rda_cat, res, op, 0u64, 0u64, 0u64, 0u64) }
+          }
+        }
+        node = if res < 0 { self.ast.add(rda_eps, -1, -1, 0u64, 0u64, 0u64, 0u64) } else { res }
+      } else {
+        break
+      }
+    }
+    node
+  }
+
+  pub fn parse_seq: Int {
+    node = -1
+    while true {
+      self.skip_ws()
+      if self.p >= self.n {
+        break
+      }
+      c = self.b[self.p]
+      if c == 124 || c == 41 {
+        break
+      }
+      r = self.parse_rep()
+      if r < 0 {
+        if self.err.size > 0 {
+          return -1
+        }
+        break
+      }
+      node = if node < 0 { r } else { self.ast.add(rda_cat, node, r, 0u64, 0u64, 0u64, 0u64) }
+    }
+    if node < 0 {
+      return self.ast.add(rda_eps, -1, -1, 0u64, 0u64, 0u64, 0u64)
+    }
+    node
+  }
+
+  pub fn parse_expr: Int {
+    node = self.parse_seq()
+    if node < 0 {
+      return -1
+    }
+    while true {
+      self.skip_ws()
+      if self.p < self.n && self.b[self.p] == 124 {
+        self.p += 1
+        rhs = self.parse_seq()
+        if rhs < 0 {
+          return -1
+        }
+        node = self.ast.add(rda_alt, node, rhs, 0u64, 0u64, 0u64, 0u64)
+      } else {
+        break
+      }
+    }
+    node
+  }
+}
+
+fn rd_fixed_len(ast: RdAst, id: Int): Int {
+  k = ast.kinds[id]
+  if k == rda_lit {
+    return 1
+  }
+  if k == rda_eps {
+    return 0
+  }
+  if k == rda_cap {
+    return rd_fixed_len(ast, ast.lefts[id])
+  }
+  if k == rda_cat {
+    a = rd_fixed_len(ast, ast.lefts[id])
+    b = rd_fixed_len(ast, ast.rights[id])
+    return if a >= 0 && b >= 0 { a + b } else { -1 }
+  }
+  if k == rda_alt {
+    a = rd_fixed_len(ast, ast.lefts[id])
+    b = rd_fixed_len(ast, ast.rights[id])
+    return if a >= 0 && a == b { a } else { -1 }
+  }
+  -1
+}
+
+fn rd_has_cap(ast: RdAst, id: Int): Bool {
+  k = ast.kinds[id]
+  if k == rda_cap {
+    return true
+  }
+  if k == rda_lit || k == rda_eps {
+    return false
+  }
+  if rd_has_cap(ast, ast.lefts[id]) {
+    return true
+  }
+  (k == rda_cat || k == rda_alt) && rd_has_cap(ast, ast.rights[id])
+}
+
+fn rd_flatten_cat(ast: RdAst, id: Int, out: Array(Int)) {
+  if ast.kinds[id] == rda_cat {
+    rd_flatten_cat(ast, ast.lefts[id], out)
+    rd_flatten_cat(ast, ast.rights[id], out)
+  } else {
+    out.push(id)
+  }
+}
+
+fn rd_fixed_cap_offsets(ast: RdAst, root: Int, out: Array(Int)): Bool {
+  parts: Array(Int) = []
+  rd_flatten_cat(ast, root, parts)
+  cap_idx = -1
+  for i, pid in parts {
+    if ast.kinds[pid] == rda_cap {
+      if cap_idx >= 0 {
+        return false
+      }
+      cap_idx = i
+    } else if rd_has_cap(ast, pid) {
+      return false
+    }
+  }
+  if cap_idx < 0 {
+    return false
+  }
+  pre = 0
+  for i in 0..cap_idx {
+    l = rd_fixed_len(ast, parts[i])
+    if l < 0 {
+      return false
+    }
+    pre += l
+  }
+  suf = 0
+  i = cap_idx + 1
+  while i < parts.size {
+    l = rd_fixed_len(ast, parts[i])
+    if l < 0 {
+      return false
+    }
+    suf += l
+    i += 1
+  }
+  out.push(pre)
+  out.push(suf)
+  true
+}
+
+class RdNfa {
+  pub kind: Array(Int) = []
+  pub sym: Array(Int) = []
+  pub out1: Array(Int) = []
+  pub out2: Array(Int) = []
+
+  pub fn add(k: Int, s: Int, o1: Int, o2: Int): Int {
+    id = self.kind.size
+    self.kind.push(k)
+    self.sym.push(s)
+    self.out1.push(o1)
+    self.out2.push(o2)
+    id
+  }
+
+  pub fn compile(ast: RdAst, id: Int, next: Int, emit_saves: Bool, max_states: Int): Int {
+    if self.kind.size > max_states || next == -2 {
+      return -2
+    }
+    k = ast.kinds[id]
+    if k == rda_eps {
+      return next
+    }
+    if k == rda_lit {
+      return self.add(rdn_lit, id, next, -1)
+    }
+    if k == rda_cap {
+      if !emit_saves {
+        return self.compile(ast, ast.lefts[id], next, false, max_states)
+      }
+      s1 = self.add(rdn_save1, -1, next, -1)
+      body = self.compile(ast, ast.lefts[id], s1, true, max_states)
+      if body == -2 {
+        return -2
+      }
+      return self.add(rdn_save0, -1, body, -1)
+    }
+    if k == rda_cat {
+      r = self.compile(ast, ast.rights[id], next, emit_saves, max_states)
+      return self.compile(ast, ast.lefts[id], r, emit_saves, max_states)
+    }
+    if k == rda_alt {
+      l = self.compile(ast, ast.lefts[id], next, emit_saves, max_states)
+      r = self.compile(ast, ast.rights[id], next, emit_saves, max_states)
+      if l == -2 || r == -2 {
+        return -2
+      }
+      return self.add(rdn_split, -1, l, r)
+    }
+    if k == rda_opt {
+      l = self.compile(ast, ast.lefts[id], next, emit_saves, max_states)
+      if l == -2 {
+        return -2
+      }
+      return self.add(rdn_split, -1, l, next)
+    }
+    if k == rda_star {
+      sp = self.add(rdn_split, -1, -1, next)
+      body = self.compile(ast, ast.lefts[id], sp, emit_saves, max_states)
+      if body == -2 {
+        return -2
+      }
+      self.out1[sp] = body
+      return sp
+    }
+    sp = self.add(rdn_split, -1, -1, next)
+    body = self.compile(ast, ast.lefts[id], sp, emit_saves, max_states)
+    if body == -2 {
+      return -2
+    }
+    self.out1[sp] = body
+    body
+  }
+}
+
+fn rd_mask_has(ast: RdAst, id: Int, b: Int): Bool {
+  w = b >> 6
+  bit = 1u64 << (b & 63).wrap_u64()
+  if w == 0 {
+    return (ast.m0[id] & bit) != 0u64
+  }
+  if w == 1 {
+    return (ast.m1[id] & bit) != 0u64
+  }
+  if w == 2 {
+    return (ast.m2[id] & bit) != 0u64
+  }
+  (ast.m3[id] & bit) != 0u64
+}
+
+fn rd_set_key(bs: Array(UInt64)): String {
+  buf = Buf.new(bs.size * 17)
+  for i, w in bs {
+    if i > 0 {
+      buf.push_byte(58)
+    }
+    buf.push_str("${w}")
+  }
+  buf.to_s()
+}
+
+fn rd_eps_closure(nfa: RdNfa, seeds: Array(Int), nw: Int): Array(UInt64) {
+  bs: Array(UInt64) = []
+  for k in 0..nw {
+    _ = k
+    bs.push(0u64)
+  }
+  stk: Array(Int) = []
+  for s in seeds {
+    if s >= 0 {
+      w = s >> 6
+      bit = 1u64 << (s & 63).wrap_u64()
+      if (bs[w] & bit) == 0u64 {
+        bs[w] = bs[w] | bit
+        stk.push(s)
+      }
+    }
+  }
+  while stk.size > 0 {
+    s = stk.pop() ?? 0
+    if nfa.kind[s] == rdn_split {
+      o1 = nfa.out1[s]
+      if o1 >= 0 {
+        w = o1 >> 6
+        bit = 1u64 << (o1 & 63).wrap_u64()
+        if (bs[w] & bit) == 0u64 {
+          bs[w] = bs[w] | bit
+          stk.push(o1)
+        }
+      }
+      o2 = nfa.out2[s]
+      if o2 >= 0 {
+        w = o2 >> 6
+        bit = 1u64 << (o2 & 63).wrap_u64()
+        if (bs[w] & bit) == 0u64 {
+          bs[w] = bs[w] | bit
+          stk.push(o2)
+        }
+      }
+    }
+  }
+  bs
+}
+
+fn rd_emit_pikevm(ast: RdAst, tnfa: RdNfa, start_st: Int, eq_map: Array(Int), eq_rep: Array(Int), ncls: Int, id: Int, out: Buf) {
+  ns = tnfa.kind.size
+  out.push_str("    static const uint8_t _peq_${id}[256] = {")
+  for b in 0..256 {
+    if b > 0 {
+      out.push_byte(44)
+    }
+    out.push_str("${eq_map[b]}")
+  }
+  out.push_str("};\n")
+  out.push_str("    static const uint8_t _pk_${id}[${ns}] = {")
+  for s in 0..ns {
+    if s > 0 {
+      out.push_byte(44)
+    }
+    out.push_str("${tnfa.kind[s]}")
+  }
+  out.push_str("};\n")
+  out.push_str("    static const int16_t _po1_${id}[${ns}] = {")
+  for s in 0..ns {
+    if s > 0 {
+      out.push_byte(44)
+    }
+    out.push_str("${tnfa.out1[s]}")
+  }
+  out.push_str("};\n")
+  out.push_str("    static const int16_t _po2_${id}[${ns}] = {")
+  for s in 0..ns {
+    if s > 0 {
+      out.push_byte(44)
+    }
+    out.push_str("${tnfa.out2[s]}")
+  }
+  out.push_str("};\n")
+  out.push_str("    static const uint64_t _pm_${id}[${ns}] = {")
+  for s in 0..ns {
+    if s > 0 {
+      out.push_byte(44)
+    }
+    cm = 0u64
+    if tnfa.kind[s] == rdn_lit {
+      ln = tnfa.sym[s]
+      for ci in 0..ncls {
+        if rd_mask_has(ast, ln, eq_rep[ci]) {
+          cm = cm | (1u64 << ci.wrap_u64())
+        }
+      }
+    }
+    out.push_str("${cm}ULL")
+  }
+  out.push_str("};\n")
+  // Each NFA state is expanded at most once per _pgen: split states have net
+  // stack delta +1, save states 0, lit/match states -1. Because rdn_match is
+  // always present, peak _ps depth is at most 1 + splits <= ns - 1 < ns.
+  out.push_str("    struct { int16_t s; int64_t c0; int64_t c1; } _pa[${ns}], _pb[${ns}], _ps[${ns}];\n")
+  out.push_str("    size_t _pg[${ns}];\n")
+  out.push_str("    memset(_pg, 0, sizeof(_pg));\n")
+  out.push_str("    size_t _pgen = 1;\n")
+  out.push_str("    int32_t _na = 0, _nb = 0, _sp = 0;\n")
+  out.push_str("    size_t _mlen = (size_t)(_acc - start);\n")
+  out.push_str("    _ps[_sp].s = ${start_st}; _ps[_sp].c0 = -1; _ps[_sp].c1 = -1; _sp++;\n")
+  out.push_str("    while (_sp > 0) {\n")
+  out.push_str("      _sp--; int16_t _s = _ps[_sp].s; int64_t _x0 = _ps[_sp].c0, _x1 = _ps[_sp].c1;\n")
+  out.push_str("      if (_pg[_s] == _pgen) continue;\n")
+  out.push_str("      _pg[_s] = _pgen;\n")
+  out.push_str("      uint8_t _k = _pk_${id}[_s];\n")
+  out.push_str("      if (_k == 0) {\n")
+  out.push_str("        if (_po2_${id}[_s] >= 0) { _ps[_sp].s = _po2_${id}[_s]; _ps[_sp].c0 = _x0; _ps[_sp].c1 = _x1; _sp++; }\n")
+  out.push_str("        if (_po1_${id}[_s] >= 0) { _ps[_sp].s = _po1_${id}[_s]; _ps[_sp].c0 = _x0; _ps[_sp].c1 = _x1; _sp++; }\n")
+  out.push_str("      } else if (_k == 3) {\n")
+  out.push_str("        _ps[_sp].s = _po1_${id}[_s]; _ps[_sp].c0 = 0; _ps[_sp].c1 = _x1; _sp++;\n")
+  out.push_str("      } else if (_k == 4) {\n")
+  out.push_str("        _ps[_sp].s = _po1_${id}[_s]; _ps[_sp].c0 = _x0; _ps[_sp].c1 = 0; _sp++;\n")
+  out.push_str("      } else {\n")
+  out.push_str("        _pa[_na].s = _s; _pa[_na].c0 = _x0; _pa[_na].c1 = _x1; _na++;\n")
+  out.push_str("      }\n")
+  out.push_str("    }\n")
+  out.push_str("    for (size_t _pi = 0; _pi < _mlen; _pi++) {\n")
+  out.push_str("      _pgen++; _nb = 0;\n")
+  out.push_str("      uint64_t _bit = 1ULL << _peq_${id}[(unsigned char)start[_pi]];\n")
+  out.push_str("      int64_t _npos = (int64_t)(_pi + 1);\n")
+  out.push_str("      for (int32_t _ti = 0; _ti < _na; _ti++) {\n")
+  out.push_str("        int16_t _cs = _pa[_ti].s;\n")
+  out.push_str("        if (_pk_${id}[_cs] == 1 && (_pm_${id}[_cs] & _bit)) {\n")
+  out.push_str("          _ps[0].s = _po1_${id}[_cs]; _ps[0].c0 = _pa[_ti].c0; _ps[0].c1 = _pa[_ti].c1; _sp = 1;\n")
+  out.push_str("          while (_sp > 0) {\n")
+  out.push_str("            _sp--; int16_t _s = _ps[_sp].s; int64_t _x0 = _ps[_sp].c0, _x1 = _ps[_sp].c1;\n")
+  out.push_str("            if (_pg[_s] == _pgen) continue;\n")
+  out.push_str("            _pg[_s] = _pgen;\n")
+  out.push_str("            uint8_t _k = _pk_${id}[_s];\n")
+  out.push_str("            if (_k == 0) {\n")
+  out.push_str("              if (_po2_${id}[_s] >= 0) { _ps[_sp].s = _po2_${id}[_s]; _ps[_sp].c0 = _x0; _ps[_sp].c1 = _x1; _sp++; }\n")
+  out.push_str("              if (_po1_${id}[_s] >= 0) { _ps[_sp].s = _po1_${id}[_s]; _ps[_sp].c0 = _x0; _ps[_sp].c1 = _x1; _sp++; }\n")
+  out.push_str("            } else if (_k == 3) {\n")
+  out.push_str("              _ps[_sp].s = _po1_${id}[_s]; _ps[_sp].c0 = _npos; _ps[_sp].c1 = _x1; _sp++;\n")
+  out.push_str("            } else if (_k == 4) {\n")
+  out.push_str("              _ps[_sp].s = _po1_${id}[_s]; _ps[_sp].c0 = _x0; _ps[_sp].c1 = _npos; _sp++;\n")
+  out.push_str("            } else {\n")
+  out.push_str("              _pb[_nb].s = _s; _pb[_nb].c0 = _x0; _pb[_nb].c1 = _x1; _nb++;\n")
+  out.push_str("            }\n")
+  out.push_str("          }\n")
+  out.push_str("        }\n")
+  out.push_str("      }\n")
+  out.push_str("      memcpy(_pa, _pb, (size_t)_nb * sizeof(_pa[0]));\n")
+  out.push_str("      _na = _nb;\n")
+  out.push_str("    }\n")
+  out.push_str("    yypmatch[2] = NULL; yypmatch[3] = NULL;\n")
+  out.push_str("    for (int32_t _ti = 0; _ti < _na; _ti++) {\n")
+  out.push_str("      if (_pk_${id}[_pa[_ti].s] == 2) {\n")
+  out.push_str("        if (_pa[_ti].c0 >= 0 && _pa[_ti].c1 >= 0) {\n")
+  out.push_str("          yypmatch[2] = start + _pa[_ti].c0;\n")
+  out.push_str("          yypmatch[3] = start + _pa[_ti].c1;\n")
+  out.push_str("        }\n")
+  out.push_str("        break;\n")
+  out.push_str("      }\n")
+  out.push_str("    }\n")
+}
+
+fn rd_compile_rule(body: String, action: String, id: Int, pre_memchr: Bool, out: Buf): String {
+  pr = RdParser.new(body)
+  root = pr.parse_expr()
+  if pr.err.size > 0 || root < 0 {
+    return "warning: parse failed: ${pr.err}"
+  }
+  pr.skip_ws()
+  if pr.p != pr.n {
+    return "warning: trailing rule text at ${pr.p}"
+  }
+  if pr.caps > 1 {
+    return "warning: too many capture groups"
+  }
+
+  has_cap = pr.caps == 1
+  cap_off: Array(Int) = []
+  use_pikevm = false
+  if has_cap {
+    if !rd_fixed_cap_offsets(pr.ast, root, cap_off) {
+      use_pikevm = true
+    }
+  }
+
+  if pr.ast.sizes[root] > 1024 {
+    return "warning: pattern expansion too large"
+  }
+  nfa = RdNfa.new()
+  match_st = nfa.add(rdn_match, -1, -1, -1)
+  start_nfa = nfa.compile(pr.ast, root, match_st, false, 512)
+  if start_nfa == -2 || nfa.kind.size > 512 {
+    return "warning: NFA too large (>512 states)"
+  }
+  nw = (nfa.kind.size + 63) >> 6
+
+  // Byte equivalence classes over NFA literal masks.
+  lit_nodes: Array(Int) = []
+  for s in 0..nfa.kind.size {
+    if nfa.kind[s] == rdn_lit {
+      lit_nodes.push(nfa.sym[s])
+    }
+  }
+  eq_map: Array(Int) = []
+  for k in 0..256 {
+    _ = k
+    eq_map.push(0)
+  }
+  sig_map: Hash(String, Int) = Hash(String, Int).new()
+  eq_rep: Array(Int) = []
+  for b in 0..256 {
+    sb = Buf.new(lit_nodes.size)
+    for ln in lit_nodes {
+      sb.push_byte(if rd_mask_has(pr.ast, ln, b) { 49 } else { 48 })
+    }
+    sk = sb.to_s()
+    if cid = sig_map.get(sk) {
+      eq_map[b] = cid
+    } else {
+      cid = eq_rep.size
+      sig_map[sk] = cid
+      eq_rep.push(b)
+      eq_map[b] = cid
+    }
+  }
+  ncls = eq_rep.size
+
+  if use_pikevm && ncls > 64 {
+    return "warning: variable capture equivalence classes exceed 64"
+  }
+  tnfa = RdNfa.new()
+  tnfa_start = -1
+  if use_pikevm {
+    tm = tnfa.add(rdn_match, -1, -1, -1)
+    tnfa_start = tnfa.compile(pr.ast, root, tm, true, 256)
+    if tnfa_start == -2 || tnfa.kind.size > 256 {
+      return "warning: variable capture NFA too large (>256 states)"
+    }
+  }
+
+  // Subset construction.
+  states: Array(Array(UInt64)) = []
+  state_map: Hash(String, Int) = Hash(String, Int).new()
+  accept: Array(Bool) = []
+  trans: Array(Int) = []
+
+  s0 = rd_eps_closure(nfa, [start_nfa], nw)
+  k0 = rd_set_key(s0)
+  state_map[k0] = 0
+  states.push(s0)
+  mw = match_st >> 6
+  mbit = 1u64 << (match_st & 63).wrap_u64()
+  accept.push((s0[mw] & mbit) != 0u64)
+  if accept[0] {
+    return "error: unreachable end-of-input rule"
+  }
+
+  qi = 0
+  while qi < states.size {
+    if states.size > 512 {
+      return "warning: DFA too large (>512 states)"
+    }
+    cur = states[qi]
+    for ci in 0..ncls {
+      rep = eq_rep[ci]
+      seeds: Array(Int) = []
+      for s in 0..nfa.kind.size {
+        if nfa.kind[s] == rdn_lit {
+          w = s >> 6
+          if (cur[w] & (1u64 << (s & 63).wrap_u64())) != 0u64 {
+            if rd_mask_has(pr.ast, nfa.sym[s], rep) {
+              seeds.push(nfa.out1[s])
+            }
+          }
+        }
+      }
+      if seeds.size == 0 {
+        trans.push(-1)
+      } else {
+        ns = rd_eps_closure(nfa, seeds, nw)
+        nk = rd_set_key(ns)
+        if nid = state_map.get(nk) {
+          trans.push(nid)
+        } else {
+          nid = states.size
+          if nid >= 512 {
+            return "warning: DFA too large (>512 states)"
+          }
+          state_map[nk] = nid
+          states.push(ns)
+          accept.push((ns[mw] & mbit) != 0u64)
+          trans.push(nid)
+        }
+      }
+    }
+    qi += 1
+  }
+
+  // Analyze start-state outgoing bytes for prefiltering.
+  s0_bytes: Array(Int) = []
+  for b in 0..256 {
+    if trans[eq_map[b]] >= 0 {
+      s0_bytes.push(b)
+    }
+  }
+
+  // Check if s0 -> s1 is a unique 2-byte fixed literal prefix (e.g. "{{").
+  prefix2 = false
+  pb0 = -1
+  pb1 = -1
+  s_after_p2 = -1
+  if s0_bytes.size == 1 {
+    pb0 = s0_bytes[0]
+    s1 = trans[eq_map[pb0]]
+    if s1 > 0 && !accept[s1] {
+      s1_cnt = 0
+      s1_b = -1
+      for b in 0..256 {
+        if trans[s1 * ncls + eq_map[b]] >= 0 {
+          s1_cnt += 1
+          s1_b = b
+          if s1_cnt > 1 {
+            break
+          }
+        }
+      }
+      if s1_cnt == 1 {
+        prefix2 = true
+        pb1 = s1_b
+        s_after_p2 = trans[s1 * ncls + eq_map[pb1]]
+      }
+    }
+  }
+
+  // Compute folded (| 0x20) 1st- and 2nd-byte candidate sets for SSE2 prefiltering
+  // when every match has length >= 2 (no successor of s0 is accepting).
+  s0_fold: Array(Int) = []
+  s1_fold: Array(Int) = []
+  all_ge2 = s0_bytes.size > 0
+  s1_seen: Array(Bool) = []
+  for k in 0..256 {
+    _ = k
+    s1_seen.push(false)
+  }
+  for b in s0_bytes {
+    fb = b | 32
+    if !s0_fold.has(fb) {
+      s0_fold.push(fb)
+    }
+    nxt = trans[eq_map[b]]
+    if accept[nxt] {
+      all_ge2 = false
+    } else if all_ge2 && s0_fold.size <= 8 && s1_fold.size <= 8 {
+      for b2 in 0..256 {
+        if !s1_seen[b2] && trans[nxt * ncls + eq_map[b2]] >= 0 {
+          s1_seen[b2] = true
+          fb2 = b2 | 32
+          if !s1_fold.has(fb2) {
+            s1_fold.push(fb2)
+          }
+        }
+      }
+    }
+  }
+  use_sse2 = !pre_memchr && s0_bytes.size >= 2 && s0_fold.size >= 1 && s0_fold.size <= 6 && all_ge2 && s1_fold.size >= 1 && s1_fold.size <= 6
+
+  out.push_str("{\n")
+  out.push_str("  if (YYCURSOR >= YYLIMIT) return 0;\n")
+  if use_sse2 {
+    out.push_str("#if defined(__SSE2__)\n")
+    out.push_str("  {\n")
+    out.push_str("    const __m128i _vf = _mm_set1_epi8(0x20);\n")
+    out.push_str("    while ((size_t)(YYLIMIT - YYCURSOR) >= 17) {\n")
+    out.push_str("      __m128i _v0 = _mm_or_si128(_mm_loadu_si128((const __m128i *)YYCURSOR), _vf);\n")
+    out.push_str("      __m128i _m0 = _mm_cmpeq_epi8(_v0, _mm_set1_epi8((char)${s0_fold[0]}));\n")
+    for k in 1..s0_fold.size {
+      out.push_str("      _m0 = _mm_or_si128(_m0, _mm_cmpeq_epi8(_v0, _mm_set1_epi8((char)${s0_fold[k]})));\n")
+    }
+    out.push_str("      if (_mm_movemask_epi8(_m0)) {\n")
+    out.push_str("        __m128i _v1 = _mm_or_si128(_mm_loadu_si128((const __m128i *)(YYCURSOR + 1)), _vf);\n")
+    out.push_str("        __m128i _m1 = _mm_cmpeq_epi8(_v1, _mm_set1_epi8((char)${s1_fold[0]}));\n")
+    for k in 1..s1_fold.size {
+      out.push_str("        _m1 = _mm_or_si128(_m1, _mm_cmpeq_epi8(_v1, _mm_set1_epi8((char)${s1_fold[k]})));\n")
+    }
+    out.push_str("        int _mm = _mm_movemask_epi8(_mm_and_si128(_m0, _m1));\n")
+    out.push_str("        if (_mm) { YYCURSOR += __builtin_ctz((unsigned)_mm); start = YYCURSOR; break; }\n")
+    out.push_str("      }\n")
+    out.push_str("      YYCURSOR += 16;\n")
+    out.push_str("    }\n")
+    out.push_str("    if (YYCURSOR >= YYLIMIT) return 0;\n")
+    out.push_str("    start = YYCURSOR;\n")
+    out.push_str("  }\n")
+    out.push_str("#endif\n")
+  } else if !pre_memchr {
+    if s0_bytes.size == 1 {
+      b0 = s0_bytes[0]
+      out.push_str("  if ((unsigned char)*YYCURSOR != ${b0}) {\n")
+      out.push_str("    YYCURSOR = (const char *)memchr(YYCURSOR, ${b0}, (size_t)(YYLIMIT - YYCURSOR));\n")
+      out.push_str("    if (!YYCURSOR) return 0;\n")
+      out.push_str("    start = YYCURSOR;\n")
+      out.push_str("  }\n")
+    } else if s0_bytes.size == 2 {
+      b0 = s0_bytes[0]
+      b1 = s0_bytes[1]
+      out.push_str("  while (YYCURSOR < YYLIMIT) {\n")
+      out.push_str("    unsigned char _c0 = (unsigned char)*YYCURSOR;\n")
+      out.push_str("    if (_c0 == ${b0} || _c0 == ${b1}) break;\n")
+      out.push_str("    ++YYCURSOR;\n")
+      out.push_str("  }\n")
+      out.push_str("  if (YYCURSOR >= YYLIMIT) return 0;\n")
+      out.push_str("  start = YYCURSOR;\n")
+    }
+  }
+  out.push_str("  const char *_acc = NULL;\n")
+  if prefix2 {
+    if pre_memchr {
+      out.push_str("  if (YYCURSOR + 1 >= YYLIMIT || (unsigned char)YYCURSOR[1] != ${pb1}) {\n")
+    } else {
+      out.push_str("  if ((unsigned char)*YYCURSOR != ${pb0} || YYCURSOR + 1 >= YYLIMIT || (unsigned char)YYCURSOR[1] != ${pb1}) {\n")
+    }
+    out.push_str("    YYCURSOR = start + 1;\n")
+    out.push_str("    continue;\n")
+    out.push_str("  }\n")
+    out.push_str("  YYCURSOR += 2;\n")
+    out.push_str("  goto _d${id}_s${s_after_p2};\n")
+  } else {
+    out.push_str("  goto _d${id}_s0;\n")
+  }
+
+  for si in 0..states.size {
+    out.push_str("_d${id}_s${si}:\n")
+    if accept[si] {
+      out.push_str("  _acc = YYCURSOR;\n")
+    }
+    any_out = false
+    for ci in 0..ncls {
+      if trans[si * ncls + ci] >= 0 {
+        any_out = true
+        break
+      }
+    }
+    if !any_out {
+      out.push_str("  goto _d${id}_done;\n")
+      continue
+    }
+    // Tight scan for negated small-set self-loops (e.g. [^}\n]* or [^ ]*).
+    self_cnt = 0
+    for b in 0..256 {
+      if trans[si * ncls + eq_map[b]] == si {
+        self_cnt += 1
+      }
+    }
+    if self_cnt == 255 && !accept[si] {
+      excl = 0
+      for b in 0..256 {
+        if trans[si * ncls + eq_map[b]] != si {
+          excl = b
+          break
+        }
+      }
+      out.push_str("  {\n")
+      out.push_str("    const char *_q = (const char *)memchr(YYCURSOR, ${excl}, (size_t)(YYLIMIT - YYCURSOR));\n")
+      out.push_str("    YYCURSOR = _q ? _q : YYLIMIT;\n")
+      out.push_str("  }\n")
+    } else if self_cnt >= 240 && !accept[si] {
+      out.push_str("  while (YYCURSOR < YYLIMIT")
+      for b in 0..256 {
+        if trans[si * ncls + eq_map[b]] != si {
+          out.push_str(" && (unsigned char)*YYCURSOR != ${b}")
+        }
+      }
+      out.push_str(") ++YYCURSOR;\n")
+    }
+    out.push_str("  if (YYCURSOR >= YYLIMIT) goto _d${id}_done;\n")
+    out.push_str("  switch ((unsigned char)*YYCURSOR++) {\n")
+    for ti in 0..states.size {
+      if self_cnt >= 240 && !accept[si] && ti == si {
+        continue
+      }
+      has_t = false
+      b = 0
+      while b < 256 {
+        if trans[si * ncls + eq_map[b]] == ti {
+          has_t = true
+          lo = b
+          while b + 1 < 256 && trans[si * ncls + eq_map[b + 1]] == ti {
+            b += 1
+          }
+          hi = b
+          if lo == hi {
+            out.push_str("    case ${rd_fmt_c_byte(lo)}:\n")
+          } else {
+            out.push_str("    case ${rd_fmt_c_byte(lo)} ... ${rd_fmt_c_byte(hi)}:\n")
+          }
+        }
+        b += 1
+      }
+      if has_t {
+        out.push_str("      goto _d${id}_s${ti};\n")
+      }
+    }
+    out.push_str("    default: goto _d${id}_done;\n")
+    out.push_str("  }\n")
+  }
+
+  out.push_str("_d${id}_done:\n")
+  out.push_str("  if (_acc) {\n")
+  out.push_str("    YYCURSOR = _acc;\n")
+  if has_cap {
+    out.push_str("    yynmatch = 2;\n")
+    out.push_str("    yypmatch[0] = start;\n")
+    out.push_str("    yypmatch[1] = _acc;\n")
+    if use_pikevm {
+      rd_emit_pikevm(pr.ast, tnfa, tnfa_start, eq_map, eq_rep, ncls, id, out)
+    } else {
+      out.push_str("    yypmatch[2] = start + ${cap_off[0]};\n")
+      out.push_str("    yypmatch[3] = _acc - ${cap_off[1]};\n")
+    }
+  }
+  out.push_str("    ${action}\n")
+  out.push_str("  }\n")
+  out.push_str("  YYCURSOR = start + 1;\n")
+  out.push_str("  continue;\n")
+  out.push_str("}\n")
+  ""
+}
+
+fn rd_find_sub(s: String, needle: String, from: Int): Int {
+  sub = s[from..]
+  if idx = sub.index_of(needle) {
+    return from + idx
+  }
+  -1
+}
+
+// Find closing `*/` of a `/*! ... */` block while skipping string literals
+// (with backslash escapes) and character classes (with leading `]`).
+fn rd_find_block_end(s: String, from: Int): Int {
+  b = s.bytes
+  n = b.size
+  i = from
+  in_q = 0
+  in_cl = false
+  cl_first = false
+  esc = false
+  while i < n {
+    c = b[i]
+    if esc {
+      esc = false
+      i += 1
+      continue
+    }
+    if in_q != 0 {
+      if c == 92 {
+        esc = true
+      } else if c == in_q {
+        in_q = 0
+      }
+      i += 1
+      continue
+    }
+    if in_cl {
+      if c == 92 {
+        esc = true
+        cl_first = false
+      } else if c == 93 && !cl_first {
+        in_cl = false
+      } else {
+        cl_first = false
+      }
+      i += 1
+      continue
+    }
+    if c == 34 || c == 39 {
+      in_q = c
+    } else if c == 91 {
+      in_cl = true
+      cl_first = true
+      if i + 1 < n && b[i + 1] == 94 {
+        i += 1
+      }
+    } else if c == 42 && i + 1 < n && b[i + 1] == 47 {
+      return i
+    }
+    i += 1
+  }
+  -1
+}
+
+// Translates re2c_pat.av's generated scanner file `src` into C. On any
+// unsupported or empty-matching scanner, appends diagnostics formatted as
+// `re_path:line:1: warning|error: ...` to `err_out` and returns "".
+pub fn regex_dfa_generate(src: String, re_path: String, err_out: Buf): String {
+  out = Buf.new(src.size * 4 + 1024)
+  out.push_str("#if defined(__SSE2__)\n#include <emmintrin.h>\n#endif\n")
+  pos = 0
+  rule_id = 0
+  warned = false
+  line_no = 1
+  while pos < src.size {
+    nxt = rd_find_sub(src, "/*!", pos)
+    if nxt < 0 {
+      out.push_str(src[pos..])
+      break
+    }
+    chunk = src[pos..nxt]
+    for ci in 0..chunk.bytes.size {
+      if chunk.bytes[ci] == 10 {
+        line_no += 1
+      }
+    }
+    pre_memchr = chunk.contains("memchr(YYCURSOR, ")
+    out.push_str(chunk)
+    end_blk = rd_find_block_end(src, nxt + 3)
+    if end_blk < 0 {
+      err_out.push_str("${re_path}:${line_no}:1: error: unterminated /*! block\n")
+      return ""
+    }
+    blk_start_line = line_no
+    blk = src[nxt + 3..end_blk]
+    for ci in 0..blk.bytes.size {
+      if blk.bytes[ci] == 10 {
+        line_no += 1
+      }
+    }
+    if blk.starts_with("maxnmatch:re2c") {
+      out.push_str("#define YYMAXNMATCH 2\n")
+    } else if blk.starts_with("stags:re2c") {
+      // Tag registers are emitted inline per rule when needed.
+    } else if blk.starts_with("re2c") {
+      rule_id += 1
+      lines = blk.split("\n")
+      body_start = -1
+      for li, ln in lines {
+        tr = ln.strip()
+        if li == 0 || tr.size == 0 || tr.starts_with("re2c:") {
+          continue
+        }
+        body_start = li
+        break
+      }
+      if body_start < 0 {
+        err_out.push_str("${re_path}:${blk_start_line}:1: warning: empty re2c block\n")
+        warned = true
+      } else {
+        first_ln = lines[body_start]
+        fb = first_ln.bytes
+        in_q = 0
+        in_cl = false
+        cl_first = false
+        esc = false
+        brace = -1
+        for bi in 0..fb.size {
+          ch = fb[bi]
+          if esc {
+            esc = false
+            cl_first = false
+            continue
+          }
+          if ch == 92 {
+            esc = true
+            cl_first = false
+            continue
+          }
+          if in_q != 0 {
+            if ch == in_q {
+              in_q = 0
+            }
+          } else if in_cl {
+            if ch == 93 && !cl_first {
+              in_cl = false
+            } else if ch == 94 && cl_first && bi > 0 && fb[bi - 1] == 91 {
+              cl_first = true
+            } else {
+              cl_first = false
+            }
+          } else if ch == 34 || ch == 39 {
+            in_q = ch
+          } else if ch == 91 {
+            in_cl = true
+            cl_first = true
+          } else if ch == 123 {
+            if bi + 1 < fb.size && fb[bi + 1] >= 48 && fb[bi + 1] <= 57 {
+              continue
+            }
+            brace = bi
+            break
+          }
+        }
+        if brace < 0 {
+          err_out.push_str("${re_path}:${blk_start_line}:1: warning: could not locate rule action brace\n")
+          warned = true
+        } else {
+          body = first_ln[..brace].strip()
+          act_buf = Buf.new()
+          act_buf.push_str(first_ln[brace + 1..])
+          depth = 1
+          rest0 = first_ln[brace + 1..].bytes
+          for bi in 0..rest0.size {
+            if rest0[bi] == 123 {
+              depth += 1
+            } else if rest0[bi] == 125 {
+              depth -= 1
+            }
+          }
+          li = body_start + 1
+          while li < lines.size && depth > 0 {
+            act_buf.push_byte(10)
+            ln = lines[li]
+            act_buf.push_str(ln)
+            lb = ln.bytes
+            for bi in 0..lb.size {
+              if lb[bi] == 123 {
+                depth += 1
+              } else if lb[bi] == 125 {
+                depth -= 1
+              }
+            }
+            li += 1
+          }
+          act_s = act_buf.to_s().strip()
+          if act_s.ends_with("}") {
+            act_s = act_s[..act_s.size - 1]
+          }
+          err = rd_compile_rule(body, act_s, rule_id, pre_memchr, out)
+          if err.size > 0 {
+            err_out.push_str("${re_path}:${blk_start_line + body_start}:1: ${err}\n")
+            warned = true
+          }
+        }
+      }
+    }
+    pos = end_blk + 2
+  }
+  if warned {
+    return ""
+  }
+  out.to_s()
+}

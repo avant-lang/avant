@@ -317,7 +317,6 @@ seed=$(sed -n 's/^default_seed=//p' tools/letters.sh | head -n 1); seed=${seed%/
 seed_abs=$seed; case "$seed" in /*) ;; *) seed_abs=$root/$seed ;; esac
 mkdir -p "$work/bin"
 case "$seed" in /*|"") ;; *) [ -e "$root/$seed" ] && mkdir -p "$work/$(dirname "$seed")" && ln -s "$(realpath "$root/$seed")" "$work/$seed" ;; esac
-[ -f bin/re2c ] && cp bin/re2c "$work/bin/re2c"
 # Before the first build: the base cache's letters, as if built here (the
 # same tree, so the same lib/; the compiler's record names the work tree's).
 mkdir -p "$work/runtime/build"
@@ -393,7 +392,7 @@ for c in $commits; do
     echo "map ${tmap:-none} $(sed -n 's/^tree: //p' "${tmap:-/nonexistent}/MANIFEST" 2> /dev/null)"; echo "la $lap $blap ${LL_LA_CPU:-}"
     cat "$out/state/corpus.tsv" "$out/state/la.tsv" "$out/state/ins.tsv" | sha256sum
     for x in change-check.sh la-count.sh ll-digests.sh test-map.sh la-run.c letters.sh; do sha256sum < "$here/$x" 2> /dev/null; done
-    sha256sum < "$seed_abs/avant" 2> /dev/null; sha256sum < "$root/bin/re2c" 2> /dev/null; } | sha256sum | cut -c1-64)
+    sha256sum < "$seed_abs/avant" 2> /dev/null; } | sha256sum | cut -c1-64)
   if [ "${CC_REUSE:-1}" != 0 ] && [ -f "$rows/$rkey/row.txt" ] && [ -f "$rows/$rkey/after.txt" ] && [ -d "$rows/$rkey/state" ]; then
     cp -a "$rows/$rkey/d/." "$d/" && cp "$rows/$rkey/state/"*.tsv "$out/state/" && read -r vtree vcommit < "$rows/$rkey/after.txt" || { echo "change-check.sh: the reused row $rkey could not be read" >&2; cleanup; exit 1; }
     line="$(cat "$rows/$rkey/row.txt") reused |"

@@ -451,6 +451,116 @@ def head():
     print(f"head={said.replace(str(port), 'PORT')}")
 
 
+def cork_chunk():
+    # Two coalesced frames whose corked replies (2 * 3004 B = 6008 B) exceed
+    # AVANT_HTTP_WS_WRITE_CHUNK=4096: both frames must arrive without stalling.
+    env["AVANT_HTTP_WS_WRITE_CHUNK"] = "4096"
+    srv, port = start_server()
+    try:
+        s, buf = ws_connect(port)
+        s.settimeout(5)
+        s.sendall(frame(1, b"a") + frame(1, b"b"))
+        want = 2 * (4 + 3000)
+        while len(buf) < want:
+            d = s.recv(65536)
+            if not d:
+                break
+            buf += d
+        s.close()
+        print(f"cork_chunk=frames {frames_of(buf)}")
+    finally:
+        stop_server(srv)
+
+
+def cork_trap():
+    # Two coalesced frames where the first sends "ok" (corked) and traps:
+    # the server must still send the 1011 close frame promptly instead of hanging.
+    srv, port = start_server()
+    try:
+        s, buf = ws_connect(port)
+        s.settimeout(5)
+        s.sendall(frame(1, b"boom") + frame(1, b"after"))
+        try:
+            while len(buf) < 8:
+                d = s.recv(4096)
+                if not d:
+                    break
+                buf += d
+        except socket.timeout:
+            print("cork_trap=timeout")
+            return
+        finally:
+            s.close()
+        # Locate close frame (opcode 8) and extract its 16-bit status code.
+        code = None
+        i = 0
+        while i + 2 <= len(buf):
+            op = buf[i] & 15
+            ln = buf[i + 1] & 127
+            if op == 8 and ln >= 2 and i + 4 <= len(buf):
+                code = int.from_bytes(buf[i + 2:i + 4], "big")
+            i += 2 + ln
+        print(f"cork_trap=close {code}")
+    finally:
+        stop_server(srv)
+
+
+def utf8_failfast():
+    # Non-final text fragment starting with an invalid 2-byte sequence (\xe0\x80):
+    # incremental UTF-8 validation must close with 1007 before FIN is sent.
+    srv, port = start_server()
+    try:
+        s, buf = ws_connect(port)
+        s.settimeout(5)
+        m = b"\x11\x22\x33\x44"
+        raw = b"\xe0\x80"
+        frag = bytes([0x01, 0x80 | len(raw)]) + m + bytes(b ^ m[i & 3] for i, b in enumerate(raw))
+        s.sendall(frag)
+        while len(buf) < 4:
+            d = s.recv(4096)
+            if not d:
+                break
+            buf += d
+        s.close()
+        code = int.from_bytes(buf[2:4], "big") if len(buf) >= 4 and (buf[0] & 15) == 8 else None
+        print(f"utf8_failfast=close {code}")
+    finally:
+        stop_server(srv)
+
+
+def many_frags():
+    # 1,025 fragments of 64 bytes (65,600 B total) on a 1 MiB server must
+    # succeed (previously rejected by the hardcoded 1,024-fragment cap).
+    srv, port = start_server()
+    try:
+        s, buf = ws_connect(port)
+        s.settimeout(10)
+        m = b"\x01\x02\x03\x04"
+        chunk = b"a" * 64
+        masked = bytes(b ^ m[i & 3] for i, b in enumerate(chunk))
+        parts = []
+        for idx in range(1025):
+            if idx == 0:
+                b0 = 0x01
+            elif idx == 1024:
+                b0 = 0x80
+            else:
+                b0 = 0x00
+            parts.append(bytes([b0, 0x80 | 64]) + m + masked)
+        s.sendall(b"".join(parts))
+        want = 10 + 1025 * 64
+        while len(buf) < want:
+            d = s.recv(65536)
+            if not d:
+                break
+            buf += d
+        s.close()
+        print(f"many_frags=frames {frames_of(buf)}")
+    finally:
+        stop_server(srv)
+
+
 {"flood": flood, "order": order, "close_id": close_id, "close_full": close_full,
  "reset": reset, "evict": evict, "loops": loops, "after_close": after_close,
- "head": head}[mode]()
+ "head": head, "cork_chunk": cork_chunk, "cork_trap": cork_trap,
+ "utf8_failfast": utf8_failfast, "many_frags": many_frags}[mode]()
