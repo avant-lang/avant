@@ -418,11 +418,15 @@ pub fn next_significant(tokens: Array(Token), i: Int): Int {
 // or `switch` (reprint's head_depth), where the parser reads a call.
 pub fn shorthand_at(tokens: Array(Token), i: Int): Bool {
   p = prev_significant(tokens, i)
-  if p < 0 || tokens[p].kind != tk_ident {
+  if p < 0 {
     return false
   }
-  name = tokens[p].value
-  if name.size == 0 || (name[0] >= 65 && name[0] <= 90) {
+  if tokens[p].kind == tk_ident {
+    name = tokens[p].value
+    if name.size == 0 || (name[0] >= 65 && name[0] <= 90) {
+      return false
+    }
+  } else if tokens[p].kind != tk_r_paren {
     return false
   }
   // A declaration's parameters (`fn (c: Counter) scaled(s: Float64)`):

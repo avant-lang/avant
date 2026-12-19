@@ -3181,6 +3181,9 @@ pub class Checker {
         return
       }
       refuse_copy_write(target, stmt.loc)
+      if refuse_readonly_field_write(target, stmt.loc) {
+        return
+      }
       if refuse_for_field_write(target, stmt.loc) {
         return
       }
@@ -3333,6 +3336,9 @@ pub class Checker {
         return
       }
       refuse_copy_write(target, stmt.loc)
+      if refuse_readonly_field_write(target, stmt.loc) {
+        return
+      }
       if refuse_for_field_write(target, stmt.loc) {
         return
       }
@@ -5740,6 +5746,7 @@ pub class Checker {
       seen[fname] = 1
       if field_ty = ty.field_named(fname) {
         check_field_visible(ty, fname, value.loc)
+        check_field_writable(ty, fname, value.loc)
         if check_values {
           got = check_expr_as(value, field_ty)
           self.register_spawn_pending_expr(value, "")
@@ -5759,6 +5766,11 @@ pub class Checker {
       } else if field_hidden(ty, f.name) {
         if !private_said {
           fail_alone(expr.loc, "${ty.show()} has private fields (${f.name}); a literal outside module ${ty.mod_name} cannot build it")
+          private_said = true
+        }
+      } else if field_read_only(ty, f.name) {
+        if !private_said {
+          fail_alone(expr.loc, "${ty.show()} has read-only fields (${f.name}); a literal outside module ${ty.mod_name} cannot build it")
           private_said = true
         }
       } else if f.ty.is_carray() {
@@ -6460,6 +6472,7 @@ pub class Checker {
       for i2 in 0..got_names.size {
         if field_ty = ty.field_named(got_names[i2]) {
           check_field_visible(ty, got_names[i2], expr.loc)
+          check_field_writable(ty, got_names[i2], expr.loc)
           g2 = fit_call_arg(got_exprs[i2], gots[i2], field_ty)
           if !ty_assignable(g2, field_ty) {
             // A defensive stop: each value unified with its field's pattern
@@ -6476,6 +6489,11 @@ pub class Checker {
         } else if field_hidden(ty, f.name) {
           if !private_said {
             fail_alone(expr.loc, "${ty.show()} has private fields (${f.name}); a literal outside module ${ty.mod_name} cannot build it")
+            private_said = true
+          }
+        } else if field_read_only(ty, f.name) {
+          if !private_said {
+            fail_alone(expr.loc, "${ty.show()} has read-only fields (${f.name}); a literal outside module ${ty.mod_name} cannot build it")
             private_said = true
           }
         } else if f.ty.is_carray() {
@@ -11228,6 +11246,12 @@ pub class Checker {
     expr.receiver = recv
     if expand_generic_alias_recv(recv) {
       recv_pinned = true
+    }
+    if recv.kind == ex_name && recv.mod_name.size > 0 && qualifier_ok(recv.mod_name, self.current_module) {
+      re = self.reexport_target_for_type(recv.mod_name, recv.ident, self.current_module)
+      if re.size > 0 {
+        recv.mod_name = re
+      }
     }
     if recv.kind == ex_name && recv.type_args.size > 0 && recv.mod_name.size == 0 && !root_is_value(recv.ident) {
       // A std module's generic type named bare (`Mutex(Int).new`): the

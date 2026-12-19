@@ -1,0 +1,103 @@
+// Tests for trailing-lambda syntax after call arguments: `f(args) (params) { ... }`.
+
+import std.fs
+import std.process
+import std.testing
+
+class Cfg {
+  pub rules: Array(String) = []
+
+  pub fn add(name: String) {
+    self.rules.push(name)
+  }
+}
+
+class MiniApp {
+  pub log: Array(String) = []
+
+  pub fn memory(path: String, schema: String? = nil, setup: (fn(Cfg))? = nil): MiniApp {
+    cfg = Cfg.new()
+    if cb = setup {
+      (cb)(cfg)
+    }
+    sc = schema ?? "-"
+    self.log.push("${path}:${sc}:${cfg.rules.join(",")}")
+    self
+  }
+
+  pub fn on_event(name: String, cb: fn()): MiniApp {
+    self.log.push("ev:${name}")
+    (cb)()
+    self
+  }
+}
+
+fn repeat_sum(n: Int, f: fn(Int): Int): Int {
+  total = 0
+  for i in 0..n {
+    total += (f)(i)
+  }
+  total
+}
+
+fn cfg_free(path: String, a: String = "A", b: String = "B", cb: (fn(Int))? = nil): String {
+  if f = cb { (f)(1) }
+  "${path}:${a}:${b}"
+}
+
+fn noop_int(x: Int) {
+  _ = x
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+
+  t.test("free function with positional trailing lambda, skipped default, and inner call with named args", () {
+    s = repeat_sum(4) (i) { i * 2 }
+    t.check_eq(s, 12, "repeat_sum(4) (i) { i * 2 } == 12")
+    got1 = cfg_free("/x", b: "hello") (n) { noop_int(n) }
+    t.check_eq(got1, "/x:A:hello", "named arg preserved when trailing lambda body contains a call")
+    seen = 0
+    got2 = cfg_free("/y") (n) { seen = n }
+    t.check_eq(got2, "/y:A:B", "free fn skipping defaulted middle params binds trailing lambda")
+    t.check_eq(seen, 1, "free fn trailing lambda ran")
+    nil
+  })
+
+  t.test("method with trailing lambda skipping defaulted middle param, with named arg, and chained", () {
+    fired = false
+    app = MiniApp.new()
+      .memory("/messages") (s) {
+        s.add("auth")
+        s.add("log")
+      }
+      .memory("/users", schema: "User") (s) {
+        s.add("validate")
+      }
+      .on_event("stop") () {
+        fired = true
+      }
+
+    t.check_eq(app.log.size, 3, "3 entries recorded")
+    t.check_eq(app.log[0], "/messages:-:auth,log", "skipped defaulted middle param bound trailing lambda to setup")
+    t.check_eq(app.log[1], "/users:User:validate", "named arg + trailing lambda bound to setup")
+    t.check_eq(app.log[2], "ev:stop", "zero-arg trailing lambda ran")
+    t.check(fired, "zero-arg trailing lambda mutated captured local")
+    nil
+  })
+
+  t.test("formatter preserves trailing lambda spacing", () {
+    dir = t.temp_dir()
+    p = "${dir}/fmt_trailing.av"
+    _ = fs.write(p, "fn apply(n: Int, f: fn(Int): Int): Int {\n  (f)(n)\n}\n\nfn main {\n  x = apply(5) (v) {\n    v + 1\n  }\n  _ = x\n}\n")
+    if res = process.output(compiler, ["format", p, "--check"]) {
+      t.check_eq(res.status, 0, "format --check accepts trailing lambda: ${res.stderr}")
+    } else _ {
+      t.fail("failed to run format --check")
+    }
+    nil
+  })
+
+  t.finish()
+}

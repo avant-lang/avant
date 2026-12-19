@@ -236,6 +236,29 @@ pub fn (checker_self: Checker) find_qualified_const(m: String, name: String, fro
       return cv
     }
   }
+  if checker_self.imported_by(from_mod, m) {
+    for info in checker_self.program.mods {
+      if info.name == m {
+        for rs in info.reexport_selected {
+          if rs.name == name {
+            if cv = checker_self.const_at(rs.mod_name, name) {
+              if d = cv.def, d.vis {
+                return cv
+              }
+            }
+          }
+        }
+        for r in info.reexports {
+          if cv = checker_self.const_at(r, name) {
+            if d = cv.def, d.vis {
+              return cv
+            }
+          }
+        }
+        break
+      }
+    }
+  }
   nil
 }
 
@@ -299,7 +322,7 @@ pub fn (checker_self: Checker) const_named(e: Expr): ConstVal? {
           }
         }
         if !mod.contains(".") && checker_self.last_names.has(mod) {
-          if mod == checker_self.current_module || checker_self.known_mods.get(mod).is_nil() {
+          if mod == checker_self.current_module || !checker_self.qualifier_ok(mod, checker_self.current_module) {
             full = checker_self.last_name_module(mod, checker_self.current_module, root.loc)
             if full.size > 0 {
               return checker_self.find_qualified_const(full, e.ident, checker_self.current_module)
@@ -426,7 +449,7 @@ pub fn (checker_self: Checker) fold_const(e: Expr, m: String): ConstVal? {
       mod = checker_self.const_qual_mod(obj)
       if mod.size > 0 {
         if !mod.contains(".") && checker_self.last_names.has(mod) {
-          if mod == m || checker_self.known_mods.get(mod).is_nil() {
+          if mod == m || !checker_self.qualifier_ok(mod, m) {
             mark = checker_self.err_count()
             full = checker_self.last_name_module(mod, m, obj.loc)
             if checker_self.new_err_since(mark) {

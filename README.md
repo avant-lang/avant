@@ -3004,7 +3004,7 @@ fn main {
 - `return` returns from the lambda; when the result is inferred, every `return` and the end give one type (`return` with nothing beside an `Int` end is an error that names both: write the result type, as `(n: Int): Int? { ... }`).
 - A postfix `?` in a lambda returns its failure from the lambda, so the result type must hold it: `(): Int | ParseError { parse_age(s)? }`; in a lambda whose result is inferred it is refused with that hint.
 - `break` and `continue` in a lambda have no loop of the lambda's to leave: a compile error, unless inside a loop of its own body.
-- **When the lambda is a call's only argument**, the call's own parentheses may be dropped: `xs.each (x) { puts(x) }` is `xs.each((x) { puts(x) })`, `users.map (u) { u.name }`, `t.group () { ... }`. Not directly in the head of an `if`, `while`, `for` or `switch`, where the `{` begins the statement's body: there, write `if xs.any((x) { x > 3 }) { ... }`. A call with another argument writes the lambda among them: `fold(xs, 0, (acc, x) { acc + x })`.
+- **When the lambda is a call's only argument**, the call's own parentheses may be dropped: `xs.each (x) { puts(x) }` is `xs.each((x) { puts(x) })`, `users.map (u) { u.name }`, `t.group () { ... }`. **When a call also takes other arguments**, a trailing lambda may follow the closing parenthesis: `fold(xs, 0) (acc, x) { acc + x }` or `app.memory("/messages", schema: s) (cfg) { ... }` (when named arguments or omitted defaulted middle parameters precede it, the trailing lambda binds to a defaulted final `fn` parameter). Neither shorthand is allowed directly in the head of an `if`, `while`, `for` or `switch`, where the `{` begins the statement's body: there, write `if xs.any((x) { x > 3 }) { ... }`.
 - An operator or a method after the call applies to its result: `twice (x) { x - 5 }.abs()`, `count (x) { x > 2 } > 1`.
 - A block in pipes (`{ |x| ... }`) and a block after a call's closing parenthesis (`f(a) { ... }`) are compile errors whose hint names the lambda form, `(x) { ... }`; a loop whose body leaves its function with `return`, `break` or `?` is a `for` (`for x in xs { ... }`, `for k, v in h { ... }`).
 
@@ -3373,7 +3373,8 @@ Naming a symbol that does not exist or is private is a compile error.
 
 Names are private to their module unless marked `pub`: functions, types, constants, **methods and fields** alike.
 
-- A private field cannot be read, written or named in a literal outside its module, so such a type is built by its module's functions; a read-only view is a `pub fn` (`account.balance()`).
+- A private field cannot be read, written or named in a literal outside its module, so such a type is built by its module's functions. A `pub get` field (`pub get id: String`) is readable everywhere but writable (and constructible in a struct literal) only inside its declaring module.
+- `pub import` re-exports another module's `pub` surface (`pub import sub` or `pub import sub { Type, fn_name }`), allowing a package facade to expose a single import point. Dependency modules are also namespaced by package name (`import pkg.sub`), preventing module name clashes between dependencies and local files.
 - A test or another module sees `pub` names only.
 - `fn main` is the entry point and needs no `pub`.
 - A C layout's fields are C's, visible wherever the layout is. A [field walk](#the-field-walk) in another module than the type's sees only its `pub` fields.
@@ -4818,7 +4819,7 @@ Each module is imported on its own and links only its own C library: a program t
 | [`std.digest`](#stddigest) | `crc32`, `crc32_range`, `sha256`, `xxh3_64`, `xxh3_128`, `blake3`, `blake3_keyed`, `blake3_derive_key` | pure-Avant SIMD CRC-32 (PCLMULQDQ), SHA-256 (SHA-NI), XXH3, and BLAKE3 |
 | [`std.crypto`](#stdcrypto) | `crypto.hmac_sha256(key, data)`, `crypto.hmac_sha256_hex`, `crypto.constant_time_eq` | `std.digest`'s hardware-accelerated SHA-256 |
 | [`std.bits`](#stdbits) | `bits.mul`, `bits.add`, `bits.sub`, `bits.div` on 128 bits in two words, `bits.rotate_left`, `bits.reverse`, `bits.reverse_bytes`, `bits.len` | the CPU's instructions, through LLVM's |
-| [`std.time`](#stdtime) | `time.now()`, `t.iso()`, `time.Time.parse_iso(s)`, `time.sleep_ms(ms)` | the system clock |
+| [`std.time`](#stdtime) | `time.now()`, `time.Duration`, `time.seconds(n)`, `t.iso()`, `time.Time.parse_iso(s)`, `time.sleep(d)` | the system clock and durations |
 | [`std.random`](#stdrandom) | `random.Random.new(seed)`, the generator `shuffle` takes; `random.bytes(n)`, the system's entropy | the kernel's `getrandom` |
 | [`std.fs`](#files-and-directories) | `fs.read`, `fs.write`, `fs.open`, `fs.walk` and the rest of the file system | the C library |
 | [`std.process`](#processes-and-environment) | `process.args()`, `process.env(name)`, `process.run`, `process.output` | the C library |
@@ -5865,6 +5866,7 @@ fn main {
 | `time.Time.parse_iso(text)` | `Time?`: RFC 3339's `YYYY-MM-DDTHH:MM:SS`, a fraction of a second (more than nine digits are cut), then `Z` or an offset `+HH:MM` or `-HH:MM` (`t` and `z` in lower case too); `nil` for any other text or a field out of its range (April 31, a second 60) |
 | `a < b`, `a == b`, `xs.sort()` | seconds first, then nanoseconds |
 | `time.sleep_ms(ms)` | waits `ms` milliseconds (other tasks run meanwhile); a negative `ms` traps |
+| `time.Duration` / `time.seconds(n)` | signed 64-bit nanosecond span (`nanos`, `micros`, `millis`, `seconds`, `minutes`, `hours`, `days`; `in_ms()`, `in_sec()`, `add`, `sub`, `scale`, `abs`, `to_s`, `time.sleep(d)`, `t.add(d)`, `t.sub(d)`, `t.diff(u)`) |
 
 Time zones and calendar arithmetic are not in `std.time` yet.
 

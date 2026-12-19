@@ -241,6 +241,8 @@ pub fn (checker_self: Checker) json_problem(ty: Ty, decode: Bool, seen: Array(St
         if decode {
           return "${where}: field ${f.name} of ${ty.show()} is not pub; a decode builds the value from its fields, so each must be pub"
         }
+      } else if f.read_only && decode {
+        return "${where}: field ${f.name} of ${ty.show()} is pub get (read-only); a decode builds the value from its fields, so each must be pub"
       } else {
         p = checker_self.json_problem(f.ty, decode, seen, "${ty.show()}.${f.name}")
         if p.size > 0 {
