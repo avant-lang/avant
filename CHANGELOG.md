@@ -1,5 +1,18 @@
 # Avant Language changelog
 
+## 0.82.0 - 2026-12-19
+
+### Added
+
+* **`std.time.Duration` (`lib/std/time.av`):** added a single-word signed 64-bit nanosecond `Duration` value struct (±292-year range, zero heap allocation, structural equality) with constructors on both `Duration.*` and `time.*` (`nanos`, `micros`, `millis`, `seconds`, `minutes`, `hours`, `days`), `Time.add`/`sub`/`diff`, `time.sleep(Duration)`, `Int.MIN`-safe arithmetic, and lossless `Duration.to_s()` formatting (`tests/cases/test_std_time.av`, 83 checks).
+* **Read-only public fields (`pub get`):** added `pub get field: Type` on classes and structs so fields are readable from any module while writes (direct assignment, compound assignment, nested value-struct field mutation), external struct literals, and `json.decode` are restricted to the declaring module; contextual `pub get: Type` fields remain valid (`tests/cases/test_pub_get.av`, 17 checks).
+* **`pub import` re-exports & package-prefixed dependency imports:** added selective (`pub import mod { A, B }`) and whole-module (`pub import mod`) transitive re-exports (including qualified `facade.Type`, `facade.fn`, and `facade.const`), plus automatic `<pkg>.` logical module prefixing for fetched dependencies so packages can expose single-import facades without colliding across dependency or application modules (`tests/cases/test_pub_import_and_pkg_prefix.av`, 12 checks).
+* **Trailing lambdas after arguments (`f(args) (params) { ... }`):** extended call syntax to accept a trailing `(params) { ... }` lambda directly after `)` alongside positional or named arguments, with automatic relocation to a defaulted final `fn` parameter across instance methods, static type methods, free functions, and qualified functions, formatted canonically by `avant format` (`tests/cases/test_trailing_lambda.av`, 10 checks).
+
+### Changed
+
+* Updated `README.md` with documentation and verified examples for `std.time.Duration`, `pub get`, `pub import`, package-prefixed dependency imports, and trailing lambdas after arguments.
+
 ## 0.81.0 - 2026-12-18
 
 ### Added
