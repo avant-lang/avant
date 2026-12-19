@@ -4631,6 +4631,7 @@ With an empty input it prints 0. `read_line() ?? ""` reads one answer, the end a
 | `r.close()` | — | — | — | closes the file; it also closes at the end, or on an error; a reader dropped earlier keeps it open until the program ends |
 | `r.scoped((f) { ... })` | a lambda taking the reader | — | — | runs the lambda with the reader, then closes the file, however much the lambda read: the way to stop early without keeping the descriptor (the handle is not closed automatically by the collector) |
 | `fs.size(path)` | `path` | `Int \| IoError`: its size in bytes | an `IoError` | |
+| `fs.mtime_ns(path)` | `path` | `Int \| IoError`: modification time in nanoseconds since the Unix epoch | an `IoError` | |
 | `fs.delete(path)` | `path` | `Void \| IoError`: nothing when the file is removed | an `IoError`; a directory is an error | |
 | `fs.rename(from, to)` | `from`, `to` | `Void \| IoError`: nothing when it moved | an `IoError` naming `from` | a file at `to` is replaced |
 | `fs.exists(path)` | `path` | `Bool`: a file or a directory is there | — | |
@@ -5610,6 +5611,7 @@ fn main {
 | --- | --- | --- | --- | --- |
 | `bytes.compress` | — | `Bytes \| ZlibError` | `ZlibError` | |
 | `bytes.gzip_compress` | — | `Bytes \| ZlibError` | `ZlibError` | RFC 1952 gzip |
+| `bytes.gzip_compress_fast` | — | `Bytes \| ZlibError` | `ZlibError` | fast single-pass fixed-Huffman RFC 1952 gzip tuned for low-latency HTTP responses |
 | `bytes.compress_parallel`, `bytes.gzip_compress_parallel` | — | `Bytes \| ZlibError` | `ZlibError` | parallel zlib / single-member RFC 1952 gzip using independent 256 KiB DEFLATE chunks joined at `SYNC_FLUSH` boundaries with combined Adler-32 / CRC-32; inputs under 512 KiB run sequentially |
 | `bytes.gzip_uncompress` | — | `Bytes \| ZlibError` | `ZlibError` | RFC 1952 gzip |
 | `bytes.deflate_raw(window_bits = 15)`, `bytes.deflate_raw_sync(window_bits = 15)` | `window_bits: Int` (`8..15`) | `Bytes \| ZlibError` | `ZlibError` | raw DEFLATE (RFC 1951); `deflate_raw_sync` terminates with a non-final `SYNC_FLUSH` empty stored block ending in `0x00, 0x00, 0xff, 0xff` (RFC 7692) |

@@ -563,6 +563,13 @@ static int young_start_size(uint64_t used, uint64_t surv, uint64_t h, int budget
   for (t = gc_heap.threads; t; t = t->next) {
     nt++;
   }
+  /* A multi-threaded process that has already cycled 32 young collections is
+   * a sustained server/worker workload, not a short-lived CLI tool: leave the
+   * start phase so it does not thrash STW handshakes against a small nursery. */
+  if (nt > 1 && avant_g_stats.young_collections >= 32) {
+    young_start_end();
+    return 0;
+  }
   tfloor = nt > dflt / per_t ? dflt : nt * per_t;
   if (tfloor > avant_young_bytes) {
     avant_young_bytes = tfloor;

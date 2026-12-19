@@ -390,6 +390,25 @@ avant_int avant_sys_size(const char *path) {
   return (avant_int)st.st_size;
 }
 
+avant_int avant_sys_mtime_ns(const char *path) {
+  struct stat st;
+  if (sys_has_nul(path)) {
+    g_sys_errno = EINVAL;
+    return -1;
+  }
+  if (stat(path ? path : "", &st) != 0) {
+    g_sys_errno = errno;
+    return -1;
+  }
+  __int128 ns = (__int128)st.st_mtim.tv_sec * 1000000000 + (__int128)st.st_mtim.tv_nsec;
+  if (ns < INT64_MIN || ns > INT64_MAX) {
+    g_sys_errno = EOVERFLOW;
+    return -1;
+  }
+  g_sys_errno = 0;
+  return (avant_int)(int64_t)ns;
+}
+
 /* dir_walk: every name below a directory, as a path relative to it, a
  * directory before what it holds, the names of each directory sorted. A
  * link to a directory is listed and not followed, so a cycle cannot loop.

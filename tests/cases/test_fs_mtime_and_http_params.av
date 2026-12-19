@@ -1,0 +1,99 @@
+import std.fs
+import std.http
+import std.process
+import std.testing
+
+fn main {
+  t = testing.Test.new()
+
+  t.test("std.fs.mtime_ns returns epoch nanoseconds, handles pre-1970/overflow/dir, and rejects missing/NUL", () {
+    p = fs.temp_file(prefix: "avant-mtime-") else _ {
+      t.check(false, "temp_file failed")
+      return nil
+    }
+    defer { _ = fs.delete(p) }
+    _ = fs.write(p, "v1")
+    m1 = if v = fs.mtime_ns(p) { v } else _ { -1 }
+    t.check(m1 > 1000000000000000000, "mtime_ns returns positive epoch nanoseconds")
+
+    // Directory mtime works
+    dm = if v = fs.mtime_ns("/tmp") { v } else _ { -1 }
+    t.check(dm > 0, "mtime_ns works on directory")
+
+    // Pre-1970 negative timestamp succeeds and is not mistaken for an error
+    if res = process.run("touch", ["-d", "1969-12-31T23:59:59Z", p]) {
+      if res == 0 {
+        pre = if v = fs.mtime_ns(p) { v } else _ { 1 }
+        t.check(pre == -1000000000, "mtime_ns handles pre-1970 negative timestamp")
+      }
+    }
+
+    // Out-of-range int64 nanosecond timestamp returns IoError (EOVERFLOW) instead of overflowing
+    if res = process.run("touch", ["-d", "2500-01-01T00:00:00Z", p]) {
+      if res == 0 {
+        ovf_err = switch fs.mtime_ns(p) {
+          case Int { false }
+          else { true }
+        }
+        t.check(ovf_err, "mtime_ns returns IoError on int64 overflow timestamp")
+      }
+    }
+
+    missing_err = switch fs.mtime_ns("${p}.does-not-exist") {
+      case Int { false }
+      else { true }
+    }
+    t.check(missing_err, "mtime_ns on missing path returns IoError")
+
+    nul_err = switch fs.mtime_ns("bad\x00path") {
+      case Int { false }
+      else { true }
+    }
+    t.check(nul_err, "mtime_ns rejects NUL byte in path")
+    nil
+  })
+
+  t.test("http.Params.parse fast path, slow path, edge cases, and stack/heap boundaries", () {
+    p1 = http.Params.parse("a=13&b=42&name=alice")
+    t.check(p1.count() == 3, "plain ASCII params count")
+    t.check((p1.get("a") ?? "") == "13" && (p1.get("b") ?? "") == "42" && (p1.get("name") ?? "") == "alice", "plain ASCII params values")
+
+    p2 = http.Params.parse("msg=hello+world&city=S%C3%A3o+Paulo&pct=100%25")
+    t.check((p2.get("msg") ?? "") == "hello world", "plus decoded to space")
+    t.check((p2.get("city") ?? "") == "São Paulo", "UTF-8 percent decoding")
+    t.check((p2.get("pct") ?? "") == "100%", "percent sign decoded")
+
+    // Empty, malformed, and duplicate keys
+    t.check(http.Params.parse("").count() == 0, "empty query has 0 params")
+    t.check(http.Params.parse("&&&").count() == 0, "only ampersands has 0 params")
+    pm = http.Params.parse("=v&k&a=1&a=2")
+    t.check((pm.get("") ?? "") == "v" && (pm.get("k") ?? "x") == "", "empty key and bare key parsed")
+    t.check(pm.get_all("a").size == 2, "duplicate keys preserved")
+
+    // Exact stack/heap count boundary: 32 (stack) vs 33 (heap)
+    for cnt in [32, 33] {
+      qb = Buf.new(256)
+      for i in 0..cnt {
+        if i > 0 { qb.push_byte(38) }
+        qb.push_str("k${i}=${i}")
+      }
+      pb = http.Params.parse(qb.to_s())
+      t.check(pb.count() == cnt && (pb.get("k0") ?? "") == "0" && (pb.get("k${cnt - 1}") ?? "") == "${cnt - 1}", "params boundary count ${cnt}")
+    }
+
+    // Exact stack/heap byte-length boundary: 3*n+1 == 511 (n=170, stack) vs 514 (n=171, heap)
+    for vlen in [168, 172] {
+      vb = Buf.new(vlen + 2)
+      vb.push_str("x=")
+      for _j in 0..vlen {
+        _ = _j
+        vb.push_byte(97)
+      }
+      pv = http.Params.parse(vb.to_s())
+      t.check((pv.get("x") ?? "").size == vlen, "params byte-length boundary vlen=${vlen}")
+    }
+    nil
+  })
+
+  t.finish()
+}

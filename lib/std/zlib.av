@@ -1826,6 +1826,164 @@ pub fn (b: Bytes) uncompress_into(dst: Buf): Void | ZlibError {
   if code != 0 { return ZlibError.too_large }
 }
 
+// Single-pass fixed-Huffman fast DEFLATE (analogous to zlib level 1 / Z_BEST_SPEED).
+// Allocates only a single small hash table (<= 16 KiB) with no prev chain, token buffer,
+// or dynamic Huffman tree construction.
+fn z_deflate_fast(src: Bytes, dst: Buf) {
+  n = src.size
+  if n == 0 {
+    dst.push_byte(3)
+    dst.push_byte(0)
+    return
+  }
+  ht_bits = if n <= 4096 { 10 } else if n <= 16384 { 11 } else { 12 }
+  ht_size = 1 << ht_bits
+  ht_mask = ht_size - 1
+  ht_shift = 32 - ht_bits
+  ht = z_filled32(ht_size, 0.to_i32())
+
+  lit_code = z_enc_lit
+  dist_code = z_enc_dist
+
+  // Final block (BFINAL=1) with fixed Huffman codes (BTYPE=01) -> 3 bits: 0b011
+  bitbuf = 3u64
+  bits = 3
+  ip = 0
+  limit = n - 4
+  miss = 0
+  while ip < n {
+    mlen = 0
+    dist = 0
+    if ip <= limit {
+      v4 = src.read_u32_le(ip)
+      h = ((v4.to_i() &* 0x1e35a7bd) >> ht_shift) & ht_mask
+      cand = ht[h].to_i() - 1
+      ht[h] = (ip + 1).to_i32()
+      if cand >= 0 {
+        d = ip - cand
+        if d > 0 && d <= 32768 && src.read_u32_le(cand) == v4 {
+          max_l = n - ip
+          if max_l > 258 { max_l = 258 }
+          l = 4
+          while l + 8 <= max_l {
+            xw = src.read_u64_le(cand + l) ^ src.read_u64_le(ip + l)
+            if xw != 0u64 {
+              l += xw.trailing_zeros() >> 3
+              break
+            }
+            l += 8
+          }
+          if l + 8 > max_l {
+            while l < max_l && src[cand + l] == src[ip + l] {
+              l += 1
+            }
+          }
+          mlen = l
+          dist = d
+        }
+      }
+    }
+    if mlen >= 4 {
+      miss = 0
+      info = z_len_sym[mlen]
+      sym = (info >> 8) & 0xffff
+      lex = info >> 24
+      lrem = info & 0xff
+      ec = lit_code[sym]
+      bitbuf = bitbuf | ((ec & 0xffff).wrap_u64() << bits.wrap_u64())
+      bits += ec >> 16
+      if lex > 0 {
+        bitbuf = bitbuf | (lrem.wrap_u64() << bits.wrap_u64())
+        bits += lex
+      }
+      if bits >= 32 {
+        dst.push_i32_le((bitbuf & 0xffffffffu64).wrap_i())
+        bitbuf = bitbuf >> 32u64
+        bits -= 32
+      }
+      ds = z_dist_slot(dist)
+      dc = dist_code[ds]
+      bitbuf = bitbuf | ((dc & 0xffff).wrap_u64() << bits.wrap_u64())
+      bits += dc >> 16
+      dex = z_dist_extra[ds]
+      if dex > 0 {
+        bitbuf = bitbuf | ((dist - z_dist_base[ds]).wrap_u64() << bits.wrap_u64())
+        bits += dex
+      }
+      if bits >= 32 {
+        dst.push_i32_le((bitbuf & 0xffffffffu64).wrap_i())
+        bitbuf = bitbuf >> 32u64
+        bits -= 32
+      }
+      ip += mlen
+      if ip <= limit {
+        // Seed the position just before next ip so consecutive matches chain cleanly.
+        p1 = ip - 1
+        h1 = ((src.read_u32_le(p1).to_i() &* 0x1e35a7bd) >> ht_shift) & ht_mask
+        ht[h1] = (p1 + 1).to_i32()
+      }
+    } else {
+      ec = lit_code[src[ip]]
+      bitbuf = bitbuf | ((ec & 0xffff).wrap_u64() << bits.wrap_u64())
+      bits += ec >> 16
+      if bits >= 32 {
+        dst.push_i32_le((bitbuf & 0xffffffffu64).wrap_i())
+        bitbuf = bitbuf >> 32u64
+        bits -= 32
+      }
+      ip += 1
+      miss += 1
+      if miss > 64 {
+        skip = miss >> 5
+        if skip > 16 { skip = 16 }
+        while skip > 0 && ip < n {
+          sec = lit_code[src[ip]]
+          bitbuf = bitbuf | ((sec & 0xffff).wrap_u64() << bits.wrap_u64())
+          bits += sec >> 16
+          if bits >= 32 {
+            dst.push_i32_le((bitbuf & 0xffffffffu64).wrap_i())
+            bitbuf = bitbuf >> 32u64
+            bits -= 32
+          }
+          ip += 1
+          skip -= 1
+        }
+      }
+    }
+  }
+  eob = lit_code[256]
+  bitbuf = bitbuf | ((eob & 0xffff).wrap_u64() << bits.wrap_u64())
+  bits += eob >> 16
+  while bits >= 8 {
+    dst.push_byte((bitbuf & 0xffu64).wrap_i())
+    bitbuf = bitbuf >> 8u64
+    bits -= 8
+  }
+  if bits > 0 {
+    dst.push_byte((bitbuf & 0xffu64).wrap_i())
+  }
+}
+
+pub fn (b: Bytes) gzip_compress_fast: Bytes | ZlibError {
+  n = b.size
+  if 10 + (n * 9 + 17) / 8 + 8 > z_int32_max {
+    return ZlibError.too_large
+  }
+  dst = Buf.new(n / 2 + 64)
+  dst.push_byte(0x1f)
+  dst.push_byte(0x8b)
+  dst.push_byte(8)
+  dst.push_byte(0)
+  dst.push_i32_le(0)
+  dst.push_byte(4)
+  dst.push_byte(255)
+  z_deflate_fast(b, dst)
+  crc = digest.crc32(b).to_i()
+  dst.push_i32_le(crc)
+  dst.push_i32_le(n)
+  dst.to_bytes()
+}
+
 pub fn (b: Bytes) gzip_compress: Bytes | ZlibError {
   n = b.size
   stored_blocks = if n == 0 { 1 } else { (n + z_block_cap - 1) / z_block_cap }

@@ -387,12 +387,34 @@ void gc_release_large(AvantHeader *h) {
    * spare's memset). */
   gc_poison(payload_of(h), (size_t)h->size);
   size_t rbytes = gc_large_bytes(h);
+  int spare_max = LOS_SPARE_SINGLE_MAX;
+  uint64_t spare_budget = LOS_SPARE_BUDGET;
+  {
+    int nt = 0;
+    ThreadReg *t;
+    for (t = gc_heap.threads; t; t = t->next) {
+      nt++;
+    }
+    if (nt > 1) {
+      spare_max = nt * 2;
+      if (spare_max > LOS_SPARE_MAX) {
+        spare_max = LOS_SPARE_MAX;
+      }
+      spare_budget = (uint64_t)nt * (256ull * 1024ull);
+      if (spare_budget < LOS_SPARE_BUDGET) {
+        spare_budget = LOS_SPARE_BUDGET;
+      }
+      if (spare_budget > LOS_SPARE_MT_BUDGET_MAX) {
+        spare_budget = LOS_SPARE_MT_BUDGET_MAX;
+      }
+    }
+  }
   int cache = (h->flags & AVANT_FLAG_YOUNG) &&
               (h->flags & AVANT_FLAG_PINNED) == 0 &&
               gc_heap.chunks[chunk_index(h)].kind == CHUNK_LARGE &&
               rbytes <= (1024ull * 1024ull) &&
-              gc_heap.los_spare_n < LOS_SPARE_MAX &&
-              gc_heap.los_spare_bytes + rbytes <= LOS_SPARE_BUDGET &&
+              gc_heap.los_spare_n < spare_max &&
+              gc_heap.los_spare_bytes + rbytes <= spare_budget &&
               !gc_heap.set.verify;
   account_large_gone(h, cache);
   if (cache) {

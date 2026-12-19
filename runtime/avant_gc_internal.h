@@ -1643,11 +1643,14 @@ typedef struct GcHeap {
   /* Set while a no-GC region takes a block past the heap limit. */
   int over_limit;
 
-  /* avant_gc_los.c. Up to 2 dead young large buffers (capped at 1 MiB total),
-   * matched by page-run count on reuse: their pages stay allocated, start bits
-   * clear (no lookup finds them). */
-#define LOS_SPARE_MAX 2
+  /* avant_gc_los.c. Dead young large buffers kept for page-run reuse: up to
+   * LOS_SPARE_SINGLE_MAX (2, 1 MiB) when single-threaded, scaling up to
+   * min(nt * 2, LOS_SPARE_MAX) (4 MiB) when multi-threaded. Their pages stay
+   * allocated, start bits clear (no lookup finds them). */
+#define LOS_SPARE_MAX 32
+#define LOS_SPARE_SINGLE_MAX 2
 #define LOS_SPARE_BUDGET (1024u * 1024u)
+#define LOS_SPARE_MT_BUDGET_MAX (4u * 1024u * 1024u)
   AvantHeader *los_spares[LOS_SPARE_MAX];
   int los_spare_n;
   uint64_t los_spare_bytes;

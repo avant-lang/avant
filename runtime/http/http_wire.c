@@ -263,6 +263,22 @@ static int utf8_seq(const unsigned char *p, size_t n) {
  * bytes are read as UTF-8, each maximal subpart of an invalid sequence
  * (utf8_seq) replaced by one U+FFFD (three bytes). Returns the length. */
 static size_t pct_decode(const char *p, size_t n, char *out, int plus) {
+  /* Fast path: plain ASCII with no '%' (and no '+' when plus is set) is
+   * already valid UTF-8 and needs no percent decoding. */
+  {
+    size_t k = 0;
+    while (k < n) {
+      unsigned char ch = (unsigned char)p[k];
+      if (ch >= 0x80 || ch == '%' || (plus && ch == '+')) {
+        break;
+      }
+      out[k] = (char)ch;
+      k++;
+    }
+    if (k == n) {
+      return n;
+    }
+  }
   unsigned char small[256];
   unsigned char *raw = n <= sizeof small ? small : (unsigned char *)malloc(n);
   size_t i = 0;
@@ -314,6 +330,8 @@ char *avant_http_params_pack(const char *text) {
   size_t i;
   size_t at;
   size_t m = 0;
+  struct phr_header hs_stk[32];
+  char block_stk[512];
   struct phr_header *hs;
   char *block;
   char *out;
@@ -322,11 +340,11 @@ char *avant_http_params_pack(const char *text) {
       count++;
     }
   }
-  hs = (struct phr_header *)calloc(count, sizeof(struct phr_header));
-  block = (char *)malloc(3 * n + 1);
+  hs = count <= 32 ? hs_stk : (struct phr_header *)calloc(count, sizeof(struct phr_header));
+  block = (3 * n + 1 <= sizeof block_stk) ? block_stk : (char *)malloc(3 * n + 1);
   if (!hs || !block) {
-    free(hs);
-    free(block);
+    if (hs != hs_stk) { free(hs); }
+    if (block != block_stk) { free(block); }
     avant_trap_text("out of memory parsing a query");
   }
   count = 0;
@@ -350,8 +368,8 @@ char *avant_http_params_pack(const char *text) {
     }
   }
   out = build_packed_headers(hs, count, block, m, NULL);
-  free(hs);
-  free(block);
+  if (hs != hs_stk) { free(hs); }
+  if (block != block_stk) { free(block); }
   return out;
 }
 
