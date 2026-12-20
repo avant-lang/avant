@@ -1,5 +1,24 @@
 # Avant Language changelog
 
+## 0.83.0 - 2026-12-20
+
+### Added
+
+* **`std.fs.mtime_ns(path)` (`lib/std/fs.av`, `runtime/avant_sys.c`):** returns a file or directory's modification time in nanoseconds since the Unix epoch (`Int | IoError`), supporting pre-1970 negative timestamps, rejecting NUL bytes (`EINVAL`), and guarding `int64_t` nanosecond range via `__int128` (`EOVERFLOW`).
+* **Fast HTTP-oriented gzip (`lib/std/zlib.av`):** added `Bytes.gzip_compress_fast` backed by a single-pass fixed-Huffman level-1 DEFLATE encoder (`z_deflate_fast`) with exact fixed-Huffman `9/8×` output-size bounds checking.
+* **`std.json.JsonBuilder.new(cap: 0, dst: nil)` (`lib/std/json.av`):** added optional initial capacity and target `Buf` parameters to `JsonBuilder.new` alongside `JsonBuilder.into(buf)`.
+
+### Performance
+
+* **HTTP server & query/header fast paths (`runtime/http/http_wire.c`, `runtime/http/http_server_core.c`, `lib/std/http.av`):** added a single-pass plain-ASCII fast path in `pct_decode`, stack buffers (`32` entries / `512` bytes) in `avant_http_params_pack`, direct single-parameter lookup (`avant_http_param_get`) backing `Request.param(name)`, direct single-header lookup (`avant_http_req_header_now`) backing `Request.header(name)` without packing all request headers, and a `200 OK` status-line fast path in `write_response`.
+* **Multi-threaded GC scaling (`runtime/avant_gc_collect.c`, `runtime/avant_gc_los.c`, `runtime/avant_gc_internal.h`):** graduated multi-threaded servers out of the nursery start phase after `32` young collections (`nt > 1`), scaled the multi-threaded large-object spare cache up to `min(nt * 8, 64)` (`4 MiB` budget) while preserving the single-threaded `2` / `1 MiB` floor, and added a lock-free same-page-count fast path in `avant_gc_large_trim`.
+* **`std.json.JsonBuilder` & integer formatting (`lib/std/json.av`, `runtime/avant_buf.c`, `runtime/avant_str.c`):** replaced `JsonBuilder`'s heap stacks with 64-bit `kinds`/`non_empty` bitmasks (with lazy overflow arrays past depth 64), switched single-byte punctuation to `push_byte`, fused `set(name, v)`, fast-pathed short strings (`< 32` bytes) in `builder_escape`, added direct-write formatting in `avant_buf_push_fmt_i`, and added a `< 10000` direct 2-digit table fast path in `avant_fmt_int_text`.
+* **8-core HTTP/1.1 benchmark results (`taskset -c 0-7` server vs. `taskset -c 8-15` `wrk -t8 -c512`, `0` errors):** `baseline11 GET` `407–413k req/s`, `baseline11 POST` `414,534 req/s`, `baseline11 PIPE16` `4,373,293 req/s` (+26.7% vs. baseline), `json-50 raw` `218,203 req/s` (+23.1%), `json-50 gzip` `75,013 req/s` (+158%), `static` `160,645 req/s` (+164%), `echo 10KiB` `249,840 req/s` (+6.5%), at `9.7 MiB` peak RSS (`VmHWM`).
+
+### Changed
+
+* Updated `README.md` with documentation for `fs.mtime_ns`, `Bytes.gzip_compress_fast`, and `JsonBuilder.new(cap:, dst:)`, and expanded regression tests (`tests/cases/test_fs_mtime_and_http_params.av`, `tests/cases/test_std_zlib.av`, `tests/cases/test_std_json.av`).
+
 ## 0.82.0 - 2026-12-19
 
 ### Added
