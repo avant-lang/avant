@@ -289,6 +289,82 @@ fn rfc_edge_cases(c: Checks) {
   c.expect(invalid(cinfo0.to_bytes().uncompress()), "distance past CINFO window rejected")
 }
 
+fn fast_gzip_cases(c: Checks) {
+  // Empty input
+  gz0 = "".bytes.gzip_compress_fast() ?? "".bytes
+  c.expect(gz0.size >= 18, "fast gzip empty header+trailer")
+  u0 = gz0.gzip_uncompress() ?? "bad".bytes
+  c.expect(u0.size == 0, "fast gzip empty roundtrip")
+
+  // Small text
+  small = "hello fast gzip world".bytes
+  gzs = small.gzip_compress_fast() ?? "".bytes
+  us = gzs.gzip_uncompress() ?? "".bytes
+  c.expect(us == small, "fast gzip small roundtrip")
+
+  // Repetitive JSON-like payload (~12 KiB)
+  jb = Buf.new(12288)
+  jb.push_str("{\"items\":[")
+  for i in 0..80 {
+    if i > 0 { jb.push_byte(44) }
+    jb.push_str("{\"id\":${i},\"name\":\"Widget-${i}\",\"category\":\"tools\",\"price\":328,\"quantity\":4,\"active\":true,\"tags\":[\"sale\",\"new\"]}")
+  }
+  jb.push_str("]}")
+  jraw = jb.to_bytes()
+  jgz = jraw.gzip_compress_fast() ?? "".bytes
+  c.expect(jgz.size > 0 && jgz.size < jraw.size / 3, "fast gzip compresses repetitive JSON >3x")
+  ju = jgz.gzip_uncompress() ?? "".bytes
+  c.expect(ju == jraw, "fast gzip JSON roundtrip")
+
+  // Large (>32 KiB) pseudorandom incompressible payload
+  rb = Buf.new(40000)
+  st = 0x12345678
+  for i in 0..40000 {
+    _ = i
+    st = (st &* 1103515245 + 12345) & 0x7fffffff
+    rb.push_byte((st >> 16) & 255)
+  }
+  rraw = rb.to_bytes()
+  rgz = rraw.gzip_compress_fast() ?? "".bytes
+  ru = rgz.gzip_uncompress() ?? "".bytes
+  c.expect(ru == rraw, "fast gzip >32KiB incompressible roundtrip")
+
+  // Short boundary lengths n = 1, 2, 3, 4
+  for sz in 1..5 {
+    sb = Buf.new(sz)
+    for j in 0..sz { sb.push_byte(65 + j) }
+    sraw = sb.to_bytes()
+    sgz = sraw.gzip_compress_fast() ?? "".bytes
+    su = sgz.gzip_uncompress() ?? "".bytes
+    c.expect(su == sraw, "fast gzip boundary len ${sz} roundtrip")
+  }
+
+  // Overlapping RLE match (d == 1, mlen == 258+)
+  rle = Buf.new(600)
+  for _i in 0..600 {
+    _ = _i
+    rle.push_byte(97)
+  }
+  rle_raw = rle.to_bytes()
+  rle_gz = rle_raw.gzip_compress_fast() ?? "".bytes
+  rle_u = rle_gz.gzip_uncompress() ?? "".bytes
+  c.expect(rle_u == rle_raw && rle_gz.size < 40, "fast gzip RLE d=1 mlen=258 roundtrip")
+
+  // Exact 32768 and 32769 window distance boundaries + 9-bit literals (144..255)
+  wb = Buf.new(33000)
+  wb.push_str("WINBOUNDARY12345")
+  for i in 0..32752 {
+    wb.push_byte(144 + (i % 112))
+  }
+  wb.push_str("WINBOUNDARY12345")
+  wb.push_byte(255)
+  wb.push_str("WINBOUNDARY12345")
+  wraw = wb.to_bytes()
+  wgz = wraw.gzip_compress_fast() ?? "".bytes
+  wu = wgz.gzip_uncompress() ?? "".bytes
+  c.expect(wu == wraw, "fast gzip 32768/32769 window and 9-bit literals roundtrip")
+}
+
 fn main: Int {
   if list_only() {
     return 0
@@ -298,5 +374,6 @@ fn main: Int {
   test_std_zlib(c)
   claimed_length_cases(c)
   rfc_edge_cases(c)
+  fast_gzip_cases(c)
   c.finish()
 }

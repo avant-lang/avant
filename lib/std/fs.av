@@ -21,6 +21,7 @@ lib fs_sys {
   fun avant_sys_delete(path: String): Int
   fun avant_sys_rename(from: String, to: String): Int
   fun avant_sys_size(path: String): Int
+  fun avant_sys_mtime_ns(path: String): Int
   fun avant_sys_walk(path: String): Array(String)?
   fun avant_sys_more_errno: Int
   fun avant_sys_rmdir(path: String): Int
@@ -144,6 +145,15 @@ pub fn size(path: String): Int | IoError {
     return IoError.new("stat", path, fs_sys.avant_sys_more_errno())
   }
   n
+}
+
+// Last modification time as nanoseconds since the Unix epoch.
+pub fn mtime_ns(path: String): Int | IoError {
+  ns = fs_sys.avant_sys_mtime_ns(path)
+  if ns < 0 && fs_sys.avant_sys_more_errno() != 0 {
+    return IoError.new("stat", path, fs_sys.avant_sys_more_errno())
+  }
+  ns
 }
 
 // Removes a file (not a directory): nothing on success, else what failed.

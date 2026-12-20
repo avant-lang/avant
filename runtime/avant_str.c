@@ -512,6 +512,35 @@ static char *int_text(char *end, int64_t n) {
 }
 
 int avant_fmt_int_text(char *out, int64_t n) {
+  if ((uint64_t)n < 10000u) {
+    uint32_t u = (uint32_t)n;
+    if (u < 10u) {
+      out[0] = (char)('0' + u);
+      return 1;
+    }
+    if (u < 100u) {
+      const char *d = avant_fmt_d2 + u * 2u;
+      out[0] = d[0];
+      out[1] = d[1];
+      return 2;
+    }
+    if (u < 1000u) {
+      uint32_t hi = u / 100u;
+      const char *d = avant_fmt_d2 + (u - hi * 100u) * 2u;
+      out[0] = (char)('0' + hi);
+      out[1] = d[0];
+      out[2] = d[1];
+      return 3;
+    }
+    uint32_t hi = u / 100u;
+    const char *d0 = avant_fmt_d2 + hi * 2u;
+    const char *d1 = avant_fmt_d2 + (u - hi * 100u) * 2u;
+    out[0] = d0[0];
+    out[1] = d0[1];
+    out[2] = d1[0];
+    out[3] = d1[1];
+    return 4;
+  }
   char buf[24];
   char *o = int_text(buf + sizeof(buf), n);
   int k = (int)(buf + sizeof(buf) - o);

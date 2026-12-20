@@ -861,15 +861,19 @@ static void write_response(Conn *conn, struct us_socket_t *s, int32_t status,
                            const char *ctype, size_t ctype_len,
                            const char *head, const char *body, size_t body_len,
                            const char *conn_header, int is_head) {
-  size_t head_len = head ? strlen(head) : 0;
+  size_t head_len = (head && head[0]) ? strlen(head) : 0;
   char prefix[4096];
   size_t n = 0;
-  const char *reason = reason_phrase(status);
-  n += put_str(prefix + n, "HTTP/1.1 ", 9);
-  n += put_u32(prefix + n, (uint32_t)status);
-  prefix[n++] = ' ';
-  n += put_str(prefix + n, reason, strlen(reason));
-  n += put_str(prefix + n, "\r\n", 2);
+  if (__builtin_expect(status == 200, 1)) {
+    n += put_str(prefix, "HTTP/1.1 200 OK\r\n", 17);
+  } else {
+    const char *reason = reason_phrase(status);
+    n += put_str(prefix + n, "HTTP/1.1 ", 9);
+    n += put_u32(prefix + n, (uint32_t)status);
+    prefix[n++] = ' ';
+    n += put_str(prefix + n, reason, strlen(reason));
+    n += put_str(prefix + n, "\r\n", 2);
+  }
   if (ctype_len > 0) {
     if (n + ctype_len + head_len + 80 >= sizeof(prefix)) {
       n = sizeof(prefix);
@@ -1160,6 +1164,30 @@ char *avant_http_req_headers_now(avant_int seq) {
     t_dispatch_hs = hs;
   }
   return t_dispatch_hs;
+}
+
+/* Direct single-header lookup on the active dispatch without packing all
+ * request headers into a GC Bytes blob. Sets status 0 on match, 1 when absent,
+ * and 2 when the handler has already returned (caller raises the standard trap). */
+/* gc-lint: holds nothing (t_dispatch->headers points into the C connection
+ * buffer; name is not read after make_string). */
+char *avant_http_req_header_now(avant_int seq, const char *name) {
+  AvantHttpReq *req = t_dispatch;
+  size_t name_len;
+  size_t i;
+  set_status(0);
+  if (!req || req->seq != seq) {
+    set_status(2);
+    return avant_str_empty();
+  }
+  name_len = avant_str_n(name);
+  for (i = 0; i < req->num_headers; i++) {
+    if (ascii_ieq(req->headers[i].name, req->headers[i].name_len, name, name_len)) {
+      return make_string(req->headers[i].value, req->headers[i].value_len);
+    }
+  }
+  set_status(1);
+  return avant_str_empty();
 }
 
 /* The text of a received request's peer (the address after its packed
