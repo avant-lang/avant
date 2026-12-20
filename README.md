@@ -4953,6 +4953,7 @@ fn main {
 | Call | Parameters | Result | Errors | Note |
 | --- | --- | --- | --- | --- |
 | `json.Json.object`, `json.Json.array` | — | a `JsonBuilder` | — | start a `JsonBuilder` with an object, an array open (not `obj` and `arr`: those read a parsed value) |
+| `json.JsonBuilder.new(cap: 0, dst: nil)` | optional `cap: Int`, `dst: Buf?` | a `JsonBuilder` | — | starts an empty builder with an optional initial capacity or caller `Buf` |
 | `json.JsonBuilder.into(buf)` | `buf: Buf` | a `JsonBuilder` | — | starts one that writes into your `Buf` |
 | `set(name, v)` | `name: String`, `v` (below) | the builder | — | a member of the open object; `set(name, nil)` writes `null` |
 | `add(v)` | `v` (below) | the builder | — | an element of the open array; `add(nil)` writes `null` |

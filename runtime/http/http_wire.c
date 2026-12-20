@@ -592,3 +592,104 @@ char *avant_http_header_value_at(const char *data, avant_int index) {
                      words[1 + (uint32_t)index * 4 + 3]);
 }
 
+/* Direct single-parameter lookup on a raw query string: avoids packing all
+ * parameters into a GC Bytes blob when only one parameter is requested.
+ * Matches Params.parse + Params.get semantics identically (exact decoded key
+ * match, first occurrence, '+' -> space, '%XX' + UTF-8 replacement).
+ * Sets status 0 on match, status 1 when absent. */
+/* gc-lint: holds nothing (decoded value is copied into C stack/heap memory
+ * before make_string, and neither query nor name is touched after). */
+char *avant_http_param_get(const char *query, const char *name) {
+  size_t qlen = avant_str_n(query);
+  size_t nlen = avant_str_n(name);
+  size_t i = 0;
+  set_status(0);
+  if (!query || qlen == 0) {
+    set_status(1);
+    return avant_str_empty();
+  }
+  while (i < qlen) {
+    size_t start = i;
+    size_t eq = qlen;
+    size_t klen, vlen;
+    const char *kp, *vp;
+    int key_plain = 1;
+    int matched = 0;
+    while (i < qlen && query[i] != '&') {
+      if (query[i] == '=' && eq == qlen) {
+        eq = i;
+      }
+      i++;
+    }
+    if (i == start) {
+      i++;
+      continue;
+    }
+    kp = query + start;
+    klen = (eq < i) ? (eq - start) : (i - start);
+    for (size_t j = 0; j < klen; j++) {
+      unsigned char c = (unsigned char)kp[j];
+      if (c == '%' || c == '+' || c >= 0x80) {
+        key_plain = 0;
+        break;
+      }
+    }
+    if (key_plain) {
+      matched = (klen == nlen && (nlen == 0 || memcmp(kp, name, nlen) == 0));
+    } else {
+      char kstk[256];
+      size_t need = 3 * klen + 1;
+      char *kbuf = need <= sizeof kstk ? kstk : (char *)malloc(need);
+      if (!kbuf) {
+        avant_trap_text("out of memory decoding query parameter");
+      }
+      size_t kdlen = pct_decode(kp, klen, kbuf, 1);
+      matched = (kdlen == nlen && (nlen == 0 || memcmp(kbuf, name, nlen) == 0));
+      if (kbuf != kstk) {
+        free(kbuf);
+      }
+    }
+    if (matched) {
+      if (eq >= i) {
+        return avant_str_empty();
+      }
+      vp = query + eq + 1;
+      vlen = i - (eq + 1);
+      if (vlen == 0) {
+        return avant_str_empty();
+      }
+      char vstk[256];
+      if (vlen <= sizeof vstk) {
+        int vplain = 1;
+        for (size_t j = 0; j < vlen; j++) {
+          unsigned char c = (unsigned char)vp[j];
+          if (c == '%' || c == '+' || c >= 0x80) {
+            vplain = 0;
+            break;
+          }
+          vstk[j] = (char)c;
+        }
+        if (vplain) {
+          return make_string(vstk, vlen);
+        }
+      }
+      size_t vneed = 3 * vlen + 1;
+      char *vbuf = vneed <= sizeof vstk ? vstk : (char *)malloc(vneed);
+      if (!vbuf) {
+        avant_trap_text("out of memory decoding query parameter");
+      }
+      size_t vdlen = pct_decode(vp, vlen, vbuf, 1);
+      char *out = make_string(vbuf, vdlen);
+      if (vbuf != vstk) {
+        free(vbuf);
+      }
+      return out;
+    }
+    if (i < qlen) {
+      i++;
+    }
+  }
+  set_status(1);
+  return avant_str_empty();
+}
+

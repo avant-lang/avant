@@ -1645,9 +1645,9 @@ typedef struct GcHeap {
 
   /* avant_gc_los.c. Dead young large buffers kept for page-run reuse: up to
    * LOS_SPARE_SINGLE_MAX (2, 1 MiB) when single-threaded, scaling up to
-   * min(nt * 2, LOS_SPARE_MAX) (4 MiB) when multi-threaded. Their pages stay
+   * min(nt * 8, LOS_SPARE_MAX) (4 MiB) when multi-threaded. Their pages stay
    * allocated, start bits clear (no lookup finds them). */
-#define LOS_SPARE_MAX 32
+#define LOS_SPARE_MAX 64
 #define LOS_SPARE_SINGLE_MAX 2
 #define LOS_SPARE_BUDGET (1024u * 1024u)
 #define LOS_SPARE_MT_BUDGET_MAX (4u * 1024u * 1024u)

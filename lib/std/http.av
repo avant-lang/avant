@@ -15,9 +15,11 @@ lib httpc {
   fun avant_http_route_add(srv: Ptr(Void), method: String, path: String)
   fun avant_http_req_body(req: Ptr(Void)): Bytes
   fun avant_http_req_headers_now(seq: Int): Bytes
+  fun avant_http_req_header_now(seq: Int, name: String): String
   fun avant_http_headers_peer(data: Bytes): String
   fun avant_http_headers_pack(block: String): Bytes
   fun avant_http_params_pack(text: String): Bytes
+  fun avant_http_param_get(query: String, name: String): String
   fun avant_http_decode_component(text: String): String
   fun avant_http_param_has(data: Bytes, name: String): Int
   fun avant_http_param_at(data: Bytes, name: String, index: Int): String
@@ -289,7 +291,18 @@ pub struct Request {
   // The first value of the header `name` (in any case), nil when the
   // request has none.
   pub fn header(name: String): String? {
-    self.header_set("header(name)").get(name)
+    if self.seq == 0 {
+      return self.hs.get(name)
+    }
+    v = httpc.avant_http_req_header_now(self.seq, name)
+    st = httpc.avant_http_take_status()
+    if st == 0 {
+      return v
+    }
+    if st == 2 {
+      panic("http.Request.header(name) after the request's handler returned: a received request's headers and peer are read while its handler runs (the connection's buffer then holds the next requests); a request handed to a task takes them first (req.headers(), req.peer())")
+    }
+    nil
   }
 
   pub fn headers: Headers {
@@ -318,7 +331,14 @@ pub struct Request {
   // The first decoded value of the query parameter `name`, nil when the
   // query has none.
   pub fn param(name: String): String? {
-    self.params().get(name)
+    if q = self.raw_query {
+      v = httpc.avant_http_param_get(q, name)
+      if httpc.avant_http_take_status() != 0 {
+        return nil
+      }
+      return v
+    }
+    nil
   }
 
   pub fn body: Bytes {

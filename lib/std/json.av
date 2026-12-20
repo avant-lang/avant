@@ -1480,13 +1480,62 @@ fn j_first_esc_avx2(b: Bytes, start: Int, n: Int): Int {
 }
 
 fn builder_escape(buf: Buf, s: String) {
-  b = s.bytes
-  n = b.size
+  n = s.size
   buf.push_byte(34)
-  use_avx2 = n >= 32 && simd.cpu_has_avx2()
+  if n == 0 {
+    buf.push_byte(34)
+    return
+  }
+  if n < 32 {
+    first = n
+    i = 0
+    while i < n {
+      c = s[i]
+      if c == 34 || c == 92 || c < 32 {
+        first = i
+        break
+      }
+      i = i &+ 1
+    }
+    if first == n {
+      buf.push_str(s)
+      buf.push_byte(34)
+      return
+    }
+    b = s.bytes
+    run = 0
+    k = first
+    while k < n {
+      if k > run { buf.push_slice(b, run, k) }
+      c = b[k]
+      buf.push_byte(92)
+      if c == 34 || c == 92 {
+        buf.push_byte(c)
+      } else if c == 10 {
+        buf.push_byte(110)
+      } else if c == 13 {
+        buf.push_byte(114)
+      } else if c == 9 {
+        buf.push_byte(116)
+      } else {
+        buf.push_byte(117)
+        buf.push_byte(48)
+        buf.push_byte(48)
+        buf.push_byte(j_hex_digits[c >> 4])
+        buf.push_byte(j_hex_digits[c & 15])
+      }
+      run = k &+ 1
+      k = j_first_esc_scalar(b, run, n)
+    }
+    if n > run { buf.push_slice(b, run, n) }
+    buf.push_byte(34)
+    return
+  }
+  b = s.bytes
+  use_avx2 = simd.cpu_has_avx2()
   first = if use_avx2 { j_first_esc_avx2(b, 0, n) } else { j_first_esc_scalar(b, 0, n) }
   if first == n {
-    if n > 0 { buf.push_str(s) }
+    buf.push_str(s)
     buf.push_byte(34)
     return
   }
@@ -1599,32 +1648,96 @@ fn j_write_node(src: String, tape: Array(Int), root_idx: Int, dst: Buf) {
 }
 
 pub class JsonBuilder {
-  buf: Buf = Buf.new()
-  stack: Array(Int) = []
-  counts: Array(Int) = []
+  buf: Buf
+  depth: Int = 0
+  // Bit `i` (0..63): 1 = object, 0 = array; non_empty bit `i`: 1 = has >= 1 element.
+  kinds: UInt64 = 0u64
+  non_empty: UInt64 = 0u64
+  extra_kinds: Array(Int)? = nil
+  extra_non_empty: Array(Bool)? = nil
   pending: Bool = false
   root_done: Bool = false
 
+  pub fn initialize(cap: Int = 0, dst: Buf? = nil) {
+    self.buf = if d = dst { d } else if cap > 0 { Buf.new(cap) } else { Buf.new() }
+  }
+
   pub fn self.into(dst: Buf): JsonBuilder {
-    b = JsonBuilder.new()
-    b.buf = dst
-    b
+    JsonBuilder.new(dst: dst)
+  }
+
+  fn top_is_obj: Bool {
+    d = self.depth - 1
+    if d < 64 {
+      ((self.kinds >> d.wrap_u64()) & 1u64) != 0u64
+    } else if ek = self.extra_kinds {
+      ek[d - 64] == 1
+    } else {
+      false
+    }
+  }
+
+  fn top_has_elem: Bool {
+    d = self.depth - 1
+    if d < 64 {
+      ((self.non_empty >> d.wrap_u64()) & 1u64) != 0u64
+    } else if en = self.extra_non_empty {
+      en[d - 64]
+    } else {
+      false
+    }
+  }
+
+  fn mark_top_non_empty {
+    d = self.depth - 1
+    if d < 64 {
+      self.non_empty = self.non_empty | (1u64 << d.wrap_u64())
+    } else if en = self.extra_non_empty {
+      en[d - 64] = true
+    }
+  }
+
+  fn push_frame(is_obj: Bool) {
+    d = self.depth
+    if d < 64 {
+      bit = 1u64 << d.wrap_u64()
+      if is_obj {
+        self.kinds = self.kinds | bit
+      } else {
+        self.kinds = self.kinds & ~bit
+      }
+      self.non_empty = self.non_empty & ~bit
+    } else {
+      ek = if existing = self.extra_kinds { existing } else {
+        arr: Array(Int) = []
+        self.extra_kinds = arr
+        arr
+      }
+      en = if existing = self.extra_non_empty { existing } else {
+        arr: Array(Bool) = []
+        self.extra_non_empty = arr
+        arr
+      }
+      ek.push(if is_obj { 1 } else { 0 })
+      en.push(false)
+    }
+    self.depth = d + 1
   }
 
   fn before_value {
-    if self.stack.size == 0 {
+    if self.depth == 0 {
       if self.root_done {
         panic("json.JsonBuilder: root value already written")
       }
       self.root_done = true
       return
     }
-    top = self.stack[self.stack.size - 1]
-    if top == JsonKind.arr.to_i() {
-      if self.counts[self.counts.size - 1] > 0 {
-        self.buf.push_str(",")
+    if !self.top_is_obj() {
+      if self.top_has_elem() {
+        self.buf.push_byte(44)
+      } else {
+        self.mark_top_non_empty()
       }
-      self.counts[self.counts.size - 1] = self.counts[self.counts.size - 1] + 1
     } else {
       if !self.pending {
         panic("json.JsonBuilder: value inside object requires a key")
@@ -1635,22 +1748,20 @@ pub class JsonBuilder {
 
   pub fn obj: JsonBuilder {
     self.before_value()
-    self.buf.push_str("{")
-    self.stack.push(JsonKind.obj.to_i())
-    self.counts.push(0)
+    self.buf.push_byte(123)
+    self.push_frame(true)
     self
   }
 
   pub fn arr: JsonBuilder {
     self.before_value()
-    self.buf.push_str("[")
-    self.stack.push(JsonKind.arr.to_i())
-    self.counts.push(0)
+    self.buf.push_byte(91)
+    self.push_frame(false)
     self
   }
 
   pub fn end: JsonBuilder {
-    if self.stack.size == 0 {
+    if self.depth == 0 {
       panic("json.JsonBuilder.end: nothing open")
       return self
     }
@@ -1658,19 +1769,18 @@ pub class JsonBuilder {
       panic("json.JsonBuilder.end: object key is missing its value")
       return self
     }
-    top = self.stack[self.stack.size - 1]
-    self.stack.pop()
-    self.counts.pop()
-    if top == JsonKind.obj.to_i() {
-      self.buf.push_str("}")
-    } else {
-      self.buf.push_str("]")
+    is_obj = self.top_is_obj()
+    self.depth = self.depth - 1
+    if self.depth >= 64 {
+      if ek = self.extra_kinds { ek.pop() }
+      if en = self.extra_non_empty { en.pop() }
     }
+    self.buf.push_byte(if is_obj { 125 } else { 93 })
     self
   }
 
   pub fn key(name: String): JsonBuilder {
-    if self.stack.size == 0 || self.stack[self.stack.size - 1] != JsonKind.obj.to_i() {
+    if self.depth == 0 || !self.top_is_obj() {
       panic("json.JsonBuilder.key: not inside an object")
       return self
     }
@@ -1678,12 +1788,13 @@ pub class JsonBuilder {
       panic("json.JsonBuilder.key: previous key is missing its value")
       return self
     }
-    if self.counts[self.counts.size - 1] > 0 {
-      self.buf.push_str(",")
+    if self.top_has_elem() {
+      self.buf.push_byte(44)
+    } else {
+      self.mark_top_non_empty()
     }
-    self.counts[self.counts.size - 1] = self.counts[self.counts.size - 1] + 1
     builder_escape(self.buf, name)
-    self.buf.push_str(":")
+    self.buf.push_byte(58)
     self.pending = true
     self
   }
@@ -1699,13 +1810,28 @@ pub class JsonBuilder {
   }
 
   pub fn set(name: String, v: T): JsonBuilder {
-    key(name)
-    value(v)
+    if self.depth == 0 || !self.top_is_obj() {
+      panic("json.JsonBuilder.key: not inside an object")
+      return self
+    }
+    if self.pending {
+      panic("json.JsonBuilder.key: previous key is missing its value")
+      return self
+    }
+    if self.top_has_elem() {
+      self.buf.push_byte(44)
+    } else {
+      self.mark_top_non_empty()
+    }
+    builder_escape(self.buf, name)
+    self.buf.push_byte(58)
+    encode_into(self.buf, v)
+    self
   }
 
   pub fn to_s: String {
-    if self.stack.size > 0 {
-      panic("json.JsonBuilder.to_s: ${self.stack.size} containers still open")
+    if self.depth > 0 {
+      panic("json.JsonBuilder.to_s: ${self.depth} containers still open")
     }
     self.buf.to_s()
   }

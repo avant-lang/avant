@@ -887,6 +887,52 @@ fn test_json_swar_and_keys(c: Checks) {
   }
 }
 
+fn test_builder_bitmask_and_escapes(c: Checks) {
+  // Depth > 64 exercises extra_kinds / extra_non_empty overflow past the 64-bit fast path
+  jb = json.JsonBuilder.new(cap: 1024)
+  for i in 0..70 {
+    if i % 2 == 0 {
+      _ = jb.obj().key("n")
+    } else {
+      _ = jb.arr()
+    }
+  }
+  _ = jb.add(42)
+  for _i in 0..70 {
+    _ = _i
+    _ = jb.end()
+  }
+  deep = jb.to_s()
+  if d = json.Json.parse(deep, max_depth: 128) {
+    c.expect(d.is_obj(), "JsonBuilder depth 70 parses as valid JSON")
+  } else {
+    c.expect(false, "JsonBuilder depth 70 parses as valid JSON")
+  }
+
+  // Short-string (<32 byte) escape fast path vs slow path and fused set()
+  buf = Buf.new(128)
+  jb2 = json.JsonBuilder.into(buf)
+  _ = jb2.obj()
+    .set("plain", "hello")
+    .set("empty", "")
+    .set("esc", "a\"b\\c\nd\re\tf\x01")
+    .set("n", 9999)
+    .set("n2", 10000)
+    .set("neg", -42)
+    .end()
+  s2 = jb2.to_s()
+  if d2 = json.Json.parse(s2) {
+    c.eq_str(d2.str("plain") ?? "", "hello", "JsonBuilder short plain string")
+    c.eq_str(d2.str("empty") ?? "x", "", "JsonBuilder empty string")
+    c.eq_str(d2.str("esc") ?? "", "a\"b\\c\nd\re\tf\x01", "JsonBuilder short escaped string")
+    c.eq_int(d2.int("n") ?? -1, 9999, "JsonBuilder int 9999")
+    c.eq_int(d2.int("n2") ?? -1, 10000, "JsonBuilder int 10000")
+    c.eq_int(d2.int("neg") ?? 0, -42, "JsonBuilder negative int -42")
+  } else {
+    c.expect(false, "JsonBuilder fused set doc parses")
+  }
+}
+
 fn main: Int {
   if list_only() {
     return 0
@@ -905,5 +951,6 @@ fn main: Int {
   test_json_pool(c)
   test_json_rfc_edges(c)
   test_json_swar_and_keys(c)
+  test_builder_bitmask_and_escapes(c)
   c.finish()
 }

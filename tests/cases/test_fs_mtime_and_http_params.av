@@ -95,5 +95,35 @@ fn main {
     nil
   })
 
+  t.test("http.Request.param direct lookup matches Params.get across ASCII, UTF-8, heap, and edge cases", () {
+    r1 = http.Request.build("GET", "/x?a=13&b=42&msg=hello+world&city=S%C3%A3o+Paulo&k&dup=1&dup=2&=emptyk")
+    t.check((r1.param("a") ?? "") == "13" && (r1.param("b") ?? "") == "42", "Request.param plain ASCII")
+    t.check((r1.param("msg") ?? "") == "hello world", "Request.param plus decoding")
+    t.check((r1.param("city") ?? "") == "São Paulo", "Request.param UTF-8 percent decoding")
+    t.check((r1.param("k") ?? "x") == "", "Request.param bare key returns empty string")
+    t.check((r1.param("dup") ?? "") == "1", "Request.param returns first duplicate")
+    t.check((r1.param("") ?? "") == "emptyk", "Request.param empty key")
+    t.check(if _ = r1.param("missing") { false } else { true }, "Request.param missing returns nil")
+
+    r_noq = http.Request.build("GET", "/noquery")
+    t.check(if _ = r_noq.param("a") { false } else { true }, "Request.param without query returns nil")
+
+    // Oversized >256-byte key and value exercise heap fallback in avant_http_param_get
+    bigk = Buf.new(300)
+    bigv = Buf.new(300)
+    for _i in 0..270 {
+      _ = _i
+      bigk.push_byte(107)
+      bigv.push_byte(118)
+    }
+    ks = bigk.to_s()
+    vs = bigv.to_s()
+    r_big = http.Request.build("GET", "/big?${ks}=${vs}")
+    t.check((r_big.param(ks) ?? "") == vs, "Request.param >256-byte key/value heap fallback")
+    r_big_enc = http.Request.build("GET", "/big?${ks}+1=${vs}%21")
+    t.check((r_big_enc.param("${ks} 1") ?? "") == "${vs}!", "Request.param >256-byte encoded key/value heap fallback")
+    nil
+  })
+
   t.finish()
 }

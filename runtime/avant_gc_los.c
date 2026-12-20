@@ -396,7 +396,7 @@ void gc_release_large(AvantHeader *h) {
       nt++;
     }
     if (nt > 1) {
-      spare_max = nt * 2;
+      spare_max = nt * 8;
       if (spare_max > LOS_SPARE_MAX) {
         spare_max = LOS_SPARE_MAX;
       }
@@ -722,14 +722,27 @@ static void trim_run(AvantHeader *h, size_t new_size) {
  * (a large object never moves, so PAYLOAD stays valid if the lock wait
  * lets another thread collect). Hidden. */
 __attribute__((visibility("hidden"))) int avant_gc_large_trim(void *payload, uint64_t new_size) {
-  /* It lowers the young budget's held bytes: the inline path's are
-   * counted first (gc_alloc_sync). */
-  gc_alloc_sync();
   AvantHeader *h;
   int done = 0;
   if (!payload || new_size < SCALAR_LOS_MIN) {
     return 0;
   }
+  /* Same-page-count shrink of a live young Bytes object changes no chunk
+   * bitmaps or heap accounting; update h->size without taking gc_heap.world
+   * (skipped under AVANT_GC_STRESS so the stress point still runs). */
+  if (__builtin_expect(!gc_heap.set.stress, 1)) {
+    h = (AvantHeader *)payload - 1;
+    if ((h->flags & (AVANT_FLAG_HEAP | AVANT_FLAG_LARGE | AVANT_FLAG_PINNED | AVANT_FLAG_YOUNG)) ==
+            (AVANT_FLAG_HEAP | AVANT_FLAG_LARGE | AVANT_FLAG_YOUNG) &&
+        h->type_id == AVANT_TYPE_BYTES && new_size <= (uint64_t)h->size &&
+        run_pages((size_t)new_size) == run_pages((size_t)h->size)) {
+      h->size = (uint32_t)new_size;
+      return 1;
+    }
+  }
+  /* It lowers the young budget's held bytes: the inline path's are
+   * counted first (gc_alloc_sync). */
+  gc_alloc_sync();
   gc_lock(&gc_heap.world);
   /* Under AVANT_GC_STRESS=1 the lock's wait collects once: another
    * thread may collect while this one waits for the lock (gc_lock waits

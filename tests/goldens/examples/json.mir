@@ -8,7 +8,7 @@ layout %std.json.JsonValue = class { 0 kind: u8, 1 int_val: i64, 2 f64_val: f64,
 layout %std.json.JsonOrd = class { 0 cur: i64, 1 end: i64, 2 obj: i64 }  size 24 align 8 id 3
 layout %std.json.JsonIter = class { 0 cur: i64, 1 left: i64, 2 tape: ref %Array(Int), 3 src: ref str }  size 32 align 8 id 4
 layout %std.json.JsonMembers = class { 0 cur: i64, 1 left: i64, 2 tape: ref %Array(Int), 3 src: ref str }  size 32 align 8 id 5
-layout %std.json.JsonBuilder = class { 0 buf: ref %Buf, 1 stack: ref %Array(Int), 2 counts: ref %Array(Int), 3 pending: bool, 4 root_done: bool }  size 32 align 8 id 6
+layout %std.json.JsonBuilder = class { 0 buf: ref %Buf, 1 depth: i64, 2 kinds: u64, 3 non_empty: u64, 4 extra_kinds: ref %Array(Int), 5 extra_non_empty: ref %Array(Bool), 6 pending: bool, 7 root_done: bool }  size 56 align 8 id 6
 layout %(Nil|Int) = union { 0 tag: i32, 1 m0: i64 }  size 16 align 8
 layout %elems(std.json.JsonValue) = elems { 0: ref %std.json.JsonValue }  size 8 align 8 id 65535
 layout %Array(std.json.JsonValue) = array { 0 data: ref %elems(std.json.JsonValue), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
@@ -17,6 +17,8 @@ layout %elems(Int) = elems { 0: i64 }  size 8 align 8
 layout %Array(Int) = array { 0 data: ref %elems(Int), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
 layout %elems(u8) = elems { 0: u8 }  size 1 align 1
 layout %Buf = buf { 0 data: ref %elems(u8), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1021
+layout %elems(Bool) = elems { 0: bool }  size 1 align 1
+layout %Array(Bool) = array { 0 data: ref %elems(Bool), 1 size: i32, 2 cap: i32 }  size 16 align 8 id 1022
 layout %std.simd.U8x16 = struct { 0 lo: u64, 1 hi: u64 }  size 16 align 8
 layout %std.simd.U8x32 = struct { 0 w0: u64, 1 w1: u64, 2 w2: u64, 3 w3: u64 }  size 32 align 8
 layout %(Nil|Float64) = union { 0 tag: i32, 1 m0: f64 }  size 16 align 8
@@ -53,24 +55,24 @@ const str.21 = ": "
 const str.22 = "JSON document of "
 const str.23 = " values is over max_entries "
 const str.24 = "json.JsonBuilder: root value already written"
-const str.25 = ","
-const str.26 = "json.JsonBuilder: value inside object requires a key"
-const str.27 = "{"
-const str.28 = "["
-const str.29 = "json.JsonBuilder.end: nothing open"
-const str.30 = "json.JsonBuilder.end: object key is missing its value"
-const str.31 = "}"
-const str.32 = "]"
-const str.33 = "json.JsonBuilder.key: not inside an object"
-const str.34 = "json.JsonBuilder.key: previous key is missing its value"
-const str.35 = ":"
-const str.36 = "json.JsonBuilder.to_s: "
-const str.37 = " containers still open"
-const str.38 = "the constant j_hex_digits (lib/std/json.av:81:7)"
-const str.39 = "0123456789abcdef"
-const str.40 = ""
-const str.41 = "null"
-const str.42 = "lib/std/json.av:1849:7"
+const str.25 = "json.JsonBuilder: value inside object requires a key"
+const str.26 = "json.JsonBuilder.end: nothing open"
+const str.27 = "json.JsonBuilder.end: object key is missing its value"
+const str.28 = "json.JsonBuilder.key: not inside an object"
+const str.29 = "json.JsonBuilder.key: previous key is missing its value"
+const str.30 = "json.JsonBuilder.to_s: "
+const str.31 = " containers still open"
+const str.32 = "the constant j_hex_digits (lib/std/json.av:81:7)"
+const str.33 = "0123456789abcdef"
+const str.34 = ""
+const str.35 = "null"
+const str.36 = "["
+const str.37 = "lib/std/json.av:1975:7"
+const str.38 = ","
+const str.39 = "]"
+const str.40 = "{"
+const str.41 = ":"
+const str.42 = "}"
 const str.43 = "JsonKind"
 const str.44 = "json.encode: "
 const str.45 = " is not a JSON number; write null or a string for it"
@@ -88,13 +90,14 @@ typemap 2 %std.json.JsonValue stride 0 bits [0x68]
 typemap 3 %std.json.JsonOrd stride 0 bits [0x0]
 typemap 4 %std.json.JsonIter stride 0 bits [0xc]
 typemap 5 %std.json.JsonMembers stride 0 bits [0xc]
-typemap 6 %std.json.JsonBuilder stride 0 bits [0x7]
+typemap 6 %std.json.JsonBuilder stride 0 bits [0x31]
 
 extern __avant_type_maps() -> void never
 extern avant_alloc(u64, u32) -> ref collects alloc
 extern avant_array_pop_slot(ref, u64) -> addr collects
 extern avant_array_push_i64(ref, i64) -> void collects
 extern avant_array_push_ptr(ref, ref, u32) -> void collects
+extern avant_array_push_slot(ref, u64, u32) -> addr collects
 extern avant_array_reserve(ref, i64, u64, u32) -> void collects
 extern avant_array_walk_begin(ptr, ref str) -> void never
 extern avant_array_walk_end(ptr) -> void never
@@ -8710,7 +8713,7 @@ bb149:
   goto bb114   @1165:5
 }
 
-fn av.std.json/parse_limit(_1: ref str, _2: i64) -> i64 frame @lib/std/json.av:1714:1 {
+fn av.std.json/parse_limit(_1: ref str, _2: i64) -> i64 frame @lib/std/json.av:1840:1 {
   let _0: i64
   let _1 (name): ref str slot
   let _2 (n): i64
@@ -8720,26 +8723,26 @@ fn av.std.json/parse_limit(_1: ref str, _2: i64) -> i64 frame @lib/std/json.av:1
   let _6: ref str
 
 bb0:
-  _4 = zero   @1714:1
-  _5 = zero   @1714:1
-  gc.enter   @1714:1
-  gc.roots _1, _4, _5   @1714:1
-  _3 = lt copy _2, const i64 1   @1715:8
-  branch copy _3, bb1, bb2   @1715:3
+  _4 = zero   @1840:1
+  _5 = zero   @1840:1
+  gc.enter   @1840:1
+  gc.roots _1, _4, _5   @1840:1
+  _3 = lt copy _2, const i64 1   @1841:8
+  branch copy _3, bb1, bb2   @1841:3
 
 bb1:
-  _4 = call avant_str_from_int(copy _2) collects   @1716:39
-  _5 = call avant_str_concat4(const str.3, copy _1, const str.4, copy _4) collects   @1716:11
-  _1 = zero   @1716:11
-  _4 = zero   @1716:11
-  _6 = call avant_str_concat(copy _5, const str.5) collects   @1716:11
-  call avant_trap_expect(copy _6) nocollect   @1716:5
-  unreachable   @1716:5
+  _4 = call avant_str_from_int(copy _2) collects   @1842:39
+  _5 = call avant_str_concat4(const str.3, copy _1, const str.4, copy _4) collects   @1842:11
+  _1 = zero   @1842:11
+  _4 = zero   @1842:11
+  _6 = call avant_str_concat(copy _5, const str.5) collects   @1842:11
+  call avant_trap_expect(copy _6) nocollect   @1842:5
+  unreachable   @1842:5
 
 bb2:
-  _0 = copy _2   @1718:3
-  gc.leave   @1718:3
-  return   @1718:3
+  _0 = copy _2   @1844:3
+  gc.leave   @1844:3
+  return   @1844:3
 }
 
 fn main(_1: i32, _2: ptr) -> i32 frame extern @json.av:3:1 {
@@ -9271,10 +9274,10 @@ fn av.json/__consts() -> void leaf @lib/std/json.av:81:7 {
   let _1: addr ref str
 
 bb0:
-  call avant_const_begin(const str.38) nocollect   @81:7
+  call avant_const_begin(const str.32) nocollect   @81:7
   _1 = const global av.const.std.json.j_hex_digits   @81:7
   barrier_at copy _1   @81:7
-  (*_1) = const str.39   @81:7
+  (*_1) = const str.33   @81:7
   call avant_const_ready(const global av.const.std.json.j_hex_digits, const u64 1) nocollect   @81:7
   call avant_const_end() nocollect   @81:7
   return   @81:7

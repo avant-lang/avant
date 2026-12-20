@@ -380,6 +380,12 @@ void avant_buf_push_float(void *buf, double v) {
 
 /* gc-lint: holds nothing (tmp is C memory; the append is the last statement). */
 void avant_buf_push_fmt_i(void *buf, avant_int n) {
+  AvantBuf *b = (AvantBuf *)buf;
+  if (b && b->data && b->cap - b->size >= 24) {
+    int k = avant_fmt_int_text((char *)b->data + b->size, n);
+    b->size += k;
+    return;
+  }
   char tmp[24];
   int k = avant_fmt_int_text(tmp, n);
   avant_buf_append(buf, tmp, k);
