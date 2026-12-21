@@ -453,6 +453,7 @@ int gc_is_local_pinned(void *payload) {
 }
 
 void gc_local_pins_materialize(void) {
+  pthread_mutex_lock(&gc_heap.threads_mu);
   if (gc_heap.threads) {
     for (ThreadReg *tr = gc_heap.threads; tr; tr = tr->next) {
       GcThread *gt = tr->owner;
@@ -476,9 +477,11 @@ void gc_local_pins_materialize(void) {
       }
     }
   }
+  pthread_mutex_unlock(&gc_heap.threads_mu);
 }
 
 void gc_local_pins_dematerialize(void) {
+  pthread_mutex_lock(&gc_heap.threads_mu);
   if (gc_heap.threads) {
     for (ThreadReg *tr = gc_heap.threads; tr; tr = tr->next) {
       GcThread *gt = tr->owner;
@@ -502,17 +505,23 @@ void gc_local_pins_dematerialize(void) {
       }
     }
   }
+  pthread_mutex_unlock(&gc_heap.threads_mu);
 }
 
 int gc_is_any_thread_local_pinned(void *payload) {
+  int found = 0;
   if (!payload) {
     return 0;
   }
   if (gc_is_local_pinned(payload)) {
     return 1;
   }
+  if (!atomic_load_explicit(&g_avant_shared, memory_order_acquire)) {
+    return 0;
+  }
+  pthread_mutex_lock(&gc_heap.threads_mu);
   if (gc_heap.threads) {
-    for (ThreadReg *tr = gc_heap.threads; tr; tr = tr->next) {
+    for (ThreadReg *tr = gc_heap.threads; tr && !found; tr = tr->next) {
       GcThread *gt = tr->owner;
       if (!gt || gt == &gc_thread) {
         continue;
@@ -520,12 +529,14 @@ int gc_is_any_thread_local_pinned(void *payload) {
       uint32_t n = atomic_load_explicit(&gt->local_pin_n, memory_order_acquire);
       for (uint32_t i = 0; i < n; i++) {
         if (atomic_load_explicit(&gt->local_pins[i], memory_order_relaxed) == payload) {
-          return 1;
+          found = 1;
+          break;
         }
       }
     }
   }
-  return 0;
+  pthread_mutex_unlock(&gc_heap.threads_mu);
+  return found;
 }
 
 int avant_gc_is_pinned(void *payload) {
@@ -547,7 +558,8 @@ int avant_gc_is_pinned(void *payload) {
       break;
     }
   }
-  if (!found && gc_heap.threads) {
+  if (!found) {
+    pthread_mutex_lock(&gc_heap.threads_mu);
     for (ThreadReg *tr = gc_heap.threads; tr && !found; tr = tr->next) {
       GcThread *gt = tr->owner;
       if (!gt) {
@@ -569,6 +581,7 @@ int avant_gc_is_pinned(void *payload) {
         }
       }
     }
+    pthread_mutex_unlock(&gc_heap.threads_mu);
   }
   if (shared) {
     pthread_mutex_unlock(&gc_heap.world);
@@ -691,6 +704,7 @@ avant_int avant_pin_count(void) {
       seen[seen_n++] = p->payload;
     }
   }
+  pthread_mutex_lock(&gc_heap.threads_mu);
   if (gc_heap.threads) {
     for (ThreadReg *tr = gc_heap.threads; tr; tr = tr->next) {
       GcThread *gt = tr->owner;
@@ -729,6 +743,7 @@ avant_int avant_pin_count(void) {
       }
     }
   }
+  pthread_mutex_unlock(&gc_heap.threads_mu);
   pthread_mutex_unlock(&gc_heap.world);
   if (seen != stack_seen) {
     free(seen);

@@ -16,6 +16,7 @@ lib TestC {
   fun free(p: Ptr(Void))
   fun blocking memcmp(a: Bytes, b: Bytes, n: Int): Int32
   fun blocking strlen(s: String): Int
+  fun avant_pin_count: Int
 }
 
 class Box {
@@ -211,6 +212,35 @@ fn main {
     }
 
     _ = process.run("rm", ["-rf", tmp])
+    nil
+  })
+
+  t.test("avant_pin_count is race-free during concurrent spawn thread registration", () {
+    tasks: Array(JoinHandle(Int)) = []
+    for i in 0..8 {
+      idx = i
+      tasks.push(spawn {
+        s = "pin-race-${idx}"
+        acc = 0
+        for _j in 0..200 {
+          acc += TestC.strlen(s)
+        }
+        acc
+      })
+    }
+    reads = 0
+    for _k in 0..200 {
+      if TestC.avant_pin_count() >= 0 {
+        reads += 1
+      }
+    }
+    ok = true
+    for tk in tasks {
+      if (tk.join() ?? 0) <= 0 {
+        ok = false
+      }
+    }
+    t.check(reads == 200 && ok, "avant_pin_count succeeded concurrently with spawn workers")
     nil
   })
 
