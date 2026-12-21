@@ -23,7 +23,8 @@ fn main: Int {
 
     dec_lo = hex.decode("000fabff") else _ { panic("dec_lo") }
     dec_hi = hex.decode("000FABFF") else _ { panic("dec_hi") }
-    t.check(dec_lo == raw && dec_hi == raw, "hex.decode lower and upper")
+    dec_9 = hex.decode("0990") else _ { panic("dec_9") }
+    t.check(dec_lo == raw && dec_hi == raw && dec_9.size == 2 && dec_9[0] == 0x09 && dec_9[1] == 0x90, "hex.decode lower, upper, and digit 9 boundary")
     dec_empty = hex.decode("") else _ { panic("dec_empty") }
     t.check_eq(dec_empty.size, 0, "hex.decode empty")
 
@@ -64,12 +65,16 @@ fn main: Int {
     t.check_eq(path.clean("../a/../b"), "../b", "clean leading ..")
     t.check_eq(path.clean("/a/b/../c/./d"), "/a/c/d", "clean abs")
 
+    t.check(!path.is_abs("") && !path.is_abs("a") && path.is_abs("/"), "is_abs boundaries")
     t.check_eq(path.dirname(""), ".", "dirname empty")
+    t.check_eq(path.dirname("/"), "/", "dirname root")
+    t.check_eq(path.dirname("//a"), "/", "dirname double leading slash")
     t.check_eq(path.dirname("foo"), ".", "dirname bare")
     t.check_eq(path.dirname("/foo/"), "/", "dirname root child trailing slash")
     t.check_eq(path.dirname("/a//b/"), "/a", "dirname collapses slashes")
 
     t.check_eq(path.basename(""), ".", "basename empty")
+    t.check_eq(path.basename("foo"), "foo", "basename bare no slash")
     t.check_eq(path.basename("///"), "/", "basename root slashes")
     t.check_eq(path.basename("/a/b/"), "b", "basename trailing slash")
 

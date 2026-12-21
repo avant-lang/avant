@@ -248,9 +248,66 @@ fn main: Int {
     t.check(root.kind() == msgpack.MsgPackKind.map && root.size() == 6, "Node map kind & size")
     t.check(if k = root.key_at(0) { (k.as_str() ?? "") == "n" } else { false }, "Node key_at")
     t.check(if v = root.val_at(0) { v.is_nil() && v.size() == 0 } else { false }, "Node val_at nil")
+    t.check(if _ = root.key_at(6) { false } else { true }, "Node key_at exact size boundary")
+    t.check(if _ = root.val_at(6) { false } else { true }, "Node val_at exact size boundary")
     t.check(if _ = root.key_at(99) { false } else { true }, "Node key_at oob")
     t.check(if _ = root.val_at(99) { false } else { true }, "Node val_at oob")
     t.check(if _ = root.at(0) { false } else { true }, "Node at on map -> nil")
+
+    // Exact tag boundary tests for peek_kind, read_int, read_u64, read_str/bin/array/map, Node.at/as_u64
+    pk7f = msgpack.unpacker(mk_bytes([0x7f])).peek_kind() else _ { panic("pk7f") }
+    pk80 = msgpack.unpacker(mk_bytes([0x80])).peek_kind() else _ { panic("pk80") }
+    pk8f = msgpack.unpacker(mk_bytes([0x8f])).peek_kind() else _ { panic("pk8f") }
+    pk90 = msgpack.unpacker(mk_bytes([0x90])).peek_kind() else _ { panic("pk90") }
+    pk9f = msgpack.unpacker(mk_bytes([0x9f])).peek_kind() else _ { panic("pk9f") }
+    pka0 = msgpack.unpacker(mk_bytes([0xa0])).peek_kind() else _ { panic("pka0") }
+    pkbf = msgpack.unpacker(mk_bytes([0xbf])).peek_kind() else _ { panic("pkbf") }
+    pke0 = msgpack.unpacker(mk_bytes([0xe0])).peek_kind() else _ { panic("pke0") }
+    t.check(pk7f == msgpack.MsgPackKind.uint && pke0 == msgpack.MsgPackKind.int, "peek 0x7f and 0xe0")
+    t.check(pk80 == msgpack.MsgPackKind.map && pk8f == msgpack.MsgPackKind.map, "peek 0x80 and 0x8f")
+    t.check(pk90 == msgpack.MsgPackKind.array && pk9f == msgpack.MsgPackKind.array, "peek 0x90 and 0x9f")
+    t.check(pka0 == msgpack.MsgPackKind.str && pkbf == msgpack.MsgPackKind.str, "peek 0xa0 and 0xbf")
+
+    ri7f = msgpack.unpacker(mk_bytes([0x7f])).read_int() else _ { panic("ri7f") }
+    rie0 = msgpack.unpacker(mk_bytes([0xe0])).read_int() else _ { panic("rie0") }
+    ru7f = msgpack.unpacker(mk_bytes([0x7f])).read_u64() else _ { panic("ru7f") }
+    rud0 = msgpack.unpacker(mk_bytes([0xd0, 0])).read_u64() else _ { panic("rud0") }
+    rud1 = msgpack.unpacker(mk_bytes([0xd1, 0, 0])).read_u64() else _ { panic("rud1") }
+    rud2 = msgpack.unpacker(mk_bytes([0xd2, 0, 0, 0, 0])).read_u64() else _ { panic("rud2") }
+    rud3 = msgpack.unpacker(mk_bytes([0xd3, 0, 0, 0, 0, 0, 0, 0, 0])).read_u64() else _ { panic("rud3") }
+    t.check_eq(ri7f, 127, "read_int 0x7f")
+    t.check_eq(rie0, -32, "read_int 0xe0")
+    t.check_eq(ru7f, 127u64, "read_u64 0x7f")
+    t.check(rud0 == 0u64 && rud1 == 0u64 && rud2 == 0u64 && rud3 == 0u64, "read_u64 signed zero boundaries")
+
+    rs_eq = msgpack.unpacker(mk_bytes([0xa3, 97, 98, 99])).read_str(max_len: 3) else _ { panic("rs_eq") }
+    rb_eq = msgpack.unpacker(mk_bytes([0xc4, 3, 1, 2, 3])).read_bin(max_len: 3) else _ { panic("rb_eq") }
+    rs_a0 = msgpack.unpacker(mk_bytes([0xa0])).read_str() else _ { panic("rs_a0") }
+    s31 = Buf.new(32)
+    s31.push_byte(0xbf)
+    for _i in 0..31 {
+      _ = _i
+      s31.push_byte(97)
+    }
+    rs_bf = msgpack.unpacker(s31.to_bytes()).read_str() else _ { panic("rs_bf") }
+    al_90 = msgpack.unpacker(mk_bytes([0x90])).read_array_len() else _ { panic("al_90") }
+    al_9f = msgpack.unpacker(mk_bytes([0x9f])).read_array_len() else _ { panic("al_9f") }
+    al_dc = msgpack.unpacker(mk_bytes([0xdc, 0, 2])).read_array_len() else _ { panic("al_dc") }
+    al_dd = msgpack.unpacker(mk_bytes([0xdd, 0, 0, 0, 2])).read_array_len() else _ { panic("al_dd") }
+    ml_80 = msgpack.unpacker(mk_bytes([0x80])).read_map_len() else _ { panic("ml_80") }
+    ml_8f = msgpack.unpacker(mk_bytes([0x8f])).read_map_len() else _ { panic("ml_8f") }
+    ml_de = msgpack.unpacker(mk_bytes([0xde, 0, 2])).read_map_len() else _ { panic("ml_de") }
+    ml_df = msgpack.unpacker(mk_bytes([0xdf, 0, 0, 0, 2])).read_map_len() else _ { panic("ml_df") }
+    t.check_eq(rs_eq, "abc", "read_str exact max_len")
+    t.check_eq(rb_eq.size, 3, "read_bin exact max_len")
+    t.check(rs_a0.size == 0 && rs_bf.size == 31, "read_str 0xa0 and 0xbf")
+    t.check(al_90 == 0 && al_9f == 15 && al_dc == 2 && al_dd == 2, "read_array_len boundaries")
+    t.check(ml_80 == 0 && ml_8f == 15 && ml_de == 2 && ml_df == 2, "read_map_len boundaries")
+
+    arr_node = msgpack.parse(mk_bytes([0x91, 0])) else _ { panic("arr_node") }
+    t.check(if e0 = arr_node.at(0) { (e0.as_u64() ?? 9u64) == 0u64 } else { false }, "Node.at(0) and as_u64 on 0")
+    t.check(if _ = arr_node.at(1) { false } else { true }, "Node.at(size) exact boundary")
+    t.check(if _ = arr_node.at(-1) { false } else { true }, "Node.at(-1) negative")
     t.check(if v = root.get("b") { (v.as_bool() ?? false) && (if _ = v.as_f64() { false } else { true }) } else { false }, "Node bool")
     t.check(if v = root.get("i") { (v.as_int() ?? 0) == -7 && (v.as_f64() ?? 0.0) == -7.0 && (if _ = v.as_u64() { false } else { true }) } else { false }, "Node neg int")
     t.check(if v = root.get("u") { (v.as_u64() ?? 0u64) == 42u64 && (v.as_int() ?? 0) == 42 && (v.as_f64() ?? 0.0) == 42.0 } else { false }, "Node uint")

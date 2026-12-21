@@ -1,0 +1,171 @@
+import std.fs
+import std.lz4
+import std.process
+import std.testing
+
+fn mk_bytes(xs: Array(Int)): Bytes {
+  b = Buf.new(xs.size)
+  for x in xs {
+    b.push_byte(x)
+  }
+  b.to_bytes()
+}
+
+fn push_u32_le(b: Buf, v: Int) {
+  b.push_byte(v & 0xff)
+  b.push_byte((v >> 8) & 0xff)
+  b.push_byte((v >> 16) & 0xff)
+  b.push_byte((v >> 24) & 0xff)
+}
+
+fn header_checksum_for(flg: Int, bd: Int, extra: Array(Int)): Int {
+  // Build a minimal frame with valid XXH32 header checksum by testing against
+  // lz4's own frame checksum via a small pure-Avant XXH32 helper.
+  p1: UInt32 = 2654435761
+  p2: UInt32 = 2246822519
+  p3: UInt32 = 3266489917
+  p4: UInt32 = 668265263
+  p5: UInt32 = 374761393
+  buf = Buf.new(2 + extra.size)
+  buf.push_byte(flg)
+  buf.push_byte(bd)
+  for x in extra {
+    buf.push_byte(x)
+  }
+  d = buf.to_bytes()
+  n = d.size
+  h: UInt32 = p5 &+ n.wrap_u32()
+  pos = 0
+  while pos + 4 <= n {
+    lane = d[pos] | (d[pos + 1] << 8) | (d[pos + 2] << 16) | (d[pos + 3] << 24)
+    h = h &+ (lane.wrap_u32() &* p3)
+    h = ((h << 17) | (h >> 15)) &* p4
+    pos += 4
+  }
+  while pos < n {
+    h = h &+ (d[pos].wrap_u32() &* p5)
+    h = ((h << 11) | (h >> 21)) &* p1
+    pos += 1
+  }
+  h = (h ^ (h >> 15)) &* p2
+  h = (h ^ (h >> 13)) &* p3
+  h = h ^ (h >> 16)
+  ((h >> 8) & 0xff).to_i()
+}
+
+fn build_frame(flg: Int, bd: Int, extra: Array(Int), body: Array(Int)): Bytes {
+  b = Buf.new(16 + extra.size + body.size)
+  push_u32_le(b, 0x184d2204)
+  b.push_byte(flg)
+  b.push_byte(bd)
+  for x in extra {
+    b.push_byte(x)
+  }
+  b.push_byte(header_checksum_for(flg, bd, extra))
+  for x in body {
+    b.push_byte(x)
+  }
+  b.to_bytes()
+}
+
+fn is_lz4_err(r: Bytes | lz4.Lz4Error, want: lz4.Lz4Error): Bool {
+  switch r {
+    case e: lz4.Lz4Error { e == want }
+    else { false }
+  }
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("std.fs: error paths for read, write, delete, remove_dir_all, temp_file", () {
+    base = "${fs.temp_dir()}/avant_fs_cov_test_${process.pid()}"
+    _ = fs.remove_dir_all(base)
+    _ = fs.make_dir(base)
+
+    t.check(switch fs.read("${base}/does_not_exist") { case IoError { true } else { false } }, "fs.read missing -> IoError")
+    t.check(switch fs.write(base, "x") { case IoError { true } else { false } }, "fs.write onto dir -> IoError")
+    t.check(switch fs.delete("${base}/does_not_exist") { case IoError { true } else { false } }, "fs.delete missing -> IoError")
+    t.check(switch fs.remove_dir_all("${base}/does_not_exist") { case IoError { true } else { false } }, "fs.remove_dir_all missing -> IoError")
+    _ = fs.write("${base}/reg", "hi")
+    t.check(switch fs.make_dir("${base}/reg/sub") { case IoError { true } else { false } }, "fs.make_dir under regular file -> IoError")
+    if tf = fs.temp_file("avant-cov-") {
+      t.check(fs.exists(tf), "fs.temp_file creates file")
+      _ = fs.delete(tf)
+    } else _ {
+      t.fail("fs.temp_file valid prefix failed")
+    }
+    t.check(switch fs.temp_file("bad/slash/prefix-") { case IoError { true } else { false } }, "fs.temp_file invalid prefix -> IoError")
+
+    _ = fs.remove_dir_all(base)
+    nil
+  })
+
+  t.test("std.process: run, output, output_into error and signal paths", () {
+    rc_true = process.run("/bin/true", []) else _ { panic("run true") }
+    t.check_eq(rc_true, 0, "process.run /bin/true -> 0")
+    t.check(switch process.run("/no/such/avant_binary_xyz", []) { case e: ProcessError { e.errno != 0 && e.signal == 0 } else { false } }, "process.run missing -> errno")
+    t.check(switch process.run("/bin/sh", ["-c", "kill -9 $$"]) { case e: ProcessError { e.signal == 9 } else { false } }, "process.run killed by SIGKILL -> signal 9")
+    t.check(switch process.output("/no/such/avant_binary_xyz", []) { case e: ProcessError { e.errno != 0 } else { false } }, "process.output missing -> errno")
+    t.check(switch process.output("/bin/sh", ["-c", "kill -9 $$"]) { case e: ProcessError { e.signal == 9 } else { false } }, "process.output killed by SIGKILL -> signal 9")
+    out_b = Buf.new(16)
+    err_b = Buf.new(16)
+    t.check(switch process.output_into("/no/such/avant_binary_xyz", [], out_b, err_b) { case e: ProcessError { e.errno != 0 } else { false } }, "process.output_into missing -> errno")
+    rc_echo = process.output_into("/bin/echo", ["ok"], out_b, err_b) else _ { panic("echo") }
+    t.check(rc_echo == 0 && out_b.to_s().strip() == "ok", "process.output_into /bin/echo -> 0")
+    nil
+  })
+
+  t.test("std.lz4: Lz4Error.message and frame header/block validation paths", () {
+    t.check(lz4.Lz4Error.invalid_data.message().contains("invalid"), "invalid_data message")
+    t.check(lz4.Lz4Error.too_large.message().contains("limit"), "too_large message")
+    t.check(lz4.Lz4Error.oom.message().contains("memory"), "oom message")
+
+    // Bad FLG version (00 instead of 01) and reserved FLG bit 1
+    t.check(is_lz4_err(lz4.decompress(mk_bytes([0x04, 0x22, 0x4d, 0x18, 0x00, 0x40, 0x00])), lz4.Lz4Error.invalid_data), "bad FLG version")
+    t.check(is_lz4_err(lz4.decompress(mk_bytes([0x04, 0x22, 0x4d, 0x18, 0x42, 0x40, 0x00])), lz4.Lz4Error.invalid_data), "reserved FLG bit 1")
+    // Reserved BD bits and invalid block_max id (3)
+    t.check(is_lz4_err(lz4.decompress(mk_bytes([0x04, 0x22, 0x4d, 0x18, 0x60, 0x41, 0x00])), lz4.Lz4Error.invalid_data), "reserved BD bit")
+    t.check(is_lz4_err(lz4.decompress(mk_bytes([0x04, 0x22, 0x4d, 0x18, 0x60, 0x30, 0x00])), lz4.Lz4Error.invalid_data), "invalid BD block_max id 3")
+
+    // Valid empty frames for block_max IDs 4 (64K), 5 (256K), 6 (1M), 7 (4M)
+    for bd in [0x40, 0x50, 0x60, 0x70] {
+      f = build_frame(0x60, bd, [], [0, 0, 0, 0])
+      dec = lz4.decompress(f) else _ { panic("dec bd") }
+      t.check_eq(dec.size, 0, "empty frame bd=${bd}")
+    }
+
+    // Truncated contentSize, truncated dict ID, valid-checksum dict ID (unsupported), missing HC byte
+    t.check(is_lz4_err(lz4.decompress(mk_bytes([0x04, 0x22, 0x4d, 0x18, 0x68, 0x40, 1, 2])), lz4.Lz4Error.invalid_data), "truncated contentSize")
+    t.check(is_lz4_err(lz4.decompress(mk_bytes([0x04, 0x22, 0x4d, 0x18, 0x61, 0x40, 1, 2])), lz4.Lz4Error.invalid_data), "truncated dict ID")
+    t.check(is_lz4_err(lz4.decompress(mk_bytes([0x04, 0x22, 0x4d, 0x18, 0x60, 0x40])), lz4.Lz4Error.invalid_data), "missing header checksum byte")
+    f_dict = build_frame(0x61, 0x40, [1, 2, 3, 4], [0, 0, 0, 0])
+    t.check(is_lz4_err(lz4.decompress(f_dict), lz4.Lz4Error.invalid_data), "dict ID frame rejected")
+
+    // Truncated block header, raw_sz > block_max, block checksum truncated & bad
+    f_trunc_blk = build_frame(0x60, 0x40, [], [1, 2])
+    t.check(is_lz4_err(lz4.decompress(f_trunc_blk), lz4.Lz4Error.invalid_data), "truncated block header")
+    f_big_blk = build_frame(0x60, 0x40, [], [0xff, 0xff, 0x01, 0x00, 0, 0, 0, 0])
+    t.check(is_lz4_err(lz4.decompress(f_big_blk), lz4.Lz4Error.invalid_data), "raw_sz > block_max")
+    // b_checksum = 1 (flg = 0x70): 1-byte uncompressed block (0x80000001) with missing/bad checksum
+    f_bcs_trunc = build_frame(0x70, 0x40, [], [0x01, 0x00, 0x00, 0x80, 65, 1, 2])
+    t.check(is_lz4_err(lz4.decompress(f_bcs_trunc), lz4.Lz4Error.invalid_data), "truncated block checksum")
+    f_bcs_bad = build_frame(0x70, 0x40, [], [0x01, 0x00, 0x00, 0x80, 65, 0xde, 0xad, 0xbe, 0xef, 0, 0, 0, 0])
+    t.check(is_lz4_err(lz4.decompress(f_bcs_bad), lz4.Lz4Error.invalid_data), "bad block checksum")
+
+    // Uncompressed block exceeding max_size -> too_large (and small limit clamping init_cap)
+    f_uncomp = build_frame(0x60, 0x40, [], [0x04, 0x00, 0x00, 0x80, 65, 66, 67, 68, 0, 0, 0, 0])
+    t.check(is_lz4_err(lz4.decompress(f_uncomp, max_size: 2), lz4.Lz4Error.too_large), "uncompressed block too_large")
+
+    // Dependent-block frame (b_indep = false, flg = 0x40): 1-byte compressed literal 'A' (token 0x10, 'A')
+    f_dep = build_frame(0x40, 0x40, [], [0x02, 0x00, 0x00, 0x00, 0x10, 65, 0, 0, 0, 0])
+    dec_dep = lz4.decompress(f_dep) else _ { panic("dec_dep") }
+    t.check_eq(dec_dep.to_s(), "A", "dependent-block frame decompresses")
+    // Compressed block exceeding max_size -> too_large
+    f_comp4 = build_frame(0x60, 0x40, [], [0x05, 0x00, 0x00, 0x00, 0x40, 65, 66, 67, 68, 0, 0, 0, 0])
+    t.check(is_lz4_err(lz4.decompress(f_comp4, max_size: 2), lz4.Lz4Error.too_large), "compressed block too_large")
+    nil
+  })
+
+  t.finish()
+}
