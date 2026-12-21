@@ -15,7 +15,8 @@
 #     pass of the files that run alone (--only-exclusive) and b's one pass
 #     without a slice, every pass with its mode's environment and none with a
 #     variable named SHARD or SHARDS; the gate passes;
-#   shards-default-passes: the two default passes (B and C') take no slice;
+#   shards-default-passes: the default pass (C') takes no slice (and
+#     GATE_SUITE_B=1 runs both B and C');
 #   shards-labels: the summary names each slice's pass and its words
 #     (`c-llvm-gc-stub_mode_a_shard_1_3 (STUB_MODE=a SHARD=1/3)`);
 #   shards-limit: tests/limits.txt's limit for the mode holds for each slice;
@@ -89,7 +90,7 @@ shards=$(grep 'mode=a' "$c" | sed -n 's/.*--shard \([0-9]*\/[0-9]*\) --skip-excl
 [ $rc = 0 ] && [ "$shards" = "1/3 2/3 3/3 " ] && [ "$(grep -c 'mode=a' "$c")" = 4 ] && [ "$(grep 'mode=a' "$c" | grep -c -e '--only-exclusive')" = 1 ] \
   && [ "$(grep -c 'mode=b' "$c")" = 1 ] && ! grep 'mode=b' "$c" | grep -q -e '--shard\|--only-exclusive\|--skip-exclusive' && ! grep -q 'shardvars=[^ ]' "$c"
 say shards-passes $? "status $rc; $(sorted "$c" | cut -c1-500); $(tail -n 2 "$w/sh.log" | tr '\n' ';')"
-[ "$(grep -c 'mode=none' "$c")" = 2 ] && ! grep 'mode=none' "$c" | grep -q -e '--shard\|--only-exclusive\|--skip-exclusive'
+[ "$(grep -c 'mode=none' "$c")" = 1 ] && ! grep 'mode=none' "$c" | grep -q -e '--shard\|--only-exclusive\|--skip-exclusive'
 say shards-default-passes $? "$(grep 'mode=none' "$c" | tr '\n' ';')"
 bad=""
 for i in 1 2 3; do
@@ -109,4 +110,8 @@ gate seq 'STUB_MODE=a SHARDS=2' GATE_GC_OVERLAP=1
 shards=$(grep 'mode=a' "$w/seq.calls" | sed -n 's/.*--shard \([0-9]*\/[0-9]*\) --skip-exclusive.*/\1/p' | tr '\n' ' ')
 [ $rc = 0 ] && [ "$shards" = "1/2 2/2 " ] && [ "$(grep -c -e '--only-exclusive' "$w/seq.calls")" = 1 ]
 say shards-sequential $? "status $rc; shards: $shards"
+
+gate suiteb '' GATE_SUITE_B=1
+[ $rc = 0 ] && [ "$(grep -c 'mode=none' "$w/suiteb.calls")" = 2 ] && grep -q '^suite b: ' "$w/suiteb.out/summary.txt" && grep -q '^suite c-llvm: ' "$w/suiteb.out/summary.txt"
+say suite-b-opt-in $? "status $rc; calls=$(grep -c 'mode=none' "$w/suiteb.calls")"
 echo done

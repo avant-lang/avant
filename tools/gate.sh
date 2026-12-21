@@ -5,7 +5,8 @@
 #
 # One mode (the compiler has one back end): rebuilds the
 # runtime, B (the seed builds it, on the seed's own back end), C' (B
-# compiles the compiler, bin/avant-c-llvm); runs the suite on B and on C'
+# compiles the compiler, bin/avant-c-llvm); runs the suite on C' (and on B
+# when GATE_SUITE_B=1 or GATE_REUSE_C is set)
 # with AVANT_BACKEND unset (so the suite proves what users get), with
 # JUnit and /usr/bin/time -p; snapshots /tmp and the repository before and
 # after each suite (no litter); builds D' (C' compiles the compiler,
@@ -17,7 +18,7 @@
 # CONTRIBUTING.md and DESIGN.md (the links of BENCHMARKS.md too), and `avant format
 # --check` over every tracked source
 # (tools/format-check.sh): a red one fails the
-# gate. Before the builds it runs the runtime-C rooting lint
+# gate. It also runs the runtime-C rooting lint
 # (tools/gc-lint.sh) and the check that no tracked file names an
 # identifier of the planning notes (tools/no-ledger-refs.sh). Prints one
 # summary line per suite, one
@@ -31,12 +32,15 @@
 #   GATE_OUT        output directory (default results/gate-YYYYmmdd-HHMMSS);
 #                   keep it under results/ or outside the repository, since the
 #                   repository snapshot excludes only .git/ and results/
+#   GATE_SUITE_B    0 (default): run the suite on C' only (B is proved by
+#                   building C' and C' = D' fixed point). 1: also run the
+#                   full suite on B. Always enabled when GATE_REUSE_C is set.
 #   GATE_REUSE_C    unset: B builds C'. "1": C' is the compiler the B suite's
 #                   test_fixed_point kept (AVANT_FIXED_POINT_KEEP), else
 #                   B builds it. "proof": keeps it, builds C' too, and records
 #                   whether the two are byte-identical (a difference fails).
-#   GATE_SUITE_ENV  extra VAR=value words passed to both suites only (e.g.
-#                   a GC environment).
+#   GATE_SUITE_ENV  extra VAR=value words passed to the default suite pass(es)
+#                   only (e.g. a GC environment).
 #   GATE_CRASH_STACK  1 (default): every suite pass runs with
 #                   AVANT_CRASH_STACK=OUT/crash-L, so a program that a fault
 #                   or a stack overflow ends writes its record there (the
@@ -50,12 +54,12 @@
 #   GATE_GC_ENV     unset (default): nothing more. VAR=value words of one GC
 #                   environment (e.g. AVANT_GC_VERIFY=1, AVANT_YOUNG_MB=1,
 #                   AVANT_NURSERY=0): one extra suite pass on C' under it,
-#                   after the two default passes, with its own logs
+#                   after the default suite pass(es), with its own logs
 #                   (L = c-llvm-gc) and the same litter checks; red fails
 #                   the gate. A list of environments
 #                   separated by `;` (e.g. 'AVANT_GC_VERIFY=1;
 #                   AVANT_YOUNG_MB=1;AVANT_NURSERY=0;AVANT_GC_STRESS=1')
-#                   builds the letters and runs the two default passes
+#                   builds the letters and runs the default suite pass(es)
 #                   once, then one pass on C' per environment, in order,
 #                   each with its own logs (L = c-llvm-gc-SLUG, SLUG the
 #                   environment in lower case with every other character
@@ -82,9 +86,8 @@
 #                   run's limit; a label gains `shard_I_N` or
 #                   `shard_exclusive`. tools/suite-limit.sh looks up the
 #                   environment without the SHARD word.
-#   GATE_GC_OVERLAP how many GC passes run at once (default 2). The timed
-#                   passes (the builds, the B and C'
-#                   suites, D' and __emit-ll) always run alone; the GC
+#   GATE_GC_OVERLAP how many GC passes run at once (default 2). The default
+#                   suite pass(es) always run alone; the GC
 #                   passes are proofs, not measurements, and with a list of
 #                   environments up to GATE_GC_OVERLAP of them run
 #                   concurrently, each with its own logs, counts and
@@ -154,8 +157,9 @@
 # of the letters' incantation, with those timeouts inside). The suites run
 # with no AVANT_BACKEND.
 #
-# Output files in GATE_OUT (L is b and c-llvm, and c-llvm-gc, or one
-# c-llvm-gc-SLUG per environment of a list, under GATE_GC_ENV):
+# Output files in GATE_OUT (L is c-llvm, plus b when GATE_SUITE_B=1 or
+# GATE_REUSE_C is set, and c-llvm-gc, or one c-llvm-gc-SLUG per environment
+# of a list, under GATE_GC_ENV):
 # build-runtime.log, exports.txt (tools/exports-count.sh's line),
 # build-L.log and time-build-L.txt; suite-L.log, junit-L.xml, time-L.txt;
 # {before,after}-L.{tmp,repo} snapshots and the new-/gone- differences;
@@ -226,6 +230,9 @@ esac
 unset GATE_IN_PRIVATE_TMP
 REUSE=${GATE_REUSE_C:-}
 case "$REUSE" in ''|1|proof) ;; *) echo "gate: GATE_REUSE_C must be unset, 1, or proof" >&2; exit 2 ;; esac
+SUITE_B=${GATE_SUITE_B:-0}
+case "$SUITE_B" in 0|1) ;; *) echo "gate: GATE_SUITE_B must be 0 or 1" >&2; exit 2 ;; esac
+[ -n "$REUSE" ] && SUITE_B=1
 SUITE_ENV=${GATE_SUITE_ENV:-}
 GC_ENV=${GATE_GC_ENV:-}
 # The bound the emit-ll report line compares the C' __emit-ll time of
@@ -239,7 +246,29 @@ C=c-llvm
 
 fails=""
 fail() { fails="$fails${fails:+; }$1"; echo "gate: $1"; }
+lints_pending=0
+pid_gc_lint=""
+pid_no_ledger=""
+wait_lints() {
+  [ "$lints_pending" = 1 ] || return 0
+  lints_pending=0
+  rc_gc=1
+  if [ -n "$pid_gc_lint" ]; then wait "$pid_gc_lint"; rc_gc=$?; fi
+  rc_nl=1
+  if [ -n "$pid_no_ledger" ]; then wait "$pid_no_ledger"; rc_nl=$?; fi
+  if [ "$rc_gc" -eq 0 ]; then
+    echo "gate: $(tail -1 "$out/gc-lint.txt")" | tee -a "$out/summary.txt"
+  else
+    fail "gc-lint: $(tail -1 "$out/gc-lint.txt") (gc-lint.txt)"
+  fi
+  if [ "$rc_nl" -eq 0 ]; then
+    echo "gate: $(tail -1 "$out/no-ledger-refs.txt")" | tee -a "$out/summary.txt"
+  else
+    fail "no-ledger-refs: $(tail -1 "$out/no-ledger-refs.txt") (no-ledger-refs.txt)"
+  fi
+}
 finish() {
+  wait_lints
   if [ -z "$fails" ]; then echo "GATE PASS" | tee -a "$out/summary.txt"; exit 0; fi
   echo "GATE FAIL: $fails" | tee -a "$out/summary.txt"; exit 1
 }
@@ -255,22 +284,14 @@ snap() {
 echo "gate: root=$root seed=$seed out=$out reuse=${REUSE:-no} suite-env=${SUITE_ENV:-none} gc-env=${GC_ENV:-none}" | tee "$out/summary.txt"
 echo "gate: private /tmp: $private_tmp" | tee -a "$out/summary.txt"
 
-# The runtime-C rooting lint (runtime/avant_gc.h's RC1-RC4: a runtime C
-# function that allocates opens a GC scope or a no-GC region).
-if sh tools/gc-lint.sh > "$out/gc-lint.txt" 2>&1 < /dev/null; then
-  echo "gate: $(tail -1 "$out/gc-lint.txt")" | tee -a "$out/summary.txt"
-else
-  fail "gc-lint: $(tail -1 "$out/gc-lint.txt") (gc-lint.txt)"
-fi
-
-# No tracked file names an identifier of the planning notes, which live
-# outside this repository (tools/no-ledger-refs.sh, its allowlist
-# tools/no-ledger-refs.allow); a second of reading, no build needed.
-if sh tools/no-ledger-refs.sh > "$out/no-ledger-refs.txt" 2>&1 < /dev/null; then
-  echo "gate: $(tail -1 "$out/no-ledger-refs.txt")" | tee -a "$out/summary.txt"
-else
-  fail "no-ledger-refs: $(tail -1 "$out/no-ledger-refs.txt") (no-ledger-refs.txt)"
-fi
+# Read-only lints run in parallel with the runtime and B builds (they only
+# read tracked sources and write into $out; wait_lints collects them before
+# any suite snapshot or early finish).
+sh tools/gc-lint.sh > "$out/gc-lint.txt" 2>&1 < /dev/null &
+pid_gc_lint=$!
+sh tools/no-ledger-refs.sh > "$out/no-ledger-refs.txt" 2>&1 < /dev/null &
+pid_no_ledger=$!
+lints_pending=1
 
 # The letters come from tools/letters.sh (its own timeouts: runtime 300 s,
 # each compiler build 900 s; stdin /dev/null).
@@ -295,6 +316,7 @@ build_c() {
 }
 rm -f "$out/kept-c" "$out/reuse.txt"
 [ -z "$REUSE" ] && build_c
+wait_lints
 
 # shard_split WORDS: pass_env is WORDS without a SHARD=... word, pass_shard
 # the arguments of `avant test` it stands for: SHARD=I/N is the slice I of N
@@ -356,7 +378,9 @@ suite_pass() {
   done
 }
 
-for L in b $C; do
+DEFAULT_SUITES="$C"
+[ "$SUITE_B" = 1 ] && DEFAULT_SUITES="b $C"
+for L in $DEFAULT_SUITES; do
   if [ "$L" = "$C" ] && [ -n "$REUSE" ]; then
     if [ "$REUSE" = proof ]; then
       build_c
@@ -436,15 +460,12 @@ readme_checks
 FORMAT_SKIP=""
 format_check() {
   env -u AVANT_BACKEND AVANT_COMPILER="$root/bin/avant-$C" /usr/bin/time -p -o "$out/time-format-check.txt" timeout -k 10 300 sh tools/format-check.sh $FORMAT_SKIP > "$out/format-check.log" 2>&1 < /dev/null
-  rc=$?
-  [ $rc -eq 0 ] || fail "format check: $(tail -1 "$out/format-check.log") (rc=$rc, format-check.log)"
 }
-format_check
 # One extra pass on C' per GC environment, when asked: GATE_GC_ENV
 # is one environment or a `;`-separated list of them. GC_LIST is
 # the list's non-empty entries, one per line; with one entry the pass is
 # logged as c-llvm-gc, as before the list form, else as c-llvm-gc-SLUG.
-SUITES="b $C"
+SUITES="$DEFAULT_SUITES"
 GC_LIST=$(printf '%s\n' "$GC_ENV" | tr ';' '\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' \
   | awk '{
       n = 0
@@ -554,12 +575,27 @@ if [ "$GC_N" -gt 0 ]; then
   fi
 fi
 
-# D' by C' (never C' by itself), then the .ll fixed point and
-# the executables' identity.
-letters d-llvm > "$out/build-d-llvm.log" 2>&1 || { fail "d-llvm build failed (rc=$?)"; finish; }
-for L in c-llvm d-llvm; do
-  env -u AVANT_BACKEND timeout -k 10 900 /usr/bin/time -p -o "$out/time-emit-$L.txt" ./bin/avant-$L __emit-ll compiler/main.av "$out/main-$L.ll" > "$out/emit-$L.log" 2>&1 < /dev/null || fail "__emit-ll on $L failed (rc=$?)"
-done
+# D' by C' (never C' by itself), overlapped with the read-only format check,
+# then the .ll fixed point (c-llvm and d-llvm in parallel) and the
+# executables' identity.
+format_check &
+pid_format=$!
+letters d-llvm > "$out/build-d-llvm.log" 2>&1
+rc_d=$?
+wait "$pid_format"
+rc_fmt=$?
+[ "$rc_fmt" -eq 0 ] || fail "format check: $(tail -1 "$out/format-check.log") (rc=$rc_fmt, format-check.log)"
+[ "$rc_d" -eq 0 ] || { fail "d-llvm build failed (rc=$rc_d)"; finish; }
+env -u AVANT_BACKEND timeout -k 10 900 /usr/bin/time -p -o "$out/time-emit-c-llvm.txt" ./bin/avant-c-llvm __emit-ll compiler/main.av "$out/main-c-llvm.ll" > "$out/emit-c-llvm.log" 2>&1 < /dev/null &
+pid_emit_c=$!
+env -u AVANT_BACKEND timeout -k 10 900 /usr/bin/time -p -o "$out/time-emit-d-llvm.txt" ./bin/avant-d-llvm __emit-ll compiler/main.av "$out/main-d-llvm.ll" > "$out/emit-d-llvm.log" 2>&1 < /dev/null &
+pid_emit_d=$!
+wait "$pid_emit_c"
+rc_ec=$?
+wait "$pid_emit_d"
+rc_ed=$?
+[ "$rc_ec" -eq 0 ] || fail "__emit-ll on c-llvm failed (rc=$rc_ec)"
+[ "$rc_ed" -eq 0 ] || fail "__emit-ll on d-llvm failed (rc=$rc_ed)"
 if cmp -s "$out/main-c-llvm.ll" "$out/main-d-llvm.ll"; then
   echo "fixed point (.ll): identical" > "$out/fixed-point.txt"
 else

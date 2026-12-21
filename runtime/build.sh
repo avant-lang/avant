@@ -268,22 +268,18 @@ mkdir -p "$sq_dir"
 sq_obj="$sq_dir/sqlite3_amalg.o"
 rm -f "$out/sqlite3_amalg.o"
 if [ ! -f "$sq_obj" ] || [ "$sq/sqlite3.c" -nt "$sq_obj" ]; then
-  "$cc" -c -O2 -pthread -fno-omit-frame-pointer $harden \
+  par "$cc" -c -O2 -pthread -fno-omit-frame-pointer $harden \
     -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION=1 \
     -DSQLITE_DQS=0 -DSQLITE_DEFAULT_MEMSTATUS=0 \
     -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare \
     -I"$sq" -o "$sq_obj" "$sq/sqlite3.c"
 fi
-"$cc" -c $cflags -I"$sq" -o "$out/avant_sqlite_own.o" "$root/avant_sqlite.c"
-ld -r -o "$out/avant_sqlite.o" "$out/avant_sqlite_own.o" "$sq_obj"
-objcopy -w --keep-global-symbol='avant_*' "$out/avant_sqlite.o"
-rm -f "$out/avant_sqlite_own.o" "$out/avant_lz4.o"
-rm -rf "$out/lz4"
+par "$cc" -c $cflags -I"$sq" -o "$out/avant_sqlite_own.o" "$root/avant_sqlite.c"
 
 # OpenSSL TLS runtime for std.tls: linked on demand with -lssl -lcrypto only
 # when a program imports std.tls.
 if [ -f /usr/include/openssl/ssl.h ]; then
-  "$cc" -c $cflags -o "$out/avant_ssl.o" "$root/avant_ssl.c"
+  par "$cc" -c $cflags -o "$out/avant_ssl.o" "$root/avant_ssl.c"
 fi
 
 # PCRE2, vendored at the pin in third_party/pcre2/PIN: the 8-bit
@@ -313,6 +309,10 @@ par "$cc" -c $cflags -DPCRE2_STATIC -I"$pcre/src" -o "$out/avant_re_own.o" "$roo
 # std.json is implemented in pure Avant; remove any stale object files.
 rm -f "$out/avant_json.o" "$out/yyjson.o" "$out/picohttpparser.o" "$out/libbase64.o"
 par_wait
+ld -r -o "$out/avant_sqlite.o" "$out/avant_sqlite_own.o" "$sq_obj"
+objcopy -w --keep-global-symbol='avant_*' "$out/avant_sqlite.o"
+rm -f "$out/avant_sqlite_own.o" "$out/avant_lz4.o"
+rm -rf "$out/lz4"
 ld -r -o "$out/avant_re.o" "$out/avant_re_own.o" "$pcre_out"/*.o
 objcopy -w --localize-symbol='pcre2_*' --localize-symbol='_pcre2_*' "$out/avant_re.o"
 rm -rf "$pcre_out" "$out/avant_re_own.o"
@@ -363,12 +363,15 @@ place_hot() {
   # third more instructions), and lays the code out as before but for the
   # padding between functions.
   printf 'SECTIONS\n{\n  .text.unlikely : { *(.text.unlikely .text.unlikely.*) }\n  .text.exit : { *(.text.exit .text.exit.*) }\n  .text.startup : { *(.text.startup .text.startup.*) }\n  .text.hot : { *(.text.hot .text.hot.*) }\n  .text : { *(.text .text.*) }\n}\n' > "$out/text_merge.ld"
+  merge_text_obj() {
+    ld -r -T "$1" -o "$2.merged" "$2" && mv "$2.merged" "$2"
+  }
   for o in "$out"/*.o; do
     # avant_llvm.o is the compiler's alone.
     case "$o" in */avant_llvm.o) continue ;; esac
-    ld -r -T "$out/text_merge.ld" -o "$o.merged" "$o" || exit 1
-    mv "$o.merged" "$o"
+    par merge_text_obj "$out/text_merge.ld" "$o"
   done
+  par_wait
   rm -f "$out/text_merge.ld"
 }
 place_hot
