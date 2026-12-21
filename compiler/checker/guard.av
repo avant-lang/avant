@@ -1071,6 +1071,9 @@ pub fn (checker_self: Checker) guard_fresh_with(e: Expr, fresh: Set(String)): Bo
     return true
   }
   if k == ex_call {
+    if !e.indirect && e.lib_name.size == 0 && checker_self.is_fresh_std_net_call(e) {
+      return true
+    }
     ctor = false
     if e.callee == "#buf_new" || e.resolved == "#adt_ctor" {
       ctor = true
@@ -1113,6 +1116,44 @@ pub fn (checker_self: Checker) guard_fresh_with(e: Expr, fresh: Set(String)): Bo
     }
     for a in e.args {
       if !checker_self.guard_fresh_with(a, fresh) {
+        return false
+      }
+    }
+    return true
+  }
+  false
+}
+
+pub fn (checker_self: Checker) is_fresh_std_net_call(e: Expr): Bool {
+  if e.resolved.size == 0 {
+    return false
+  }
+  matched = false
+  for mi in checker_self.method_indices_named(e.callee) {
+    ms = checker_self.methods[mi]
+    if !ms.node.generic && ms.node.emit_name == e.resolved && ms.node.owner_mod == "std.net" {
+      if (ms.owner == "TcpListener" && (ms.name == "accept" || ms.name == "listen")) ||
+      (ms.owner == "TcpConn" && ms.name == "connect") ||
+      (ms.owner == "UdpSocket" && ms.name == "bind") ||
+      (ms.owner == "UnixListener" && (ms.name == "accept" || ms.name == "listen")) ||
+      (ms.owner == "UnixConn" && ms.name == "connect") {
+        matched = true
+        break
+      }
+    }
+  }
+  if !matched {
+    return false
+  }
+  if t = e.ty {
+    if t.is_union() {
+      for m in t.members {
+        if m.is_nil() || checker_self.leaves_mutex_with(m) {
+          continue
+        }
+        if m.is_class() && m.mod_name == "std.net" {
+          continue
+        }
         return false
       }
     }
@@ -1585,19 +1626,30 @@ pub fn (checker_self: Checker) guard_stmt(w: GuardWalk, st: Stmt) {
     return
   }
   if k == st_if {
+    was_decl = w.declared
+    was_scope = w.decl_scope
+    was_loops = w.decl_loops
     w.push()
     for el in st.pre {
       if c = el.cond {
         checker_self.guard_expr(w, c)
         if el.bind.size > 0 {
-          w.declare_level(el.bind, checker_self.guard_bind_level(w, c))
+          if w.consume && el.bind == w.place {
+            checker_self.guard_place_assign(w, c)
+          } else {
+            w.declare_level(el.bind, checker_self.guard_bind_level(w, c))
+          }
         }
       }
     }
     if c2 = st.cond {
       checker_self.guard_expr(w, c2)
       if st.bind.size > 0 {
-        w.declare_level(st.bind, checker_self.guard_bind_level(w, c2))
+        if w.consume && st.bind == w.place {
+          checker_self.guard_place_assign(w, c2)
+        } else {
+          w.declare_level(st.bind, checker_self.guard_bind_level(w, c2))
+        }
       }
     }
     checker_self.guard_body(w, st.then_body)
@@ -1605,6 +1657,11 @@ pub fn (checker_self: Checker) guard_stmt(w: GuardWalk, st: Stmt) {
       checker_self.guard_run_scope_defers(w)
     }
     w.pop()
+    if !was_decl && w.declared {
+      w.declared = false
+      w.decl_scope = was_scope
+      w.decl_loops = was_loops
+    }
     if c3 = st.cond, st.else_bind.size > 0 {
       // `else e`: the failure is reached when the condition's
       // value is.
@@ -2501,19 +2558,30 @@ pub fn (checker_self: Checker) guard_tail_inward_stmt(w: GuardWalk, st: Stmt) {
     return
   }
   if st.kind == st_if {
+    was_decl = w.declared
+    was_scope = w.decl_scope
+    was_loops = w.decl_loops
     w.push()
     for el in st.pre {
       if c = el.cond {
         checker_self.guard_expr(w, c)
         if el.bind.size > 0 {
-          w.declare_level(el.bind, checker_self.guard_bind_level(w, c))
+          if w.consume && el.bind == w.place {
+            checker_self.guard_place_assign(w, c)
+          } else {
+            w.declare_level(el.bind, checker_self.guard_bind_level(w, c))
+          }
         }
       }
     }
     if c2 = st.cond {
       checker_self.guard_expr(w, c2)
       if st.bind.size > 0 {
-        w.declare_level(st.bind, checker_self.guard_bind_level(w, c2))
+        if w.consume && st.bind == w.place {
+          checker_self.guard_place_assign(w, c2)
+        } else {
+          w.declare_level(st.bind, checker_self.guard_bind_level(w, c2))
+        }
       }
     }
     checker_self.guard_tail_inward_body(w, st.then_body)
@@ -2521,6 +2589,11 @@ pub fn (checker_self: Checker) guard_tail_inward_stmt(w: GuardWalk, st: Stmt) {
       checker_self.guard_run_scope_defers(w)
     }
     w.pop()
+    if !was_decl && w.declared {
+      w.declared = false
+      w.decl_scope = was_scope
+      w.decl_loops = was_loops
+    }
     if checker_self.has_err() {
       return
     }
@@ -2571,19 +2644,30 @@ pub fn (checker_self: Checker) guard_tail_stmt(w: GuardWalk, st: Stmt, role: Str
     return
   }
   if st.kind == st_if {
+    was_decl = w.declared
+    was_scope = w.decl_scope
+    was_loops = w.decl_loops
     w.push()
     for el in st.pre {
       if c = el.cond {
         checker_self.guard_expr(w, c)
         if el.bind.size > 0 {
-          w.declare_level(el.bind, checker_self.guard_bind_level(w, c))
+          if w.consume && el.bind == w.place {
+            checker_self.guard_place_assign(w, c)
+          } else {
+            w.declare_level(el.bind, checker_self.guard_bind_level(w, c))
+          }
         }
       }
     }
     if c2 = st.cond {
       checker_self.guard_expr(w, c2)
       if st.bind.size > 0 {
-        w.declare_level(st.bind, checker_self.guard_bind_level(w, c2))
+        if w.consume && st.bind == w.place {
+          checker_self.guard_place_assign(w, c2)
+        } else {
+          w.declare_level(st.bind, checker_self.guard_bind_level(w, c2))
+        }
       }
     }
     checker_self.guard_tail_body(w, st.then_body, role)
@@ -2591,6 +2675,11 @@ pub fn (checker_self: Checker) guard_tail_stmt(w: GuardWalk, st: Stmt, role: Str
       checker_self.guard_run_scope_defers(w)
     }
     w.pop()
+    if !was_decl && w.declared {
+      w.declared = false
+      w.decl_scope = was_scope
+      w.decl_loops = was_loops
+    }
     if checker_self.has_err() {
       return
     }
@@ -3027,6 +3116,7 @@ pub class ClassWalk {
   pub task: Bool = false
   pub at: String = ""
   pub owner: String = ""
+  pub owner_mod: String = ""
   pub method: String = ""
   pub self_name: String = "self"
   // name -> 1 rooted at self, 2 at a parameter, 3 either.
@@ -3195,6 +3285,7 @@ pub fn (checker_self: Checker) check_guarded(t: Ty, at: Location, by: String) {
         }
         w.at = "${base}:${at.line()}:${at.column()}"
         w.owner = ct.show()
+        w.owner_mod = ms.node.owner_mod
         w.method = ms.node.name
         w.self_name = fn_self_name(ms.node)
         w.checked = checked
@@ -4127,7 +4218,8 @@ pub fn (checker_self: Checker) cw_call(w: ClassWalk, e: Expr) {
         ctor = true
       }
     }
-    known = !e.indirect && e.lib_name.size == 0 && (w.checked.has(e.resolved) || e.resolved.starts_with("__avant_clone_"))
+    known = (!e.indirect && e.lib_name.size == 0 && (w.checked.has(e.resolved) || e.resolved.starts_with("__avant_clone_"))) ||
+    (w.owner_mod == "std.net" && e.lib_name == "net_rt" && (e.callee == "avant_net_read_into" || e.callee == "avant_net_unix_read_into"))
     if !known && !ctor {
       if recv3 = e.receiver {
         rbits = checker_self.cw_root(w, recv3)

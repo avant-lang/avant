@@ -2132,6 +2132,12 @@ typedef struct GcThread {
    * collection reads and rewrites them like root slots. */
   void **roots[GC_THREAD_ROOTS];
   uint32_t nroots;
+  /* Per-thread lock-free call-pin stack for avant_pin / avant_unpin.
+   * Materialized into gc_heap.pins at STW start and dematerialized before
+   * resuming mutators so multi-threaded FFI calls never contend on gc_heap.world. */
+#define GC_LOCAL_PIN_CAP 16
+  _Atomic(void *) local_pins[GC_LOCAL_PIN_CAP];
+  atomic_uint local_pin_n;
   /* The handshake (avant_gc_safepoint.c). native: the
    * depth of avant_gc_native_begin/end; native_on: the outermost begin
    * changed the state (it does not inside a no-GC region or on an
@@ -2778,6 +2784,10 @@ void gc_resume_world(void);
 void gc_safepoint_slow(void);
 void gc_thread_registered(int foreign);
 void gc_thread_unregistering(void);
+int gc_is_local_pinned(void *payload);
+int gc_is_any_thread_local_pinned(void *payload);
+void gc_local_pins_materialize(void);
+void gc_local_pins_dematerialize(void);
 void gc_thread_exiting(void);
 void gc_lock(pthread_mutex_t *m);
 void gc_cond_wait(pthread_cond_t *cv, pthread_mutex_t *m);

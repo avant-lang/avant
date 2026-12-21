@@ -197,6 +197,6 @@ rc=$?
 # 7. bind-missing.
 fb bind-missing "$w/fb-bind.out" STUB_NO_BIND=1
 rc=$?
-[ $rc -eq 1 ] && grep -q '^GATE FAIL: avant-bind was not built: skipped avant-bind: llvm-config-22 not found (avant bind needs llvm-config and libclang) (build-runtime.log)$' "$w/fb-bind.out/summary.txt" 2>/dev/null && [ ! -e "$w/fb-bind.out/suite-b.log" ]
+[ $rc -eq 1 ] && grep -q '^GATE FAIL: avant-bind was not built: skipped avant-bind: llvm-config-22 not found (avant bind needs llvm-config and libclang) (build-runtime.log)$' "$w/fb-bind.out/summary.txt" 2>/dev/null && [ ! -e "$w/fb-bind.out/suite-b.log" ] && [ ! -e "$w/fb-bind.out/suite-c-llvm.log" ]
 say bind-missing $? "status $rc: $(tail -1 "$w/fb-bind.out/summary.txt" 2>/dev/null)"
 echo done

@@ -85,6 +85,94 @@ pub class CovReport {
     }
   }
 
+  pub fn merge_lcov(path: String): Bool {
+    if path.ends_with(".covmap") {
+      raw_map = fs.read(path) else e {
+        diag_puts("coverage merge: ${e.message()}")
+        return false
+      }
+      if !raw_map.starts_with("avant-cov ") {
+        diag_puts("coverage merge: invalid covmap header in ${path}")
+        return false
+      }
+      self.merge_map(path)
+      return true
+    }
+    text = fs.read(path) else e {
+      diag_puts("coverage merge: ${e.message()}")
+      return false
+    }
+    lines = cov_lines(text)
+    cur_path = ""
+    fn_lines = Hash(String, Int).new()
+    has_existing_branches = false
+    for raw in lines {
+      if raw.starts_with("SF:") {
+        cur_path = cov_rel(self.anchor, raw[3..])
+        fn_lines = Hash(String, Int).new()
+        has_existing_branches = false
+        if list = self.by_path[cur_path] {
+          for s in list {
+            if s.kind == "B" {
+              has_existing_branches = true
+              break
+            }
+          }
+        }
+      } else if raw == "end_of_record" {
+        cur_path = ""
+      } else if cur_path.size > 0 && raw.starts_with("FN:") {
+        // Supports both LCOV 1.x `FN:<line>,<name>` and LCOV 2.0 `FN:<start>,<end>,<name>`.
+        body = raw[3..]
+        c1 = cov_index_byte(body, 44)
+        if c1 > 0 {
+          ln = cov_parse_u(body[0..c1])
+          rest = body[c1 + 1..]
+          c2 = cov_index_byte(rest, 44)
+          nm = if c2 >= 0 { rest[c2 + 1..] } else { rest }
+          if ln >= 0 && nm.size > 0 {
+            fn_lines[nm] = ln
+          }
+        }
+      } else if cur_path.size > 0 && raw.starts_with("FNDA:") {
+        body = raw[5..]
+        comma = cov_index_byte(body, 44)
+        if comma > 0 {
+          hits = cov_parse_u(body[0..comma])
+          nm = body[comma + 1..]
+          if hits >= 0 && nm.size > 0 {
+            ln = fn_lines[nm] ?? 0
+            add_slot("F", cur_path, ln, nm, hits, false)
+          }
+        }
+      } else if cur_path.size > 0 && raw.starts_with("DA:") {
+        // Supports `DA:<line>,<hits>` and `DA:<line>,<hits>,<checksum>`.
+        body = raw[3..]
+        comma = cov_index_byte(body, 44)
+        if comma > 0 {
+          ln = cov_parse_u(body[0..comma])
+          rest = body[comma + 1..]
+          c2 = cov_index_byte(rest, 44)
+          hits_s = if c2 >= 0 { rest[0..c2] } else { rest }
+          hits = cov_parse_u(hits_s)
+          if ln > 0 && hits >= 0 {
+            add_slot("L", cur_path, ln, "", hits, false)
+          }
+        }
+      } else if cur_path.size > 0 && !has_existing_branches && raw.starts_with("BRDA:") {
+        parts = raw[5..].split(",")
+        if parts.size >= 4 {
+          ln = cov_parse_u(parts[0])
+          hits = if parts[3] == "-" { 0 } else { cov_parse_u(parts[3]) }
+          if ln > 0 && hits >= 0 {
+            add_slot("B", cur_path, ln, "${parts[1]}:${parts[2]}", hits, false)
+          }
+        }
+      }
+    }
+    true
+  }
+
   pub fn add_tree(dir_abs: String, excludes: Array(String)) {
     walk_tree(dir_abs, excludes)
   }
@@ -457,6 +545,15 @@ pub class CovReport {
     b.push_str("LF:${tot}\n")
     b.push_str("LH:${hit}\n")
   }
+}
+
+fn cov_index_byte(s: String, b: Int): Int {
+  for i in 0..s.size {
+    if s[i] == b {
+      return i
+    }
+  }
+  -1
 }
 
 fn cov_lines(text: String): Array(String) {

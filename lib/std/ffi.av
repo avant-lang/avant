@@ -20,6 +20,13 @@ lib avant_ffi_rt {
   fun avant_ffi_c_str_eq(p: Ptr(UInt8)?, s: String, slen: Int): Int32
   fun avant_ffi_c_str_eq_n(p: Ptr(UInt8)?, plen: Int, s: String, slen: Int): Int32
   fun avant_ffi_c_str_starts_with(p: Ptr(UInt8)?, prefix: String, plen: Int): Int32
+  fun avant_ffi_handle_new(ptr: Ptr(Void)): Int
+  fun avant_ffi_handle_acquire(id: Int): Ptr(Void)?
+  fun avant_ffi_handle_release(id: Int)
+  fun avant_ffi_handle_is_closed(id: Int): Int32
+  fun avant_ffi_handle_begin_close(id: Int): Ptr(Void)?
+  fun blocking avant_ffi_handle_finish_close(id: Int)
+  fun blocking avant_ffi_handle_close(id: Int): Ptr(Void)?
 }
 
 pub class CArgv {
@@ -104,4 +111,53 @@ pub fn c_str_eq_n(p: Ptr(UInt8)?, len: Int, s: String): Bool {
 // Returns true if a NUL-terminated C string starts with `prefix`, with zero allocation.
 pub fn c_str_starts_with(p: Ptr(UInt8)?, prefix: String): Bool {
   avant_ffi_rt.avant_ffi_c_str_starts_with(p, prefix, prefix.size) != 0
+}
+
+// Thread-safe, reference-counted opaque handle for wrapping C pointers inside
+// `const class` types shared across `spawn` tasks with race-free teardown.
+pub const class Handle {
+  id: Int
+
+  pub fn self.create(ptr: Ptr(Void)): Handle {
+    hid = avant_ffi_rt.avant_ffi_handle_new(ptr)
+    if hid <= 0 {
+      panic("std.ffi.Handle: allocation failed")
+    }
+    Handle.new(hid)
+  }
+
+  fn initialize(self.id) { }
+
+  pub fn is_closed: Bool {
+    avant_ffi_rt.avant_ffi_handle_is_closed(self.id) != 0
+  }
+
+  // Borrows the underlying C pointer while the handle is open and releases the
+  // reference automatically when `f` returns. Returns `nil` if already closed.
+  pub fn with_ptr(f: fn(Ptr(Void)): T): T? {
+    p = avant_ffi_rt.avant_ffi_handle_acquire(self.id) ?? return nil
+    defer avant_ffi_rt.avant_ffi_handle_release(self.id)
+    f(p)
+  }
+
+  // Marks the handle closed, waits for all in-flight `with_ptr` calls to
+  // finish (yielding the GC safepoint), and returns the raw pointer to the
+  // single winning closer so it can invoke the C destructor once.
+  // Must not be called from inside `with_ptr` on the same thread (traps).
+  pub fn close: Ptr(Void)? {
+    avant_ffi_rt.avant_ffi_handle_close(self.id)
+  }
+
+  // Two-phase close: marks closed and returns the pointer to the winning closer
+  // so it can cancel/interrupt blocked I/O before calling `finish_close()`.
+  pub fn begin_close: Ptr(Void)? {
+    avant_ffi_rt.avant_ffi_handle_begin_close(self.id)
+  }
+
+  // Waits for all in-flight `with_ptr` calls to complete after `begin_close()`
+  // and frees the handle slot. Idempotent; no-op if called before `begin_close()`
+  // or after a prior `finish_close()`. Must not be called inside `with_ptr`.
+  pub fn finish_close {
+    avant_ffi_rt.avant_ffi_handle_finish_close(self.id)
+  }
 }

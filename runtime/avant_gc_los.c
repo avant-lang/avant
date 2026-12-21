@@ -730,12 +730,12 @@ __attribute__((visibility("hidden"))) int avant_gc_large_trim(void *payload, uin
   /* Same-page-count shrink of a live young Bytes object changes no chunk
    * bitmaps or heap accounting; update h->size without taking gc_heap.world
    * (skipped under AVANT_GC_STRESS so the stress point still runs). */
-  if (__builtin_expect(!gc_heap.set.stress, 1)) {
+  if (__builtin_expect(!gc_heap.set.stress && atomic_load_explicit(&g_avant_shared, memory_order_acquire) == 0, 1)) {
     h = (AvantHeader *)payload - 1;
     if ((h->flags & (AVANT_FLAG_HEAP | AVANT_FLAG_LARGE | AVANT_FLAG_PINNED | AVANT_FLAG_YOUNG)) ==
             (AVANT_FLAG_HEAP | AVANT_FLAG_LARGE | AVANT_FLAG_YOUNG) &&
         h->type_id == AVANT_TYPE_BYTES && new_size <= (uint64_t)h->size &&
-        run_pages((size_t)new_size) == run_pages((size_t)h->size)) {
+        run_pages((size_t)new_size) == run_pages((size_t)h->size) && !gc_is_local_pinned(payload)) {
       h->size = (uint32_t)new_size;
       return 1;
     }
@@ -756,7 +756,7 @@ __attribute__((visibility("hidden"))) int avant_gc_large_trim(void *payload, uin
   }
   h = (AvantHeader *)payload - 1;
   if ((h->flags & (AVANT_FLAG_HEAP | AVANT_FLAG_LARGE | AVANT_FLAG_PINNED)) == (AVANT_FLAG_HEAP | AVANT_FLAG_LARGE) &&
-      h->type_id == AVANT_TYPE_BYTES && new_size <= (uint64_t)h->size && !gc_is_los_spare(h)) {
+      h->type_id == AVANT_TYPE_BYTES && new_size <= (uint64_t)h->size && !gc_is_los_spare(h) && !gc_is_any_thread_local_pinned(payload)) {
     if (!(h->flags & AVANT_FLAG_YOUNG)) {
       gc_verify_rebase = 1;
     }
@@ -927,6 +927,13 @@ static int thread_roots_name(const uint8_t *lo, const uint8_t *hi) {
   });
   for (i = 0; i < gc_thread.nroots; i++) {
     const uint8_t *v = (const uint8_t *)*gc_thread.roots[i];
+    if (v >= lo && v < hi) {
+      return 1;
+    }
+  }
+  uint32_t pn = atomic_load_explicit(&gc_thread.local_pin_n, memory_order_relaxed);
+  for (i = 0; i < pn; i++) {
+    const uint8_t *v = (const uint8_t *)atomic_load_explicit(&gc_thread.local_pins[i], memory_order_relaxed);
     if (v >= lo && v < hi) {
       return 1;
     }

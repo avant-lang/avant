@@ -137,10 +137,27 @@ void avant_gc_register_thread(void) {
   register_thread(0);
 }
 
+static int pin_locked(void *payload);
+static void unpin_locked(void *payload);
+
 void avant_gc_unregister_thread(void) {
   uint32_t i;
   if (!gc_thread.reg.head) {
     return;
+  }
+  uint32_t pn = atomic_load_explicit(&gc_thread.local_pin_n, memory_order_relaxed);
+  if (pn > 0) {
+    gc_alloc_sync();
+    pthread_mutex_lock(&gc_heap.world);
+    for (i = 0; i < pn; i++) {
+      void *p = atomic_load_explicit(&gc_thread.local_pins[i], memory_order_relaxed);
+      if (p) {
+        (void)pin_locked(p);
+      }
+      atomic_store_explicit(&gc_thread.local_pins[i], NULL, memory_order_relaxed);
+    }
+    atomic_store_explicit(&gc_thread.local_pin_n, 0, memory_order_release);
+    pthread_mutex_unlock(&gc_heap.world);
   }
   gc_alloc_thread_leave();
   gc_thread_unregistering();
@@ -422,11 +439,114 @@ static int pin_locked(void *payload) {
   return 1;
 }
 
+int gc_is_local_pinned(void *payload) {
+  if (!payload) {
+    return 0;
+  }
+  uint32_t n = atomic_load_explicit(&gc_thread.local_pin_n, memory_order_relaxed);
+  for (uint32_t i = 0; i < n; i++) {
+    if (atomic_load_explicit(&gc_thread.local_pins[i], memory_order_relaxed) == payload) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+void gc_local_pins_materialize(void) {
+  pthread_mutex_lock(&gc_heap.threads_mu);
+  if (gc_heap.threads) {
+    for (ThreadReg *tr = gc_heap.threads; tr; tr = tr->next) {
+      GcThread *gt = tr->owner;
+      if (!gt) {
+        continue;
+      }
+      uint32_t n = atomic_load_explicit(&gt->local_pin_n, memory_order_acquire);
+      for (uint32_t i = 0; i < n; i++) {
+        void *p = atomic_load_explicit(&gt->local_pins[i], memory_order_relaxed);
+        if (p) {
+          (void)pin_locked(p);
+        }
+      }
+    }
+  } else {
+    uint32_t n = atomic_load_explicit(&gc_thread.local_pin_n, memory_order_relaxed);
+    for (uint32_t i = 0; i < n; i++) {
+      void *p = atomic_load_explicit(&gc_thread.local_pins[i], memory_order_relaxed);
+      if (p) {
+        (void)pin_locked(p);
+      }
+    }
+  }
+  pthread_mutex_unlock(&gc_heap.threads_mu);
+}
+
+void gc_local_pins_dematerialize(void) {
+  pthread_mutex_lock(&gc_heap.threads_mu);
+  if (gc_heap.threads) {
+    for (ThreadReg *tr = gc_heap.threads; tr; tr = tr->next) {
+      GcThread *gt = tr->owner;
+      if (!gt) {
+        continue;
+      }
+      uint32_t n = atomic_load_explicit(&gt->local_pin_n, memory_order_acquire);
+      for (uint32_t i = 0; i < n; i++) {
+        void *p = atomic_load_explicit(&gt->local_pins[i], memory_order_relaxed);
+        if (p) {
+          unpin_locked(p);
+        }
+      }
+    }
+  } else {
+    uint32_t n = atomic_load_explicit(&gc_thread.local_pin_n, memory_order_relaxed);
+    for (uint32_t i = 0; i < n; i++) {
+      void *p = atomic_load_explicit(&gc_thread.local_pins[i], memory_order_relaxed);
+      if (p) {
+        unpin_locked(p);
+      }
+    }
+  }
+  pthread_mutex_unlock(&gc_heap.threads_mu);
+}
+
+int gc_is_any_thread_local_pinned(void *payload) {
+  int found = 0;
+  if (!payload) {
+    return 0;
+  }
+  if (gc_is_local_pinned(payload)) {
+    return 1;
+  }
+  if (!atomic_load_explicit(&g_avant_shared, memory_order_acquire)) {
+    return 0;
+  }
+  pthread_mutex_lock(&gc_heap.threads_mu);
+  if (gc_heap.threads) {
+    for (ThreadReg *tr = gc_heap.threads; tr && !found; tr = tr->next) {
+      GcThread *gt = tr->owner;
+      if (!gt || gt == &gc_thread) {
+        continue;
+      }
+      uint32_t n = atomic_load_explicit(&gt->local_pin_n, memory_order_acquire);
+      for (uint32_t i = 0; i < n; i++) {
+        if (atomic_load_explicit(&gt->local_pins[i], memory_order_relaxed) == payload) {
+          found = 1;
+          break;
+        }
+      }
+    }
+  }
+  pthread_mutex_unlock(&gc_heap.threads_mu);
+  return found;
+}
+
 int avant_gc_is_pinned(void *payload) {
   int found = 0;
   int shared;
   if (!payload) {
     return 0;
+  }
+  if (gc_is_local_pinned(payload) && gc_is_heap_payload(payload, NULL, NULL)) {
+    return 1;
   }
   shared = atomic_load_explicit(&g_avant_shared, memory_order_acquire);
   if (shared) {
@@ -437,6 +557,31 @@ int avant_gc_is_pinned(void *payload) {
       found = 1;
       break;
     }
+  }
+  if (!found) {
+    pthread_mutex_lock(&gc_heap.threads_mu);
+    for (ThreadReg *tr = gc_heap.threads; tr && !found; tr = tr->next) {
+      GcThread *gt = tr->owner;
+      if (!gt) {
+        continue;
+      }
+      /* Retry once if local_pin_n changed mid-scan (concurrent swap-remove). */
+      for (int attempt = 0; attempt < 2 && !found; attempt++) {
+        uint32_t n1 = atomic_load_explicit(&gt->local_pin_n, memory_order_acquire);
+        for (uint32_t i = 0; i < n1; i++) {
+          void *lp = atomic_load_explicit(&gt->local_pins[i], memory_order_relaxed);
+          if (lp == payload && gc_is_heap_payload(lp, NULL, NULL)) {
+            found = 1;
+            break;
+          }
+        }
+        uint32_t n2 = atomic_load_explicit(&gt->local_pin_n, memory_order_acquire);
+        if (n1 == n2) {
+          break;
+        }
+      }
+    }
+    pthread_mutex_unlock(&gc_heap.threads_mu);
   }
   if (shared) {
     pthread_mutex_unlock(&gc_heap.world);
@@ -478,40 +623,156 @@ static void unpin_locked(void *payload) {
  * them (the check modes stop at any other header). A lookup syncs only
  * when the object has no start bit yet, and a shared module's inline
  * sequence sets its objects' bits itself, so the pins sync first. */
+static int local_pin_pop_self(void *payload) {
+  uint32_t n = atomic_load_explicit(&gc_thread.local_pin_n, memory_order_relaxed);
+  for (uint32_t i = n; i > 0; i--) {
+    void *p = atomic_load_explicit(&gc_thread.local_pins[i - 1], memory_order_relaxed);
+    if (p == payload) {
+      uint32_t last = n - 1;
+      if (i - 1 != last) {
+        void *top = atomic_load_explicit(&gc_thread.local_pins[last], memory_order_relaxed);
+        atomic_store_explicit(&gc_thread.local_pins[i - 1], top, memory_order_relaxed);
+      }
+      atomic_store_explicit(&gc_thread.local_pins[last], NULL, memory_order_relaxed);
+      atomic_store_explicit(&gc_thread.local_pin_n, last, memory_order_release);
+      return 1;
+    }
+  }
+  return 0;
+}
+
 void avant_pin(void *payload) {
   if (!payload) {
     return;
   }
-  gc_alloc_sync();
+  /* Single-threaded programs take no lock and set AVANT_FLAG_PINNED directly.
+   * Shared multi-threaded programs use the lock-free per-thread local_pins
+   * stack on registered non-native mutators so concurrent blocking FFI calls
+   * never contend on gc_heap.world. */
   if (__builtin_expect(atomic_load_explicit(&g_avant_shared, memory_order_acquire) == 0, 1)) {
+    gc_alloc_sync();
     (void)pin_locked(payload);
     return;
   }
+  if (__builtin_expect(gc_thread.reg.head != NULL && gc_thread.native == 0, 1)) {
+    uint32_t n = atomic_load_explicit(&gc_thread.local_pin_n, memory_order_relaxed);
+    if (__builtin_expect(n < GC_LOCAL_PIN_CAP, 1)) {
+      atomic_store_explicit(&gc_thread.local_pins[n], payload, memory_order_relaxed);
+      atomic_store_explicit(&gc_thread.local_pin_n, n + 1, memory_order_release);
+      return;
+    }
+  }
+  gc_alloc_sync();
   pthread_mutex_lock(&gc_heap.world);
   (void)pin_locked(payload);
   pthread_mutex_unlock(&gc_heap.world);
 }
 
+static int ptr_list_has(void **arr, size_t n, void *p) {
+  for (size_t i = 0; i < n; i++) {
+    if (arr[i] == p) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Read-only count of distinct pinned heap payloads across gc_heap.pins and
+ * all threads' local_pins, without mutating gc_heap.pins or object headers. */
 avant_int avant_pin_count(void) {
-  int n = 0;
+  void *stack_seen[64];
+  void **seen = stack_seen;
+  size_t seen_cap = 64;
+  size_t seen_n = 0;
+  gc_alloc_sync();
   pthread_mutex_lock(&gc_heap.world);
   for (PinEnt *p = gc_heap.pins; p; p = p->next) {
-    n += 1;
+    if (!ptr_list_has(seen, seen_n, p->payload)) {
+      if (seen_n == seen_cap) {
+        size_t ncap = seen_cap * 2;
+        void **grown = (seen == stack_seen) ? (void **)malloc(ncap * sizeof(void *))
+                                            : (void **)realloc(seen, ncap * sizeof(void *));
+        if (!grown) {
+          break;
+        }
+        if (seen == stack_seen) {
+          memcpy(grown, stack_seen, seen_n * sizeof(void *));
+        }
+        seen = grown;
+        seen_cap = ncap;
+      }
+      seen[seen_n++] = p->payload;
+    }
   }
+  pthread_mutex_lock(&gc_heap.threads_mu);
+  if (gc_heap.threads) {
+    for (ThreadReg *tr = gc_heap.threads; tr; tr = tr->next) {
+      GcThread *gt = tr->owner;
+      if (!gt) {
+        continue;
+      }
+      uint32_t n = atomic_load_explicit(&gt->local_pin_n, memory_order_acquire);
+      for (uint32_t i = 0; i < n; i++) {
+        void *lp = atomic_load_explicit(&gt->local_pins[i], memory_order_relaxed);
+        if (lp && gc_is_heap_payload(lp, NULL, NULL) && !ptr_list_has(seen, seen_n, lp)) {
+          if (seen_n == seen_cap) {
+            size_t ncap = seen_cap * 2;
+            void **grown = (seen == stack_seen) ? (void **)malloc(ncap * sizeof(void *))
+                                                : (void **)realloc(seen, ncap * sizeof(void *));
+            if (!grown) {
+              break;
+            }
+            if (seen == stack_seen) {
+              memcpy(grown, stack_seen, seen_n * sizeof(void *));
+            }
+            seen = grown;
+            seen_cap = ncap;
+          }
+          seen[seen_n++] = lp;
+        }
+      }
+    }
+  } else {
+    uint32_t n = atomic_load_explicit(&gc_thread.local_pin_n, memory_order_relaxed);
+    for (uint32_t i = 0; i < n; i++) {
+      void *lp = atomic_load_explicit(&gc_thread.local_pins[i], memory_order_relaxed);
+      if (lp && gc_is_heap_payload(lp, NULL, NULL) && !ptr_list_has(seen, seen_n, lp)) {
+        if (seen_n < seen_cap) {
+          seen[seen_n++] = lp;
+        }
+      }
+    }
+  }
+  pthread_mutex_unlock(&gc_heap.threads_mu);
   pthread_mutex_unlock(&gc_heap.world);
-  return n;
+  if (seen != stack_seen) {
+    free(seen);
+  }
+  return (avant_int)seen_n;
 }
 
 void avant_unpin(void *payload) {
   if (!payload) {
     return;
   }
+  /* Only pop lock-free when NOT in GC_NATIVE mode; a GC_NATIVE thread
+   * serializes with STW via gc_heap.world before mutating local_pins. */
+  if (__builtin_expect(gc_thread.native == 0, 1)) {
+    if (local_pin_pop_self(payload)) {
+      return;
+    }
+  }
   if (__builtin_expect(atomic_load_explicit(&g_avant_shared, memory_order_acquire) == 0, 1)) {
+    if (local_pin_pop_self(payload)) {
+      return;
+    }
     unpin_locked(payload);
     return;
   }
   pthread_mutex_lock(&gc_heap.world);
-  unpin_locked(payload);
+  if (!local_pin_pop_self(payload)) {
+    unpin_locked(payload);
+  }
   pthread_mutex_unlock(&gc_heap.world);
 }
 
