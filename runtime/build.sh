@@ -248,7 +248,7 @@ build_core "$out"
 # The seed-ABI copy an older build made (a 32-bit avant_int for the
 # v0.40.0 seed's B) is gone; a checkout built before keeps none.
 rm -rf "$root/build/seed-abi"
-for name in avant_http.c avant_base64.c avant_sys.c avant_os.c avant_net.c; do
+for name in avant_http.c avant_base64.c avant_sys.c avant_os.c avant_net.c avant_ffi.c; do
   compile "$root/$name" "$out/${name%.c}.o"
 done
 
