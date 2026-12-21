@@ -270,7 +270,7 @@ pub fn (lw: MirLower) compound_arith(st: Stmt, ty: Int, cur: MOperand, rhs: MOpe
   if op == tk_less_less || op == tk_greater_greater {
     return lw.shift(op, ty, lw.ety(v), cur, rhs, st.loc)
   }
-  lw.arith(op, ty, cur, rhs, st.proven, st.loc)
+  lw.arith_v(op, ty, cur, rhs, st.proven, st.proven, st.loc, !st.synthetic)
 }
 
 // A returned value, converted to the function's result type (the old
@@ -1114,7 +1114,7 @@ pub fn (lw: MirLower) lower_str_switch(e: Expr, cv: MOperand, rty: Int): MOperan
         margs.push(b.str_const(lab_text[q]))
         margs.push(b.c_i64(size))
         qv = lw.call_to(mt_i32, "memcmp", margs)
-        eq = lw.tmp(mt_bool, b.rv_cmp(mop_eq, qv, b.c_i32(0)))
+        eq = lw.tmp_user(mt_bool, b.rv_cmp(mop_eq, qv, b.c_i32(0)))
         b.branch(eq, target, lab_next[q])
         b.at(lab_next[q])
         lw.at(e.loc)

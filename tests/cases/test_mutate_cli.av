@@ -89,5 +89,36 @@ fn main: Int {
     nil
   })
 
+  t.test("mutate-skips-compiler-synthesized-mir-and-runs-parallel-jobs", () {
+    dir = t.temp_dir()
+    // Contains only compiler-synthesized comparisons/loops (enum switch, for-in,
+    // Array.push, Array.clear) and ONE user-written `+`: must produce 1/1 killed (100%),
+    // with zero synthetic survivors!
+    _ = fs.write("${dir}/synth.av", "pub enum Kind { a, b }\n\npub fn run_synth(k: Kind, xs: Array(Int)): Int {\n  out: Array(Int) = []\n  for x in xs {\n    out.push(x)\n  }\n  out.clear()\n  base = switch k {\n    case a { 10 }\n    case b { 20 }\n  }\n  base + 1\n}\n")
+    _ = fs.write("${dir}/test_synth.av", "import synth\nimport std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check_eq(synth.run_synth(:a, [1, 2]), 11, \"a\")\n  t.check_eq(synth.run_synth(:b, [3]), 21, \"b\")\n  t.finish()\n}\n")
+
+    out = process.output(compiler, ["test", "--mutate", "--jobs", "4", "--mutate-filter", "synth.av", "--mutate-min", "100", "${dir}/test_synth.av"]) else e {
+      t.check(false, "mutate synth run failed: ${e.message()}")
+      return nil
+    }
+    t.check_eq(out.status, 0, "synth test exits 0 with --mutate-min 100 and --jobs 4: ${out.stdout}${out.stderr}")
+    t.check(out.stdout.contains("Mutation score: 1/1 killed (100%), 0 survived"), "only user `+` is mutated (zero compiler-synthetic mutants): ${out.stdout}")
+    nil
+  })
+
+  t.test("mutate-instruments-user-string-comparisons", () {
+    dir = t.temp_dir()
+    _ = fs.write("${dir}/strcmp.av", "pub fn same(a: String, b: String): Bool {\n  a == b\n}\n\npub fn before(a: String, b: String): Bool {\n  a < b\n}\n")
+    _ = fs.write("${dir}/test_strcmp.av", "import strcmp\nimport std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check(strcmp.same(\"x\", \"x\"), \"eq\")\n  t.check(!strcmp.same(\"x\", \"y\"), \"ne\")\n  t.check(strcmp.before(\"a\", \"b\"), \"lt\")\n  t.check(!strcmp.before(\"a\", \"a\"), \"eq boundary\")\n  t.finish()\n}\n")
+
+    out = process.output(compiler, ["test", "--mutate", "--mutate-filter", "strcmp.av", "--mutate-min", "100", "${dir}/test_strcmp.av"]) else e {
+      t.check(false, "mutate strcmp run failed: ${e.message()}")
+      return nil
+    }
+    t.check_eq(out.status, 0, "strcmp test exits 0 with --mutate-min 100: ${out.stdout}${out.stderr}")
+    t.check(out.stdout.contains("Mutation score: 2/2 killed (100%), 0 survived"), "both String == and < are mutated and killed: ${out.stdout}")
+    nil
+  })
+
   t.finish()
 }

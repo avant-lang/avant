@@ -118,11 +118,12 @@ pub class CovReport {
     true
   }
 
-  pub fn print_table {
+  pub fn print_table(full_lines: Bool = false) {
     paths = path_list()
     if paths.size == 0 {
       return
     }
+    show_all = full_lines || (process.env("AVANT_COVERAGE_FULL_LINES") ?? "") == "1"
     color = cov_color()
     file_w = 10
     for path in paths {
@@ -144,7 +145,7 @@ pub class CovReport {
       if shown.size > file_w {
         shown = shown[..file_w]
       }
-      uncovered = uncovered(p)
+      uncovered = uncovered(p, show_all)
       puts(" ${cov_pad(shown, file_w)} |${col_stmt(p)}|${col_branch(p)}|${col_func(p)}|${col_line(p)}| ${uncovered}")
     }
     cov_border(file_w)
@@ -337,7 +338,7 @@ pub class CovReport {
     cov_pct(hit, tot)
   }
 
-  fn uncovered(path: String): String {
+  fn uncovered(path: String, full_lines: Bool = false): String {
     nums: Array(Int) = []
     seen = Hash(Int, Bool).new()
     if list = self.by_path[path] {
@@ -369,7 +370,7 @@ pub class CovReport {
         out.push_str(",")
       }
       out.push_str("${num}")
-      if out.to_s().size > 40 {
+      if !full_lines && out.to_s().size > 40 {
         out.push_str("...")
         break
       }
