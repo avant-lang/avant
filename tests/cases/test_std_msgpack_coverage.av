@@ -1,0 +1,330 @@
+import std.msgpack
+import std.testing
+
+fn mk_bytes(xs: Array(Int)): Bytes {
+  b = Buf.new(xs.size)
+  for x in xs {
+    b.push_byte(x)
+  }
+  b.to_bytes()
+}
+
+fn repeat_str(n: Int): String {
+  b = Buf.new(n)
+  for _i in 0..n {
+    _ = _i
+    b.push_byte(97)
+  }
+  b.to_s()
+}
+
+fn ok_i(r: Int | msgpack.MsgPackError): Int {
+  v = r else _ { panic("expected int") }
+  v
+}
+
+fn ok_u(r: UInt64 | msgpack.MsgPackError): UInt64 {
+  v = r else _ { panic("expected u64") }
+  v
+}
+
+fn ok_f(r: Float64 | msgpack.MsgPackError): Float64 {
+  v = r else _ { panic("expected f64") }
+  v
+}
+
+fn ok_s(r: String | msgpack.MsgPackError): String {
+  v = r else _ { panic("expected str") }
+  v
+}
+
+fn ok_b(r: Bytes | msgpack.MsgPackError): Bytes {
+  v = r else _ { panic("expected bin") }
+  v
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("std.msgpack: MsgPackError.message, Packer all widths, reset, packer_into", () {
+    t.check(msgpack.MsgPackError.invalid_data.message().size > 0, "err invalid_data")
+    t.check(msgpack.MsgPackError.eof.message().size > 0, "err eof")
+    t.check(msgpack.MsgPackError.too_deep.message().size > 0, "err too_deep")
+    t.check(msgpack.MsgPackError.too_large.message().size > 0, "err too_large")
+    t.check(msgpack.MsgPackError.type_mismatch.message().size > 0, "err type_mismatch")
+
+    p = msgpack.packer_into(Buf.new(64))
+    p.write_nil()
+    p.reset()
+    t.check_eq(p.to_bytes().size, 0, "reset clears packer buffer")
+
+    // All write_int width tiers (positive & negative)
+    p.write_int(0)
+    p.write_int(200)
+    p.write_int(40000)
+    p.write_int(100000)
+    p.write_int(5000000000)
+    p.write_int(-5)
+    p.write_int(-100)
+    p.write_int(-1000)
+    p.write_int(-100000)
+    p.write_int(-5000000000)
+
+    // All write_u64 width tiers
+    p.write_u64(1u64)
+    p.write_u64(200u64)
+    p.write_u64(40000u64)
+    p.write_u64(100000u64)
+    p.write_u64(10000000000000000000u64)
+
+    // write_str & write_bin across fix/8/16/32 tiers
+    s8 = repeat_str(40)
+    s16 = repeat_str(300)
+    s32 = repeat_str(66000)
+    p.write_str("hi")
+    p.write_str(s8)
+    p.write_str(s16)
+    p.write_str(s32)
+    p.write_bin("ab".bytes)
+    p.write_bin(s16.bytes)
+    p.write_bin(s32.bytes)
+
+    // start_array & start_map valid (fix, 16, 32) + too_large
+    t.check(switch p.start_array(-1) { case msgpack.MsgPackError { true } else { false } }, "start_array < 0")
+    t.check(switch p.start_map(-1) { case msgpack.MsgPackError { true } else { false } }, "start_map < 0")
+    p_hdr = msgpack.packer()
+    p_hdr.start_array(2) else _ { panic("a2") }
+    p_hdr.start_array(20) else _ { panic("a20") }
+    p_hdr.start_array(70000) else _ { panic("a70k") }
+    p_hdr.start_map(2) else _ { panic("m2") }
+    p_hdr.start_map(20) else _ { panic("m20") }
+    p_hdr.start_map(70000) else _ { panic("m70k") }
+    t.check(p_hdr.to_bytes().size > 0, "start_array/start_map all width headers encoded")
+
+    raw = p.finish()
+    u = msgpack.unpacker(raw)
+    t.check_eq(ok_i(u.read_int()), 0, "int fixpos")
+    t.check_eq(ok_i(u.read_int()), 200, "int u8")
+    t.check_eq(ok_i(u.read_int()), 40000, "int u16")
+    t.check_eq(ok_i(u.read_int()), 100000, "int u32")
+    t.check_eq(ok_i(u.read_int()), 5000000000, "int i64 pos")
+    t.check_eq(ok_i(u.read_int()), -5, "int fixneg")
+    t.check_eq(ok_i(u.read_int()), -100, "int i8")
+    t.check_eq(ok_i(u.read_int()), -1000, "int i16")
+    t.check_eq(ok_i(u.read_int()), -100000, "int i32")
+    t.check_eq(ok_i(u.read_int()), -5000000000, "int i64 neg")
+
+    t.check_eq(ok_u(u.read_u64()), 1u64, "u64 fix")
+    t.check_eq(ok_u(u.read_u64()), 200u64, "u64 u8")
+    t.check_eq(ok_u(u.read_u64()), 40000u64, "u64 u16")
+    t.check_eq(ok_u(u.read_u64()), 100000u64, "u64 u32")
+    t.check_eq(ok_u(u.read_u64()), 10000000000000000000u64, "u64 u64")
+
+    t.check_eq(ok_s(u.read_str()), "hi", "str fix")
+    t.check_eq(ok_s(u.read_str()).size, 40, "str8")
+    t.check_eq(ok_s(u.read_str()).size, 300, "str16")
+    t.check_eq(ok_s(u.read_str()).size, 66000, "str32")
+    t.check_eq(ok_b(u.read_bin()).size, 2, "bin8")
+    t.check_eq(ok_b(u.read_bin()).size, 300, "bin16")
+    t.check_eq(ok_b(u.read_bin()).size, 66000, "bin32")
+    t.check_eq(u.remaining(), 0, "all bytes consumed")
+    nil
+  })
+
+  t.test("std.msgpack: Unpacker f32 edge cases, read_u64 signed tags, type_mismatch, skip all tags", () {
+    // float32 (0xca): normal 1.5 (0x3fc00000), +0.0 (0x00000000), subnormal (0x00000001), +Inf (0x7f800000)
+    u_f1 = msgpack.unpacker(mk_bytes([0xca, 0x3f, 0xc0, 0x00, 0x00]))
+    t.check(ok_f(u_f1.read_f64()) == 1.5, "f32 normal 1.5")
+    u_f0 = msgpack.unpacker(mk_bytes([0xca, 0x00, 0x00, 0x00, 0x00]))
+    t.check(ok_f(u_f0.read_f64()) == 0.0, "f32 zero")
+    u_fs = msgpack.unpacker(mk_bytes([0xca, 0x00, 0x00, 0x00, 0x01]))
+    t.check(ok_f(u_fs.read_f64()) > 0.0, "f32 subnormal")
+    u_fi = msgpack.unpacker(mk_bytes([0xca, 0x7f, 0x80, 0x00, 0x00]))
+    t.check(!ok_f(u_fi.read_f64()).is_finite(), "f32 +Inf")
+
+    // read_int on u64 > Int.max -> type_mismatch; read_u64 on signed tags (pos & neg)
+    t.check(switch msgpack.unpacker(mk_bytes([0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])).read_int() { case msgpack.MsgPackError { true } else { false } }, "read_int u64 overflow")
+    t.check_eq(ok_u(msgpack.unpacker(mk_bytes([0xd0, 5])).read_u64()), 5u64, "read_u64 pos i8")
+    t.check(switch msgpack.unpacker(mk_bytes([0xd0, 0xff])).read_u64() { case msgpack.MsgPackError { true } else { false } }, "read_u64 neg i8")
+    t.check_eq(ok_u(msgpack.unpacker(mk_bytes([0xd1, 0, 5])).read_u64()), 5u64, "read_u64 pos i16")
+    t.check(switch msgpack.unpacker(mk_bytes([0xd1, 0xff, 0xff])).read_u64() { case msgpack.MsgPackError { true } else { false } }, "read_u64 neg i16")
+    t.check_eq(ok_u(msgpack.unpacker(mk_bytes([0xd2, 0, 0, 0, 5])).read_u64()), 5u64, "read_u64 pos i32")
+    t.check(switch msgpack.unpacker(mk_bytes([0xd2, 0xff, 0xff, 0xff, 0xff])).read_u64() { case msgpack.MsgPackError { true } else { false } }, "read_u64 neg i32")
+    t.check_eq(ok_u(msgpack.unpacker(mk_bytes([0xd3, 0, 0, 0, 0, 0, 0, 0, 5])).read_u64()), 5u64, "read_u64 pos i64")
+    t.check(switch msgpack.unpacker(mk_bytes([0xd3, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])).read_u64() { case msgpack.MsgPackError { true } else { false } }, "read_u64 neg i64")
+
+    // type_mismatch and too_large on every reader
+    t.check(switch msgpack.unpacker(mk_bytes([0xc2])).read_nil() { case msgpack.MsgPackError { true } else { false } }, "read_nil mismatch")
+    t.check(switch msgpack.unpacker(mk_bytes([0xc0])).read_bool() { case msgpack.MsgPackError { true } else { false } }, "read_bool mismatch")
+    t.check(switch msgpack.unpacker(mk_bytes([0xc0])).read_int() { case msgpack.MsgPackError { true } else { false } }, "read_int mismatch")
+    t.check(switch msgpack.unpacker(mk_bytes([0xc0])).read_u64() { case msgpack.MsgPackError { true } else { false } }, "read_u64 mismatch")
+    t.check(switch msgpack.unpacker(mk_bytes([0xc0])).read_f64() { case msgpack.MsgPackError { true } else { false } }, "read_f64 mismatch")
+    t.check(switch msgpack.unpacker(mk_bytes([0xc0])).read_str() { case msgpack.MsgPackError { true } else { false } }, "read_str mismatch")
+    t.check(switch msgpack.unpacker(mk_bytes([0xa3, 97, 98, 99])).read_str(max_len: 2) { case msgpack.MsgPackError { true } else { false } }, "read_str too_large")
+    t.check(switch msgpack.unpacker(mk_bytes([0xa2, 0xff, 0xfe])).read_str() { case msgpack.MsgPackError { true } else { false } }, "read_str invalid utf8")
+    t.check(switch msgpack.unpacker(mk_bytes([0xc0])).read_bin() { case msgpack.MsgPackError { true } else { false } }, "read_bin mismatch")
+    t.check(switch msgpack.unpacker(mk_bytes([0xc4, 3, 1, 2, 3])).read_bin(max_len: 2) { case msgpack.MsgPackError { true } else { false } }, "read_bin too_large")
+    t.check(switch msgpack.unpacker(mk_bytes([0xc0])).read_array_len() { case msgpack.MsgPackError { true } else { false } }, "read_array_len mismatch")
+    t.check(switch msgpack.unpacker(mk_bytes([0xc0])).read_map_len() { case msgpack.MsgPackError { true } else { false } }, "read_map_len mismatch")
+
+    // skip() across every tag family + array16/32 + map16/32 + too_deep + invalid tag
+    sk = Buf.new(128)
+    sk.push_byte(0xdc)
+    sk.push_u16_be(20)
+    sk.push_byte(0xc0) // nil
+    sk.push_byte(0xa1) // fixstr
+    sk.push_byte(65)
+    sk.push_byte(0x90) // empty fixarray
+    sk.push_byte(0x80) // empty fixmap
+    sk.push_byte(0xcc)
+    sk.push_byte(1)
+    sk.push_byte(0xd0)
+    sk.push_byte(1)
+    sk.push_byte(0xcd)
+    sk.push_u16_be(1)
+    sk.push_byte(0xd1)
+    sk.push_u16_be(1)
+    sk.push_byte(0xca)
+    sk.push_i32_be(0)
+    sk.push_byte(0xce)
+    sk.push_i32_be(1)
+    sk.push_byte(0xd2)
+    sk.push_i32_be(1)
+    sk.push_byte(0xcb)
+    sk.push_i64_be(0)
+    sk.push_byte(0xcf)
+    sk.push_i64_be(1)
+    sk.push_byte(0xd3)
+    sk.push_i64_be(1)
+    sk.push_byte(0xc4)
+    sk.push_byte(0)
+    sk.push_byte(0xd9)
+    sk.push_byte(0)
+    sk.push_byte(0xc5)
+    sk.push_u16_be(0)
+    sk.push_byte(0xda)
+    sk.push_u16_be(0)
+    sk.push_byte(0xc6)
+    sk.push_i32_be(0)
+    sk.push_byte(0xdb)
+    sk.push_i32_be(0)
+    u_sk = msgpack.unpacker(sk.to_bytes())
+    u_sk.skip() else _ { panic("skip all tags") }
+    t.check_eq(u_sk.remaining(), 0, "skip consumed all 20 tags")
+
+    // skip array32, map16, map32, too_deep, invalid tag
+    u_a32 = msgpack.unpacker(mk_bytes([0xdd, 0, 0, 0, 1, 0]))
+    u_a32.skip() else _ { panic("skip a32") }
+    u_m16 = msgpack.unpacker(mk_bytes([0xde, 0, 1, 0, 0]))
+    u_m16.skip() else _ { panic("skip m16") }
+    u_m32 = msgpack.unpacker(mk_bytes([0xdf, 0, 0, 0, 1, 0, 0]))
+    u_m32.skip() else _ { panic("skip m32") }
+    t.check(switch msgpack.unpacker(mk_bytes([0x91, 0x91, 0])).skip(max_depth: 1) { case msgpack.MsgPackError { true } else { false } }, "skip fixarray too_deep")
+    t.check(switch msgpack.unpacker(mk_bytes([0x81, 0, 0x81, 0, 0])).skip(max_depth: 1) { case msgpack.MsgPackError { true } else { false } }, "skip fixmap too_deep")
+    t.check(switch msgpack.unpacker(mk_bytes([0xdc, 0, 1, 0xdc, 0, 1, 0])).skip(max_depth: 1) { case msgpack.MsgPackError { true } else { false } }, "skip array16 too_deep")
+    t.check(switch msgpack.unpacker(mk_bytes([0xdd, 0, 0, 0, 1, 0xdd, 0, 0, 0, 1, 0])).skip(max_depth: 1) { case msgpack.MsgPackError { true } else { false } }, "skip array32 too_deep")
+    t.check(switch msgpack.unpacker(mk_bytes([0xde, 0, 1, 0, 0xde, 0, 1, 0, 0])).skip(max_depth: 1) { case msgpack.MsgPackError { true } else { false } }, "skip map16 too_deep")
+    t.check(switch msgpack.unpacker(mk_bytes([0xdf, 0, 0, 0, 1, 0, 0xdf, 0, 0, 0, 1, 0, 0])).skip(max_depth: 1) { case msgpack.MsgPackError { true } else { false } }, "skip map32 too_deep")
+    t.check(switch msgpack.unpacker(mk_bytes([0xc1])).skip() { case msgpack.MsgPackError { true } else { false } }, "skip invalid tag")
+    nil
+  })
+
+  t.test("std.msgpack: Node accessors and parse limits", () {
+    p = msgpack.packer()
+    p.start_map(6) else _ { panic("m") }
+    p.write_str("n")
+    p.write_nil()
+    p.write_str("b")
+    p.write_bool(true)
+    p.write_str("i")
+    p.write_int(-7)
+    p.write_str("u")
+    p.write_u64(42u64)
+    p.write_str("f")
+    p.write_f64(2.5)
+    p.write_str("bin")
+    p.write_bin("xy".bytes)
+    root = msgpack.parse(p.finish()) else _ { panic("parse") }
+    t.check(root.kind() == msgpack.MsgPackKind.map && root.size() == 6, "Node map kind & size")
+    t.check(if k = root.key_at(0) { (k.as_str() ?? "") == "n" } else { false }, "Node key_at")
+    t.check(if v = root.val_at(0) { v.is_nil() && v.size() == 0 } else { false }, "Node val_at nil")
+    t.check(if _ = root.key_at(6) { false } else { true }, "Node key_at exact size boundary")
+    t.check(if _ = root.val_at(6) { false } else { true }, "Node val_at exact size boundary")
+    t.check(if _ = root.key_at(99) { false } else { true }, "Node key_at oob")
+    t.check(if _ = root.val_at(99) { false } else { true }, "Node val_at oob")
+    t.check(if _ = root.at(0) { false } else { true }, "Node at on map -> nil")
+
+    // Exact tag boundary tests for peek_kind, read_int, read_u64, read_str/bin/array/map, Node.at/as_u64
+    pk7f = msgpack.unpacker(mk_bytes([0x7f])).peek_kind() else _ { panic("pk7f") }
+    pk80 = msgpack.unpacker(mk_bytes([0x80])).peek_kind() else _ { panic("pk80") }
+    pk8f = msgpack.unpacker(mk_bytes([0x8f])).peek_kind() else _ { panic("pk8f") }
+    pk90 = msgpack.unpacker(mk_bytes([0x90])).peek_kind() else _ { panic("pk90") }
+    pk9f = msgpack.unpacker(mk_bytes([0x9f])).peek_kind() else _ { panic("pk9f") }
+    pka0 = msgpack.unpacker(mk_bytes([0xa0])).peek_kind() else _ { panic("pka0") }
+    pkbf = msgpack.unpacker(mk_bytes([0xbf])).peek_kind() else _ { panic("pkbf") }
+    pke0 = msgpack.unpacker(mk_bytes([0xe0])).peek_kind() else _ { panic("pke0") }
+    t.check(pk7f == msgpack.MsgPackKind.uint && pke0 == msgpack.MsgPackKind.int, "peek 0x7f and 0xe0")
+    t.check(pk80 == msgpack.MsgPackKind.map && pk8f == msgpack.MsgPackKind.map, "peek 0x80 and 0x8f")
+    t.check(pk90 == msgpack.MsgPackKind.array && pk9f == msgpack.MsgPackKind.array, "peek 0x90 and 0x9f")
+    t.check(pka0 == msgpack.MsgPackKind.str && pkbf == msgpack.MsgPackKind.str, "peek 0xa0 and 0xbf")
+
+    ri7f = msgpack.unpacker(mk_bytes([0x7f])).read_int() else _ { panic("ri7f") }
+    rie0 = msgpack.unpacker(mk_bytes([0xe0])).read_int() else _ { panic("rie0") }
+    ru7f = msgpack.unpacker(mk_bytes([0x7f])).read_u64() else _ { panic("ru7f") }
+    rud0 = msgpack.unpacker(mk_bytes([0xd0, 0])).read_u64() else _ { panic("rud0") }
+    rud1 = msgpack.unpacker(mk_bytes([0xd1, 0, 0])).read_u64() else _ { panic("rud1") }
+    rud2 = msgpack.unpacker(mk_bytes([0xd2, 0, 0, 0, 0])).read_u64() else _ { panic("rud2") }
+    rud3 = msgpack.unpacker(mk_bytes([0xd3, 0, 0, 0, 0, 0, 0, 0, 0])).read_u64() else _ { panic("rud3") }
+    t.check_eq(ri7f, 127, "read_int 0x7f")
+    t.check_eq(rie0, -32, "read_int 0xe0")
+    t.check_eq(ru7f, 127u64, "read_u64 0x7f")
+    t.check(rud0 == 0u64 && rud1 == 0u64 && rud2 == 0u64 && rud3 == 0u64, "read_u64 signed zero boundaries")
+
+    rs_eq = msgpack.unpacker(mk_bytes([0xa3, 97, 98, 99])).read_str(max_len: 3) else _ { panic("rs_eq") }
+    rb_eq = msgpack.unpacker(mk_bytes([0xc4, 3, 1, 2, 3])).read_bin(max_len: 3) else _ { panic("rb_eq") }
+    rs_a0 = msgpack.unpacker(mk_bytes([0xa0])).read_str() else _ { panic("rs_a0") }
+    s31 = Buf.new(32)
+    s31.push_byte(0xbf)
+    for _i in 0..31 {
+      _ = _i
+      s31.push_byte(97)
+    }
+    rs_bf = msgpack.unpacker(s31.to_bytes()).read_str() else _ { panic("rs_bf") }
+    al_90 = msgpack.unpacker(mk_bytes([0x90])).read_array_len() else _ { panic("al_90") }
+    al_9f = msgpack.unpacker(mk_bytes([0x9f])).read_array_len() else _ { panic("al_9f") }
+    al_dc = msgpack.unpacker(mk_bytes([0xdc, 0, 2])).read_array_len() else _ { panic("al_dc") }
+    al_dd = msgpack.unpacker(mk_bytes([0xdd, 0, 0, 0, 2])).read_array_len() else _ { panic("al_dd") }
+    ml_80 = msgpack.unpacker(mk_bytes([0x80])).read_map_len() else _ { panic("ml_80") }
+    ml_8f = msgpack.unpacker(mk_bytes([0x8f])).read_map_len() else _ { panic("ml_8f") }
+    ml_de = msgpack.unpacker(mk_bytes([0xde, 0, 2])).read_map_len() else _ { panic("ml_de") }
+    ml_df = msgpack.unpacker(mk_bytes([0xdf, 0, 0, 0, 2])).read_map_len() else _ { panic("ml_df") }
+    t.check_eq(rs_eq, "abc", "read_str exact max_len")
+    t.check_eq(rb_eq.size, 3, "read_bin exact max_len")
+    t.check(rs_a0.size == 0 && rs_bf.size == 31, "read_str 0xa0 and 0xbf")
+    t.check(al_90 == 0 && al_9f == 15 && al_dc == 2 && al_dd == 2, "read_array_len boundaries")
+    t.check(ml_80 == 0 && ml_8f == 15 && ml_de == 2 && ml_df == 2, "read_map_len boundaries")
+
+    arr_node = msgpack.parse(mk_bytes([0x91, 0])) else _ { panic("arr_node") }
+    t.check(if e0 = arr_node.at(0) { (e0.as_u64() ?? 9u64) == 0u64 } else { false }, "Node.at(0) and as_u64 on 0")
+    t.check(if _ = arr_node.at(1) { false } else { true }, "Node.at(size) exact boundary")
+    t.check(if _ = arr_node.at(-1) { false } else { true }, "Node.at(-1) negative")
+    t.check(if v = root.get("b") { (v.as_bool() ?? false) && (if _ = v.as_f64() { false } else { true }) } else { false }, "Node bool")
+    t.check(if v = root.get("i") { (v.as_int() ?? 0) == -7 && (v.as_f64() ?? 0.0) == -7.0 && (if _ = v.as_u64() { false } else { true }) } else { false }, "Node neg int")
+    t.check(if v = root.get("u") { (v.as_u64() ?? 0u64) == 42u64 && (v.as_int() ?? 0) == 42 && (v.as_f64() ?? 0.0) == 42.0 } else { false }, "Node uint")
+    t.check(if v = root.get("f") { (v.as_f64() ?? 0.0) == 2.5 && (if _ = v.as_str() { false } else { true }) && (if _ = v.as_bin() { false } else { true }) && (if _ = v.get("x") { false } else { true }) } else { false }, "Node float & wrong accessors")
+    t.check(if v = root.get("bin") { v.size() == 2 && (v.as_bin() ?? "".bytes).size == 2 } else { false }, "Node bin")
+    t.check(if _ = root.get("missing") { false } else { true }, "Node get miss")
+
+    // parse error paths: max_bytes, empty eof, max_nodes, max_depth (array & map), trailing bytes
+    t.check(switch msgpack.parse("".bytes) { case msgpack.MsgPackError { true } else { false } }, "parse empty eof")
+    t.check(switch msgpack.parse(mk_bytes([0]), max_bytes: 0) { case msgpack.MsgPackError { true } else { false } }, "parse max_bytes <= 0")
+    t.check(switch msgpack.parse(mk_bytes([0x92, 1, 2]), max_nodes: 2) { case msgpack.MsgPackError { true } else { false } }, "parse array max_nodes")
+    t.check(switch msgpack.parse(mk_bytes([0x82, 1, 2, 3, 4]), max_nodes: 2) { case msgpack.MsgPackError { true } else { false } }, "parse map max_nodes")
+    t.check(switch msgpack.parse(mk_bytes([0x91, 0x91, 0]), max_depth: 1) { case msgpack.MsgPackError { true } else { false } }, "parse array max_depth")
+    t.check(switch msgpack.parse(mk_bytes([0x81, 0, 0x81, 0, 0]), max_depth: 1) { case msgpack.MsgPackError { true } else { false } }, "parse map max_depth")
+    t.check(switch msgpack.parse(mk_bytes([0, 0])) { case msgpack.MsgPackError { true } else { false } }, "parse trailing bytes")
+    nil
+  })
+
+  t.finish()
+}

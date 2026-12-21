@@ -151,7 +151,7 @@
 #      finals at loads of 35 to 160, rounded up: address 13,000 s (4,230
 #      measured), undefined 11,000 (3,430), thread 2,000 (305), checked
 #      8,000 (the suite's 2,270 and la-modes' 300), v4 3,000 (980),
-#      coverage 52,000 (17,130); WAVE_INSTRUMENTS_CPU gives the whole
+#      coverage 52,000 (17,130), mutate 2,500; WAVE_INSTRUMENTS_CPU gives the whole
 #      budget instead. A stop names its cause in the `instruments:` line
 #   5c. only with WAVE_BASE (a revision, such as the branch the wave starts
 #      from): the neutrality, tools/neutral.sh with the base cache's entry
@@ -610,7 +610,7 @@ esac
 # merge base call for (tools/instruments.sh --select), every one without
 # WAVE_BASE; WAVE_INSTRUMENTS (all, none, or a comma list) decides instead
 # (the beside run is given this run's list).
-inst_all="address undefined thread checked v4 coverage"
+inst_all="address undefined thread checked v4 coverage mutate"
 case "${WAVE_INSTRUMENTS:-}" in
   "") if [ -z "${WAVE_BASE:-}" ]; then inst_list=$inst_all; inst_why="WAVE_BASE unset: every one"
       elif inst_sel=$(sh tools/instruments.sh --select "$WAVE_BASE" HEAD 2> /dev/null < /dev/null); then
@@ -709,7 +709,7 @@ if want instruments; then
       inst_cpu=0
       for i_x in $inst_list; do
         case $i_x in address) inst_cpu=$((inst_cpu + 13000)) ;; undefined) inst_cpu=$((inst_cpu + 11000)) ;; thread) inst_cpu=$((inst_cpu + 2000)) ;;
-          checked) inst_cpu=$((inst_cpu + 8000)) ;; v4) inst_cpu=$((inst_cpu + 3000)) ;; coverage) inst_cpu=$((inst_cpu + 52000)) ;; esac
+          checked) inst_cpu=$((inst_cpu + 8000)) ;; v4) inst_cpu=$((inst_cpu + 3000)) ;; coverage) inst_cpu=$((inst_cpu + 52000)) ;; mutate) inst_cpu=$((inst_cpu + 2500)) ;; esac
       done
     fi
     env INSTRUMENTS_RUNNER="${runner:+$runner --shared --kind ${WAVE_RUN_KIND:-new}}" WAVE_FINAL_RUN="$run_mark" \

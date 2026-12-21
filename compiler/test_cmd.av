@@ -1437,6 +1437,7 @@ pub fn driver_test(args: Array(String)) {
   skip_ex = false
   only_ex = false
   coverage = false
+  coverage_full_lines = false
   verbose = false
   fail_fast = false
   mutate = false
@@ -1526,6 +1527,10 @@ pub fn driver_test(args: Array(String)) {
     } else if arg == "--coverage" {
       coverage = true
       i += 1
+    } else if arg == "--coverage-full-lines" {
+      coverage = true
+      coverage_full_lines = true
+      i += 1
     } else if arg == "--verbose" || arg == "-v" {
       verbose = true
       i += 1
@@ -1607,6 +1612,7 @@ pub fn driver_test(args: Array(String)) {
       diag_puts("--skip-exclusive   omit [test] exclusive files")
       diag_puts("--only-exclusive   run only the [test] exclusive files")
       diag_puts("--coverage   instrument tests and print one coverage table")
+      diag_puts("--coverage-full-lines   enable --coverage and print every uncovered line number without truncating")
       diag_puts("--verbose, -v   print per-file timing for each test file")
       diag_puts("--fail-fast   stop running further test files after the first failure")
       diag_puts("--mutate   run MIR mutant-schemata mutation testing against the selected tests")
@@ -1811,7 +1817,7 @@ pub fn driver_test(args: Array(String)) {
     argv0 = args0[0]
   }
   if mutate {
-    rc_mut = run_mutate_suite(absolute_tool(argv0), run_order, cwd, mutate_filter, mutate_limit, mutate_timeout, mutate_min)
+    rc_mut = run_mutate_suite(absolute_tool(argv0), run_order, cwd, mutate_filter, mutate_limit, mutate_timeout, mutate_min, jobs)
     diag_exit(rc_mut)
   }
   host = TestHost.new(argv0, jobs)
@@ -1879,14 +1885,25 @@ pub fn driver_test(args: Array(String)) {
   puts("${bad} failed, ${good} passed")
   lost = false
   if coverage {
-    for dir in cov_include {
-      tree_dir = if dir == "." || dir == "./" { anchor } else { abs_join(anchor, dir) }
-      host.cov.add_tree(tree_dir, cov_exclude)
+    any_compiled = false
+    for f in files {
+      if f.compiled {
+        any_compiled = true
+        break
+      }
     }
-    if host.cov.has_rows() {
-      fs_mkdir_p("coverage")
-      lost = !host.cov.write_lcov("coverage/lcov.info")
-      host.cov.print_table()
+    if any_compiled {
+      for dir in cov_include {
+        tree_dir = if dir == "." || dir == "./" { anchor } else { abs_join(anchor, dir) }
+        host.cov.add_tree(tree_dir, cov_exclude)
+      }
+      if host.cov.has_rows() {
+        fs_mkdir_p("coverage")
+        lost = !host.cov.write_lcov("coverage/lcov.info")
+        host.cov.print_table(coverage_full_lines)
+      }
+    } else if files.size > 0 {
+      puts("coverage report skipped: no test files compiled")
     }
   }
   if bad > 0 || lost {
@@ -1895,10 +1912,14 @@ pub fn driver_test(args: Array(String)) {
   diag_exit(0)
 }
 
-fn run_mutate_suite(compiler: String, files: Array(FileRun), cwd: String, filter: String, limit: Int, timeout_s: Int, min_pct: Int): Int {
+fn run_mutate_suite(compiler: String, files: Array(FileRun), cwd: String, filter: String, limit: Int, timeout_s: Int, min_pct: Int, jobs: Int): Int {
   total_mutants = 0
-  total_killed = 0
-  survived_lines: Array(String) = []
+  // Deduplicate mutants across test files by source location + operator so a
+  // mutant killed by any test file is counted killed suite-wide and skipped in
+  // subsequent test files.
+  killed_by_key = Hash(String, Bool).new()
+  label_by_key = Hash(String, String).new()
+  seen_keys: Array(String) = []
   baseline_failed = false
 
   // Isolate child compiles and test runs from inherited test-runner env vars.
@@ -1949,6 +1970,11 @@ fn run_mutate_suite(compiler: String, files: Array(FileRun), cwd: String, filter
     raw_map = read_text(map_path)
     f_total = 0
     f_killed = 0
+    f_skipped = 0
+    occ_in_file = Hash(String, Int).new()
+    pending_keys: Array(String) = []
+    sched = JobSched.new(if jobs < 1 { 1 } else { jobs })
+    sched.time_limit_ms = timeout_s * 1000
     for line in raw_map.split("\n") {
       if line.size == 0 {
         continue
@@ -1966,27 +1992,67 @@ fn run_mutate_suite(compiler: String, files: Array(FileRun), cwd: String, filter
       mcol = cols[3]
       mfn = cols[4]
       mdesc = cols[5]
+      base_key = "${mfile}:${mline}:${mcol}\t${mfn}\t${mdesc}"
+      occ = occ_in_file.get(base_key) ?? 0
+      occ_in_file[base_key] = occ + 1
+      mkey = "${base_key}#${occ}"
+      if !label_by_key.has(mkey) {
+        label_by_key[mkey] = "  ${mfile}:${mline}:${mcol}  ${mfn}  ${mdesc}"
+        seen_keys.push(mkey)
+      }
       f_total += 1
-      total_mutants += 1
-      process.env_set("AVANT_MUTANT_ID", mid)
-      res = process.output("timeout", ["${timeout_s}", fr.bin]) else _ {
+      if killed_by_key.get(mkey) ?? false {
         f_killed += 1
-        total_killed += 1
+        f_skipped += 1
         continue
       }
-      if res.status != 0 {
+      pidx = pending_keys.size
+      pending_keys.push(mkey)
+      menv = env_base(compiler, "", "", "", "", "")
+      menv.push("AVANT_MUTANT_ID=${mid}")
+      empty_args: Array(String) = []
+      sched.add(JobCmd.new(menv, fr.bin, empty_args, "/dev/null", 1, pidx))
+    }
+    while true {
+      done_idx = sched.wait_one()
+      if done_idx < 0 {
+        break
+      }
+      cmd = sched.jobs[done_idx]
+      mk = pending_keys[cmd.file]
+      if cmd.timed_out || cmd.unstarted || cmd.signal != 0 || cmd.code != 0 {
         f_killed += 1
-        total_killed += 1
+        killed_by_key[mk] = true
       } else {
-        survived_lines.push("  ${mfile}:${mline}:${mcol}  ${mfn}  ${mdesc}")
+        if !killed_by_key.has(mk) {
+          killed_by_key[mk] = false
+        }
       }
     }
+    rm_file(fr.bin)
+    rm_file(map_path)
     fpct = if f_total > 0 { (f_killed * 100) / f_total } else { 100 }
-    puts("mutate ${fr.rel}: ${f_killed}/${f_total} killed (${fpct}%)")
+    if f_skipped > 0 {
+      puts("mutate ${fr.rel}: ${f_killed}/${f_total} killed (${fpct}%, ${f_skipped} already killed)")
+    } else {
+      puts("mutate ${fr.rel}: ${f_killed}/${f_total} killed (${fpct}%)")
+    }
   }
 
   if baseline_failed {
     return 1
+  }
+  total_mutants = seen_keys.size
+  total_killed = 0
+  survived_lines: Array(String) = []
+  for k in seen_keys {
+    if killed_by_key.get(k) ?? false {
+      total_killed += 1
+    } else {
+      if lbl = label_by_key.get(k) {
+        survived_lines.push(lbl)
+      }
+    }
   }
   pct = if total_mutants > 0 { (total_killed * 100) / total_mutants } else { 100 }
   puts("Mutation score: ${total_killed}/${total_mutants} killed (${pct}%), ${survived_lines.size} survived")

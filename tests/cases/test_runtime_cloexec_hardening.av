@@ -21,7 +21,7 @@ fn main: Int {
     mkdir_p("${proj}/tests/cases")
     child_test = "import std.process\nimport std.testing\nfn main: Int {\n  t = testing.Test.new()\n  t.test(\"no-hits-fd\", () {\n    if out = process.output(\"/bin/sh\", [\"-c\", \"ls -l /proc/self/fd 2>&1\"]) {\n      t.check(out.status == 0, \"ls /proc/self/fd succeeded\")\n      t.check(!out.stdout.contains(\".hits\"), \"child must not inherit coverage .hits fd: \${out.stdout}\")\n    } else {\n      t.check(false, \"process.output failed\")\n    }\n  })\n  t.finish()\n}\n"
     _ = fs.write("${proj}/tests/cases/test_child_fd.av", child_test)
-    if res = process.output("/usr/bin/env", ["AVANT_VERIFY=1", compiler, "test", "--coverage", "${proj}/tests/cases/test_child_fd.av"]) {
+    if res = process.output("/bin/sh", ["-c", "comp=$(realpath \"$1\"); cd \"$2\" && AVANT_VERIFY=1 \"$comp\" test --coverage tests/cases/test_child_fd.av", "_", compiler, proj]) {
       t.check(res.status == 0, "coverage test child must not inherit .hits fd: ${res.stdout}${res.stderr}")
       t.check(!res.stdout.contains("FAIL") && !res.stderr.contains("FAIL"), "no FAIL in coverage run")
     } else {

@@ -51,5 +51,74 @@ fn main: Int {
     nil
   })
 
+  t.test("mutate-unions-kills-across-multiple-test-files", () {
+    dir = t.temp_dir()
+    _ = fs.write("${dir}/calc.av", "pub fn is_pos(n: Int): Bool {\n  n > 0\n}\n\npub fn add(a: Int, b: Int): Int {\n  a + b\n}\n")
+    // File 1 tests is_pos with boundary 0 (kills > -> >=); File 2 calls is_pos(1)
+    // weakly (would not kill > -> >=) and tests add (kills + -> -).
+    // Suite-wide union must report 2/2 killed (100%), 0 survived, and skip the
+    // already-killed is_pos mutant in test_b.av!
+    _ = fs.write("${dir}/test_a.av", "import calc\nimport std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check(calc.is_pos(1), \"pos 1\")\n  t.check(!calc.is_pos(0), \"pos 0\")\n  t.finish()\n}\n")
+    _ = fs.write("${dir}/test_b.av", "import calc\nimport std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check(calc.is_pos(1), \"weak pos\")\n  t.check_eq(calc.add(2, 3), 5, \"add\")\n  t.finish()\n}\n")
+
+    out = process.output(compiler, ["test", "--mutate", "--mutate-filter", "calc.av", "--mutate-min", "100", "${dir}/test_a.av", "${dir}/test_b.av"]) else e {
+      t.check(false, "mutate union run failed: ${e.message()}")
+      return nil
+    }
+    t.check_eq(out.status, 0, "multi-file union exits 0 with --mutate-min 100: ${out.stdout}${out.stderr}")
+    t.check(out.stdout.contains("Mutation score: 2/2 killed (100%), 0 survived"), "multi-file union reports 2/2 killed: ${out.stdout}")
+    t.check(out.stdout.contains("already killed"), "second test file skips already-killed mutants: ${out.stdout}")
+    nil
+  })
+
+  t.test("mutate-keeps-distinct-mutants-sharing-a-source-span", () {
+    dir = t.temp_dir()
+    // String switch with two same-length arms lowers to two `==` checks at the
+    // same source span. Testing only "foo" kills arm 1 ("foo") and never reaches
+    // arm 2 ("bar"), so arm 2 must NOT be skipped as already killed!
+    _ = fs.write("${dir}/sw.av", "pub fn pick(s: String): Int {\n  switch s {\n    case \"foo\" { 1 }\n    case \"bar\" { 2 }\n    else { 0 }\n  }\n}\n")
+    _ = fs.write("${dir}/test_sw.av", "import sw\nimport std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check_eq(sw.pick(\"foo\"), 1, \"foo\")\n  t.finish()\n}\n")
+
+    out = process.output(compiler, ["test", "--mutate", "--mutate-filter", "sw.av", "--mutate-min", "100", "${dir}/test_sw.av"]) else e {
+      t.check(false, "mutate switch run failed: ${e.message()}")
+      return nil
+    }
+    t.check(out.status != 0, "untested switch arm must fail --mutate-min 100: ${out.stdout}")
+    t.check(!out.stdout.contains("already killed"), "single test file must not skip same-span mutant as already killed: ${out.stdout}")
+    t.check(out.stdout.contains("Survived mutants:"), "untested switch arm is reported as survived: ${out.stdout}")
+    nil
+  })
+
+  t.test("mutate-skips-compiler-synthesized-mir-and-runs-parallel-jobs", () {
+    dir = t.temp_dir()
+    // Contains only compiler-synthesized comparisons/loops (enum switch, for-in,
+    // Array.push, Array.clear) and ONE user-written `+`: must produce 1/1 killed (100%),
+    // with zero synthetic survivors!
+    _ = fs.write("${dir}/synth.av", "pub enum Kind { a, b }\n\npub fn run_synth(k: Kind, xs: Array(Int)): Int {\n  out: Array(Int) = []\n  for x in xs {\n    out.push(x)\n  }\n  out.clear()\n  base = switch k {\n    case a { 10 }\n    case b { 20 }\n  }\n  base + 1\n}\n")
+    _ = fs.write("${dir}/test_synth.av", "import synth\nimport std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check_eq(synth.run_synth(:a, [1, 2]), 11, \"a\")\n  t.check_eq(synth.run_synth(:b, [3]), 21, \"b\")\n  t.finish()\n}\n")
+
+    out = process.output(compiler, ["test", "--mutate", "--jobs", "4", "--mutate-filter", "synth.av", "--mutate-min", "100", "${dir}/test_synth.av"]) else e {
+      t.check(false, "mutate synth run failed: ${e.message()}")
+      return nil
+    }
+    t.check_eq(out.status, 0, "synth test exits 0 with --mutate-min 100 and --jobs 4: ${out.stdout}${out.stderr}")
+    t.check(out.stdout.contains("Mutation score: 1/1 killed (100%), 0 survived"), "only user `+` is mutated (zero compiler-synthetic mutants): ${out.stdout}")
+    nil
+  })
+
+  t.test("mutate-instruments-user-string-comparisons", () {
+    dir = t.temp_dir()
+    _ = fs.write("${dir}/strcmp.av", "pub fn same(a: String, b: String): Bool {\n  a == b\n}\n\npub fn before(a: String, b: String): Bool {\n  a < b\n}\n")
+    _ = fs.write("${dir}/test_strcmp.av", "import strcmp\nimport std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check(strcmp.same(\"x\", \"x\"), \"eq\")\n  t.check(!strcmp.same(\"x\", \"y\"), \"ne\")\n  t.check(strcmp.before(\"a\", \"b\"), \"lt\")\n  t.check(!strcmp.before(\"a\", \"a\"), \"eq boundary\")\n  t.finish()\n}\n")
+
+    out = process.output(compiler, ["test", "--mutate", "--mutate-filter", "strcmp.av", "--mutate-min", "100", "${dir}/test_strcmp.av"]) else e {
+      t.check(false, "mutate strcmp run failed: ${e.message()}")
+      return nil
+    }
+    t.check_eq(out.status, 0, "strcmp test exits 0 with --mutate-min 100: ${out.stdout}${out.stderr}")
+    t.check(out.stdout.contains("Mutation score: 2/2 killed (100%), 0 survived"), "both String == and < are mutated and killed: ${out.stdout}")
+    nil
+  })
+
   t.finish()
 }

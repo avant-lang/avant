@@ -118,11 +118,12 @@ pub class CovReport {
     true
   }
 
-  pub fn print_table {
+  pub fn print_table(full_lines: Bool = false) {
     paths = path_list()
     if paths.size == 0 {
       return
     }
+    show_all = full_lines || (process.env("AVANT_COVERAGE_FULL_LINES") ?? "") == "1"
     color = cov_color()
     file_w = 10
     for path in paths {
@@ -144,7 +145,7 @@ pub class CovReport {
       if shown.size > file_w {
         shown = shown[..file_w]
       }
-      uncovered = uncovered(p)
+      uncovered = uncovered(p, show_all)
       puts(" ${cov_pad(shown, file_w)} |${col_stmt(p)}|${col_branch(p)}|${col_func(p)}|${col_line(p)}| ${uncovered}")
     }
     cov_border(file_w)
@@ -305,7 +306,7 @@ pub class CovReport {
     if path.size > 0 && path_bare(path) {
       tot = count(path, "L", false)
       if tot == 0 {
-        return "     0 "
+        return "     - "
       }
       return "     0 "
     }
@@ -337,7 +338,7 @@ pub class CovReport {
     cov_pct(hit, tot)
   }
 
-  fn uncovered(path: String): String {
+  fn uncovered(path: String, full_lines: Bool = false): String {
     nums: Array(Int) = []
     seen = Hash(Int, Bool).new()
     if list = self.by_path[path] {
@@ -369,7 +370,7 @@ pub class CovReport {
         out.push_str(",")
       }
       out.push_str("${num}")
-      if out.to_s().size > 40 {
+      if !full_lines && out.to_s().size > 40 {
         out.push_str("...")
         break
       }
@@ -575,11 +576,19 @@ pub fn cov_excluded(path: String, dirs: Array(String)): Bool {
   false
 }
 
+fn cov_strip_line_comment(s: String): String {
+  if pos = s.index_of("//") {
+    return s[..pos].strip()
+  }
+  s
+}
+
 fn cov_code_lines(text: String): Array(Int) {
   out: Array(Int) = []
   line = 1
   start = 0
   i = 0
+  in_import_block = false
   while i <= text.size {
     if i == text.size || text[i] == 10 {
       raw = text[start..i]
@@ -587,7 +596,17 @@ fn cov_code_lines(text: String): Array(Int) {
         raw = raw[..raw.size - 1]
       }
       t = raw.strip()
-      if t.size > 0 && !(t.size >= 2 && t[0] == 47 && t[1] == 47) {
+      if in_import_block {
+        code = cov_strip_line_comment(t)
+        if code.contains("}") {
+          in_import_block = false
+        }
+      } else if t.starts_with("import ") || t.starts_with("pub import ") {
+        code = cov_strip_line_comment(t)
+        if code.contains("{") && !code.contains("}") {
+          in_import_block = true
+        }
+      } else if t.size > 0 && !(t.size >= 2 && t[0] == 47 && t[1] == 47) {
         out.push(line)
       }
       line += 1

@@ -126,6 +126,13 @@ pub fn (lw: MirLower) tmp(ty: Int, rv: MRvalue): MOperand {
   lw.lw_b.copy_local(t)
 }
 
+pub fn (lw: MirLower) tmp_user(ty: Int, rv: MRvalue): MOperand {
+  t = lw.lw_b.temp(ty)
+  st = lw.lw_b.assign(lw.lw_b.pl(t), rv)
+  st.user_op = true
+  lw.lw_b.copy_local(t)
+}
+
 pub fn (lw: MirLower) lower_expr(e: Expr): MOperand {
   zero = lw.lw_b.c_i32(0)
   if lw.failed() {
@@ -393,13 +400,16 @@ pub fn (lw: MirLower) lower_binary(e: Expr): MOperand {
     lw.at(e.loc)
     cop = mir_cmp_op(e.op)
     if cop > 0 {
-      return lw.tmp(mt_bool, b.rv_cmp(cop, a, c))
+      if e.synthetic {
+        return lw.tmp(mt_bool, b.rv_cmp(cop, a, c))
+      }
+      return lw.tmp_user(mt_bool, b.rv_cmp(cop, a, c))
     }
     rt = lw.ety(r)
     if e.op == tk_less_less || e.op == tk_greater_greater {
       return lw.shift(e.op, lt, rt, a, c, e.loc)
     }
-    return lw.arith_v(e.op, lt, a, c, e.proven, e.proven && !index_sum, e.loc)
+    return lw.arith_v(e.op, lt, a, c, e.proven, e.proven && !index_sum, e.loc, !e.synthetic)
   }
   lw.refuse(e.loc, "this binary operator")
   zero
@@ -573,7 +583,7 @@ pub fn (lw: MirLower) arith(op: Int, ty: Int, a: MOperand, c: MOperand, proven: 
 
 // arith, where verdict says whether a proven operation is a proof of the
 // checker's facts that the checked mode tests (a verdict check).
-pub fn (lw: MirLower) arith_v(op: Int, ty: Int, a: MOperand, c: MOperand, proven: Bool, verdict: Bool, loc: Location): MOperand {
+pub fn (lw: MirLower) arith_v(op: Int, ty: Int, a: MOperand, c: MOperand, proven: Bool, verdict: Bool, loc: Location, user: Bool = true): MOperand {
   b = lw.lw_b
   f = ty == mt_f64
   plain = f || proven
@@ -589,29 +599,29 @@ pub fn (lw: MirLower) arith_v(op: Int, ty: Int, a: MOperand, c: MOperand, proven
     } else {
       mop_add
     }
-    return lw.tmp(ty, b.rv_chk_verdict(vop, a, c, mir_by_facts()))
+    rv_v = b.rv_chk_verdict(vop, a, c, mir_by_facts())
+    return if user { lw.tmp_user(ty, rv_v) } else { lw.tmp(ty, rv_v) }
   }
   if op == tk_plus || op == tk_minus || op == tk_star {
     mop = if op == tk_minus { mop_sub } else if op == tk_star { mop_mul } else { mop_add }
-    if plain {
-      return lw.tmp(ty, b.rv_bin(mop, a, c))
-    }
-    return lw.tmp(ty, b.rv_chk(mop, a, c))
+    rv_a = if plain { b.rv_bin(mop, a, c) } else { b.rv_chk(mop, a, c) }
+    return if user { lw.tmp_user(ty, rv_a) } else { lw.tmp(ty, rv_a) }
   }
   if op == tk_amp_plus {
-    return lw.tmp(ty, b.rv_bin(mop_add, a, c))
+    rv_ap = b.rv_bin(mop_add, a, c)
+    return if user { lw.tmp_user(ty, rv_ap) } else { lw.tmp(ty, rv_ap) }
   }
   if op == tk_amp_minus {
-    return lw.tmp(ty, b.rv_bin(mop_sub, a, c))
+    rv_am = b.rv_bin(mop_sub, a, c)
+    return if user { lw.tmp_user(ty, rv_am) } else { lw.tmp(ty, rv_am) }
   }
   if op == tk_amp_star {
-    return lw.tmp(ty, b.rv_bin(mop_mul, a, c))
+    rv_as = b.rv_bin(mop_mul, a, c)
+    return if user { lw.tmp_user(ty, rv_as) } else { lw.tmp(ty, rv_as) }
   }
   if op == tk_slash {
-    if plain {
-      return lw.tmp(ty, b.rv_bin(mop_div, a, c))
-    }
-    return lw.tmp(ty, b.rv_chk(mop_div, a, c))
+    rv_d = if plain { b.rv_bin(mop_div, a, c) } else { b.rv_chk(mop_div, a, c) }
+    return if user { lw.tmp_user(ty, rv_d) } else { lw.tmp(ty, rv_d) }
   }
   if op == tk_percent {
     if plain {

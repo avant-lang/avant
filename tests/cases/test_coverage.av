@@ -325,6 +325,55 @@ fn test_coverage(c: Checks) {
       c.expect(false, "project lcov")
     }
     rm_rf("${proj}/coverage")
+
+    // Pure `pub import` facade files (including multi-line blocks) have no executable lines and must not report 0%,
+    // and compiler-synthesized Error helpers (__avant_error_text) must not drag % Stmts below 100%.
+    fproj = "${scratch()}/coverage-${stamp}-fproj"
+    _ = fs.make_dir("${fproj}/tests")
+    _ = fs.write("${fproj}/avant.toml", "[package]\nname = \"fproj\"\nversion = \"0.1.0\"\n\n[coverage]\ninclude = [\".\"]\nexclude = [\"tests\"]\n")
+    _ = fs.write("${fproj}/impl.av", "pub struct MyErr: Error {\n  pub msg: String\n  pub fn message: String { self.msg }\n}\n\npub fn double(x: Int): Int {\n  x + x\n}\n")
+    _ = fs.write("${fproj}/facade.av", "// Re-export facade only\npub import impl {\n  MyErr,\n  double,\n}\n")
+    _ = fs.write("${fproj}/tests/test_f.av", "import facade { MyErr, double }\nimport std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check_eq(double(21), 42, \"double\")\n  t.check_eq((MyErr { msg: \"ok\" }).message(), \"ok\", \"err\")\n  t.finish()\n}\n")
+    flog = "${scratch()}/coverage-${stamp}-fcov.log"
+    fsh = "${scratch()}/coverage-${stamp}-fcov.sh"
+    _ = fs.write(fsh, "#!/bin/sh\ncd ${fproj}\nexport AVANT_ROOT='${repo}'\n${abs_compiler} test --coverage > ${flog} 2>&1\n")
+    chmod_x(fsh)
+    _ = process.run("/bin/sh", [fsh])
+    if fout = fs.read(flog) {
+      c.expect(fout.contains("All files") && fout.contains("|   100 |     - |   100 |   100 |"), "facade-only file and Error struct reach 100% Stmts/Funcs/Lines: ${fout}")
+      c.expect(fout.contains("facade.av") && !fout.contains("|     0 |"), "facade-only file shows - rather than 0%: ${fout}")
+    } else {
+      c.expect(false, "facade coverage log readable")
+    }
+
+    // --coverage-full-lines prints every uncovered line without truncating with "..."
+    many = Buf.new()
+    many.push_str("pub fn unused_many: Int {\n  x = 0\n")
+    for k in 0..25 {
+      many.push_str("  x += ${k}\n")
+    }
+    many.push_str("  x\n}\n")
+    _ = fs.write("${fproj}/many.av", many.to_s())
+    _ = fs.write(fsh, "#!/bin/sh\ncd ${fproj}\nexport AVANT_ROOT='${repo}'\n${abs_compiler} test --coverage-full-lines > ${flog} 2>&1\n")
+    _ = process.run("/bin/sh", [fsh])
+    if fout2 = fs.read(flog) {
+      c.expect(fout2.contains("many.av") && fout2.contains(",28") && !fout2.contains("..."), "--coverage-full-lines does not truncate uncovered lines: ${fout2}")
+    } else {
+      c.expect(false, "full-lines coverage log readable")
+    }
+
+    // Compile failure suppresses the misleading all-0% coverage table
+    _ = fs.write("${fproj}/tests/test_f.av", "fn main: Int {\n  undefined_symbol_xyz()\n}\n")
+    _ = fs.write(fsh, "#!/bin/sh\ncd ${fproj}\nexport AVANT_ROOT='${repo}'\n${abs_compiler} test --coverage > ${flog} 2>&1\n")
+    _ = process.run("/bin/sh", [fsh])
+    if fout3 = fs.read(flog) {
+      c.expect(fout3.contains("coverage report skipped: no test files compiled") && !fout3.contains("| % Stmts |"), "compile failure skips all-0% coverage table: ${fout3}")
+    } else {
+      c.expect(false, "compile-fail coverage log readable")
+    }
+    rm_rf(fproj)
+    _ = fs.delete(flog)
+    _ = fs.delete(fsh)
   } else {
     c.expect(false, "AVANT_COMPILER")
   }

@@ -1,0 +1,130 @@
+import std.json
+import std.testing
+
+fn is_json_err(r: json.Json | json.JsonError): Bool {
+  switch r {
+    case json.JsonError { true }
+    else { false }
+  }
+}
+
+fn mk_str(xs: Array(Int)): String {
+  b = Buf.new(xs.size)
+  for x in xs {
+    b.push_byte(x)
+  }
+  b.to_s()
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("std.json: string escapes, surrogates, and UTF-8 validation (scalar & SIMD)", () {
+    // Valid 2-byte, 3-byte, and 4-byte UTF-8 inside short (scalar) strings
+    u2 = mk_str([34, 0xc3, 0xa9, 34]) // "é"
+    u3 = mk_str([34, 0xe2, 0x82, 0xac, 34]) // "€"
+    u4 = mk_str([34, 0xf0, 0x9f, 0x98, 0x80, 34]) // "😀"
+    t.check(!is_json_err(json.Json.parse(u2)), "valid 2-byte UTF-8")
+    t.check(!is_json_err(json.Json.parse(u3)), "valid 3-byte UTF-8")
+    t.check(!is_json_err(json.Json.parse(u4)), "valid 4-byte UTF-8")
+
+    // Control char < 32, truncated escape, unknown escape, unterminated string
+    t.check(is_json_err(json.Json.parse(mk_str([34, 97, 1, 34]))), "control char < 32 rejected")
+    t.check(is_json_err(json.Json.parse("\"a\\")), "truncated escape at EOF")
+    t.check(is_json_err(json.Json.parse("\"\\q\"")), "unknown escape \\q")
+    t.check(is_json_err(json.Json.parse("\"unterminated")), "unterminated string")
+
+    // \uXXXX hex boundaries (0, 9, A, F, a, f) & UTF-8 codepoint width boundaries + surrogate pair decoding
+    hex_j = json.Json.parse("\"\\u0030\\u0039\\u0041\\u0046\\u0061\\u0066\"") else _ { panic("hex_j") }
+    t.check_eq(hex_j.str() ?? "", "09AFaf", "hex boundaries 0/9/A/F/a/f decoded")
+    utf_j = json.Json.parse("\"\\u007f\\u0080\\u07ff\\u0800\\uffff\\ud83d\\ude00\"") else _ { panic("utf_j") }
+    utf_s = utf_j.str() ?? ""
+    t.check_eq(utf_s.size, 1 + 2 + 2 + 3 + 3 + 4, "UTF-8 boundary codepoints + surrogate pair decoded length")
+    t.check(utf_s.bytes[0] == 0x7f && utf_s.bytes[utf_s.size - 4] == 0xf0 && utf_s.bytes[utf_s.size - 1] == 0x80, "UTF-8 boundary bytes exact")
+
+    // \uXXXX & surrogate pair errors
+    t.check(is_json_err(json.Json.parse("\"\\u12")), "truncated \\u escape")
+    t.check(is_json_err(json.Json.parse("\"\\u123g\"")), "invalid hex in \\u")
+    t.check(is_json_err(json.Json.parse("\"\\udc00\"")), "lone low surrogate")
+    t.check(is_json_err(json.Json.parse("\"\\ud83d\"")), "lone high surrogate")
+    t.check(is_json_err(json.Json.parse("\"\\ud83d\\ude0g\"")), "invalid hex in low surrogate")
+    t.check(is_json_err(json.Json.parse("\"\\ud83d\\u0041\"")), "non-low-surrogate after high surrogate")
+
+    // Invalid UTF-8 sequences: truncated 2/3/4-byte, overlongs, UTF-8 surrogate, >U+10FFFF, stray continuation
+    t.check(is_json_err(json.Json.parse(mk_str([34, 0xc3]))), "truncated 2-byte UTF-8")
+    t.check(is_json_err(json.Json.parse(mk_str([34, 0xc0, 0x80, 34]))), "overlong 2-byte UTF-8")
+    t.check(is_json_err(json.Json.parse(mk_str([34, 0xc3, 0x20, 34]))), "bad 2-byte continuation")
+    t.check(is_json_err(json.Json.parse(mk_str([34, 0xe2, 0x82]))), "truncated 3-byte UTF-8")
+    t.check(is_json_err(json.Json.parse(mk_str([34, 0xe0, 0x80, 0x80, 34]))), "overlong 3-byte UTF-8")
+    t.check(is_json_err(json.Json.parse(mk_str([34, 0xed, 0xa0, 0x80, 34]))), "UTF-8 encoded surrogate")
+    t.check(is_json_err(json.Json.parse(mk_str([34, 0xf0, 0x9f, 0x98]))), "truncated 4-byte UTF-8")
+    t.check(is_json_err(json.Json.parse(mk_str([34, 0xf0, 0x80, 0x80, 0x80, 34]))), "overlong 4-byte UTF-8")
+    t.check(is_json_err(json.Json.parse(mk_str([34, 0xf4, 0x90, 0x80, 0x80, 34]))), "codepoint > U+10FFFF")
+    t.check(is_json_err(json.Json.parse(mk_str([34, 0x80, 34]))), "stray continuation byte")
+    nil
+  })
+
+  t.test("std.json: scalar parser object/number/literal/depth error paths", () {
+    // Escaped key on scalar path (< 64 bytes)
+    ok_esc_key = json.Json.parse("{\"a\\nb\":1}") else _ { panic("esc key") }
+    t.check_eq(ok_esc_key.int("a\nb") ?? 0, 1, "escaped key parsed on scalar path")
+
+    // Object key/colon/EOF/separator errors
+    t.check(is_json_err(json.Json.parse("{\"a\"")), "EOF after object key")
+    t.check(is_json_err(json.Json.parse("{\"a\" 1}")), "missing colon after key")
+    t.check(is_json_err(json.Json.parse("{\"a\":")), "EOF after colon")
+    t.check(is_json_err(json.Json.parse("{\"a\":1 2}")), "missing comma in object")
+    t.check(is_json_err(json.Json.parse("{\"a\":@}")), "invalid value token")
+    t.check(is_json_err(json.Json.parse("{\"a\":tru}")), "truncated true literal")
+    t.check(is_json_err(json.Json.parse("{\"a\":fals}")), "truncated false literal")
+    t.check(is_json_err(json.Json.parse("{\"a\":nul}")), "truncated null literal")
+    t.check(is_json_err(json.Json.parse("{\"a\":-}")), "lone minus")
+    t.check(is_json_err(json.Json.parse("{\"a\":-a}")), "minus followed by non-digit")
+    t.check(is_json_err(json.Json.parse("{\"a\":1.}")), "trailing dot without fraction digits")
+    t.check(is_json_err(json.Json.parse("{\"a\":1e}")), "exponent without digits")
+
+    // >= 64-byte string with escapes exercises the SIMD string scan path
+    long_json = "{\"long\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n\\t\\u0041\"}"
+    long_doc = json.Json.parse(long_json) else _ { panic("long_doc") }
+    t.check((long_doc.str("long") ?? "").ends_with("\n\tA"), "64+ byte SIMD string with escapes decoded")
+
+    // Object max_depth exceeded on scalar path
+    t.check(is_json_err(json.Json.parse("{\"a\":{\"b\":1}}", max_depth: 1)), "object max_depth exceeded")
+    nil
+  })
+
+  t.test("std.json: DOM accessors, numbers, arrays, objects, and JsonValue encode", () {
+    doc_s = "{\"i\":42,\"neg\":-9999999999,\"f\":3.14159,\"exp\":1.5e2,\"t\":true,\"fa\":false,\"n\":null,\"arr\":[1,2,3],\"obj\":{\"k\":\"v\",\"nested\":[true,false,null]}}"
+    doc = json.Json.parse(doc_s) else _ { panic("doc") }
+    t.check(doc.is_obj() && !doc.is_arr(), "root is obj")
+    t.check_eq(doc.int("i") ?? 0, 42, "int accessor")
+    t.check_eq(doc.int("neg") ?? 0, -9999999999, "large neg int")
+    t.check((doc.f64("f") ?? 0.0) > 3.14 && (doc.f64("exp") ?? 0.0) == 150.0, "f64 & exp")
+    t.check((doc.bool("t") ?? false) && !(doc.bool("fa") ?? true), "bool accessors")
+    t.check((if _ = doc.get("n") { true } else { false }) && (if _ = doc.get("missing") { false } else { true }), "get hit & miss")
+    if arr = doc.get("arr") {
+      t.check_eq(arr.len(), 3, "arr len 3")
+      t.check_eq(if e0 = arr.at(0) { e0.int() ?? 0 } else { 0 }, 1, "arr[0] == 1")
+      t.check_eq(if e2 = arr.at(2) { e2.int() ?? 0 } else { 0 }, 3, "arr[2] == 3")
+      t.check(if _ = arr.at(9) { false } else { true }, "arr oob nil")
+    } else {
+      t.fail("arr missing")
+    }
+    if sub = doc.get("obj") {
+      t.check_eq(sub.str("k") ?? "", "v", "nested obj str")
+    } else {
+      t.fail("obj missing")
+    }
+
+    // Round-trip via to_value() and json.encode()
+    rt_s = json.encode(doc.to_value())
+    rt = json.Json.parse(rt_s) else _ { panic("rt") }
+    t.check_eq(rt.int("i") ?? 0, 42, "round-trip int")
+    t.check_eq(rt.int("neg") ?? 0, -9999999999, "round-trip neg")
+    t.check((rt.f64("exp") ?? 0.0) == 150.0, "round-trip f64")
+    t.check(rt.bool("t") ?? false, "round-trip bool")
+    nil
+  })
+
+  t.finish()
+}
