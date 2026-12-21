@@ -1202,6 +1202,7 @@ static void gc_collect_finish(int full, int complete, GcWhy why, uint64_t t0, in
     gc_proof_break(PROOF_REF_LOST);
   }
   gc_heap.stress_now = 0;
+  gc_local_pins_dematerialize();
   gc_thread.collecting = 0;
   if (resume) {
     gc_resume_world();
@@ -1234,9 +1235,11 @@ void gc_collect(GcKind kind, int allow_move, GcWhy why) {
   gc_thread.collecting = 1;
   avant_g_stats.collections++;
   gc_rem_merge_all();
+  gc_local_pins_materialize();
   if (full && allow_move && !(why == GC_WHY_EXPLICIT && gc_finalizers_active()) &&
       gc_decide_proof(why, &full, &complete, &proof)) {
     avant_g_stats.collections--;
+    gc_local_pins_dematerialize();
     gc_thread.collecting = 0;
     if (resume) {
       gc_resume_world();
@@ -1484,7 +1487,9 @@ void gc_verify_exit_run(void (*check)(void)) {
   }
   gc_thread.collecting = 1;
   gc_rem_merge_all();
+  gc_local_pins_materialize();
   check();
+  gc_local_pins_dematerialize();
   gc_thread.collecting = 0;
   if (resume) {
     gc_resume_world();

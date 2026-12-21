@@ -1364,8 +1364,8 @@ int32_t avant_is_young(void *payload) {
   }
   h = avant_header(payload);
   fl = avant_hdr_flags(h);
-  /* A large object never moves, even when it is still in the young set. */
-  if (fl & (AVANT_FLAG_LARGE | AVANT_FLAG_PINNED)) {
+  /* A large or pinned object never moves, even when it is still in the young set. */
+  if ((fl & (AVANT_FLAG_LARGE | AVANT_FLAG_PINNED)) || gc_is_local_pinned(payload)) {
     return 0;
   }
   if ((fl & (AVANT_FLAG_YOUNG | AVANT_FLAG_HEAP)) ==

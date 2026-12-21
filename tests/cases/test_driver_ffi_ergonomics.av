@@ -1,0 +1,218 @@
+// Regression tests for lock-free per-thread FFI call-pins, first-class Bytes
+// FFI + Bytes.from_c, std.ffi.Handle, moving fresh `if` bindings into `spawn`,
+// and `avant test --coverage-merge`.
+
+import std.ffi
+import std.fs
+import std.gc
+import std.net
+import std.process
+import std.sync
+import std.testing
+import std.time
+
+lib TestC {
+  fun malloc(n: Int): Ptr(Void)?
+  fun free(p: Ptr(Void))
+  fun blocking memcmp(a: Bytes, b: Bytes, n: Int): Int32
+  fun blocking strlen(s: String): Int
+}
+
+class Box {
+  pub val: Int
+
+  pub fn initialize(self.val) { }
+}
+
+fn main {
+  t = testing.Test.new()
+
+  t.test("lock-free per-thread FFI call-pins under concurrent GC", () {
+    tasks: Array(JoinHandle(Bool)) = []
+    for tid in 0..4 {
+      id = tid
+      tasks.push(spawn {
+        ok = true
+        for i in 0..200 {
+          s = "thread-${id}-iter-${i}"
+          if TestC.strlen(s) != s.size {
+            ok = false
+          }
+          if TestC.strlen("literal-str") != 11 {
+            ok = false
+          }
+        }
+        ok
+      })
+    }
+    gc_task = spawn {
+      for _i in 0..20 {
+        _ = _i
+        gc.collect()
+      }
+      true
+    }
+    all_ok = gc_task.join() ?? false
+    for task in tasks {
+      if !(task.join() ?? false) {
+        all_ok = false
+      }
+    }
+    t.check(all_ok, "concurrent blocking FFI calls survive GC cleanly")
+    nil
+  })
+
+  t.test("first-class Bytes across lib fun and Bytes.from_c", () {
+    a = "a\u{0}b\u{0}c".bytes
+    b = "a\u{0}b\u{0}c".bytes
+    c = "a\u{0}b\u{0}d".bytes
+    t.check(TestC.memcmp(a, b, 5) == 0, "Bytes FFI equal with embedded NUL")
+    t.check(TestC.memcmp(a, c, 5) != 0, "Bytes FFI detects difference past NUL")
+
+    buf = Buf.new(5)
+    buf.push_bytes(a)
+    got = ffi.with_buf_bytes(buf, (ptr: Ptr(UInt8), len: Int): Bytes {
+      Bytes.from_c(ptr, len)
+    })
+    t.check(got.size == 5 && got[1] == 0 && got[4] == 99, "Bytes.from_c preserves NUL bytes")
+    nil
+  })
+
+  t.test("std.ffi.Handle concurrent borrow, single-winner close, and two-phase close", () {
+    raw = TestC.malloc(16) ?? panic("malloc failed")
+    h = ffi.Handle.create(raw)
+    t.check(!h.is_closed(), "Handle initially open")
+
+    val = h.with_ptr((p: Ptr(Void)): Int {
+      _ = p
+      42
+    })
+    t.check((val ?? 0) == 42, "Handle.with_ptr returns value while open")
+
+    // Share const Handle across 4 spawn tasks while another task closes it
+    started = sync.Channel(Bool).new(1)
+    holder = spawn {
+      res = h.with_ptr((p: Ptr(Void)): Bool {
+        _ = p
+        _ = started.send(true)
+        time.sleep_ms(40)
+        true
+      })
+      res ?? false
+    }
+    _ = started.recv()
+    c1 = spawn { h.close().is_some() }
+    c2 = spawn { h.close().is_some() }
+    w1 = c1.join() ?? false
+    w2 = c2.join() ?? false
+    t.check(holder.join() ?? false, "in-flight with_ptr completed before close returned")
+    t.check((w1 && !w2) || (!w1 && w2), "exactly one concurrent close() won")
+    t.check(h.is_closed(), "Handle reports closed after close()")
+    t.check(h.with_ptr((p: Ptr(Void)): Int {
+      _ = p
+      1
+    }).is_nil(), "with_ptr returns nil after close()")
+    TestC.free(raw)
+
+    // Two-phase begin_close + finish_close (including premature & duplicate finish_close safety)
+    raw2 = TestC.malloc(16) ?? panic("malloc failed")
+    h2 = ffi.Handle.create(raw2)
+    h2.finish_close() // must be a safe no-op before begin_close
+    t.check(!h2.is_closed(), "finish_close before begin_close is a no-op")
+    if got2 = h2.begin_close() {
+      t.check(h2.is_closed(), "Handle closed after begin_close")
+      t.check(h2.begin_close().is_nil(), "second begin_close returns nil")
+      h2.finish_close()
+      h2.finish_close() // duplicate finish_close must be a safe no-op (no double-free)
+      TestC.free(got2)
+    } else {
+      t.check(false, "begin_close should succeed once")
+      TestC.free(raw2)
+    }
+    nil
+  })
+
+  t.test("fresh if-assign bindings move into spawn cleanly", () {
+    // Fresh net.TcpListener.accept() in if-assign moved directly into spawn
+    port_ch = sync.Channel(Int).new(1)
+    srv = spawn {
+      srv_ok = false
+      if listener = net.TcpListener.listen("127.0.0.1", 0) {
+        _ = port_ch.send(listener.port())
+        if conn = listener.accept(2000) {
+          handler = spawn {
+            defer conn.close()
+            h_ok = false
+            if data = conn.read(16) {
+              _ = conn.write(data.to_s())
+              h_ok = true
+            } else _ { }
+            h_ok
+          }
+          srv_ok = handler.join() ?? false
+        } else _ { }
+        listener.close()
+      } else _ {
+        _ = port_ch.send(0)
+      }
+      srv_ok
+    }
+    p = port_ch.recv() ?? 0
+    if p > 0 {
+      if cli = net.TcpConn.connect("127.0.0.1", p) {
+        defer cli.close()
+        _ = cli.write("ping")
+        if rep = cli.read(16) {
+          t.check(rep.to_s() == "ping", "accepted TcpConn moved directly into spawn echoed reply")
+        } else _ {
+          t.check(false, "client read failed")
+        }
+      } else _ {
+        t.check(false, "client connect failed")
+      }
+    } else {
+      t.check(false, "listener failed to bind")
+    }
+    t.check(srv.join() ?? false, "server spawn handler completed cleanly")
+    nil
+  })
+
+  t.test("avant test --coverage-merge merges external LCOV and fails on missing file", () {
+    comp = process.env("AVANT_COMPILER") ?? "./bin/avant-c-llvm"
+    tmp = "/tmp/avant_cov_merge_test_${process.pid()}"
+    _ = process.run("rm", ["-rf", tmp])
+    _ = fs.make_dir(tmp)
+    _ = fs.make_dir("${tmp}/tests")
+    _ = fs.write("${tmp}/avant.toml", "[package]\nname = \"cm\"\nversion = \"0.1.0\"\n\n[coverage]\ninclude = [\".\"]\nexclude = [\"tests\"]\n")
+    _ = fs.write("${tmp}/lib_mod.av", "pub fn a: Int {\n  1\n}\n\npub fn b: Int {\n  2\n}\n")
+    _ = fs.write("${tmp}/tests/test_cm.av", "import std.testing\nimport lib_mod\n\nfn main {\n  t = testing.Test.new()\n  t.check(lib_mod.a() == 1, \"a\")\n  t.finish()\n}\n")
+    _ = fs.write("${tmp}/ext.lcov", "TN:\nSF:${tmp}/lib_mod.av\nFN:5,7,b\nFNDA:1,b\nDA:5,1,abcd1234\nDA:6,1,ef567890\nend_of_record\n")
+
+    if res = process.run("sh", ["-c", "cd '${tmp}' && '${comp}' test --coverage --coverage-merge '${tmp}/ext.lcov'"]) {
+      t.check(res == 0, "avant test --coverage-merge exits 0")
+      lcov = fs.read("${tmp}/coverage/lcov.info") ?? ""
+      t.check(lcov.contains("DA:6,1"), "merged LCOV contains external hit on line 6")
+    } else _ {
+      t.check(false, "coverage-merge subprocess failed")
+    }
+
+    if bad = process.run("sh", ["-c", "cd '${tmp}' && '${comp}' test --coverage-merge '${tmp}/missing.lcov'"]) {
+      t.check(bad != 0, "avant test --coverage-merge exits non-zero on missing file")
+    } else _ {
+      t.check(false, "coverage-merge missing-file subprocess failed")
+    }
+
+    // Negative check: user function named `connect` returning aliased TcpConn must NOT bypass spawn isolation
+    _ = fs.write("${tmp}/spoof.av", "import std.net\nfn connect(c: net.TcpConn): net.TcpConn? { c }\nfn main {\n  if c = net.TcpConn.connect(\"127.0.0.1\", 1) {\n    if c2 = connect(c) {\n      _ = spawn { c2.close(); 0 }\n    }\n    c.close()\n  } else _ {}\n}\n")
+    if spoof = process.run("sh", ["-c", "'${comp}' check '${tmp}/spoof.av' >/dev/null 2>&1"]) {
+      t.check(spoof != 0, "user fn named connect() cannot bypass spawn isolation")
+    } else _ {
+      t.check(false, "spoof check subprocess failed")
+    }
+
+    _ = process.run("rm", ["-rf", tmp])
+    nil
+  })
+
+  t.finish()
+}
