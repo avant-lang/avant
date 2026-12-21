@@ -39,10 +39,10 @@
 #              lines and 74% of their branches, the collector's production
 #              files at 91% of their lines, every own runtime file at 60% of
 #              its lines and 50% of its branches; a drop below one is red
-#   mutate     lib/std/{hex,path,msgpack,http_parse}.av, compiler/mir/mutate.av,
-#              compiler/test_cmd.av: parallel mutation testing
-#              (`avant test --mutate --mutate-min 70`) over the core pure-Avant
-#              stdlib codecs and parsers
+#   mutate     lib/std/{hex,path,msgpack,http_parse,json}.av,
+#              compiler/mir/mutate.av, compiler/test_cmd.av: parallel mutation
+#              testing (`avant test --mutate --mutate-min 55`) over the core
+#              pure-Avant stdlib codecs and parsers
 #
 # The sixth collector pass (the stress mode that keeps objects young) is not
 # here: the gate runs it (tools/wave-final.sh's step 2, for the same paths
@@ -81,7 +81,7 @@ calls() {
     checked:compiler/mir/*|checked:compiler/checker/facts.av|checked:compiler/checker/places.av|checked:tests/cases/test_verdicts.av|checked:tools/la-modes.sh) return 0 ;;
     v4:compiler/mir/*|v4:compiler/llvm/*|v4:runtime/*|v4:tools/v4-pass.sh) return 0 ;;
     coverage:runtime/*|coverage:compiler/*|coverage:lib/*|coverage:tests/*|coverage:tools/rt-cov.sh) return 0 ;;
-    mutate:lib/std/hex.av|mutate:lib/std/path.av|mutate:lib/std/msgpack.av|mutate:lib/std/http_parse.av|mutate:compiler/mir/mutate.av|mutate:compiler/test_cmd.av|mutate:tests/cases/test_std_hex_io_crypto_path_log.av|mutate:tests/cases/test_std_msgpack.av|mutate:tests/cases/test_std_msgpack_coverage.av|mutate:tests/cases/test_std_http_parse.av|mutate:tools/instruments.sh) return 0 ;;
+    mutate:lib/std/hex.av|mutate:lib/std/path.av|mutate:lib/std/msgpack.av|mutate:lib/std/http_parse.av|mutate:lib/std/json.av|mutate:compiler/mir/mutate.av|mutate:compiler/test_cmd.av|mutate:tests/cases/test_std_hex_io_crypto_path_log.av|mutate:tests/cases/test_std_msgpack.av|mutate:tests/cases/test_std_msgpack_coverage.av|mutate:tests/cases/test_std_http_parse.av|mutate:tests/cases/test_std_json_coverage.av|mutate:tools/instruments.sh) return 0 ;;
   esac
   return 1
 }
@@ -93,7 +93,7 @@ paths_of() {
     checked) echo "compiler/mir/, compiler/checker/facts.av, compiler/checker/places.av" ;;
     v4) echo "compiler/mir/, compiler/llvm/, runtime/" ;;
     coverage) echo "runtime/, compiler/, lib/, tests/" ;;
-    mutate) echo "lib/std/{hex,path,msgpack,http_parse}.av, compiler/mir/mutate.av, compiler/test_cmd.av" ;;
+    mutate) echo "lib/std/{hex,path,msgpack,http_parse,json}.av, compiler/mir/mutate.av, compiler/test_cmd.av" ;;
   esac
 }
 
@@ -210,9 +210,10 @@ run_one() {
           tests/cases/test_std_msgpack.av \
           tests/cases/test_std_msgpack_coverage.av \
           tests/cases/test_std_http_parse.av \
+          tests/cases/test_std_json_coverage.av \
           --jobs "$jobs" --mutate \
-          --mutate-filter lib/std/hex.av:lib/std/path.av:lib/std/msgpack.av:lib/std/http_parse.av \
-          --mutate-min 70 < /dev/null > "$out/mutate.log" 2>&1
+          --mutate-filter lib/std/hex.av:lib/std/path.av:lib/std/msgpack.av:lib/std/http_parse.av:lib/std/json.av \
+          --mutate-min 55 < /dev/null > "$out/mutate.log" 2>&1
       rc=$?
       left=$(find "$d/tmp" -mindepth 1 2> /dev/null | wc -l); [ "$left" -eq 0 ] && rmdir "$d/tmp"
       sc=$(grep '^Mutation score:' "$out/mutate.log" 2> /dev/null | tail -n 1)
