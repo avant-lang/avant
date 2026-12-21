@@ -244,5 +244,22 @@ fn main {
     nil
   })
 
+  t.test("gc.finalize lambda capturing raw Ptr(Void)? coexists with spawn capturing fn()", () {
+    raw = TestC.malloc(16)
+    holder = Box.new(1)
+    gc.finalize(holder, () {
+      if p = raw {
+        TestC.free(p)
+      }
+    })
+    cb: fn() =() { }
+    tk = spawn {
+      (cb)()
+      42
+    }
+    t.check((tk.join() ?? 0) == 42, "spawn capturing fn() coexists with gc.finalize raw ptr")
+    nil
+  })
+
   t.finish()
 }
