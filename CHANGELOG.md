@@ -1,5 +1,23 @@
 # Avant Language changelog
 
+## 0.85.0 - 2026-12-21
+
+### Added
+
+* **Thread-safe opaque C handle table (`std.ffi.Handle`, `lib/std/ffi.av`, `runtime/avant_ffi.c`):** added `Handle` (`new`, `with_ptr`, `is_closed`, `close`, `begin_close`, `finish_close`) backed by an on-demand `avant_ffi.o` runtime object (linked only when `std.ffi` is imported) so `const class` C-driver wrappers can share native handles across `spawn` tasks with race-free teardown, single-winner close, and same-thread re-entrant close deadlock protection.
+* **Built-in LCOV merge (`avant test --coverage-merge PATH` / `AVANT_COVERAGE_MERGE`):** added `--coverage-merge` (repeatable) to `avant test --coverage` (`compiler/cov_report.av`, `compiler/test_cmd.av`, `compiler/main.av`) to merge external LCOV files (such as specification or E2E suite runs) into the coverage report and `coverage/lcov.info` with `DA` / `BRDA` / `FNDA` unioning.
+* **Moving fresh `if`-assigned values into `spawn` (`compiler/checker/guard.av`):** extended the isolation checker to recognize uniquely-owned fresh bindings from `if v = expr` (including verified `std.net` handle factories such as `listener.accept()` with unforgeable `owner_mod` checks) so concurrent servers can move accepted connections directly into `spawn { ... }`.
+
+### Performance
+
+* **Lock-free per-thread FFI call-pin stack (`runtime/avant_gc_roots.c`, `runtime/avant_gc_collect.c`, `runtime/avant_gc_los.c`, `runtime/avant_gc_heap.c`, `runtime/avant_gc_internal.h`):** replaced global `gc_heap.world` mutex acquisition on every multi-threaded `fun blocking` FFI `String`/`Bytes` pin with a per-thread lock-free `local_pins` stack materialized on demand at STW collection and exit verification boundaries. Lifted 8-thread shared NATS `publish` throughput by **2.64×** (`0.35× → 0.86×` of C `libnats`), NATS Pub/Sub by **+22.6%** (`0.76× → 1.09×` of C), and 8-thread MongoDB `Pool` throughput by **+11 points** (`0.85× → 0.96×` of C `libmongoc2`), while preserving LangArena 50-task wall time (`79.659 s` vs. `79.712 s` in v0.81.0, `24.13 MB` avg RSS).
+* **On-demand `avant_ffi.o` linking (`compiler/pipeline.av`, `runtime/avant_ffi.c`, `runtime/build.sh`):** kept `std.ffi.Handle`'s `pthread_rwlock_*` symbols out of `avant_io.o` so non-FFI binaries preserve their `.plt`/`.text` alignment relative to `.avant_hot`.
+* **Faster pre-PR gate (`tools/gate.sh`, `runtime/build.sh`):** cut `sh tools/gate.sh` wall time by **38.4%** (`9m10s → 5m39s`, `1.62×` faster) with zero correctness loss by defaulting to a single full suite pass on `C'` after proving `B → C' → D'` (`GATE_SUITE_B=1` opt-in), overlapping read-only lints (`gc-lint.sh`, `no-ledger-refs.sh`) with runtime/`B` builds, overlapping `format-check.sh` with `D'`, parallelizing `c-llvm`/`d-llvm` `__emit-ll`, and parallelizing remaining `runtime/build.sh` compile/merge steps.
+
+### Changed
+
+* Updated `README.md`, `CONTRIBUTING.md`, `tools/instruments.sh`, and regression tests (`tests/cases/test_driver_ffi_ergonomics.av`, `tests/tools/gate-shards.sh`, `tests/tools/gate-private-tmp.sh`, `tests/cases/test_tools.av`).
+
 ## 0.84.0 - 2026-12-21
 
 ### Added
