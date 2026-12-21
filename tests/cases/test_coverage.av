@@ -325,6 +325,26 @@ fn test_coverage(c: Checks) {
       c.expect(false, "project lcov")
     }
     rm_rf("${proj}/coverage")
+
+    // Pure `pub import` facade files have no executable lines and must not report 0%
+    fproj = "${scratch()}/coverage-${stamp}-fproj"
+    _ = fs.make_dir("${fproj}/tests")
+    _ = fs.write("${fproj}/avant.toml", "[package]\nname = \"fproj\"\nversion = \"0.1.0\"\n\n[coverage]\ninclude = [\".\"]\nexclude = [\"tests\"]\n")
+    _ = fs.write("${fproj}/impl.av", "pub fn double(x: Int): Int {\n  x + x\n}\n")
+    _ = fs.write("${fproj}/facade.av", "// Re-export facade only\npub import impl { double }\n")
+    _ = fs.write("${fproj}/tests/test_f.av", "import facade { double }\nimport std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check_eq(double(21), 42, \"double\")\n  t.finish()\n}\n")
+    flog = "${scratch()}/coverage-${stamp}-fcov.log"
+    fsh = "${scratch()}/coverage-${stamp}-fcov.sh"
+    _ = fs.write(fsh, "#!/bin/sh\ncd ${fproj}\nexport AVANT_ROOT='${repo}'\n${abs_compiler} test --coverage > ${flog} 2>&1\n")
+    chmod_x(fsh)
+    _ = process.run("/bin/sh", [fsh])
+    if fout = fs.read(flog) {
+      c.expect(fout.contains("All files") && fout.contains("|   100 |"), "facade-only file does not drag All files below 100%: ${fout}")
+      c.expect(fout.contains("facade.av") && !fout.contains("|     0 |"), "facade-only file shows - rather than 0%: ${fout}")
+    } else {
+      c.expect(false, "facade coverage log readable")
+    }
+    rm_rf(fproj)
   } else {
     c.expect(false, "AVANT_COMPILER")
   }

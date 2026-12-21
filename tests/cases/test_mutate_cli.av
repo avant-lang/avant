@@ -51,5 +51,25 @@ fn main: Int {
     nil
   })
 
+  t.test("mutate-unions-kills-across-multiple-test-files", () {
+    dir = t.temp_dir()
+    _ = fs.write("${dir}/calc.av", "pub fn is_pos(n: Int): Bool {\n  n > 0\n}\n\npub fn add(a: Int, b: Int): Int {\n  a + b\n}\n")
+    // File 1 tests is_pos with boundary 0 (kills > -> >=); File 2 calls is_pos(1)
+    // weakly (would not kill > -> >=) and tests add (kills + -> -).
+    // Suite-wide union must report 2/2 killed (100%), 0 survived, and skip the
+    // already-killed is_pos mutant in test_b.av!
+    _ = fs.write("${dir}/test_a.av", "import calc\nimport std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check(calc.is_pos(1), \"pos 1\")\n  t.check(!calc.is_pos(0), \"pos 0\")\n  t.finish()\n}\n")
+    _ = fs.write("${dir}/test_b.av", "import calc\nimport std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check(calc.is_pos(1), \"weak pos\")\n  t.check_eq(calc.add(2, 3), 5, \"add\")\n  t.finish()\n}\n")
+
+    out = process.output(compiler, ["test", "--mutate", "--mutate-filter", "calc.av", "--mutate-min", "100", "${dir}/test_a.av", "${dir}/test_b.av"]) else e {
+      t.check(false, "mutate union run failed: ${e.message()}")
+      return nil
+    }
+    t.check_eq(out.status, 0, "multi-file union exits 0 with --mutate-min 100: ${out.stdout}${out.stderr}")
+    t.check(out.stdout.contains("Mutation score: 2/2 killed (100%), 0 survived"), "multi-file union reports 2/2 killed: ${out.stdout}")
+    t.check(out.stdout.contains("already killed"), "second test file skips already-killed mutants: ${out.stdout}")
+    nil
+  })
+
   t.finish()
 }
