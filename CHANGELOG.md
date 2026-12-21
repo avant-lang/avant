@@ -1,5 +1,25 @@
 # Avant Language changelog
 
+## 0.84.0 - 2026-12-21
+
+### Added
+
+* **Parallel mutation testing (`avant test --mutate --jobs N`):** parallelized mutant execution across `--jobs N` workers using `JobSched` with isolated per-worker `AVANT_MUTANT_ID` environments and native timeout enforcement, cutting multi-file mutation runs by 8–16×.
+* **Untruncated coverage reporting (`--coverage-full-lines` / `AVANT_COVERAGE_FULL_LINES=1`):** added `--coverage-full-lines` to `avant test --coverage` so `Uncovered Line #s` prints every uncovered line without `...` truncation (documented in `README.md` and `avant test --help`).
+* **Standing `mutate` instrument (`tools/instruments.sh`, `tools/wave-final.sh`):** added a pure in-process parallel `mutate` instrument covering the core pure-Avant stdlib codecs and parsers (`lib/std/{hex,path,msgpack,http_parse,json}.av`) with an enforced `--mutate-min 55` floor.
+
+### Changed
+
+* **Noise-free mutation targeting (`compiler/mir/mutate.av`, `compiler/mir/lower*.av`, `compiler/parser.av`, `compiler/expand.av`):** tagged user-written operations (`MStmt.user_op`) and compiler-synthesized expressions (`Expr.synthetic`) so `--mutate` skips compiler-generated internal operations (such as inlined `Array.push` capacity checks, `for`/range loop bounds, and internal switch scaffolding) while preserving all user arithmetic, comparisons, `String`/`Bytes` comparisons, compound assignments, and `switch` arms.
+* **Stdlib test coverage & mutation hardening:** added deterministic regression suites (`tests/cases/test_std_hex_io_crypto_path_log.av`, `tests/cases/test_std_msgpack_coverage.av`, `tests/cases/test_std_lz4_fs_process_coverage.av`, `tests/cases/test_std_json_coverage.av`), lifting `lib/std/{hex,io,crypto,path,fs}.av` to `100%`, `lib/std/log.av` to `99%`, `lib/std/msgpack.av` to `97%`, `lib/std/json.av` to `96%`, `lib/std/process.av` to `92%`, and `lib/std/lz4.av` to `84%` (`100%` funcs).
+* Rotated the bootstrap seed to `v0.83.0`.
+
+### Fixed
+
+* **Coverage reporting accuracy (`compiler/mir/lower.av`, `compiler/test_cmd.av`):** skipped coverage instrumentation on compiler-synthesized `__avant_*` helpers (such as `__avant_error_text` and `__avant_heal`), suppressed the misleading all-`0%` coverage table when no test files compile, and reported `pub import`-only facade files (including multi-line `pub import { ... }` blocks) as `-` instead of `0%`.
+* **Cross-file mutation unioning & deduplication (`compiler/test_cmd.av`):** fixed `--mutate` to union killed mutants across every test file in a multi-file run rather than overwriting with the last file's results, and disambiguated per-file mutant occurrence keys.
+* **Test suite coverage litter (`tests/cases/test_runtime_cloexec_hardening.av`, `tests/cases/test_types_rec_union_defer.av`):** isolated coverage sub-invocations so running the test suite leaves zero `./coverage/lcov.info` files in the repository root.
+
 ## 0.83.0 - 2026-12-20
 
 ### Added
