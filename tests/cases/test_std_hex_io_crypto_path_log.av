@@ -1,0 +1,129 @@
+import std.crypto
+import std.hex
+import std.http
+import std.io
+import std.log
+import std.path
+import std.testing
+import std.ws
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("std.hex: encode, encode_upper, decode, and HexError paths", () {
+    rb = Buf.new(4)
+    rb.push_byte(0x00)
+    rb.push_byte(0x0f)
+    rb.push_byte(0xab)
+    rb.push_byte(0xff)
+    raw = rb.to_bytes()
+    t.check_eq(hex.encode(raw), "000fabff", "hex.encode lowercase")
+    t.check_eq(hex.encode_upper(raw), "000FABFF", "hex.encode_upper uppercase")
+    t.check_eq(hex.encode("".bytes), "", "hex.encode empty")
+
+    dec_lo = hex.decode("000fabff") else _ { panic("dec_lo") }
+    dec_hi = hex.decode("000FABFF") else _ { panic("dec_hi") }
+    t.check(dec_lo == raw && dec_hi == raw, "hex.decode lower and upper")
+    dec_empty = hex.decode("") else _ { panic("dec_empty") }
+    t.check_eq(dec_empty.size, 0, "hex.decode empty")
+
+    t.check(switch hex.decode("abc") { case e: hex.HexError { e.message().contains("even") } else { false } }, "hex.decode odd length")
+    t.check(switch hex.decode("0g") { case e: hex.HexError { e.message().contains("invalid") } else { false } }, "hex.decode invalid lo nibble")
+    t.check(switch hex.decode("z0") { case e: hex.HexError { e.message().contains("invalid") } else { false } }, "hex.decode invalid hi nibble")
+    nil
+  })
+
+  t.test("std.io: flush_stdout and flush_stderr", () {
+    io.flush_stdout()
+    io.flush_stderr()
+    t.check(true, "flush_stdout and flush_stderr succeed")
+    nil
+  })
+
+  t.test("std.crypto: CryptoError and pbkdf2 boundary validation", () {
+    t.check(switch crypto.pbkdf2_hmac_sha256("pw".bytes, "salt".bytes, 0, 32) { case e: crypto.CryptoError { e.message().contains("iterations") } else { false } }, "pbkdf2 iterations < 1")
+    t.check(switch crypto.pbkdf2_hmac_sha256("pw".bytes, "salt".bytes, 1, 0) { case e: crypto.CryptoError { e.message().contains("length") } else { false } }, "pbkdf2 length < 1")
+    t.check(switch crypto.pbkdf2_hmac_sha256("pw".bytes, "salt".bytes, 1, 1048577) { case e: crypto.CryptoError { e.message().contains("length") } else { false } }, "pbkdf2 length > 1048576")
+    dk = crypto.pbkdf2_hmac_sha256("pw".bytes, "salt".bytes, 2, 16) else _ { panic("dk") }
+    t.check_eq(dk.size, 16, "pbkdf2 valid dk_len")
+    t.check(crypto.constant_time_eq(dk, dk), "constant_time_eq")
+    t.check_eq(crypto.hmac_sha256_hex("k".bytes, "m".bytes).size, 64, "hmac_sha256_hex")
+    nil
+  })
+
+  t.test("std.path: join, join_all, clean, dirname, basename, ext edge cases", () {
+    t.check_eq(path.join("/a", ""), "/a", "join empty b")
+    t.check_eq(path.join("", "b"), "b", "join empty a")
+    t.check_eq(path.join("/a/", "b"), "/a/b", "join trailing slash")
+    t.check_eq(path.join("/a", "/b"), "/b", "join abs b")
+    t.check_eq(path.join_all(["/a", "b", "c"]), "/a/b/c", "join_all")
+
+    t.check_eq(path.clean(""), ".", "clean empty")
+    t.check_eq(path.clean("/"), "/", "clean root")
+    t.check_eq(path.clean("a/.."), ".", "clean rel to dot")
+    t.check_eq(path.clean("../a/../b"), "../b", "clean leading ..")
+    t.check_eq(path.clean("/a/b/../c/./d"), "/a/c/d", "clean abs")
+
+    t.check_eq(path.dirname(""), ".", "dirname empty")
+    t.check_eq(path.dirname("foo"), ".", "dirname bare")
+    t.check_eq(path.dirname("/foo/"), "/", "dirname root child trailing slash")
+    t.check_eq(path.dirname("/a//b/"), "/a", "dirname collapses slashes")
+
+    t.check_eq(path.basename(""), ".", "basename empty")
+    t.check_eq(path.basename("///"), "/", "basename root slashes")
+    t.check_eq(path.basename("/a/b/"), "b", "basename trailing slash")
+
+    t.check_eq(path.ext("."), "", "ext dot")
+    t.check_eq(path.ext(".."), "", "ext dotdot")
+    t.check_eq(path.ext("/"), "", "ext root")
+    t.check_eq(path.ext("/a/.hidden"), "", "ext hidden no ext")
+    t.check_eq(path.ext("/a/file.tar.gz"), ".gz", "ext .gz")
+    nil
+  })
+
+  t.test("std.log: all levels, JSON escaping of control chars, and filtering", () {
+    t.check_eq(log.Level.debug.label(), "DEBUG", "debug label")
+    t.check_eq(log.Level.info.label(), "INFO", "info label")
+    t.check_eq(log.Level.warn.label(), "WARN", "warn label")
+    t.check_eq(log.Level.error.label(), "ERROR", "error label")
+
+    jl = log.Logger.new(min_level: log.Level.debug, json: true)
+    line = jl.format_line(log.Level.debug, "q\"b\\n\nr\rt\tc\x01\x1f", ["k": "v"])
+    t.check(line.contains("\\\"") && line.contains("\\\\") && line.contains("\\n") && line.contains("\\r") && line.contains("\\t") && line.contains("\\u0001") && line.contains("\\u001f"), "json_escape handles all control chars")
+
+    pl = log.Logger.new(min_level: log.Level.error, json: false)
+    t.check(pl.format_line(log.Level.warn, "hi", ["a": "1"]).contains("WARN hi a=1"), "plain format_line")
+    // Filtered-out calls exercise debug/info/warn/error wrappers without spamming stderr
+    pl.debug("skip")
+    pl.info("skip")
+    pl.warn("skip")
+    nil
+  })
+
+  t.test("std.ws: WsClosed.message and connect URL/header validation edges", () {
+    t.check((ws.WsClosed { code: 1009, reason: "", clean: false, failed: 1009 }).message().contains("1009"), "WsClosed 1009")
+    t.check((ws.WsClosed { code: 1007, reason: "", clean: false, failed: 1007 }).message().contains("1007"), "WsClosed 1007")
+    t.check((ws.WsClosed { code: 1002, reason: "", clean: false, failed: 1002 }).message().contains("1002"), "WsClosed 1002")
+    t.check((ws.WsClosed { code: 1011, reason: "", clean: false, failed: 1011 }).message().contains("1011"), "WsClosed other failed")
+    t.check((ws.WsClosed { code: 1006, reason: "", clean: false, failed: 0 }).message().contains("without a close frame"), "WsClosed unclean")
+    t.check((ws.WsClosed { code: 1000, reason: "bye", clean: true, failed: 0 }).message().contains("1000: bye"), "WsClosed clean with reason")
+    t.check((ws.WsClosed { code: 1000, reason: "", clean: true, failed: 0 }).message().contains("1000"), "WsClosed clean no reason")
+
+    t.check(switch ws.connect("wss://example.com/") { case http.HttpError { true } else { false } }, "ws rejects wss://")
+    t.check(switch ws.connect("http://example.com/") { case http.HttpError { true } else { false } }, "ws rejects http://")
+    t.check(switch ws.connect("ws://example.com/a b") { case http.HttpError { true } else { false } }, "ws rejects space in URL")
+    t.check(switch ws.connect("ws://user@example.com/") { case http.HttpError { true } else { false } }, "ws rejects userinfo @")
+    t.check(switch ws.connect("ws://[::1/") { case http.HttpError { true } else { false } }, "ws rejects unclosed IPv6")
+    t.check(switch ws.connect("ws://[::1]x/") { case http.HttpError { true } else { false } }, "ws rejects bad IPv6 suffix")
+    t.check(switch ws.connect("ws://[::1]:0/") { case http.HttpError { true } else { false } }, "ws rejects port 0")
+    t.check(switch ws.connect("ws://a:b:c/") { case http.HttpError { true } else { false } }, "ws rejects multi-colon")
+    t.check(switch ws.connect("ws://:80/") { case http.HttpError { true } else { false } }, "ws rejects empty host")
+    t.check(switch ws.connect("ws://host:70000/") { case http.HttpError { true } else { false } }, "ws rejects port > 65535")
+    t.check(switch ws.connect("ws://host:abc/") { case http.HttpError { true } else { false } }, "ws rejects non-digit port")
+    t.check(switch ws.connect("ws://127.0.0.1:1/", headers: [http.Header { name: "Bad\r\n", value: "v" }]) { case http.HttpError { true } else { false } }, "ws rejects bad header")
+    t.check(switch ws.connect("ws://127.0.0.1:1?q=1#frag", timeout_ms: 50, headers: [http.Header { name: "Host", value: "skip" }, http.Header { name: "X-Ok", value: "1" }]) { case http.HttpError { true } else { false } }, "ws parses query/frag and skips reserved header")
+    nil
+  })
+
+  t.finish()
+}

@@ -575,11 +575,19 @@ pub fn cov_excluded(path: String, dirs: Array(String)): Bool {
   false
 }
 
+fn cov_strip_line_comment(s: String): String {
+  if pos = s.index_of("//") {
+    return s[..pos].strip()
+  }
+  s
+}
+
 fn cov_code_lines(text: String): Array(Int) {
   out: Array(Int) = []
   line = 1
   start = 0
   i = 0
+  in_import_block = false
   while i <= text.size {
     if i == text.size || text[i] == 10 {
       raw = text[start..i]
@@ -587,7 +595,17 @@ fn cov_code_lines(text: String): Array(Int) {
         raw = raw[..raw.size - 1]
       }
       t = raw.strip()
-      if t.size > 0 && !(t.size >= 2 && t[0] == 47 && t[1] == 47) && !t.starts_with("import ") && !t.starts_with("pub import ") {
+      if in_import_block {
+        code = cov_strip_line_comment(t)
+        if code.contains("}") {
+          in_import_block = false
+        }
+      } else if t.starts_with("import ") || t.starts_with("pub import ") {
+        code = cov_strip_line_comment(t)
+        if code.contains("{") && !code.contains("}") {
+          in_import_block = true
+        }
+      } else if t.size > 0 && !(t.size >= 2 && t[0] == 47 && t[1] == 47) {
         out.push(line)
       }
       line += 1

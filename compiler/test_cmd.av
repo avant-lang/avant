@@ -1954,6 +1954,7 @@ fn run_mutate_suite(compiler: String, files: Array(FileRun), cwd: String, filter
     f_total = 0
     f_killed = 0
     f_skipped = 0
+    occ_in_file = Hash(String, Int).new()
     for line in raw_map.split("\n") {
       if line.size == 0 {
         continue
@@ -1971,7 +1972,10 @@ fn run_mutate_suite(compiler: String, files: Array(FileRun), cwd: String, filter
       mcol = cols[3]
       mfn = cols[4]
       mdesc = cols[5]
-      mkey = "${mfile}:${mline}:${mcol}\t${mfn}\t${mdesc}"
+      base_key = "${mfile}:${mline}:${mcol}\t${mfn}\t${mdesc}"
+      occ = occ_in_file.get(base_key) ?? 0
+      occ_in_file[base_key] = occ + 1
+      mkey = "${base_key}#${occ}"
       if !label_by_key.has(mkey) {
         label_by_key[mkey] = "  ${mfile}:${mline}:${mcol}  ${mfn}  ${mdesc}"
         seen_keys.push(mkey)

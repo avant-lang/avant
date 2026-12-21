@@ -71,5 +71,23 @@ fn main: Int {
     nil
   })
 
+  t.test("mutate-keeps-distinct-mutants-sharing-a-source-span", () {
+    dir = t.temp_dir()
+    // String switch with two same-length arms lowers to two `==` checks at the
+    // same source span. Testing only "foo" kills arm 1 ("foo") and never reaches
+    // arm 2 ("bar"), so arm 2 must NOT be skipped as already killed!
+    _ = fs.write("${dir}/sw.av", "pub fn pick(s: String): Int {\n  switch s {\n    case \"foo\" { 1 }\n    case \"bar\" { 2 }\n    else { 0 }\n  }\n}\n")
+    _ = fs.write("${dir}/test_sw.av", "import sw\nimport std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check_eq(sw.pick(\"foo\"), 1, \"foo\")\n  t.finish()\n}\n")
+
+    out = process.output(compiler, ["test", "--mutate", "--mutate-filter", "sw.av", "--mutate-min", "100", "${dir}/test_sw.av"]) else e {
+      t.check(false, "mutate switch run failed: ${e.message()}")
+      return nil
+    }
+    t.check(out.status != 0, "untested switch arm must fail --mutate-min 100: ${out.stdout}")
+    t.check(!out.stdout.contains("already killed"), "single test file must not skip same-span mutant as already killed: ${out.stdout}")
+    t.check(out.stdout.contains("Survived mutants:"), "untested switch arm is reported as survived: ${out.stdout}")
+    nil
+  })
+
   t.finish()
 }
