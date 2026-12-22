@@ -1,5 +1,23 @@
 # Avant Language changelog
 
+## 0.86.0 - 2026-12-22
+
+### Added
+
+* **`else` guard ergonomics (`compiler/parser.av`, `compiler/checker.av`, `compiler/checker/guard.av`, `compiler/checker/spawn.av`, `compiler/mir/lower_union.av`):**
+  * `else e { ... }` on 3-way `T? | E` unions now catches only the `Error` member(s) (`e: E`) and evaluates to `T?`, eliminating 3-arm `switch` boilerplate on optional-or-error APIs.
+  * `return expr else e { ... }` is now supported directly on `return` statements.
+  * Non-diverging fallback value expressions (`x = expr else e { fallback }`) are now supported alongside diverging guards (`return`, `break`, `continue`, `exit`), with full `Mutex.with` / `spawn` isolation checking and `check_switch_branch_bound` type checking.
+* **`String`/`Bytes`/`Buf` convenience aliases (`compiler/checker/builtins.av`, `compiler/checker/verbs.av`, `compiler/mir/lower_str.av`):** added `find(p)` / `find(p, from)` (alias of `index_of`) on `String`, `Bytes`, and `Buf`, and `to_lower()` / `to_upper()` (aliases of `to_ascii_lower()` / `to_ascii_upper()`) on `String`.
+* **Project-local `--mutate` default & `--mutate-all` (`compiler/test_cmd.av`, `compiler/mir/lower.av`, `compiler/mir/mutate.av`):** `avant test --mutate` without `--mutate-filter` now scopes mutation testing to project-local source files (respecting `[coverage] exclude` and skipping `tests/`, `deps/`, and `lib/std/`), with `--mutate-all` to opt into mutating stdlib and dependency files.
+* **Default `.` path for `avant format --check` / `--write` (`compiler/main.av`):** running `avant format --check` or `avant format --write` with no path arguments now defaults to `.` (skipping hidden directories and `deps/`).
+
+### Fixed
+
+* **`gc.finalize` lambdas inside `spawn` (`compiler/checker/spawn.av`):** excluded `gc.finalize` finalizer lambdas from `verify_shared_lambda` so C-backed drivers capturing raw `Ptr(Void)?` handles in finalizers can be freely imported and used alongside `spawn` closures.
+* **Absent `[coverage] exclude` directories (`compiler/test_cmd.av`):** non-existent directories listed in `[coverage] exclude` are now skipped gracefully instead of aborting `avant test --coverage`.
+* **Diagnostic & documentation parity:** updated `README.md` (`String`, `Bytes`, `Buf`, `else` guards, `avant format`, `--mutate` / `--mutate-all`), fixed `verbs.av` start-argument error wording, and added regression tests (`tests/cases/test_string_aliases.av`, `tests/cases/test_else_guard.av`, `tests/cases/test_mutate_cli.av`, `tests/cases/test_format.av`, `tests/cases/test_driver_ffi_ergonomics.av`).
+
 ## 0.85.0 - 2026-12-21
 
 ### Added

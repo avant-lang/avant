@@ -120,5 +120,39 @@ fn main: Int {
     nil
   })
 
+  t.test("mutate-defaults-to-project-local-and-honors-absent-exclude", () {
+    dir = t.temp_dir()
+    _ = fs.make_dir("${dir}/tests")
+    _ = fs.make_dir("${dir}/extra")
+    _ = fs.write("${dir}/avant.toml", "[package]\nname = \"mscope\"\nversion = \"0.1.0\"\n\n[coverage]\nexclude = [\"tests\", \"extra\", \"absent_dir\"]\n")
+    _ = fs.write("${dir}/extra/ignored.av", "pub fn ign(x: Int): Int {\n  x + 10\n}\n")
+    _ = fs.write("${dir}/mylib.av", "import extra.ignored\nimport std.hex\n\npub fn compute(x: Int): Int {\n  _ = hex.encode(\"hi\".bytes)\n  _ = ignored.ign(x)\n  x + 1\n}\n")
+    _ = fs.write("${dir}/tests/test_mylib.av", "import mylib\nimport std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check_eq(mylib.compute(4), 5, \"compute\")\n  t.finish()\n}\n")
+
+    // Absent directory in [coverage] exclude must not fail --coverage
+    cov_out = process.output("sh", ["-c", "cd \"${dir}\" && \"${compiler}\" test --coverage"]) else e {
+      t.check(false, "coverage run failed: ${e.message()}")
+      return nil
+    }
+    t.check_eq(cov_out.status, 0, "absent exclude dir does not fail --coverage: ${cov_out.stdout}${cov_out.stderr}")
+
+    // Default --mutate without --mutate-filter mutates ONLY mylib.av (skips std.hex, extra/, tests/)
+    mut_out = process.output("sh", ["-c", "cd \"${dir}\" && \"${compiler}\" test --mutate --mutate-min 100"]) else e {
+      t.check(false, "default mutate failed: ${e.message()}")
+      return nil
+    }
+    t.check_eq(mut_out.status, 0, "default project-local --mutate hits 100%: ${mut_out.stdout}${mut_out.stderr}")
+    t.check(mut_out.stdout.contains("Mutation score: 1/1 killed (100%), 0 survived"), "only mylib.av +1 mutated: ${mut_out.stdout}")
+
+    // --mutate-all includes stdlib/excluded files (so >1 mutants exist)
+    all_out = process.output("sh", ["-c", "cd \"${dir}\" && \"${compiler}\" test --mutate --mutate-all --mutate-limit 2"]) else e {
+      t.check(false, "--mutate-all failed: ${e.message()}")
+      return nil
+    }
+    t.check_eq(all_out.status, 0, "--mutate-all exits 0: ${all_out.stdout}${all_out.stderr}")
+    t.check(all_out.stdout.contains("/2 killed"), "--mutate-all finds more than 1 mutant: ${all_out.stdout}")
+    nil
+  })
+
   t.finish()
 }

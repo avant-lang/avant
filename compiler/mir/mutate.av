@@ -90,7 +90,7 @@ fn mutant_op_name(op: Int): String {
   }
 }
 
-fn mutant_file_eligible(file: String, filter: String): Bool {
+fn mutant_file_eligible(file: String, filter: String, root: String, exclude: String): Bool {
   if file.size == 0 || file.starts_with("<") {
     return false
   }
@@ -105,9 +105,36 @@ fn mutant_file_eligible(file: String, filter: String): Bool {
     }
     return false
   }
-  // By default, mutate project/library source files and skip test files.
+  // By default, mutate project-local source files and skip test, dependency, and stdlib files.
   if file.contains("/tests/") || file.starts_with("tests/") {
     return false
+  }
+  if file.contains("/deps/") || file.starts_with("deps/") {
+    return false
+  }
+  if file.contains("/lib/std/") || file.starts_with("lib/std/") {
+    return false
+  }
+  if root.size > 0 {
+    root_prefix = if root.ends_with("/") { root } else { "${root}/" }
+    if file.starts_with("/") {
+      if !file.starts_with(root_prefix) {
+        return false
+      }
+    } else if file.starts_with("../") {
+      return false
+    }
+    if exclude.size > 0 {
+      for ex in exclude.split(":") {
+        if ex.size == 0 {
+          continue
+        }
+        ex_clean = if ex.ends_with("/") { ex[0..(ex.size - 1)] } else { ex }
+        if file == "${root_prefix}${ex_clean}" || file.starts_with("${root_prefix}${ex_clean}/") || file == ex_clean || file.starts_with("${ex_clean}/") {
+          return false
+        }
+      }
+    }
   }
   true
 }
@@ -137,13 +164,13 @@ fn op_const_i32(v: Int): MOperand {
   o
 }
 
-fn mutate_func(m: MModule, f: MFunc, filter: String, sites: Array(MutantSite)) {
+fn mutate_func(m: MModule, f: MFunc, filter: String, root: String, exclude: String, sites: Array(MutantSite)) {
   if f.symbol == "main" || f.symbol.ends_with("/main") || f.symbol.starts_with("__avant_") || f.blocks.size == 0 {
     return
   }
   fidx = f.loc.file()
   file = if fidx >= 0 && fidx < m.files.size { m.files[fidx] } else { "" }
-  if !mutant_file_eligible(file, filter) {
+  if !mutant_file_eligible(file, filter, root, exclude) {
     return
   }
   // Snapshot initial block count; newly created b_join blocks are scanned too
@@ -263,13 +290,13 @@ fn mutate_func(m: MModule, f: MFunc, filter: String, sites: Array(MutantSite)) {
   }
 }
 
-pub fn mir_mutate_pass(m: MModule, map_path: String, filter: String): Int {
+pub fn mir_mutate_pass(m: MModule, map_path: String, filter: String, root: String = "", exclude: String = ""): Int {
   if map_path.size == 0 {
     return 0
   }
   sites: Array(MutantSite) = []
   for f in m.funcs {
-    mutate_func(m, f, filter, sites)
+    mutate_func(m, f, filter, root, exclude, sites)
   }
   out = Buf.new()
   for s in sites {

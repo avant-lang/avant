@@ -793,7 +793,8 @@ pub fn (lw: MirLower) lower_coalesce(l: Expr, r: Expr, result: Ty, loc: Location
     // A `Void | E` on the left: the success is nothing, so no value.
     void = result.is_void()
     d = if !void { b.temp(rty) } else { -1 }
-    fails = ty_failures(uty)
+    is_guard = expr_is_else_guard(r)
+    fails = if is_guard { ty_error_failures(uty) } else { ty_failures(uty) }
     bnil = b.block()
     bval = b.block()
     join = b.block()
@@ -809,15 +810,19 @@ pub fn (lw: MirLower) lower_coalesce(l: Expr, r: Expr, result: Ty, loc: Location
       // `?? return v`, `?? break`, `?? continue`: the statement
       // leaves; nothing reaches the join from here. An else guard
       // (`n = f() else e { ... }`) binds its name to the failure
-      // first, and its block leaves too (the checker's rule).
-      if expr_is_else_guard(r) && r.ident.size > 0 {
+      // first, and its block either leaves or yields a fallback value.
+      if is_guard && r.ident.size > 0 {
         lw.bind_failure(r.ident, src, uty, fails, loc)
         if lw.failed() {
           lw.lw_cl.box_ready = ready
           return b.c_i32(0)
         }
       }
-      lw.lower_stmts(r.else_body)
+      if is_guard {
+        lw.lower_arm(r.else_body, d, r)
+      } else {
+        lw.lower_stmts(r.else_body)
+      }
       lw.lw_cl.box_ready = ready
       if lw.failed() {
         return b.c_i32(0)
@@ -847,7 +852,11 @@ pub fn (lw: MirLower) lower_coalesce(l: Expr, r: Expr, result: Ty, loc: Location
       b.assign(b.pl(d), b.rv_use(b.copy_local(src)))
     } else {
       success = ty_without_nil(uty)
-      if sp = ty_success_part(uty) {
+      if is_guard {
+        if sp = ty_without_error_failures(uty) {
+          success = sp
+        }
+      } else if sp = ty_success_part(uty) {
         success = sp
       }
       b.assign(b.pl(d), b.rv_use(lw.coerce(lw.unwrap(src, uty, success, loc), success, result, loc)))

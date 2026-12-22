@@ -549,6 +549,8 @@ fn env_base(compiler: String, names: String, only: String, frag: String, filter:
   a.push("AVANT_MUTANT_ID")
   a.push("AVANT_MUTATE_MAP")
   a.push("AVANT_MUTATE_FILTER")
+  a.push("AVANT_MUTATE_ROOT")
+  a.push("AVANT_MUTATE_EXCLUDE")
   a
 }
 
@@ -1442,6 +1444,7 @@ pub fn driver_test(args: Array(String)) {
   verbose = false
   fail_fast = false
   mutate = false
+  mutate_all = false
   mutate_filter = ""
   mutate_limit = 0
   mutate_timeout = 10
@@ -1558,6 +1561,9 @@ pub fn driver_test(args: Array(String)) {
     } else if arg == "--mutate" {
       mutate = true
       i += 1
+    } else if arg == "--mutate-all" {
+      mutate_all = true
+      i += 1
     } else if arg == "--mutate-filter" || arg.starts_with("--mutate-filter=") {
       mf = ""
       if arg == "--mutate-filter" {
@@ -1634,7 +1640,8 @@ pub fn driver_test(args: Array(String)) {
       diag_puts("--coverage-merge PATH   enable --coverage and merge an external LCOV or .covmap file (repeatable)")
       diag_puts("--verbose, -v   print per-file timing for each test file")
       diag_puts("--fail-fast   stop running further test files after the first failure")
-      diag_puts("--mutate   run MIR mutant-schemata mutation testing against the selected tests")
+      diag_puts("--mutate   run MIR mutant-schemata mutation testing against the selected tests (project-local files by default)")
+      diag_puts("--mutate-all   include stdlib and dependency files when running --mutate without --mutate-filter")
       diag_puts("--mutate-filter PAT   only mutate source files whose path contains PAT (colon-separated)")
       diag_puts("--mutate-limit N   cap mutants tested per test file (0: all)")
       diag_puts("--mutate-timeout S   per-mutant timeout in seconds (default: 10)")
@@ -1693,7 +1700,9 @@ pub fn driver_test(args: Array(String)) {
       require_cov_dir(anchor, dir, "include")
     }
     for dir in cov_exclude {
-      require_cov_dir(anchor, dir, "exclude")
+      if fs.exists(abs_join(anchor, dir)) {
+        require_cov_dir(anchor, dir, "exclude")
+      }
     }
   }
   files: Array(FileRun) = []
@@ -1836,7 +1845,7 @@ pub fn driver_test(args: Array(String)) {
     argv0 = args0[0]
   }
   if mutate {
-    rc_mut = run_mutate_suite(absolute_tool(argv0), run_order, cwd, mutate_filter, mutate_limit, mutate_timeout, mutate_min, jobs)
+    rc_mut = run_mutate_suite(absolute_tool(argv0), run_order, cwd, anchor, cov_exclude, mutate_all, mutate_filter, mutate_limit, mutate_timeout, mutate_min, jobs)
     diag_exit(rc_mut)
   }
   host = TestHost.new(argv0, jobs)
@@ -1938,7 +1947,7 @@ pub fn driver_test(args: Array(String)) {
   diag_exit(0)
 }
 
-fn run_mutate_suite(compiler: String, files: Array(FileRun), cwd: String, filter: String, limit: Int, timeout_s: Int, min_pct: Int, jobs: Int): Int {
+fn run_mutate_suite(compiler: String, files: Array(FileRun), cwd: String, root: String, cov_exclude: Array(String), mutate_all: Bool, filter: String, limit: Int, timeout_s: Int, min_pct: Int, jobs: Int): Int {
   total_mutants = 0
   // Deduplicate mutants across test files by source location + operator so a
   // mutant killed by any test file is counted killed suite-wide and skipped in
@@ -1964,15 +1973,26 @@ fn run_mutate_suite(compiler: String, files: Array(FileRun), cwd: String, filter
     process.env_unset("AVANT_MUTANT_ID")
     process.env_set("AVANT_MUTATE_MAP", map_path)
     process.env_set("AVANT_MUTATE_FILTER", filter)
+    if filter.size == 0 && !mutate_all {
+      process.env_set("AVANT_MUTATE_ROOT", root)
+      process.env_set("AVANT_MUTATE_EXCLUDE", cov_exclude.join(":"))
+    } else {
+      process.env_unset("AVANT_MUTATE_ROOT")
+      process.env_unset("AVANT_MUTATE_EXCLUDE")
+    }
     comp = process.output(compiler, ["compile", fr.abs, fr.bin, "--debug"]) else e {
       process.env_unset("AVANT_MUTATE_MAP")
       process.env_unset("AVANT_MUTATE_FILTER")
+      process.env_unset("AVANT_MUTATE_ROOT")
+      process.env_unset("AVANT_MUTATE_EXCLUDE")
       diag_puts("FAIL ${fr.rel}: mutate compile failed: ${e.message()}")
       baseline_failed = true
       continue
     }
     process.env_unset("AVANT_MUTATE_MAP")
     process.env_unset("AVANT_MUTATE_FILTER")
+    process.env_unset("AVANT_MUTATE_ROOT")
+    process.env_unset("AVANT_MUTATE_EXCLUDE")
     if comp.status != 0 {
       diag_puts("FAIL ${fr.rel}: mutate compile exited with status ${comp.status}")
       if comp.stderr.size > 0 {

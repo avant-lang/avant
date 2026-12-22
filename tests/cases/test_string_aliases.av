@@ -1,0 +1,36 @@
+// Tests String/Bytes/Buf `find` and String `to_lower` / `to_upper` aliases.
+
+import std.testing
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("String.find, Bytes.find, and Buf.find", () {
+    s = "hello world hello"
+    t.check_eq(s.find("world") ?? -1, 6, "String.find basic")
+    t.check_eq(s.find("hello", 1) ?? -1, 12, "String.find with start offset")
+    t.check_eq(s.find("missing") ?? -1, -1, "String.find missing")
+    t.check_eq(s.find("") ?? -1, 0, "String.find empty")
+
+    bs = "abc-def-abc".bytes
+    t.check_eq(bs.find("def") ?? -1, 4, "Bytes.find basic")
+    t.check_eq(bs.find("abc", 1) ?? -1, 8, "Bytes.find with start offset")
+
+    buf = Buf.new()
+    buf.push_str("one-two-three")
+    t.check_eq(buf.find("two") ?? -1, 4, "Buf.find basic")
+    t.check_eq(buf.find("none") ?? -1, -1, "Buf.find missing")
+    nil
+  })
+
+  t.test("String.to_lower and String.to_upper", () {
+    t.check_eq("Hello, World 123!".to_lower(), "hello, world 123!", "to_lower ASCII")
+    t.check_eq("Hello, World 123!".to_upper(), "HELLO, WORLD 123!", "to_upper ASCII")
+    t.check_eq("".to_lower(), "", "to_lower empty")
+    t.check_eq("".to_upper(), "", "to_upper empty")
+    t.check_eq("507F1F77BCF86CD799439011".to_lower(), "507f1f77bcf86cd799439011", "to_lower hex")
+    nil
+  })
+
+  t.finish()
+}
