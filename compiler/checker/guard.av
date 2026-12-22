@@ -290,6 +290,19 @@ pub fn (checker_self: Checker) guard_reaches(w: GuardWalk, e: Expr): Bool {
     return false
   }
   if k == ex_binary {
+    if l = e.left, r = e.right, expr_is_else_guard(r) {
+      l_bad = checker_self.guard_bad(w, l)
+      if l_bad {
+        return true
+      }
+      w.push()
+      if r.ident.size > 0 {
+        w.declare(r.ident, l_bad)
+      }
+      hit = checker_self.guard_tail_reaches(w, r.else_body)
+      w.pop()
+      return hit
+    }
     if l = e.left, checker_self.guard_reaches(w, l) {
       return true
     }

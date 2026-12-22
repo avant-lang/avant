@@ -133,7 +133,7 @@ fn leave_cases(xs: Array(IoCase)) {
 }
 
 fn input_cases(xs: Array(IoCase)) {
-  loop = "fn main {\n  while true {\n    line = read_line() else e {\n      if err = e {\n        eputs(err.message())\n        exit(1)\n      }\n      break\n    }\n    puts(\"[\${line}]\")\n  }\n  puts(\"end\")\n}\n"
+  loop = "fn main {\n  while true {\n    opt = read_line() else e {\n      eputs(e.message())\n      exit(1)\n    }\n    line = opt ?? break\n    puts(\"[\${line}]\")\n  }\n  puts(\"end\")\n}\n"
   xs.push(with_input(accepted("read-while", "fn main {\n  n = 0\n  while line = read_line() {\n    n += 1\n    print(line)\n  } else e {\n    if err = e {\n      eputs(err.message())\n    }\n  }\n  puts(n)\n}\n", "abc3\n"), "a\nb\nc\n"))
   xs.push(with_input(accepted("read-lines", loop, "[one]\n[two]\n[]\n[three]\nend\n"), "one\ntwo\r\n\nthree"))
   xs.push(with_input(accepted("read-empty", loop, "end\n"), ""))
@@ -143,7 +143,7 @@ fn input_cases(xs: Array(IoCase)) {
   dir.stdin_dir = true
   xs.push(dir)
   // A file read line by line: it closes itself at its end; close stops it.
-  xs.push(accepted("file-lines", "fn count(path: String): Int | IoError {\n  r = fs.open(path)?\n  n = 0\n  while true {\n    line = r.read_line() else e {\n      if err = e {\n        return err\n      }\n      break\n    }\n    n += line.size\n  }\n  n\n}\nfn main {\n  _ = fs.write(\"fl.txt\", \"ab\\ncde\\r\\n\\nf\")\n  puts(count(\"fl.txt\") ?? -1)\n  r = fs.open(\"fl.txt\") ?? return\n  puts(r.read_line() ?? \"?\")\n  r.close()\n  puts(r.read_line() ?? \"closed\")\n  r.close()\n  puts(r.path)\n  w = fs.open(\"fl.txt\") ?? return\n  k = 0\n  while line = w.read_line() {\n    k += 1\n  } else e {\n    if err = e {\n      puts(err)\n    } else {\n      puts(\"end\")\n    }\n  }\n  puts(k)\n  puts(w.read_line() ?? \"done\")\n}\nimport std.fs\n", "6\nab\nclosed\nfl.txt\nend\n4\ndone\n"))
+  xs.push(accepted("file-lines", "fn count(path: String): Int | IoError {\n  r = fs.open(path)?\n  n = 0\n  while true {\n    opt = r.read_line() else e { return e }\n    line = opt ?? break\n    n += line.size\n  }\n  n\n}\nfn main {\n  _ = fs.write(\"fl.txt\", \"ab\\ncde\\r\\n\\nf\")\n  puts(count(\"fl.txt\") ?? -1)\n  r = fs.open(\"fl.txt\") ?? return\n  puts(r.read_line() ?? \"?\")\n  r.close()\n  puts(r.read_line() ?? \"closed\")\n  r.close()\n  puts(r.path)\n  w = fs.open(\"fl.txt\") ?? return\n  k = 0\n  while line = w.read_line() {\n    k += 1\n  } else e {\n    if err = e {\n      puts(err)\n    } else {\n      puts(\"end\")\n    }\n  }\n  puts(k)\n  puts(w.read_line() ?? \"done\")\n}\nimport std.fs\n", "6\nab\nclosed\nfl.txt\nend\n4\ndone\n"))
   xs.push(accepted("file-open-errors", "fn main {\n  if r = fs.open(\"no-such.txt\") {\n    puts(\"opened\")\n  } else e {\n    puts(\"\${e}\")\n  }\n  if r = fs.open(\".\") {\n    puts(\"opened\")\n  } else e {\n    puts(e.message())\n    puts(e.op)\n  }\n}\nimport std.fs\n", "cannot open no-such.txt: No such file or directory\ncannot open .: Is a directory\nopen\n"))
   xs.push(refused("read-line-dropped", "fn main {\n  read_line()\n}\n", "this statement drops a value that can be an error (String | IoError | Nil)", "2:3"))
 }

@@ -1566,6 +1566,14 @@ pub fn (checker_self: Checker) verify_shared_lambda(lam: Expr, escapes: Bool, ch
         return
       }
     }
+    // Lambdas passed directly to `gc.finalize(obj, () { ... })` are already
+    // verified by the `finalizer_lambdas` pass above (which permits raw C
+    // pointers) and never escape as general `fn()` values into `spawn`.
+    for fl in checker_self.finalizer_lambdas {
+      if fl == lam {
+        return
+      }
+    }
     what = checker_self.shared_fn_what[idx]
     at = checker_self.shared_fn_at[idx]
     needs_freeze = false
@@ -4324,7 +4332,7 @@ fn (checker_self: Checker) register_spawn_pending_expr_scoped(e: Expr, handle: S
       }
     }
   }
-  if e.else_body.size > 0 && !expr_is_else_guard(e) && !checker_self.block_returns(e.else_body) {
+  if e.else_body.size > 0 && !checker_self.block_returns(e.else_body) {
     else_shadowed = if e.cases.size == 0 && e.ident.size > 0 && e.ident != "_" {
       shadow_list_extend(shadowed, [e.ident])
     } else {

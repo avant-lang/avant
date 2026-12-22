@@ -55,7 +55,7 @@ skipped: bad quantity: one
 What you just read:
 
 - **No ceremony.** No semicolons, no parentheses around conditions, no `let`; types are written on fields, parameters and results, inferred elsewhere.
-- **Errors are values.** `parse` returns `Item | BadLine`; `??` gives a fallback or leaves the function; `item = parse(line) else e { ... }` handles the failure in a block that must leave, after which `item` is the success. Nothing unwinds; an error cannot be dropped by accident.
+- **Errors are values.** `parse` returns `Item | BadLine`; `??` gives a fallback or leaves the function; `item = parse(line) else e { ... }` handles the failure in a block that leaves or yields a fallback value, after which `item` is the success. Nothing unwinds; an error cannot be dropped by accident.
 - **Values and objects.** A `struct` is a value with methods, a `class` (not shown) a reference; you choose per type.
 - **Concurrency is built in.** `.parallel` runs the block on a pool of OS threads and returns the results in input order.
 
@@ -1607,7 +1607,7 @@ A string knows its length (`size` is a read, never a scan), and a long slice sha
 | `s.slice(a, b)`, `s.slice(a)`, `s.try_slice(...)` | the same slices as calls; `try_slice` gives `nil` where the slice would trap |
 | `s.is_empty()` | `s.size == 0` |
 | `s.contains(p)` | `Bool`: whether `p` occurs in `s` |
-| `s.index_of(p)`, `s.index_of(p, from)` | `Int?`: the first position of `p`, searching `s[from..]` (positions still counted from the start of `s`); a `from` outside `0..size` traps as that slice does |
+| `s.index_of(p)`, `s.index_of(p, from)`, `s.find(p)`, `s.find(p, from)` | `Int?`: the first position of `p`, searching `s[from..]` (positions still counted from the start of `s`); a `from` outside `0..size` traps as that slice does |
 | `s.last_index_of(p)` | `Int?`: the last position of `p` |
 | `s.starts_with(p)`, `s.ends_with(p)` | `Bool` |
 | `s.count(p)` | how many times `p` occurs, without overlapping (`"aaaa".count("aa")` is 2); an empty `p` traps |
@@ -1615,7 +1615,7 @@ A string knows its length (`size` is a read, never a scan), and a long slice sha
 | `s.repeat(n)` | `n` copies of `s`; a negative `n` traps |
 | `s.pad_left(width)`, `s.pad_right(width)`, `s.pad_left(width, '0')` | `s` with spaces (or the byte given) added before or after it up to `width` bytes; `s` itself when it is that long already |
 | `s.delete_prefix(p)`, `s.delete_suffix(p)` | `s` without `p` at its start or its end (`"/users/".delete_suffix("/")` is `"/users"`); `s` unchanged when it does not start or end with `p` |
-| `s.to_ascii_lower()`, `s.to_ascii_upper()` | a string with the ASCII letters `A`–`Z` (or `a`–`z`) changed to the other case; every other byte, UTF-8 included, is kept, so the size never changes (`"Straße".to_ascii_upper()` is `"STRAßE"`) |
+| `s.to_ascii_lower()`, `s.to_ascii_upper()`, `s.to_lower()`, `s.to_upper()` | a string with the ASCII letters `A`–`Z` (or `a`–`z`) changed to the other case; every other byte, UTF-8 included, is kept, so the size never changes (`"Straße".to_ascii_upper()` is `"STRAßE"`) |
 | `s.eq_ignore_ascii_case(t)` | `Bool`: `s == t` with ASCII letters compared without their case (`"Content-Type".eq_ignore_ascii_case("content-type")`); `t` a `String`, `Bytes` or `Buf` |
 | `xs.join(sep)` | the strings of an `Array(String)` with `sep` between them |
 | `a += b` | `a = a + b`: a new string (to build a long text piece by piece, a [`Buf`](#bytes-and-buf) copies less) |
@@ -1707,7 +1707,7 @@ fn main {
 | `b.size`, `b[i]`, `b.get(i)` | as for `String` |
 | `b[a..b]`, `b[a..]`, `b[..b]`, `b.slice(start, stop)`, `b.slice(start)`, `b.try_slice(...)` | a new `Bytes`, as a [slice](#slices) of a `String` |
 | `b.is_empty()` | `b.size == 0` |
-| `b.contains(p)`, `b.index_of(p)`, `b.index_of(p, from)`, `b.last_index_of(p)`, `b.starts_with(p)`, `b.ends_with(p)`, `b.count(p)` | as for [`String`](#string-operations), `p` a `String`, `Bytes`, `Buf` or one byte |
+| `b.contains(p)`, `b.index_of(p)`, `b.index_of(p, from)`, `b.find(p)`, `b.find(p, from)`, `b.last_index_of(p)`, `b.starts_with(p)`, `b.ends_with(p)`, `b.count(p)` | as for [`String`](#string-operations), `p` a `String`, `Bytes`, `Buf` or one byte |
 | `b.eq_ignore_ascii_case(t)` | as for `String`, `t` a `String`, `Bytes` or `Buf` |
 | `b.split(sep)`, `b.split(sep, limit)` | `Array(Bytes)`, as `String.split`, `sep` `Bytes` or a `String` |
 | `b.strip()`, `b.strip_left()`, `b.strip_right()` | ASCII whitespace trimmed, a `Bytes` |
@@ -1731,7 +1731,7 @@ fn main {
 | `buf.size`, `buf[i]`, `buf.get(i)`, `buf[i] = n` | read and overwrite bytes |
 | `buf[a..b]`, `buf[a..]`, `buf.slice(...)`, `buf.try_slice(...)` | a new `Buf` holding a copy of those bytes ([Slices](#slices)) |
 | `buf.is_empty()` | `buf.size == 0` |
-| `contains(p)`, `index_of(p)`, `index_of(p, from)`, `last_index_of(p)`, `starts_with(p)`, `ends_with(p)`, `count(p)`, `eq_ignore_ascii_case(p)` | as for [`String`](#string-operations), `p` a `String`, `Bytes`, `Buf` or one byte (not for the comparison), read in place |
+| `contains(p)`, `index_of(p)`, `index_of(p, from)`, `find(p)`, `find(p, from)`, `last_index_of(p)`, `starts_with(p)`, `ends_with(p)`, `count(p)`, `eq_ignore_ascii_case(p)` | as for [`String`](#string-operations), `p` a `String`, `Bytes`, `Buf` or one byte (not for the comparison), read in place |
 | `clear` | empty it, keeping the storage |
 | `consume(n)` | drop the first `n` bytes in place, shifting any remaining unread bytes to the front (`n <= 0` is a no-op; `n >= buf.size` empties the buffer) |
 | `to_s`, `to_bytes` | a `String` or `Bytes` of the contents |
@@ -2579,7 +2579,7 @@ fn main {
 | `x ?? fallback` | gives the value | gives `fallback`, evaluated only then | a default makes sense |
 | `x ?? return v` (also `?? return`, `?? break`, `?? continue`) | gives the value | leaves | the failure ends this function or iteration |
 | `x ?? panic("why")` | gives the value | [traps](#traps) with the message | the failure is a bug |
-| `v = x else e { ...; continue }` | gives the value | runs the block with `e`, which must leave | the failure is reported, then ends this function or iteration |
+| `v = x else e { ...; continue }` | gives the value (or `T?` for `T? \| E`) | runs the block with `e` (the `Error` member(s)), which leaves or yields a fallback value of `v`'s type; also works on `return x else e { ... }` | the failure is handled inline, then either leaves or substitutes a fallback |
 | `if v = x { ... } else { ... }` | runs the block with `v` | runs the `else` (`else e` names the failure) | each outcome needs code |
 
 These are the forms of [Opening an optional](#opening-an-optional): `T?` is the union whose only failure is `nil`.
@@ -2800,7 +2800,7 @@ _ = parse_age("12")     // computed, then dropped: visibly
 
 ### Reading the error itself
 
-`else e` names the failure. After an assignment it is a guard: the block runs on a failure and must leave (`return`, `break`, `continue` or [`exit`](#output)), so after it the variable holds the success. After an if-assign, `else e` names the failure for an `else` block that need not leave.
+`else e` names the failure. After an assignment or `return` it is a guard: the block runs on an `Error` failure and either leaves (`return`, `break`, `continue` or [`exit`](#output)) or yields a fallback value of the success type (for `T? | E`, `e` has type `E` and the guard evaluates to `T?`). After an if-assign, `else e` names the failure for an `else` block that need not leave.
 
 <!-- check: run pre=parse_error_decl -->
 ```avant
@@ -2828,7 +2828,7 @@ fn main {
 
 - `e` is the one failure member, or the union of several (`Int | IoError | ParseError` gives `IoError | ParseError`), told apart with a `switch`.
 - Where the only failure is `nil` (`Int?`), a guard, named or not, is refused: use `?? return`, `?? break` or `?? continue`.
-- `else e` follows a plain assignment (`v = f()`, `self.n = f()`, or `_ = f()` to read only the failure), not `+=`; after an if-assign it needs the condition's one binding, not a list.
+- `else e` follows a plain assignment (`v = f()`, `self.n = f()`, or `_ = f()` to read only the failure) or a `return` (`return f() else e { ... }`), not `+=`; after an if-assign it needs the condition's one binding, not a list.
 - A `switch` over the result handles each outcome, the failure a member like the others.
 
 <!-- check: run pre=parse_error_decl -->
@@ -5957,7 +5957,8 @@ With no path, `tests/` is relative to the nearest `avant.toml`, or to the curren
 | `--coverage` | instrument the tests, print a coverage table after the summary, write `coverage/lcov.info` |
 | `--coverage-full-lines` | enable `--coverage` and print every uncovered line number without truncating at 40 characters |
 | `--coverage-merge PATH` | enable `--coverage` and merge an external LCOV (`.lcov`/`.info`) or `.covmap` file into the report and `coverage/lcov.info` (repeatable) |
-| `--mutate` | run MIR mutant-schemata mutation testing (one build per test file, parallel across `--jobs N`, runtime switch via `AVANT_MUTANT_ID`) and print the mutation score and any surviving mutants |
+| `--mutate` | run MIR mutant-schemata mutation testing on project-local source files (respecting `[coverage] exclude`, skipping `tests/`, `deps/`, and `lib/std/`; parallel across `--jobs N`) and print the mutation score and any surviving mutants |
+| `--mutate-all` | with `--mutate`, include stdlib and dependency files when `--mutate-filter` is not set |
 | `--mutate-filter PAT` | with `--mutate`, restrict mutated source files to paths containing `PAT` (colon-separated) |
 | `--mutate-limit N` | with `--mutate`, cap the number of mutants tested per test file (`0` for all) |
 | `--mutate-timeout S` | with `--mutate`, per-mutant execution timeout in seconds (default `10`; timed-out mutants count as killed) |
@@ -6150,7 +6151,7 @@ avant format src --write        # rewrite every file that changes
 avant format . --check          # CI: list files that would change, exit 1 if any
 ```
 
-- A path is a `.av` file or a directory, walked like `avant test` walks `tests/` (names starting with `.` and directories named `deps` are skipped, and a symbolic link to a directory is not followed).
+- A path is a `.av` file or a directory, walked like `avant test` walks `tests/` (names starting with `.` and directories named `deps` are skipped, and a symbolic link to a directory is not followed). When `--check` or `--write` is given with no paths, it defaults to `.`.
 - With one file and no flag, the text goes to stdout. `--check` writes nothing, prints `would change PATH` per file (`canonical` when none would), and exits 1 if any would.
 - The formatter works on tokens (no parsing, typechecking or imports), so it formats a file that does not compile yet; it is never part of a build.
 - A file that does not lex is reported and left alone (status 1); the others are still formatted. A usage error (no path, an unknown flag, `--check` with `--write`, several files without either) exits 1.

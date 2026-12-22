@@ -503,7 +503,7 @@ pub fn (lw: MirLower) str_member(e: Expr, recv: Expr, rt: Ty, name: String, args
     known = known || name == "to_s" || name == "strip" || name == "strip_left" || name == "strip_right"
   }
   if rt.is_string() {
-    known = known || name == "strip" || name == "strip_left" || name == "strip_right" || name == "to_ascii_lower" || name == "to_ascii_upper"
+    known = known || name == "strip" || name == "strip_left" || name == "strip_right" || name == "to_ascii_lower" || name == "to_ascii_upper" || name == "to_lower" || name == "to_upper"
   }
   if !known {
     lw.refuse(e.loc, "the member .${name} of ${rt.show()}")
@@ -524,8 +524,8 @@ pub fn (lw: MirLower) str_member(e: Expr, recv: Expr, rt: Ty, name: String, args
     // A String's bytes, or Bytes as a String: one representation.
     return s
   }
-  if name == "to_ascii_lower" || name == "to_ascii_upper" {
-    upper = if name == "to_ascii_upper" { 1 } else { 0 }
+  if name == "to_ascii_lower" || name == "to_ascii_upper" || name == "to_lower" || name == "to_upper" {
+    upper = if name == "to_ascii_upper" || name == "to_upper" { 1 } else { 0 }
     cargs: Array(MOperand) = []
     cargs.push(s)
     cargs.push(b.c_i32(upper))
@@ -656,7 +656,7 @@ pub fn (lw: MirLower) str_parse(e: Expr, recv: Expr, name: String, args: Array(E
 pub fn (lw: MirLower) seq_search(e: Expr, recv: Expr, rt: Ty, name: String, args: Array(Expr)): MOperand? {
   b = lw.lw_b
   mode = mir_seq_mode(name)
-  if mode < 0 || args.size < 1 || args.size > 2 || (args.size == 2 && name != "index_of") || e.resolved.size > 0 {
+  if mode < 0 || args.size < 1 || args.size > 2 || (args.size == 2 && name != "index_of" && name != "find") || e.resolved.size > 0 {
     return nil
   }
   pt = ty_int()
@@ -718,7 +718,7 @@ pub fn (lw: MirLower) seq_search(e: Expr, recv: Expr, rt: Ty, name: String, args
 
 // avant_seq_find's mode for a search method's name, -1 for another.
 pub fn mir_seq_mode(name: String): Int {
-  if name == "contains" || name == "index_of" {
+  if name == "contains" || name == "index_of" || name == "find" {
     return 0
   }
   if name == "last_index_of" {

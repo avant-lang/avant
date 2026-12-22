@@ -3676,24 +3676,51 @@ pub class Checker {
       }
     }
     payload = left
-    if fty = else_failure(left, guard.loc, "else ${guard.ident}") {
-      if s = ty_success_part(left) {
+    if _ = failure_split(left, guard.loc, "else ${guard.ident}") {
+      errs = ty_error_failures(left)
+      if errs.size == 0 {
+        fail(guard.loc, "else ${guard.ident} on ${left.show()}: its only failure is nil, which carries nothing to read; leave with `?? return`, `?? break` or `?? continue`")
+        guard.ty = payload
+        return payload
+      }
+      fty = if errs.size == 1 { errs[0] } else { ty_union_build(errs) }
+      if s = ty_without_error_failures(left) {
         payload = s
       }
       saved = snap_pending()
-      self.push_scope()
-      bind(guard.ident, fty)
       eps = enter_pending_scope([guard.ident])
-      check_body(guard.else_body, self.return_type, false)
+      yielded = false
+      if payload.is_void() || guard.else_body.size == 0 {
+        self.push_scope()
+        bind(guard.ident, fty)
+        check_body(guard.else_body, self.return_type, false)
+        self.pop_scope()
+      } else {
+        got = check_switch_branch_bound(guard.else_body, true, payload, guard.ident, fty, true)
+        if !block_leaves(guard.else_body) {
+          if !self.has_err() {
+            if got.is_void() {
+              // Void tail like `puts(e.message)` or `if` without `else`: keep the classic must-leave error.
+            } else if !ty_assignable(got, payload) {
+              last_loc = guard.else_body[guard.else_body.size - 1].loc
+              fail(last_loc, "last expression of else ${guard.ident} is ${show_beside(got, payload)}, expected ${show_beside(payload, got)}")
+              yielded = true
+            } else {
+              yielded = true
+            }
+          } else {
+            yielded = true
+          }
+        }
+      }
       leave_pending_scope(eps)
-      self.pop_scope()
       if self.block_returns(guard.else_body) {
         restore_pending_snap(saved)
       } else {
         finish_pending_two(saved)
       }
       cap_kill_assigned_in(guard.else_body)
-      if !self.has_err() && !block_leaves(guard.else_body) {
+      if !self.has_err() && !block_leaves(guard.else_body) && !yielded {
         fail(guard.loc, "the block of else ${guard.ident} must leave (return, break, continue or exit): after the guard the value is the success, so a failure cannot go on")
       }
     }
@@ -13080,7 +13107,7 @@ pub class Checker {
 
   // A value switch's arm, with the name its label binds in scope for
   // the arm only.
-  pub fn check_switch_branch_bound(body: Array(Stmt), has_want: Bool, want: Ty, name: String, bty: Ty): Ty {
+  pub fn check_switch_branch_bound(body: Array(Stmt), has_want: Bool, want: Ty, name: String, bty: Ty, allow_void_call: Bool = false): Ty {
     self.push_scope()
     if name.size > 0 {
       bind(name, bty)
@@ -13097,8 +13124,10 @@ pub class Checker {
             use_want = false
             use_ty = t_int()
             if has_want && !want.is_void() && !type.ty_has_var(want) {
-              use_want = true
-              use_ty = want
+              if !allow_void_call || e.kind != ex_call {
+                use_want = true
+                use_ty = want
+              }
             }
             if e.kind == ex_switch && e.op != tk_return && e.op != tk_if && switch_arms_leave(e) {
               use_want = false
