@@ -10,6 +10,7 @@
 import mir.ir
 import mir.types
 import std.fs
+import std.process
 
 class MutantSite {
   pub id: Int
@@ -90,6 +91,30 @@ fn mutant_op_name(op: Int): String {
   }
 }
 
+fn strip_root_rel(file: String, norm_root: String): String {
+  if file.starts_with("/") {
+    root_prefix = if norm_root.ends_with("/") { norm_root } else { "${norm_root}/" }
+    if file.starts_with(root_prefix) {
+      return file[root_prefix.size..]
+    }
+    return file
+  }
+  // Compiler source paths may be relative to an ancestor repo root (e.g. when
+  // a test project lives under a relative TMPDIR inside the Avant checkout).
+  // If a suffix of norm_root matches a leading path prefix of `file`, strip it.
+  i = 0
+  while i < norm_root.size {
+    if norm_root[i] == 47 {
+      tail = norm_root[(i + 1)..]
+      if tail.size > 0 && file.starts_with("${tail}/") {
+        return file[(tail.size + 1)..]
+      }
+    }
+    i += 1
+  }
+  file
+}
+
 fn mutant_file_eligible(file: String, filter: String, root: String, exclude: String): Bool {
   if file.size == 0 || file.starts_with("<") {
     return false
@@ -116,7 +141,12 @@ fn mutant_file_eligible(file: String, filter: String, root: String, exclude: Str
     return false
   }
   if root.size > 0 {
-    root_prefix = if root.ends_with("/") { root } else { "${root}/" }
+    cwd = process.cwd() ?? ""
+    norm_root = if root.starts_with("/") || cwd.size == 0 { root } else { "${cwd}/${root}" }
+    if norm_root.ends_with("/") && norm_root.size > 1 {
+      norm_root = norm_root[0..(norm_root.size - 1)]
+    }
+    root_prefix = "${norm_root}/"
     if file.starts_with("/") {
       if !file.starts_with(root_prefix) {
         return false
@@ -124,13 +154,14 @@ fn mutant_file_eligible(file: String, filter: String, root: String, exclude: Str
     } else if file.starts_with("../") {
       return false
     }
+    rel_file = strip_root_rel(file, norm_root)
     if exclude.size > 0 {
       for ex in exclude.split(":") {
         if ex.size == 0 {
           continue
         }
         ex_clean = if ex.ends_with("/") { ex[0..(ex.size - 1)] } else { ex }
-        if file == "${root_prefix}${ex_clean}" || file.starts_with("${root_prefix}${ex_clean}/") || file == ex_clean || file.starts_with("${ex_clean}/") {
+        if rel_file == ex_clean || rel_file.starts_with("${ex_clean}/") {
           return false
         }
       }
