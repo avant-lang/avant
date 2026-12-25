@@ -2039,23 +2039,25 @@ fn partner(which: Int, rounds: Int): JoinHandle(Int) {
     big: Array(String) = []
     for r in 0..rounds {
       if which == 0 {
-        t += mxa.mxa_barrier(16)
+        t += mxa.mxa_barrier(64)
       } else if which == 1 {
-        t += mxa.mxa_pin(4)
+        t += mxa.mxa_pin(16)
       } else if which == 2 {
         t += mxa.mxa_moved(16)
       } else if which == 3 || which == 5 {
         t += mxa.mxa_barrier_slot(16, 3000 + r % 64)
       } else if which == 6 {
-        t += mxa.mxa_stats(4)
+        t += mxa.mxa_stats(32)
+        continue
       } else {
-        // The heap grows meanwhile: new chunks are committed while the
-        // other tasks' slot barriers read the committed size and stats
-        // readers observe the rising peak.
-        if r % 20 == 0 {
-          big.push("g${r}".repeat(65536))
+        // The heap grows meanwhile: new chunks are committed and TLABs
+        // settle while the other tasks' slot barriers read the committed
+        // size and stats readers observe the rising peak and allocated bytes.
+        if r % 4 == 0 {
+          big.push("g${r}".repeat(8192))
         }
-        t += big.size
+        t += big.size + junk(48)
+        continue
       }
       t += junk(8)
     }
@@ -2300,11 +2302,11 @@ fn round(r: Int, phase: Int): Int {
   bad
 }
 
-// Texts past a line streamed to a task, each looked up there (a pin, a
-// barrier on its address) while this thread makes the next one, often
-// in the same start word: once the hole cannot hold one, they follow
-// each other in the overflow block.
-fn stream(r: Int): Int {
+// Texts streamed to a task, each looked up there (a pin, a barrier on its
+// address) while this thread makes the next one in the same block: when
+// MATURE is false they follow each other in the overflow block; when true
+// they allocate through the mature bump allocator (bump_take).
+fn stream(r: Int, mature: Bool): Int {
   ch = sync.Channel(String).new(64)
   h = spawn {
     t = 0
@@ -2319,12 +2321,19 @@ fn stream(r: Int): Int {
     t
   }
   want = 0
+  if mature {
+    mxa.avant_alloc_in_mature(1)
+  }
   for k in 0..40 {
-    x = text("o", 300 + (r + k) % 16)
+    sz = if mature { 32 + (r + k) % 16 } else { 300 + (r + k) % 16 }
+    x = text("o", sz)
     want += x.size + 4
     if !ch.send(x) {
       puts("never")
     }
+  }
+  if mature {
+    mxa.avant_alloc_in_mature(0)
   }
   got = h.join() ?? 0
   if got != want {
@@ -2341,7 +2350,10 @@ fn run {
     }
   }
   for r in 0..60 {
-    bad += stream(r)
+    bad += stream(r, false)
+  }
+  for r in 0..60 {
+    bad += stream(r, true)
   }
   if bad == 0 {
     puts("ok")

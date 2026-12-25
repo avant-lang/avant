@@ -1,0 +1,15 @@
+# Planted defects proven equivalent (their removal cannot change observable
+# collector behavior). Format: PLANT_ID<TAB>technical reason.
+# tools/scheduled.sh excludes these from survivor findings and flags any
+# listed plant that is killed by a detector as a stale entry.
+barrier.io.io_array_buf.0	Array handle is rooted for the entire fill and returned into a root; young collections trace old root fields and later stores into old holders remember those holders.
+card.keep_large_card_all	The same full collection's scrub runs immediately after and sets CARD_ALL on every retained carded entry.
+card.scrub_card_all	Carded objects never move and full collections do not clear their cards; the holder retains REMC and CARD_ALL.
+card.slot_span_plain	Unreachable fallback: every runtime and generated-code slot-barrier caller passes a carded buffer.
+card.slot_ptrs_outside_all	Unreachable fallback: every runtime and generated-code slot-barrier caller passes an in-bounds pointer-buffer slot.
+card.slot_span_outside_all	Unreachable fallback: every runtime and generated-code slot-barrier caller passes an in-bounds span slot.
+emitter.lower_arr.fresh_zero_strings.0	Freshly allocated zero-length string buffer holds no references; dropping its birth barrier cannot miss any young pointer.
+root.array.avant_array_push_ptr.0	On the growth path the array pointer is not read after avant_array_push_slot, which roots it directly.
+root.hash.avant_hash_set_ref_sk.1	The outer key handle only spans avant_str_flat (which roots its own argument) and the growth path re-roots the key; the outer key is not read afterward.
+root.str.avant_str_from_int_bytes.0	Unreachable from Avant programs: the checker refuses bytes_to_str and reserves the runtime symbol name.
+scope.str.avant_str_from_int_bytes.0	Unreachable from Avant programs: scope twin of root.str.avant_str_from_int_bytes.0.

@@ -1,5 +1,17 @@
 # Avant Language changelog
 
+## 0.86.1 - 2026-12-25
+
+### Fixed
+
+* **Chaos stack-limit parity (`tools/chaos.sh`):** added `stack_of()` (`8192` KiB for stack-overflow golden fixtures, matching `tools/run-goldens.sh`) with a guarded `ulimit -s` pre-check so `stack_overflow_task.av` matches its `8 MiB` golden deterministically on 16 MiB CI runners.
+* **Checker refusal test coverage (`tests/refusals/`):** added 8 targeted refusal tests (`ck_array_starting_with_nil.av`, `ck_switch_arm_binds_receiver.av`, `lambda_param_named_receiver.av`, `lambda_generic_deferred_arg_mismatch.av`, `match_generic_method_deferred_arg_mismatch.av`, `places_for_struct_destructure.av`, `verbs_reduce_nil_init.av`, `visibility_type_part_clash/`) covering all 8 surviving refusal sites reported by `checker-mutants.py`.
+* **Planted-defect campaign accuracy & atomic TSan stress (`tools/scheduled.sh`, `tools/plant-equivalent.tsv`, `tools/heap-matrix.py`):** added a checked-in `tools/plant-equivalent.tsv` with stale-equivalent detection, escalated non-equivalent tier-1 survivors to `matrix,gc-verify,gc-stress` in an isolated `$out/campaign-tier2` directory with a 7200 s aggregate deadline, replaced `NR==FNR` with `FILENAME == ...` across all `awk` passes in `tools/scheduled.sh` so empty files never swallow `results.tsv`, and strengthened `atomic_partners.av` and `atomic_starts.av` to concurrently stress `avant_gc_stats`, `avant_barrier`, and mature-space `bump_take` under ThreadSanitizer.
+
+### Changed
+
+* Rotated the pinned bootstrap seed across workflows and build scripts to `v0.86.0`.
+
 ## 0.86.0 - 2026-12-22
 
 ### Added
