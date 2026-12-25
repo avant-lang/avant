@@ -82,6 +82,16 @@ mode_env() {
     *) echo "chaos: unknown mode $1" >&2; return 1 ;;
   esac
 }
+# Programs whose stderr golden names the thread stack size run under an
+# explicit 8 MiB limit, matching tools/run-goldens.sh (GitHub Actions runners
+# default to a 16 MiB stack limit while most Linux hosts default to 8 MiB).
+stack_of() {
+  case "$1" in
+    tests/fixtures/heap/stack_overflow.av | tests/fixtures/heap/stack_overflow_clone.av | \
+      tests/fixtures/threads/stack_overflow_task.av | tests/fixtures/ffi/stack_overflow_thread.av | \
+      tests/fixtures/ffi/stack_overflow_thread_leaf.av | tests/fixtures/ffi/stack_overflow_thread_spawn.av) echo 8192 ;;
+  esac
+}
 now() { date +%s.%N; }
 secs() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.2f", b - a }'; }
 seed_of() { printf '%s' "$*" | cksum | cut -d' ' -f1; }
@@ -180,16 +190,24 @@ if [ "${1:-}" = --one ]; then
   rm -rf "$d"
   mkdir -p "$d/run" "$d/tmp"
   envw=$(mode_env "$m")
+  stk=$(stack_of "$p")
   tsan=""
   [ "$rt" = chaos-thread ] && tsan="TSAN_OPTIONS=log_path=$out/tsan/$name.$m.$b.$i:exitcode=0:second_deadlock_stack=1:suppressions=$root/tests/san/tsan.supp"
   t0=$(now)
-  # shellcheck disable=SC2086 # envw and tsan are words
-  (cd "$d/run" && exec env -u AVANT_CHAOS_VERBOSE TMPDIR="$d/tmp" AVANT_CHAOS_SEED="$seed" \
-    ${CHAOS_YIELD:+AVANT_CHAOS_YIELD=$CHAOS_YIELD} ${CHAOS_SLEEP:+AVANT_CHAOS_SLEEP=$CHAOS_SLEEP} \
-    ${CHAOS_SLEEP_US:+AVANT_CHAOS_SLEEP_US=$CHAOS_SLEEP_US} $envw $tsan \
-    "$bin" > "$d/out" 2> "$d/err" < /dev/null) &
-  bound_wait $! "$limit"
-  rc=$?
+  if [ -n "$stk" ] && ! (ulimit -s "$stk") 2> /dev/null; then
+    : > "$d/out"
+    printf 'chaos: cannot set stack limit to %s KiB\n' "$stk" > "$d/err"
+    rc=1
+    bound_why=""
+  else
+    # shellcheck disable=SC2086 # envw and tsan are words
+    (cd "$d/run" && { [ -z "$stk" ] || ulimit -s "$stk"; } && exec env -u AVANT_CHAOS_VERBOSE TMPDIR="$d/tmp" AVANT_CHAOS_SEED="$seed" \
+      ${CHAOS_YIELD:+AVANT_CHAOS_YIELD=$CHAOS_YIELD} ${CHAOS_SLEEP:+AVANT_CHAOS_SLEEP=$CHAOS_SLEEP} \
+      ${CHAOS_SLEEP_US:+AVANT_CHAOS_SLEEP_US=$CHAOS_SLEEP_US} $envw $tsan \
+      "$bin" > "$d/out" 2> "$d/err" < /dev/null) &
+    bound_wait $! "$limit"
+    rc=$?
+  fi
   t1=$(now)
   want=$(awk -v p="$p" '$1 == p { print $2 }' "$G/status.txt")
   why=""

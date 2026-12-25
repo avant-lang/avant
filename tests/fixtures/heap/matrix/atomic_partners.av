@@ -60,23 +60,25 @@ fn partner(which: Int, rounds: Int): JoinHandle(Int) {
     big: Array(String) = []
     for r in 0..rounds {
       if which == 0 {
-        t += mxa.mxa_barrier(16)
+        t += mxa.mxa_barrier(64)
       } else if which == 1 {
-        t += mxa.mxa_pin(4)
+        t += mxa.mxa_pin(16)
       } else if which == 2 {
         t += mxa.mxa_moved(16)
       } else if which == 3 || which == 5 {
         t += mxa.mxa_barrier_slot(16, 3000 + r % 64)
       } else if which == 6 {
-        t += mxa.mxa_stats(4)
+        t += mxa.mxa_stats(32)
+        continue
       } else {
-        // The heap grows meanwhile: new chunks are committed while the
-        // other tasks' slot barriers read the committed size and stats
-        // readers observe the rising peak.
-        if r % 20 == 0 {
-          big.push("g${r}".repeat(65536))
+        // The heap grows meanwhile: new chunks are committed and TLABs
+        // settle while the other tasks' slot barriers read the committed
+        // size and stats readers observe the rising peak and allocated bytes.
+        if r % 4 == 0 {
+          big.push("g${r}".repeat(8192))
         }
-        t += big.size
+        t += big.size + junk(48)
+        continue
       }
       t += junk(8)
     }
