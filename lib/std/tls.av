@@ -8,7 +8,9 @@ lib ssl_rt {
   blocking {
     fun avant_ssl_tcp_connect(host: String, port: Int32, timeout_ms: Int32): Ptr(Void)?
     fun avant_ssl_starttls(conn: Ptr(Void), host: String, insecure: Int32, ca_file: String): Int32
+    fun avant_ssl_starttls_ex(conn: Ptr(Void), host: String, insecure: Int32, ca_file: String, client_cert: String, client_key: String): Int32
     fun avant_ssl_listen(host: String, port: Int32, cert_path: String, key_path: String): Ptr(Void)?
+    fun avant_ssl_listen_ex(host: String, port: Int32, cert_path: String, key_path: String, client_ca: String): Ptr(Void)?
     fun avant_ssl_accept(listener: Ptr(Void)): Ptr(Void)?
     fun avant_ssl_accept_plain(listener: Ptr(Void)): Ptr(Void)?
     fun avant_ssl_server_starttls(conn: Ptr(Void), listener: Ptr(Void)): Int32
@@ -58,9 +60,9 @@ pub class Conn {
   }
 
   // Upgrades a plain TCP connection to TLS in place (STARTTLS).
-  pub fn starttls(host: String, insecure: Bool = false, ca_file: String = ""): Void | TlsError {
+  pub fn starttls(host: String, insecure: Bool = false, ca_file: String = "", client_cert: String = "", client_key: String = ""): Void | TlsError {
     if p = raw {
-      rc = ssl_rt.avant_ssl_starttls(p, host, if insecure { 1 } else { 0 }, ca_file)
+      rc = ssl_rt.avant_ssl_starttls_ex(p, host, if insecure { 1 } else { 0 }, ca_file, client_cert, client_key)
       if rc != 0 {
         return last_err("STARTTLS handshake failed")
       }
@@ -267,7 +269,7 @@ pub fn connect_tcp(host: String, port: Int, timeout_ms: Int = 10000): Conn | Tls
   last_err("could not connect to ${host}:${port}")
 }
 
-fn connect_with_deadline(host: String, port: Int, insecure: Bool, ca_file: String, deadline: Int): Conn | TlsError {
+fn connect_with_deadline(host: String, port: Int, insecure: Bool, ca_file: String, deadline: Int, client_cert: String = "", client_key: String = ""): Conn | TlsError {
   tcp_timeout = 0
   if deadline > 0 {
     rem = deadline - now_ms()
@@ -286,19 +288,19 @@ fn connect_with_deadline(host: String, port: Int, insecure: Bool, ca_file: Strin
     _ = conn.set_read_timeout(rem)
     _ = conn.set_write_timeout(rem)
   }
-  conn.starttls(host, insecure, ca_file) else err {
+  conn.starttls(host, insecure, ca_file, client_cert, client_key) else err {
     conn.close()
     return err
   }
   conn
 }
 
-pub fn connect(host: String, port: Int, insecure: Bool = false, ca_file: String = "", timeout_ms: Int = 10000): Conn | TlsError {
+pub fn connect(host: String, port: Int, insecure: Bool = false, ca_file: String = "", timeout_ms: Int = 10000, client_cert: String = "", client_key: String = ""): Conn | TlsError {
   if timeout_ms < 0 {
     return TlsError { msg: "timeout must be >= 0" }
   }
   deadline = deadline_after(timeout_ms)
-  conn = connect_with_deadline(host, port, insecure, ca_file, deadline)?
+  conn = connect_with_deadline(host, port, insecure, ca_file, deadline, client_cert, client_key)?
   if timeout_ms > 0 {
     _ = conn.set_read_timeout(timeout_ms)
     _ = conn.set_write_timeout(timeout_ms)
@@ -306,11 +308,11 @@ pub fn connect(host: String, port: Int, insecure: Bool = false, ca_file: String 
   conn
 }
 
-pub fn listen(port: Int, cert_path: String, key_path: String, host: String = "127.0.0.1"): Listener | TlsError {
+pub fn listen(port: Int, cert_path: String, key_path: String, host: String = "127.0.0.1", client_ca: String = ""): Listener | TlsError {
   if port < 0 || port > 65535 {
     return TlsError { msg: "invalid port ${port}" }
   }
-  if p = ssl_rt.avant_ssl_listen(host, port.to_i32(), cert_path, key_path) {
+  if p = ssl_rt.avant_ssl_listen_ex(host, port.to_i32(), cert_path, key_path, client_ca) {
     bp = ssl_rt.avant_ssl_listener_port(p).to_i()
     return Listener.new(p, bp)
   }

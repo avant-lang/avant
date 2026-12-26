@@ -927,3 +927,20 @@ void avant_net_conn_close(void *conn_ptr) {
   }
   free(c);
 }
+
+/* Returns the system's hostname (gethostname), falling back to "localhost". */
+/* gc-lint: holds nothing (copies C stack buffer into new Avant String). */
+char *avant_net_hostname(void) {
+  char buf[256];
+  memset(buf, 0, sizeof(buf));
+  if (gethostname(buf, sizeof(buf) - 1) != 0 || buf[0] == 0) {
+    memcpy(buf, "localhost", 10);
+  }
+  buf[sizeof(buf) - 1] = 0;
+  size_t n = strlen(buf);
+  char *out = avant_str_alloc(n);
+  memcpy(out, buf, n);
+  out[n] = 0;
+  avant_str_tag(out);
+  return out;
+}

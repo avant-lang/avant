@@ -1,11 +1,22 @@
-// std.crypto: HMAC-SHA256 (RFC 2104), PBKDF2-HMAC-SHA256 (RFC 2898), and
-// constant-time byte comparison, built on std.digest's hardware-accelerated
-// SHA-256 (runtime/avant_digest.c) with zero OpenSSL dependency.
+// std.crypto: HMAC-SHA256, HMAC-SHA1, PBKDF2-HMAC-SHA256, constant-time byte
+// comparison, AES-256-CBC, AES-256-GCM, ECDSA P-256 SPKI DER verification,
+// and bcrypt ($2a$/$2b$/$2y$).
 lib cryptoc {
   fun avant_crypto_hmac_sha256(key: Bytes, data: Bytes): Bytes
   fun avant_crypto_hmac_sha256_hex(key: Bytes, data: Bytes): String
   fun avant_crypto_constant_time_eq(a: Bytes, b: Bytes): Bool
   fun avant_crypto_pbkdf2_hmac_sha256(password: Bytes, salt: Bytes, iterations: Int, dk_len: Int): Bytes
+  fun avant_crypto_hmac_sha1(key: Bytes, data: Bytes): Bytes
+  fun avant_crypto_hmac_sha1_hex(key: Bytes, data: Bytes): String
+  fun avant_crypto_aes_256_cbc_encrypt(key: Bytes, iv: Bytes, plaintext: Bytes): Bytes
+  fun avant_crypto_aes_256_cbc_decrypt(key: Bytes, iv: Bytes, ciphertext: Bytes): Bytes
+  fun avant_crypto_aes_256_gcm_encrypt(key: Bytes, nonce: Bytes, plaintext: Bytes, aad: Bytes): Bytes
+  fun avant_crypto_aes_256_gcm_decrypt(key: Bytes, nonce: Bytes, ct_and_tag: Bytes, aad: Bytes): Bytes
+  fun avant_crypto_ecdsa_p256_verify_spki(pub_der: Bytes, msg: Bytes, sig_der: Bytes): Bool
+  fun avant_crypto_bcrypt_hash(password: String, cost: Int): String
+  fun avant_crypto_bcrypt_verify(password: String, hash: String): Bool
+  fun avant_crypto_take_status: Int32
+  fun avant_crypto_last_err: String
 }
 
 pub struct CryptoError: Error {
@@ -16,6 +27,11 @@ pub struct CryptoError: Error {
   }
 }
 
+fn last_err(fallback: String): CryptoError {
+  m = cryptoc.avant_crypto_last_err()
+  CryptoError { msg: if m.size > 0 { m } else { fallback } }
+}
+
 // HMAC-SHA256 of data under key, 32 bytes.
 pub fn hmac_sha256(key: Bytes, data: Bytes): Bytes {
   cryptoc.avant_crypto_hmac_sha256(key, data)
@@ -24,6 +40,16 @@ pub fn hmac_sha256(key: Bytes, data: Bytes): Bytes {
 // HMAC-SHA256 of data under key as 64 lower-case hexadecimal digits.
 pub fn hmac_sha256_hex(key: Bytes, data: Bytes): String {
   cryptoc.avant_crypto_hmac_sha256_hex(key, data)
+}
+
+// HMAC-SHA1 of data under key, 20 bytes (RFC 2104 / RFC 6238 TOTP).
+pub fn hmac_sha1(key: Bytes, data: Bytes): Bytes {
+  cryptoc.avant_crypto_hmac_sha1(key, data)
+}
+
+// HMAC-SHA1 of data under key as 40 lower-case hexadecimal digits.
+pub fn hmac_sha1_hex(key: Bytes, data: Bytes): String {
+  cryptoc.avant_crypto_hmac_sha1_hex(key, data)
 }
 
 // Constant-time equality of two byte sequences: returns false if their
@@ -41,4 +67,98 @@ pub fn pbkdf2_hmac_sha256(password: Bytes, salt: Bytes, iterations: Int, length:
     return CryptoError { msg: "pbkdf2_hmac_sha256: length must be in 1..1048576" }
   }
   cryptoc.avant_crypto_pbkdf2_hmac_sha256(password, salt, iterations, length)
+}
+
+// AES-256-CBC encryption with PKCS#7 padding. Requires a 32-byte key and 16-byte IV.
+pub fn aes_256_cbc_encrypt(key: Bytes, iv: Bytes, plaintext: Bytes): Bytes | CryptoError {
+  if key.size != 32 {
+    return CryptoError { msg: "aes_256_cbc_encrypt: key must be 32 bytes" }
+  }
+  if iv.size != 16 {
+    return CryptoError { msg: "aes_256_cbc_encrypt: iv must be 16 bytes" }
+  }
+  out = cryptoc.avant_crypto_aes_256_cbc_encrypt(key, iv, plaintext)
+  if cryptoc.avant_crypto_take_status() != 0 {
+    return last_err("aes_256_cbc_encrypt failed")
+  }
+  out
+}
+
+// AES-256-CBC decryption with PKCS#7 unpadding. Requires a 32-byte key, 16-byte IV,
+// and non-empty ciphertext whose length is a multiple of 16 bytes.
+pub fn aes_256_cbc_decrypt(key: Bytes, iv: Bytes, ciphertext: Bytes): Bytes | CryptoError {
+  if key.size != 32 {
+    return CryptoError { msg: "aes_256_cbc_decrypt: key must be 32 bytes" }
+  }
+  if iv.size != 16 {
+    return CryptoError { msg: "aes_256_cbc_decrypt: iv must be 16 bytes" }
+  }
+  if ciphertext.size == 0 || (ciphertext.size & 15) != 0 {
+    return CryptoError { msg: "aes_256_cbc_decrypt: ciphertext length must be a positive multiple of 16" }
+  }
+  out = cryptoc.avant_crypto_aes_256_cbc_decrypt(key, iv, ciphertext)
+  if cryptoc.avant_crypto_take_status() != 0 {
+    return last_err("aes_256_cbc_decrypt failed")
+  }
+  out
+}
+
+// AES-256-GCM authenticated encryption. Requires a 32-byte key and 12-byte nonce.
+// Returns ciphertext concatenated with its 16-byte authentication tag.
+pub fn aes_256_gcm_encrypt(key: Bytes, nonce: Bytes, plaintext: Bytes, aad: Bytes = "".bytes): Bytes | CryptoError {
+  if key.size != 32 {
+    return CryptoError { msg: "aes_256_gcm_encrypt: key must be 32 bytes" }
+  }
+  if nonce.size != 12 {
+    return CryptoError { msg: "aes_256_gcm_encrypt: nonce must be 12 bytes" }
+  }
+  out = cryptoc.avant_crypto_aes_256_gcm_encrypt(key, nonce, plaintext, aad)
+  if cryptoc.avant_crypto_take_status() != 0 {
+    return last_err("aes_256_gcm_encrypt failed")
+  }
+  out
+}
+
+// AES-256-GCM authenticated decryption. Requires a 32-byte key, 12-byte nonce,
+// and ciphertext_and_tag of at least 16 bytes (trailing 16 bytes are the tag).
+pub fn aes_256_gcm_decrypt(key: Bytes, nonce: Bytes, ciphertext_and_tag: Bytes, aad: Bytes = "".bytes): Bytes | CryptoError {
+  if key.size != 32 {
+    return CryptoError { msg: "aes_256_gcm_decrypt: key must be 32 bytes" }
+  }
+  if nonce.size != 12 {
+    return CryptoError { msg: "aes_256_gcm_decrypt: nonce must be 12 bytes" }
+  }
+  if ciphertext_and_tag.size < 16 {
+    return CryptoError { msg: "aes_256_gcm_decrypt: ciphertext_and_tag must be at least 16 bytes" }
+  }
+  out = cryptoc.avant_crypto_aes_256_gcm_decrypt(key, nonce, ciphertext_and_tag, aad)
+  if cryptoc.avant_crypto_take_status() != 0 {
+    return last_err("aes_256_gcm_decrypt: authentication failed")
+  }
+  out
+}
+
+// Verifies a DER-encoded SHA256withECDSA signature against a DER-encoded X.509
+// SubjectPublicKeyInfo P-256 (prime256v1) public key. Rejects non-P-256 keys,
+// malformed DER, and trailing bytes.
+pub fn ecdsa_p256_verify_spki(public_key_der: Bytes, message: Bytes, signature_der: Bytes): Bool {
+  cryptoc.avant_crypto_ecdsa_p256_verify_spki(public_key_der, message, signature_der)
+}
+
+// Hashes a password with bcrypt ($2b$). Cost must be in 4..31 (default 12).
+// Per OpenBSD crypt_blowfish, passwords are truncated at the first NUL byte or 72 bytes.
+pub fn bcrypt_hash(password: String, cost: Int = 12): String | CryptoError {
+  if cost < 4 || cost > 31 {
+    return CryptoError { msg: "bcrypt_hash: cost must be in 4..31" }
+  }
+  out = cryptoc.avant_crypto_bcrypt_hash(password, cost)
+  if cryptoc.avant_crypto_take_status() != 0 {
+    return last_err("bcrypt_hash failed")
+  }
+  out
+}
+
+// Verifies a password against a bcrypt hash ($2a$, $2b$, or $2y$) in constant time.
+pub fn bcrypt_verify(password: String, hash: String): Bool {
+  cryptoc.avant_crypto_bcrypt_verify(password, hash)
 }

@@ -590,6 +590,8 @@ pub fn fill_std_link(program: Program, box: IrBox) {
   }
   os = false
   dig = false
+  need_lssl = false
+  need_lcrypto = false
   for mod in program.mods {
     if (mod.name == "std.random" || mod.name == "std.time") && !os {
       // The system's entropy, wall clock and sleep (one object for both).
@@ -606,11 +608,15 @@ pub fn fill_std_link(program: Program, box: IrBox) {
     }
     if mod.name == "std.tls" {
       box.std_objects.push("${root}/runtime/build/avant_ssl.o")
-      box.std_flags.push("-lssl")
-      box.std_flags.push("-lcrypto")
+      need_lssl = true
+      need_lcrypto = true
+    }
+    if mod.name == "std.crypto" {
+      box.std_objects.push("${root}/runtime/build/avant_crypto.o")
+      need_lcrypto = true
     }
     if (mod.name == "std.digest" || mod.name == "std.crypto") && !dig {
-      // CRC-32, SHA-256, HMAC-SHA256 and constant-time compare.
+      // CRC-32, SHA-256, SHA-1, HMAC-SHA256, HMAC-SHA1, PBKDF2, and constant-time compare.
       dig = true
       box.std_objects.push("${root}/runtime/build/avant_digest.o")
     }
@@ -627,6 +633,12 @@ pub fn fill_std_link(program: Program, box: IrBox) {
     if mod.name == "std.ffi" {
       box.std_objects.push("${root}/runtime/build/avant_ffi.o")
     }
+  }
+  if need_lssl {
+    box.std_flags.push("-lssl")
+  }
+  if need_lcrypto {
+    box.std_flags.push("-lcrypto")
   }
 }
 

@@ -4814,11 +4814,11 @@ Each module is imported on its own and links only its own C library: a program t
 | `std.float_fmt` | `float_fmt.format(v)`, `float_fmt.format_into(dst, v)` | pure Avant shortest-roundtrip `Float64` formatter (Zmij algorithm) |
 | `std.io` | `io.flush_stdout()`, `io.flush_stderr()` | standard stream flushing (for piped/line-delimited IPC) |
 | `std.ffi` | `ffi.with_c_argv(args, (argv) { ... })`, `ffi.CArgv` (`count`, `ptrs`, `lens`), `ffi.with_buf_bytes(buf, (ptr, len) { ... })`, `ffi.Handle` (`create`, `with_ptr`, `is_closed`, `close`, `begin_close`, `finish_close`), `ffi.c_str_len`, `ffi.c_str_eq`, `ffi.c_str_eq_n`, `ffi.c_str_starts_with` | GC-safe scoped C argv projection, zero-copy pinned `Buf` byte-pointer passing, thread-safe refcounted opaque C handles for `const class` wrappers, and zero-allocation C string views |
-| [`std.net`](#stdnet) | `TcpConn`, `TcpListener`, `UnixConn`, `UnixListener` | blocking TCP and Unix sockets, zero OpenSSL |
+| [`std.net`](#stdnet) | `TcpConn`, `TcpListener`, `UnixConn`, `UnixListener`, `hostname` | blocking TCP and Unix sockets, zero OpenSSL |
 | [`std.path`](#stdpath) | `join`, `join_all`, `dirname`, `basename`, `ext`, `clean`, `is_abs` | pure Avant POSIX path helpers |
 | [`std.log`](#stdlog) | `Level`, `Logger` | structured text and JSON-lines logging with UTC timestamps |
-| [`std.digest`](#stddigest) | `crc32`, `crc32_range`, `sha256`, `xxh3_64`, `xxh3_128`, `blake3`, `blake3_keyed`, `blake3_derive_key` | pure-Avant SIMD CRC-32 (PCLMULQDQ), SHA-256 (SHA-NI), XXH3, and BLAKE3 |
-| [`std.crypto`](#stdcrypto) | `crypto.hmac_sha256(key, data)`, `crypto.hmac_sha256_hex`, `crypto.constant_time_eq` | `std.digest`'s hardware-accelerated SHA-256 |
+| [`std.digest`](#stddigest) | `crc32`, `crc32_range`, `sha1`, `sha256`, `xxh3_64`, `xxh3_128`, `blake3`, `blake3_keyed`, `blake3_derive_key` | SIMD CRC-32 (PCLMULQDQ), SHA-1/SHA-256 (SHA-NI), XXH3, and BLAKE3 |
+| [`std.crypto`](#stdcrypto) | `hmac_sha256`, `hmac_sha1`, `pbkdf2_hmac_sha256`, `aes_256_cbc_*`, `aes_256_gcm_*`, `ecdsa_p256_verify_spki`, `bcrypt_*`, `constant_time_eq` | OpenSSL 3 EVP (AES-NI/PCLMULQDQ/P-256) + SHA-NI HMAC + `crypt_blowfish` bcrypt |
 | [`std.bits`](#stdbits) | `bits.mul`, `bits.add`, `bits.sub`, `bits.div` on 128 bits in two words, `bits.rotate_left`, `bits.reverse`, `bits.reverse_bytes`, `bits.len` | the CPU's instructions, through LLVM's |
 | [`std.time`](#stdtime) | `time.now()`, `time.Duration`, `time.seconds(n)`, `t.iso()`, `time.Time.parse_iso(s)`, `time.sleep(d)` | the system clock and durations |
 | [`std.random`](#stdrandom) | `random.Random.new(seed)`, the generator `shuffle` takes; `random.bytes(n)`, the system's entropy | the kernel's `getrandom` |
@@ -5336,7 +5336,7 @@ fn main {
 
 #### TLS client and server
 
-Start with `tls.connect(host, port)` for a verified TLS client (uses the system CA bundle, SNI, and DNS/IP SAN verification by default, or pass `ca_file:` for a custom CA / `insecure: true` for local testing) and `tls.listen(port, cert_path, key_path)` for a TLS server. Connections support `read(max)`, non-allocating `read_into(buf, max)`, `read_all()`, `read_exact(n)`, `write(bytes)`, `write_str(s)`, `set_read_timeout(ms)`, `set_write_timeout(ms)`, and `close()`; HTTPS helpers automatically decode `Transfer-Encoding: chunked` and provide case-insensitive `header(name)`, and WSS clients generate random keys/masks and verify `Sec-WebSocket-Accept`:
+Start with `tls.connect(host, port)` for a verified TLS client (uses the system CA bundle, SNI, and DNS/IP SAN verification by default; pass `ca_file:` for a custom CA, `client_cert:` + `client_key:` for mTLS, or `insecure: true` for local testing) and `tls.listen(port, cert_path, key_path, client_ca:)` for a TLS/mTLS server. Connections support `starttls(host, insecure:, ca_file:, client_cert:, client_key:)`, `read(max)`, non-allocating `read_into(buf, max)`, `read_all()`, `read_exact(n)`, `write(bytes)`, `write_str(s)`, `set_read_timeout(ms)`, `set_write_timeout(ms)`, and `close()`; HTTPS helpers automatically decode `Transfer-Encoding: chunked` and provide case-insensitive `header(name)`, and WSS clients generate random keys/masks and verify `Sec-WebSocket-Accept`:
 
 <!-- check: compile -->
 ```avant
@@ -5673,7 +5673,7 @@ fn main {
 
 ### std.net
 
-Blocking TCP and Unix domain sockets (`TcpConn`, `TcpListener`, `UnixConn`, `UnixListener`) with `read`, `read_into(buf)`, `read_exact(n)`, `write`, `accept(timeout_ms = -1)`, `set_read_timeout`, `set_write_timeout`, and `close`, with zero OpenSSL dependency. Combine with `Buf.push_u16_be/le`, `push_i32_be/le`, `push_i64_be/le`, `push_f64_be/le`, `Buf.consume(n)`, and `Bytes.read_u16_be/le`, `read_i32_be/le`, `read_i64_be/le`, `read_f64_be/le` for binary wire protocols.
+Blocking TCP and Unix domain sockets (`TcpConn`, `TcpListener`, `UnixConn`, `UnixListener`) plus `net.hostname()` with `read`, `read_into(buf)`, `read_exact(n)`, `write`, `accept(timeout_ms = -1)`, `set_read_timeout`, `set_write_timeout`, and `close`, with zero OpenSSL dependency. Combine with `Buf.push_u16_be/le`, `push_i32_be/le`, `push_i64_be/le`, `push_f64_be/le`, `Buf.consume(n)`, and `Bytes.read_u16_be/le`, `read_i32_be/le`, `read_i64_be/le`, `read_f64_be/le` for binary wire protocols.
 
 <!-- check: compile -->
 ```avant
@@ -5741,6 +5741,7 @@ fn main {
 | `digest.crc32_update(crc, data)` | `crc: UInt32`, `data: Bytes` | `UInt32` | — | the CRC of the bytes `crc` covered followed by `data`: a stream's CRC a piece at a time |
 | `digest.crc32_range(data, start, stop)` | `data: Bytes`, `start: Int`, `stop: Int` | `UInt32` | traps if `start < 0`, `stop < start`, or `stop > data.size` | CRC-32 of the half-open slice `data[start..stop]` without copying or allocating |
 | `digest.crc32_update_range(crc, data, start, stop)` | `crc: UInt32`, `data: Bytes`, `start: Int`, `stop: Int` | `UInt32` | traps if `start < 0`, `stop < start`, or `stop > data.size` | continues `crc` over `data[start..stop]` without copying or allocating |
+| `digest.sha1(data)`, `sha1_hex(data)` | `data: Bytes` | `Bytes` (20B) / `String` (40 hex) | — | FIPS 180-4 SHA-1 (SHA-NI with portable fallback) |
 | `digest.sha256(data)` | `data: Bytes` | `Bytes`, 32 of them | — | FIPS 180-4's SHA-256 |
 | `digest.sha256_hex(data)` | `data: Bytes` | `String`, 64 lower-case hex digits | — | |
 | `digest.xxh3_64(data)` | `data: Bytes` | `UInt64` | — | non-cryptographic 64-bit XXH3 (seed 0) |
@@ -5754,7 +5755,7 @@ A `String`'s bytes are `s.bytes`, no copy. Each call takes the fastest code the 
 
 ### std.crypto
 
-`std.crypto` provides HMAC-SHA256 (RFC 2104), built on `std.digest`'s hardware-accelerated SHA-256, and constant-time byte equality for comparing MACs, tokens, and secrets without timing leaks.
+`std.crypto` provides HMAC-SHA256, HMAC-SHA1, PBKDF2-HMAC-SHA256, constant-time byte equality, AES-256-CBC, AES-256-GCM (AEAD), strict canonical DER ECDSA P-256 SPKI verification, and bcrypt (`$2a$`/`$2b$`/`$2y$`). OpenSSL (`-lcrypto`) is linked on demand only when a program imports `std.crypto`.
 
 ```avant
 import std.crypto
@@ -5765,15 +5766,39 @@ fn main {
   mac = crypto.hmac_sha256(key, msg)
   puts(mac.size)                                               // => 32
   puts(crypto.hmac_sha256_hex(key, msg))                       // => b82fcb791acec57859b989b430a826488ce2e479fdf92326bd0a2e8375a42ba4
+  puts(crypto.hmac_sha1_hex("Jefe".bytes, "what do ya want for nothing?".bytes))  // => effcdf6ae5eb2fa2d27416d5f184df9c259a7c79
   puts(crypto.constant_time_eq(mac, crypto.hmac_sha256(key, msg)))  // => true
+  if h = crypto.bcrypt_hash("s3cr3t", cost: 4) {
+    puts(crypto.bcrypt_verify("s3cr3t", h))                    // => true
+  }
 }
 ```
 
 | Call | Parameters | Result | Note |
 | --- | --- | --- | --- |
-| `crypto.hmac_sha256(key, data)` | `key: Bytes`, `data: Bytes` | `Bytes` (32 bytes) | RFC 2104 HMAC-SHA256 |
-| `crypto.hmac_sha256_hex(key, data)` | `key: Bytes`, `data: Bytes` | `String` (64 lower-case hex digits) | hex-encoded HMAC-SHA256 |
-| `crypto.constant_time_eq(a, b)` | `a: Bytes`, `b: Bytes` | `Bool` | returns `false` if sizes differ; otherwise compares every byte without short-circuiting |
+| `crypto.hmac_sha256(key, data)`, `hmac_sha256_hex` | `key: Bytes`, `data: Bytes` | `Bytes` (32B) / `String` (64 hex) | RFC 2104 HMAC-SHA256 |
+| `crypto.hmac_sha1(key, data)`, `hmac_sha1_hex` | `key: Bytes`, `data: Bytes` | `Bytes` (20B) / `String` (40 hex) | RFC 2104 HMAC-SHA1 (SHA-NI accelerated; RFC 6238 TOTP) |
+| `crypto.pbkdf2_hmac_sha256(pw, salt, iters, len)` | `Bytes, Bytes, Int, Int` | `Bytes \| CryptoError` | RFC 2898 PBKDF2-HMAC-SHA256 |
+| `crypto.aes_256_cbc_encrypt(key, iv, pt)` | 32B key, 16B IV, `Bytes` | `Bytes \| CryptoError` | OpenSSL 3 EVP AES-256-CBC (PKCS#7 padding, zero-copy output) |
+| `crypto.aes_256_cbc_decrypt(key, iv, ct)` | 32B key, 16B IV, `Bytes` | `Bytes \| CryptoError` | OpenSSL 3 EVP AES-256-CBC (wipes plaintext buffer on error) |
+| `crypto.aes_256_gcm_encrypt(key, nonce, pt, aad = "")` | 32B key, 12B nonce, `Bytes`, `Bytes` | `Bytes \| CryptoError` | OpenSSL 3 EVP AES-256-GCM; returns `ciphertext \|\| 16B tag` |
+| `crypto.aes_256_gcm_decrypt(key, nonce, ct_tag, aad = "")` | 32B key, 12B nonce, `Bytes`, `Bytes` | `Bytes \| CryptoError` | Verifies 16B tag in constant time; wipes output on failure |
+| `crypto.ecdsa_p256_verify_spki(pub_der, msg, sig_der)` | `Bytes, Bytes, Bytes` | `Bool` | Strict canonical DER SHA256withECDSA on P-256 (`prime256v1`) |
+| `crypto.bcrypt_hash(password, cost = 12)` | `String`, `Int` (`4..31`) | `String \| CryptoError` | `$2b$` hash (OpenBSD `crypt_blowfish`, 72B / NUL truncation) |
+| `crypto.bcrypt_verify(password, hash)` | `String`, `String` | `Bool` | Constant-time verify for `$2a$`, `$2b$`, and `$2y$` |
+| `crypto.constant_time_eq(a, b)` | `a: Bytes`, `b: Bytes` | `Bool` | Returns `false` if sizes differ; compares every byte without short-circuiting |
+
+#### Crypto benchmarks (AMD Ryzen 7 5700G, Linux x86-64, `--release` vs C `-O3`)
+
+| Operation | Avant `std` | C Reference (OpenSSL 3 / `libxcrypt`) | Ratio |
+| --- | ---: | ---: | ---: |
+| `digest.sha1` (1 MiB, SHA-NI) | 2,245.6 MB/s | 2,299.1 MB/s (OpenSSL 3) | 97.7% |
+| `crypto.hmac_sha1` (8B TOTP, SHA-NI) | 4,716,981 ops/s | 1,202,543 ops/s (OpenSSL 3) | 3.92× faster |
+| `crypto.aes_256_cbc_encrypt` (16 KiB) | 1,108.2 MB/s | 1,170.1 MB/s (OpenSSL 3) | 94.7% |
+| `crypto.aes_256_gcm_encrypt` (16 KiB) | 4,166.7 MB/s | 4,874.7 MB/s (OpenSSL 3) | 85.5% |
+| `crypto.ecdsa_p256_verify_spki` | 15,576 ops/s | 16,033 ops/s (OpenSSL 3) | 97.2% |
+| `crypto.bcrypt_verify` (cost 10) | 45.4 ms/hash (4.4 MiB RSS) | 39.6 ms/hash (`libxcrypt` asm) | 87.2% |
+| Combined suite peak RSS | 11.18 MiB | 8.60 MiB | +2.58 MiB |
 
 ### std.bits
 

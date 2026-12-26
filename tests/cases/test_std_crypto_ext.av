@@ -1,0 +1,352 @@
+import std.base64
+import std.crypto
+import std.digest
+import std.fs
+import std.hex
+import std.net
+import std.process
+import std.sync
+import std.testing
+import std.tls
+
+fn hex_bytes(s: String): Bytes {
+  v = hex.decode(s) else _ { panic("bad hex") }
+  v
+}
+
+fn mtls_serve_both(srv_pem: String, srv_key: String, ca_pem: String, port_ch: sync.Channel(Int)): Bool {
+  listener = tls.listen(0, srv_pem, srv_key, host: "127.0.0.1", client_ca: ca_pem) else _ {
+    _ = port_ch.send(0)
+    return false
+  }
+  defer { listener.close() }
+  _ = port_ch.send(listener.port())
+
+  // 1. Accept valid mTLS client
+  c1 = listener.accept() else _ { return false }
+  got = c1.read_exact(4) else _ {
+    c1.close()
+    return false
+  }
+  _ = c1.write("pong".bytes)
+  c1.close()
+  if got != "ping".bytes {
+    return false
+  }
+
+  // 2. Second client has no cert -> accept must fail
+  c2 = listener.accept() else _ {
+    // 3. Third client has cert from untrusted CA -> accept must also fail
+    c3 = listener.accept() else _ { return true }
+    c3.close()
+    return false
+  }
+  c2.close()
+  false
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("std.digest.sha1 FIPS 180-4 vectors and block boundaries", () {
+    t.check_eq(digest.sha1_hex("".bytes), "da39a3ee5e6b4b0d3255bfef95601890afd80709", "sha1 empty")
+    t.check_eq(digest.sha1_hex("abc".bytes), "a9993e364706816aba3e25717850c26c9cd0d89d", "sha1 abc")
+    t.check_eq(
+      digest.sha1_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".bytes),
+      "84983e441c3bd26ebaae4aa1f95129e5e54670f1",
+      "sha1 56-byte two-block pad"
+    )
+    t.check_eq(
+      digest.sha1_hex("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu".bytes),
+      "a49b2446a02c645bf419f995b67091253a04a259",
+      "sha1 112-byte multi-block"
+    )
+    t.check_eq(digest.sha1("abc".bytes).size, 20, "sha1 raw length")
+    nil
+  })
+
+  t.test("std.crypto.hmac_sha1 RFC 2202 and RFC 6238 TOTP vectors", () {
+    k1 = hex_bytes("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")
+    t.check_eq(crypto.hmac_sha1_hex(k1, "Hi There".bytes), "b617318655057264e28bc0b6fb378c8ef146be00", "hmac_sha1 RFC 2202 #1")
+    t.check_eq(crypto.hmac_sha1_hex("Jefe".bytes, "what do ya want for nothing?".bytes), "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79", "hmac_sha1 RFC 2202 #2")
+    kb = Buf.new(80)
+    for i in 0..80 {
+      _ = i
+      kb.push_byte(0xaa)
+    }
+    t.check_eq(
+      crypto.hmac_sha1_hex(kb.to_bytes(), "Test Using Larger Than Block-Size Key - Hash Key First".bytes),
+      "aa4ae5e15272d00e95705637ce8a3b55ed402112",
+      "hmac_sha1 RFC 2202 #6 long key"
+    )
+    ctr = hex_bytes("0000000000000001")
+    mac = crypto.hmac_sha1("12345678901234567890".bytes, ctr)
+    t.check_eq(mac.size, 20, "hmac_sha1 raw size")
+    off = mac[19] & 0x0f
+    code = (((mac[off] & 0x7f) << 24) | (mac[off + 1] << 16) | (mac[off + 2] << 8) | mac[off + 3]) % 100000000
+    t.check_eq(code, 94287082, "RFC 6238 TOTP 8-digit vector")
+    nil
+  })
+
+  t.test("std.crypto.aes_256_cbc encrypt, decrypt, vectors, and errors", () {
+    key = hex_bytes("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4")
+    iv = hex_bytes("000102030405060708090a0b0c0d0e0f")
+    pt = hex_bytes("6bc1bee22e409f96e93d7e117393172a")
+    ct = crypto.aes_256_cbc_encrypt(key, iv, pt) else _ { panic("cbc enc") }
+    t.check_eq(ct.size, 32, "cbc 16-byte plaintext -> 32-byte ciphertext")
+    t.check_eq(hex.encode(ct).slice(0, 32), "f58c4c04d6e5f1ba779eabfb5f7bfbd6", "NIST SP 800-38A block 1")
+    dec = crypto.aes_256_cbc_decrypt(key, iv, ct) else _ { panic("cbc dec") }
+    t.check(dec == pt, "cbc round-trip")
+
+    ct_empty = crypto.aes_256_cbc_encrypt(key, iv, "".bytes) else _ { panic("cbc empty") }
+    t.check_eq(ct_empty.size, 16, "cbc empty -> 16-byte pad")
+    dec_empty = crypto.aes_256_cbc_decrypt(key, iv, ct_empty) else _ { panic("cbc dec empty") }
+    t.check_eq(dec_empty.size, 0, "cbc empty round-trip")
+
+    big_buf = Buf.new(5000)
+    for i in 0..5000 {
+      big_buf.push_byte((i * 31) & 0xff)
+    }
+    big = big_buf.to_bytes()
+    ct_big = crypto.aes_256_cbc_encrypt(key, iv, big) else _ { panic("cbc big enc") }
+    dec_big = crypto.aes_256_cbc_decrypt(key, iv, ct_big) else _ { panic("cbc big dec") }
+    t.check(dec_big == big, "cbc 5000-byte heap path round-trip")
+
+    t.check(switch crypto.aes_256_cbc_encrypt("short".bytes, iv, pt) { case crypto.CryptoError { true } else { false } }, "cbc bad key")
+    t.check(switch crypto.aes_256_cbc_encrypt(key, "short".bytes, pt) { case crypto.CryptoError { true } else { false } }, "cbc bad iv")
+    t.check(switch crypto.aes_256_cbc_decrypt(key, iv, "".bytes) { case crypto.CryptoError { true } else { false } }, "cbc empty ct")
+    t.check(switch crypto.aes_256_cbc_decrypt(key, iv, "12345".bytes) { case crypto.CryptoError { true } else { false } }, "cbc unaligned ct")
+    bad_ct = hex_bytes("00000000000000000000000000000000")
+    t.check(switch crypto.aes_256_cbc_decrypt(key, iv, bad_ct) { case crypto.CryptoError { true } else { false } }, "cbc bad padding")
+    nil
+  })
+
+  t.test("std.crypto.aes_256_gcm AEAD, AAD, heap path, and tamper rejection", () {
+    key = hex_bytes("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    nonce = hex_bytes("000102030405060708090a0b")
+    aad = "associated-data".bytes
+    pt = "secret payload for gcm".bytes
+
+    ct = crypto.aes_256_gcm_encrypt(key, nonce, pt, aad) else _ { panic("gcm enc") }
+    t.check_eq(ct.size, pt.size + 16, "gcm ct + 16-byte tag")
+    dec = crypto.aes_256_gcm_decrypt(key, nonce, ct, aad) else _ { panic("gcm dec") }
+    t.check(dec == pt, "gcm round-trip with aad")
+
+    ct0 = crypto.aes_256_gcm_encrypt(key, nonce, "".bytes, aad) else _ { panic("gcm empty") }
+    t.check_eq(ct0.size, 16, "gcm empty -> 16-byte tag")
+    dec0 = crypto.aes_256_gcm_decrypt(key, nonce, ct0, aad) else _ { panic("gcm dec empty") }
+    t.check_eq(dec0.size, 0, "gcm empty round-trip")
+
+    big_buf = Buf.new(6000)
+    for i in 0..6000 {
+      big_buf.push_byte((i * 17 + 3) & 0xff)
+    }
+    big = big_buf.to_bytes()
+    ct_big = crypto.aes_256_gcm_encrypt(key, nonce, big) else _ { panic("gcm big") }
+    dec_big = crypto.aes_256_gcm_decrypt(key, nonce, ct_big) else _ { panic("gcm big dec") }
+    t.check(dec_big == big, "gcm 6000-byte heap path round-trip")
+
+    t.check(switch crypto.aes_256_gcm_decrypt(key, nonce, ct, "wrong-aad".bytes) { case crypto.CryptoError { true } else { false } }, "gcm wrong aad rejected")
+    tampered = Buf.new(ct.size)
+    for i in 0..ct.size {
+      b = ct[i]
+      tampered.push_byte(if i == 0 { b ^ 0x01 } else { b })
+    }
+    t.check(switch crypto.aes_256_gcm_decrypt(key, nonce, tampered.to_bytes(), aad) { case crypto.CryptoError { true } else { false } }, "gcm tampered ct rejected")
+    t.check(switch crypto.aes_256_gcm_decrypt(key, nonce, "short".bytes, aad) { case crypto.CryptoError { true } else { false } }, "gcm short ct rejected")
+    t.check(switch crypto.aes_256_gcm_encrypt("short".bytes, nonce, pt) { case crypto.CryptoError { true } else { false } }, "gcm bad key")
+    t.check(switch crypto.aes_256_gcm_encrypt(key, "short".bytes, pt) { case crypto.CryptoError { true } else { false } }, "gcm bad nonce")
+    nil
+  })
+
+  t.test("std.crypto.ecdsa_p256_verify_spki RFC 6979 A.2.5 and negative cases", () {
+    spki = hex_bytes(
+      "3059301306072a8648ce3d020106082a8648ce3d03010703420004" +
+      "60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6" +
+      "7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299"
+    )
+    sig = hex_bytes(
+      "3046022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716" +
+      "022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"
+    )
+    t.check(crypto.ecdsa_p256_verify_spki(spki, "sample".bytes, sig), "RFC 6979 A.2.5 valid signature")
+    t.check(!crypto.ecdsa_p256_verify_spki(spki, "tampered".bytes, sig), "wrong message rejected")
+
+    spki_extra = Buf.new(spki.size + 1)
+    spki_extra.push_bytes(spki)
+    spki_extra.push_byte(0x00)
+    t.check(!crypto.ecdsa_p256_verify_spki(spki_extra.to_bytes(), "sample".bytes, sig), "trailing SPKI byte rejected")
+
+    sig_extra = Buf.new(sig.size + 1)
+    sig_extra.push_bytes(sig)
+    sig_extra.push_byte(0x00)
+    t.check(!crypto.ecdsa_p256_verify_spki(spki, "sample".bytes, sig_extra.to_bytes()), "trailing sig byte rejected")
+
+    // Non-canonical BER signature (long-form 0x81 0x46 length instead of 0x46) must be rejected
+    ber_sig = Buf.new(sig.size + 1)
+    ber_sig.push_byte(0x30)
+    ber_sig.push_byte(0x81)
+    ber_sig.push_byte(sig[1])
+    for i in 2..sig.size {
+      ber_sig.push_byte(sig[i])
+    }
+    t.check(!crypto.ecdsa_p256_verify_spki(spki, "sample".bytes, ber_sig.to_bytes()), "non-canonical BER sig rejected")
+
+    t.check(!crypto.ecdsa_p256_verify_spki("".bytes, "sample".bytes, sig), "empty pubkey rejected")
+    t.check(!crypto.ecdsa_p256_verify_spki(spki, "sample".bytes, "".bytes), "empty sig rejected")
+    nil
+  })
+
+  t.test("std.crypto.bcrypt hash, verify, OpenBSD vectors, and edge cases", () {
+    t.check(crypto.bcrypt_verify("abcdefghijklmnopqrstuvwxyz", "$2a$06$.rCVZVOThsIa97pEDOxvGuRRgzG64bvtJ0938xuqzv18d3ZpQhstC"), "bcrypt $2a$ vector")
+    t.check(crypto.bcrypt_verify("a", "$2b$06$m0CrhHm10qJ3lXRY.5zDGO3rS2KdeeWLuGmsfGlMfOxih58VYVfxe"), "bcrypt $2b$ vector")
+    t.check(crypto.bcrypt_verify("", "$2a$06$DCq7YPn5Rq63x1Lad4cll.TV4S6ytwfsfvkgY8jIucDrjc8deX1s."), "bcrypt empty password vector")
+    t.check(crypto.bcrypt_verify("a", "$2y$06$m0CrhHm10qJ3lXRY.5zDGO3rS2KdeeWLuGmsfGlMfOxih58VYVfxe"), "bcrypt $2y$ vector")
+
+    h = crypto.bcrypt_hash("correct-horse-battery-staple", cost: 4) else _ { panic("bcrypt hash") }
+    t.check_eq(h.size, 60, "bcrypt hash is 60 chars")
+    t.check(h.starts_with("$2b$04$"), "bcrypt prefix $2b$04$")
+    t.check(crypto.bcrypt_verify("correct-horse-battery-staple", h), "bcrypt verify match")
+    t.check(!crypto.bcrypt_verify("wrong-password", h), "bcrypt verify mismatch")
+    t.check(!crypto.bcrypt_verify("correct-horse-battery-staple", "not-a-hash"), "bcrypt malformed hash")
+
+    t.check(switch crypto.bcrypt_hash("pw", cost: 3) { case crypto.CryptoError { true } else { false } }, "bcrypt cost < 4")
+    t.check(switch crypto.bcrypt_hash("pw", cost: 32) { case crypto.CryptoError { true } else { false } }, "bcrypt cost > 31")
+
+    // 72-byte boundary (OpenBSD crypt_blowfish truncates at 72 bytes and at first NUL)
+    p71 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    p72a = p71 + "X"
+    p72b = p71 + "Y"
+    p73 = p72a + "Z"
+    h72 = crypto.bcrypt_hash(p72a, cost: 4) else _ { panic("h72") }
+    t.check(crypto.bcrypt_verify(p72a, h72), "bcrypt 72-byte exact match")
+    t.check(!crypto.bcrypt_verify(p72b, h72), "bcrypt 72nd byte differs")
+    t.check(crypto.bcrypt_verify(p73, h72), "bcrypt 73rd byte truncated")
+
+    nul_buf = Buf.new(5)
+    nul_buf.push_str("ab")
+    nul_buf.push_byte(0)
+    nul_buf.push_str("cd")
+    h_ab = crypto.bcrypt_hash("ab", cost: 4) else _ { panic("h_ab") }
+    t.check(crypto.bcrypt_verify(nul_buf.to_s(), h_ab), "bcrypt NUL-truncation matches OpenBSD")
+    nil
+  })
+
+  t.test("std.crypto multi-threaded concurrent AES-256-CBC and AES-256-GCM", () {
+    key = hex_bytes("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    iv = hex_bytes("000102030405060708090a0b0c0d0e0f")
+    nonce = hex_bytes("000102030405060708090a0b")
+    t1 = spawn {
+      ok = true
+      for i in 0..50 {
+        msg = "cbc-worker-1-${i}".bytes
+        ct = crypto.aes_256_cbc_encrypt(key, iv, msg) else _ {
+          ok = false
+          break
+        }
+        dec = crypto.aes_256_cbc_decrypt(key, iv, ct) else _ {
+          ok = false
+          break
+        }
+        if dec != msg {
+          ok = false
+          break
+        }
+      }
+      ok
+    }
+    t2 = spawn {
+      ok = true
+      for i in 0..50 {
+        msg = "gcm-worker-2-${i}".bytes
+        ct = crypto.aes_256_gcm_encrypt(key, nonce, msg, "aad".bytes) else _ {
+          ok = false
+          break
+        }
+        dec = crypto.aes_256_gcm_decrypt(key, nonce, ct, "aad".bytes) else _ {
+          ok = false
+          break
+        }
+        if dec != msg {
+          ok = false
+          break
+        }
+      }
+      ok
+    }
+    t.check(switch t1.join() { case v: Bool { v } else { false } }, "concurrent CBC worker passed")
+    t.check(switch t2.join() { case v: Bool { v } else { false } }, "concurrent GCM worker passed")
+    nil
+  })
+
+  t.test("std.net.hostname returns non-empty name", () {
+    hn = net.hostname()
+    t.check(hn.size > 0, "hostname non-empty")
+    t.check(!hn.contains("\n") && !hn.contains("\r"), "hostname has no CRLF")
+    nil
+  })
+
+  t.test("std.tls mTLS client certificate verification and rejection", () {
+    dir = "/tmp/avant-mtls-test-${process.pid()}"
+    defer {
+      _ = process.run("rm", ["-rf", dir])
+    }
+    script = "set -e\n" +
+    "mkdir -p ${dir}\n" +
+    "openssl req -x509 -newkey rsa:2048 -nodes -keyout ${dir}/ca.key -out ${dir}/ca.pem -days 1 -subj '/CN=TestCA' 2>/dev/null\n" +
+    "openssl req -newkey rsa:2048 -nodes -keyout ${dir}/srv.key -out ${dir}/srv.csr -subj '/CN=localhost' 2>/dev/null\n" +
+    "printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\\n' > ${dir}/ext.cnf\n" +
+    "openssl x509 -req -in ${dir}/srv.csr -CA ${dir}/ca.pem -CAkey ${dir}/ca.key -CAcreateserial -out ${dir}/srv.pem -days 1 -extfile ${dir}/ext.cnf 2>/dev/null\n" +
+    "openssl req -newkey rsa:2048 -nodes -keyout ${dir}/cli.key -out ${dir}/cli.csr -subj '/CN=TestClient' 2>/dev/null\n" +
+    "openssl x509 -req -in ${dir}/cli.csr -CA ${dir}/ca.pem -CAkey ${dir}/ca.key -CAcreateserial -out ${dir}/cli.pem -days 1 2>/dev/null\n" +
+    "openssl req -x509 -newkey rsa:2048 -nodes -keyout ${dir}/rogue.key -out ${dir}/rogue.pem -days 1 -subj '/CN=RogueClient' 2>/dev/null\n"
+    code = process.run("sh", ["-c", script]) else _ { panic("openssl gen") }
+    t.check_eq(code, 0, "openssl cert gen succeeded")
+
+    port_ch = sync.Channel(Int).new(1)
+    srv_pem = "${dir}/srv.pem"
+    srv_key = "${dir}/srv.key"
+    ca_pem = "${dir}/ca.pem"
+    srv_task = spawn {
+      mtls_serve_both(srv_pem, srv_key, ca_pem, port_ch)
+    }
+    port = port_ch.recv(5000) ?? 0
+    t.check(port > 0, "mTLS listener bound")
+
+    cli = tls.connect("127.0.0.1", port, ca_file: "${dir}/ca.pem", client_cert: "${dir}/cli.pem", client_key: "${dir}/cli.key") else e { panic("mtls connect: ${e.message()}") }
+    _ = cli.write("ping".bytes)
+    reply = cli.read_exact(4) else _ { panic("mtls read") }
+    cli.close()
+    t.check(reply == "pong".bytes, "mTLS client received pong")
+
+    no_cert_res = tls.connect("127.0.0.1", port, ca_file: "${dir}/ca.pem")
+    switch no_cert_res {
+      case c: tls.Conn {
+        r = c.read(16)
+        c.close()
+        t.check(switch r { case tls.TlsError { true } else { false } }, "mTLS without client cert rejected on read")
+      }
+      case tls.TlsError {
+        t.check(true, "mTLS without client cert rejected at handshake")
+      }
+    }
+    rogue_res = tls.connect("127.0.0.1", port, ca_file: "${dir}/ca.pem", client_cert: "${dir}/rogue.pem", client_key: "${dir}/rogue.key")
+    switch rogue_res {
+      case c: tls.Conn {
+        r = c.read(16)
+        c.close()
+        t.check(switch r { case tls.TlsError { true } else { false } }, "mTLS untrusted client CA rejected on read")
+      }
+      case tls.TlsError {
+        t.check(true, "mTLS untrusted client CA rejected at handshake")
+      }
+    }
+    t.check(switch srv_task.join() { case v: Bool { v } else { false } }, "mTLS server accepted valid cert and rejected missing + untrusted certs")
+
+    half = tls.connect("127.0.0.1", port, ca_file: "${dir}/ca.pem", client_cert: "${dir}/cli.pem")
+    t.check(switch half { case tls.TlsError { true } else { false } }, "half-specified client_cert rejected")
+    nil
+  })
+
+  t.finish()
+}

@@ -14,6 +14,7 @@
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #define DIGEST_X86 1
 #include <cpuid.h>
+#include <immintrin.h>
 #endif
 
 /* 1 once chosen; bit 1 the PCLMULQDQ fold, bit 2 the SHA extensions. */
@@ -341,6 +342,296 @@ char *avant_crypto_pbkdf2_hmac_sha256(const char *password, const char *salt, av
   crypto_wipe(kblock, sizeof(kblock));
   crypto_wipe(ipad, sizeof(ipad));
   crypto_wipe(opad, sizeof(opad));
+  return out;
+}
+
+/* ---- SHA-1 + HMAC-SHA1 (FIPS 180-4 / RFC 2104, zero OpenSSL dependency) */
+
+#define ROL32(x, n) (((x) << (n)) | ((x) >> (32 - (n))))
+
+#if defined(DIGEST_X86)
+__attribute__((target("sha,ssse3,sse4.1")))
+static void sha1_blocks_ni(uint32_t st[5], const uint8_t *p, size_t n) {
+  const __m128i shuf = _mm_set_epi64x(0x0001020304050607LL, 0x08090a0b0c0d0e0fLL);
+  __m128i abcd = _mm_set_epi32((int)st[0], (int)st[1], (int)st[2], (int)st[3]);
+  __m128i e0 = _mm_set_epi32((int)st[4], 0, 0, 0);
+
+  while (n >= 64) {
+    __m128i abcd_save = abcd;
+    __m128i e0_save = e0;
+
+    __m128i msg0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + 0)), shuf);
+    e0 = _mm_add_epi32(e0, msg0);
+    __m128i e1 = abcd;
+    abcd = _mm_sha1rnds4_epu32(abcd, e0, 0);
+
+    __m128i msg1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + 16)), shuf);
+    e1 = _mm_sha1nexte_epu32(e1, msg1);
+    e0 = abcd;
+    abcd = _mm_sha1rnds4_epu32(abcd, e1, 0);
+    msg0 = _mm_sha1msg1_epu32(msg0, msg1);
+
+    __m128i msg2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + 32)), shuf);
+    e0 = _mm_sha1nexte_epu32(e0, msg2);
+    e1 = abcd;
+    abcd = _mm_sha1rnds4_epu32(abcd, e0, 0);
+    msg1 = _mm_sha1msg1_epu32(msg1, msg2);
+    msg0 = _mm_xor_si128(msg0, msg2);
+
+    __m128i msg3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + 48)), shuf);
+    e1 = _mm_sha1nexte_epu32(e1, msg3);
+    e0 = abcd;
+    msg0 = _mm_sha1msg2_epu32(msg0, msg3);
+    abcd = _mm_sha1rnds4_epu32(abcd, e1, 0);
+    msg2 = _mm_sha1msg1_epu32(msg2, msg3);
+    msg1 = _mm_xor_si128(msg1, msg3);
+
+#define SHA1_NI_STEP(mA, mB, mC, mD, ea, eb, imm) \
+  do { \
+    ea = _mm_sha1nexte_epu32(ea, mA); \
+    eb = abcd; \
+    mB = _mm_sha1msg2_epu32(mB, mA); \
+    abcd = _mm_sha1rnds4_epu32(abcd, ea, (imm)); \
+    mD = _mm_sha1msg1_epu32(mD, mA); \
+    mC = _mm_xor_si128(mC, mA); \
+  } while (0)
+
+    SHA1_NI_STEP(msg0, msg1, msg2, msg3, e0, e1, 0);
+    SHA1_NI_STEP(msg1, msg2, msg3, msg0, e1, e0, 1);
+    SHA1_NI_STEP(msg2, msg3, msg0, msg1, e0, e1, 1);
+    SHA1_NI_STEP(msg3, msg0, msg1, msg2, e1, e0, 1);
+    SHA1_NI_STEP(msg0, msg1, msg2, msg3, e0, e1, 1);
+    SHA1_NI_STEP(msg1, msg2, msg3, msg0, e1, e0, 1);
+    SHA1_NI_STEP(msg2, msg3, msg0, msg1, e0, e1, 2);
+    SHA1_NI_STEP(msg3, msg0, msg1, msg2, e1, e0, 2);
+    SHA1_NI_STEP(msg0, msg1, msg2, msg3, e0, e1, 2);
+    SHA1_NI_STEP(msg1, msg2, msg3, msg0, e1, e0, 2);
+    SHA1_NI_STEP(msg2, msg3, msg0, msg1, e0, e1, 2);
+    SHA1_NI_STEP(msg3, msg0, msg1, msg2, e1, e0, 3);
+    SHA1_NI_STEP(msg0, msg1, msg2, msg3, e0, e1, 3);
+
+    e1 = _mm_sha1nexte_epu32(e1, msg1);
+    e0 = abcd;
+    msg2 = _mm_sha1msg2_epu32(msg2, msg1);
+    abcd = _mm_sha1rnds4_epu32(abcd, e1, 3);
+    msg3 = _mm_xor_si128(msg3, msg1);
+
+    e0 = _mm_sha1nexte_epu32(e0, msg2);
+    e1 = abcd;
+    msg3 = _mm_sha1msg2_epu32(msg3, msg2);
+    abcd = _mm_sha1rnds4_epu32(abcd, e0, 3);
+
+    e1 = _mm_sha1nexte_epu32(e1, msg3);
+    e0 = abcd;
+    abcd = _mm_sha1rnds4_epu32(abcd, e1, 3);
+
+#undef SHA1_NI_STEP
+
+    e0 = _mm_sha1nexte_epu32(e0, e0_save);
+    abcd = _mm_add_epi32(abcd, abcd_save);
+    p += 64;
+    n -= 64;
+  }
+
+  uint32_t tmp[4];
+  _mm_storeu_si128((__m128i *)tmp, abcd);
+  st[0] = tmp[3];
+  st[1] = tmp[2];
+  st[2] = tmp[1];
+  st[3] = tmp[0];
+  st[4] = (uint32_t)_mm_extract_epi32(e0, 3);
+  crypto_wipe(tmp, sizeof(tmp));
+}
+#endif
+
+static void sha1_blocks_c(uint32_t st[5], const uint8_t *p, size_t n) {
+#if defined(DIGEST_X86)
+  if ((digest_cpu() & 4) != 0) {
+    sha1_blocks_ni(st, p, n);
+    return;
+  }
+#endif
+  uint32_t w[16];
+  while (n >= 64) {
+    for (int i = 0; i < 16; i++) {
+      w[i] = ((uint32_t)p[4 * i] << 24) | ((uint32_t)p[4 * i + 1] << 16) |
+             ((uint32_t)p[4 * i + 2] << 8) | (uint32_t)p[4 * i + 3];
+    }
+    uint32_t a = st[0], b = st[1], c = st[2], d = st[3], e = st[4];
+
+#define SHA1_W(i) \
+  (w[(i) & 15] = ROL32(w[((i) + 13) & 15] ^ w[((i) + 8) & 15] ^ w[((i) + 2) & 15] ^ w[(i) & 15], 1))
+#define SHA1_R0(v, wv, x, y, z, i) \
+  do { z += (((wv) & ((x) ^ (y))) ^ (y)) + w[(i)] + 0x5a827999u + ROL32((v), 5); (wv) = ROL32((wv), 30); } while (0)
+#define SHA1_R1(v, wv, x, y, z, i) \
+  do { z += (((wv) & ((x) ^ (y))) ^ (y)) + SHA1_W(i) + 0x5a827999u + ROL32((v), 5); (wv) = ROL32((wv), 30); } while (0)
+#define SHA1_R2(v, wv, x, y, z, i) \
+  do { z += ((wv) ^ (x) ^ (y)) + SHA1_W(i) + 0x6ed9eba1u + ROL32((v), 5); (wv) = ROL32((wv), 30); } while (0)
+#define SHA1_R3(v, wv, x, y, z, i) \
+  do { z += ((((wv) | (x)) & (y)) | ((wv) & (x))) + SHA1_W(i) + 0x8f1bbcdcu + ROL32((v), 5); (wv) = ROL32((wv), 30); } while (0)
+#define SHA1_R4(v, wv, x, y, z, i) \
+  do { z += ((wv) ^ (x) ^ (y)) + SHA1_W(i) + 0xca62c1d6u + ROL32((v), 5); (wv) = ROL32((wv), 30); } while (0)
+
+    SHA1_R0(a, b, c, d, e, 0);  SHA1_R0(e, a, b, c, d, 1);  SHA1_R0(d, e, a, b, c, 2);  SHA1_R0(c, d, e, a, b, 3);
+    SHA1_R0(b, c, d, e, a, 4);  SHA1_R0(a, b, c, d, e, 5);  SHA1_R0(e, a, b, c, d, 6);  SHA1_R0(d, e, a, b, c, 7);
+    SHA1_R0(c, d, e, a, b, 8);  SHA1_R0(b, c, d, e, a, 9);  SHA1_R0(a, b, c, d, e, 10); SHA1_R0(e, a, b, c, d, 11);
+    SHA1_R0(d, e, a, b, c, 12); SHA1_R0(c, d, e, a, b, 13); SHA1_R0(b, c, d, e, a, 14); SHA1_R0(a, b, c, d, e, 15);
+    SHA1_R1(e, a, b, c, d, 16); SHA1_R1(d, e, a, b, c, 17); SHA1_R1(c, d, e, a, b, 18); SHA1_R1(b, c, d, e, a, 19);
+
+    SHA1_R2(a, b, c, d, e, 20); SHA1_R2(e, a, b, c, d, 21); SHA1_R2(d, e, a, b, c, 22); SHA1_R2(c, d, e, a, b, 23);
+    SHA1_R2(b, c, d, e, a, 24); SHA1_R2(a, b, c, d, e, 25); SHA1_R2(e, a, b, c, d, 26); SHA1_R2(d, e, a, b, c, 27);
+    SHA1_R2(c, d, e, a, b, 28); SHA1_R2(b, c, d, e, a, 29); SHA1_R2(a, b, c, d, e, 30); SHA1_R2(e, a, b, c, d, 31);
+    SHA1_R2(d, e, a, b, c, 32); SHA1_R2(c, d, e, a, b, 33); SHA1_R2(b, c, d, e, a, 34); SHA1_R2(a, b, c, d, e, 35);
+    SHA1_R2(e, a, b, c, d, 36); SHA1_R2(d, e, a, b, c, 37); SHA1_R2(c, d, e, a, b, 38); SHA1_R2(b, c, d, e, a, 39);
+
+    SHA1_R3(a, b, c, d, e, 40); SHA1_R3(e, a, b, c, d, 41); SHA1_R3(d, e, a, b, c, 42); SHA1_R3(c, d, e, a, b, 43);
+    SHA1_R3(b, c, d, e, a, 44); SHA1_R3(a, b, c, d, e, 45); SHA1_R3(e, a, b, c, d, 46); SHA1_R3(d, e, a, b, c, 47);
+    SHA1_R3(c, d, e, a, b, 48); SHA1_R3(b, c, d, e, a, 49); SHA1_R3(a, b, c, d, e, 50); SHA1_R3(e, a, b, c, d, 51);
+    SHA1_R3(d, e, a, b, c, 52); SHA1_R3(c, d, e, a, b, 53); SHA1_R3(b, c, d, e, a, 54); SHA1_R3(a, b, c, d, e, 55);
+    SHA1_R3(e, a, b, c, d, 56); SHA1_R3(d, e, a, b, c, 57); SHA1_R3(c, d, e, a, b, 58); SHA1_R3(b, c, d, e, a, 59);
+
+    SHA1_R4(a, b, c, d, e, 60); SHA1_R4(e, a, b, c, d, 61); SHA1_R4(d, e, a, b, c, 62); SHA1_R4(c, d, e, a, b, 63);
+    SHA1_R4(b, c, d, e, a, 64); SHA1_R4(a, b, c, d, e, 65); SHA1_R4(e, a, b, c, d, 66); SHA1_R4(d, e, a, b, c, 67);
+    SHA1_R4(c, d, e, a, b, 68); SHA1_R4(b, c, d, e, a, 69); SHA1_R4(a, b, c, d, e, 70); SHA1_R4(e, a, b, c, d, 71);
+    SHA1_R4(d, e, a, b, c, 72); SHA1_R4(c, d, e, a, b, 73); SHA1_R4(b, c, d, e, a, 74); SHA1_R4(a, b, c, d, e, 75);
+    SHA1_R4(e, a, b, c, d, 76); SHA1_R4(d, e, a, b, c, 77); SHA1_R4(c, d, e, a, b, 78); SHA1_R4(b, c, d, e, a, 79);
+
+#undef SHA1_W
+#undef SHA1_R0
+#undef SHA1_R1
+#undef SHA1_R2
+#undef SHA1_R3
+#undef SHA1_R4
+
+    st[0] += a;
+    st[1] += b;
+    st[2] += c;
+    st[3] += d;
+    st[4] += e;
+    p += 64;
+    n -= 64;
+  }
+  crypto_wipe(w, sizeof(w));
+}
+
+static void sha1_of_parts(const uint8_t *prefix64, const uint8_t *p, size_t n, uint8_t out[20]) {
+  uint32_t st[5] = {
+      0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u, 0xc3d2e1f0u,
+  };
+  uint8_t block[128];
+  size_t whole = n & ~(size_t)63;
+  size_t rest = n - whole;
+  uint64_t total = (uint64_t)n + (prefix64 ? 64u : 0u);
+  uint64_t bits = total * 8u;
+  if (prefix64) {
+    sha1_blocks_c(st, prefix64, 64);
+  }
+  if (whole > 0) {
+    sha1_blocks_c(st, p, whole);
+  }
+  memset(block, 0, sizeof(block));
+  if (rest > 0) {
+    memcpy(block, p + whole, rest);
+  }
+  block[rest] = 0x80;
+  size_t tail = rest < 56 ? 64 : 128;
+  for (int i = 0; i < 8; i++) {
+    block[tail - 1 - i] = (uint8_t)(bits >> (8 * i));
+  }
+  sha1_blocks_c(st, block, tail);
+  for (int i = 0; i < 5; i++) {
+    out[4 * i] = (uint8_t)(st[i] >> 24);
+    out[4 * i + 1] = (uint8_t)(st[i] >> 16);
+    out[4 * i + 2] = (uint8_t)(st[i] >> 8);
+    out[4 * i + 3] = (uint8_t)st[i];
+  }
+  crypto_wipe(st, sizeof(st));
+  crypto_wipe(block, sizeof(block));
+}
+
+/* gc-lint: holds nothing (digest is in C stack local; input not read after alloc). */
+char *avant_digest_sha1(const char *data) {
+  size_t dn = 0;
+  const uint8_t *dp = (const uint8_t *)avant_str_bytes(data, &dn);
+  uint8_t d[20];
+  sha1_of_parts(NULL, dp, dn, d);
+  char *out = avant_str_alloc(20);
+  memcpy(out, d, 20);
+  out[20] = 0;
+  avant_str_tag(out);
+  crypto_wipe(d, sizeof(d));
+  return out;
+}
+
+/* gc-lint: holds nothing (as above). */
+char *avant_digest_sha1_hex(const char *data) {
+  static const char HEX[] = "0123456789abcdef";
+  size_t dn = 0;
+  const uint8_t *dp = (const uint8_t *)avant_str_bytes(data, &dn);
+  uint8_t d[20];
+  sha1_of_parts(NULL, dp, dn, d);
+  char *out = avant_str_alloc(40);
+  for (int i = 0; i < 20; i++) {
+    out[2 * i] = HEX[d[i] >> 4];
+    out[2 * i + 1] = HEX[d[i] & 15];
+  }
+  out[40] = 0;
+  avant_str_tag(out);
+  crypto_wipe(d, sizeof(d));
+  return out;
+}
+
+static void hmac_sha1_of(const char *key, const char *data, uint8_t out[20]) {
+  uint8_t kblock[64];
+  uint8_t ipad[64];
+  uint8_t opad[64];
+  uint8_t inner[20];
+  size_t kn = 0, dn = 0;
+  const uint8_t *kp = (const uint8_t *)avant_str_bytes(key, &kn);
+  const uint8_t *dp = (const uint8_t *)avant_str_bytes(data, &dn);
+  memset(kblock, 0, sizeof(kblock));
+  if (kn > 64) {
+    sha1_of_parts(NULL, kp, kn, kblock);
+  } else if (kn > 0) {
+    memcpy(kblock, kp, kn);
+  }
+  for (int i = 0; i < 64; i++) {
+    ipad[i] = kblock[i] ^ 0x36u;
+    opad[i] = kblock[i] ^ 0x5cu;
+  }
+  sha1_of_parts(ipad, dp, dn, inner);
+  sha1_of_parts(opad, inner, 20, out);
+  crypto_wipe(kblock, sizeof(kblock));
+  crypto_wipe(ipad, sizeof(ipad));
+  crypto_wipe(opad, sizeof(opad));
+  crypto_wipe(inner, sizeof(inner));
+}
+
+/* gc-lint: holds nothing (MAC is in C stack local; inputs not read after alloc). */
+char *avant_crypto_hmac_sha1(const char *key, const char *data) {
+  uint8_t d[20];
+  hmac_sha1_of(key, data, d);
+  char *out = avant_str_alloc(20);
+  memcpy(out, d, 20);
+  out[20] = 0;
+  avant_str_tag(out);
+  crypto_wipe(d, sizeof(d));
+  return out;
+}
+
+/* gc-lint: holds nothing (as above). */
+char *avant_crypto_hmac_sha1_hex(const char *key, const char *data) {
+  static const char HEX[] = "0123456789abcdef";
+  uint8_t d[20];
+  hmac_sha1_of(key, data, d);
+  char *out = avant_str_alloc(40);
+  for (int i = 0; i < 20; i++) {
+    out[2 * i] = HEX[d[i] >> 4];
+    out[2 * i + 1] = HEX[d[i] & 15];
+  }
+  out[40] = 0;
+  avant_str_tag(out);
+  crypto_wipe(d, sizeof(d));
   return out;
 }
 
