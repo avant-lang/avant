@@ -365,7 +365,16 @@ void *avant_ssl_tcp_connect(const char *host, int32_t port, int32_t timeout_ms) 
   return (void *)c;
 }
 
-int32_t avant_ssl_starttls(void *conn_ptr, const char *host, int32_t insecure, const char *ca_file) {
+static int ssl_no_passwd_cb(char *buf, int size, int rwflag, void *userdata) {
+  (void)buf;
+  (void)size;
+  (void)rwflag;
+  (void)userdata;
+  return 0;
+}
+
+int32_t avant_ssl_starttls_ex(void *conn_ptr, const char *host, int32_t insecure, const char *ca_file,
+                              const char *client_cert, const char *client_key) {
   AvantTlsConn *c = (AvantTlsConn *)conn_ptr;
   g_ssl_err[0] = 0;
   if (!c || c->fd < 0) {
@@ -375,8 +384,14 @@ int32_t avant_ssl_starttls(void *conn_ptr, const char *host, int32_t insecure, c
   if (c->is_tls) {
     return 0;
   }
-  if (ssl_has_nul(host) || ssl_has_nul(ca_file)) {
-    set_err("invalid NUL byte in TLS host or CA path");
+  if (ssl_has_nul(host) || ssl_has_nul(ca_file) || ssl_has_nul(client_cert) || ssl_has_nul(client_key)) {
+    set_err("invalid NUL byte in TLS host, CA, or client certificate path");
+    return -1;
+  }
+  int has_ccert = client_cert && client_cert[0];
+  int has_ckey = client_key && client_key[0];
+  if (has_ccert != has_ckey) {
+    set_err("client_cert and client_key must both be set or both be empty");
     return -1;
   }
   ERR_clear_error();
@@ -391,6 +406,24 @@ int32_t avant_ssl_starttls(void *conn_ptr, const char *host, int32_t insecure, c
     return -1;
   }
   SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION);
+  SSL_CTX_set_default_passwd_cb(ctx, ssl_no_passwd_cb);
+  if (has_ccert) {
+    if (SSL_CTX_use_certificate_chain_file(ctx, client_cert) != 1) {
+      set_err_openssl("failed to load client certificate");
+      SSL_CTX_free(ctx);
+      return -1;
+    }
+    if (SSL_CTX_use_PrivateKey_file(ctx, client_key, SSL_FILETYPE_PEM) != 1) {
+      set_err_openssl("failed to load client private key");
+      SSL_CTX_free(ctx);
+      return -1;
+    }
+    if (SSL_CTX_check_private_key(ctx) != 1) {
+      set_err_openssl("client certificate and private key do not match");
+      SSL_CTX_free(ctx);
+      return -1;
+    }
+  }
   if (!insecure) {
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
     if (ca_file && ca_file[0]) {
@@ -469,11 +502,16 @@ int32_t avant_ssl_starttls(void *conn_ptr, const char *host, int32_t insecure, c
   return 0;
 }
 
-void *avant_ssl_listen(const char *host, int32_t port, const char *cert_path, const char *key_path) {
+int32_t avant_ssl_starttls(void *conn_ptr, const char *host, int32_t insecure, const char *ca_file) {
+  return avant_ssl_starttls_ex(conn_ptr, host, insecure, ca_file, NULL, NULL);
+}
+
+void *avant_ssl_listen_ex(const char *host, int32_t port, const char *cert_path, const char *key_path,
+                          const char *client_ca) {
   ignore_sigpipe();
   g_ssl_err[0] = 0;
   if (!cert_path || !cert_path[0] || !key_path || !key_path[0] ||
-      ssl_has_nul(host) || ssl_has_nul(cert_path) || ssl_has_nul(key_path) ||
+      ssl_has_nul(host) || ssl_has_nul(cert_path) || ssl_has_nul(key_path) || ssl_has_nul(client_ca) ||
       port < 0 || port > 65535) {
     set_err("invalid listen arguments");
     return NULL;
@@ -490,6 +528,7 @@ void *avant_ssl_listen(const char *host, int32_t port, const char *cert_path, co
     return NULL;
   }
   SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION);
+  SSL_CTX_set_default_passwd_cb(ctx, ssl_no_passwd_cb);
   if (SSL_CTX_use_certificate_chain_file(ctx, cert_path) != 1) {
     set_err_openssl("failed to load certificate");
     SSL_CTX_free(ctx);
@@ -504,6 +543,21 @@ void *avant_ssl_listen(const char *host, int32_t port, const char *cert_path, co
     set_err_openssl("certificate and private key do not match");
     SSL_CTX_free(ctx);
     return NULL;
+  }
+  if (client_ca && client_ca[0]) {
+    if (SSL_CTX_load_verify_locations(ctx, client_ca, NULL) != 1) {
+      set_err_openssl("failed to load client CA file");
+      SSL_CTX_free(ctx);
+      return NULL;
+    }
+    STACK_OF(X509_NAME) *ca_names = SSL_load_client_CA_file(client_ca);
+    if (!ca_names) {
+      set_err_openssl("failed to load client CA list");
+      SSL_CTX_free(ctx);
+      return NULL;
+    }
+    SSL_CTX_set_client_CA_list(ctx, ca_names);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
   }
   struct addrinfo hints, *res = NULL, *rp;
   memset(&hints, 0, sizeof(hints));
@@ -563,6 +617,10 @@ void *avant_ssl_listen(const char *host, int32_t port, const char *cert_path, co
   l->port = actual_port;
   l->ctx = ctx;
   return (void *)l;
+}
+
+void *avant_ssl_listen(const char *host, int32_t port, const char *cert_path, const char *key_path) {
+  return avant_ssl_listen_ex(host, port, cert_path, key_path, NULL);
 }
 
 int32_t avant_ssl_listener_port(void *listener_ptr) {

@@ -276,10 +276,11 @@ if [ ! -f "$sq_obj" ] || [ "$sq/sqlite3.c" -nt "$sq_obj" ]; then
 fi
 par "$cc" -c $cflags -I"$sq" -o "$out/avant_sqlite_own.o" "$root/avant_sqlite.c"
 
-# OpenSSL TLS runtime for std.tls: linked on demand with -lssl -lcrypto only
-# when a program imports std.tls.
+# OpenSSL TLS & crypto runtimes: linked on demand with -lssl/-lcrypto only
+# when a program imports std.tls or std.crypto.
 if [ -f /usr/include/openssl/ssl.h ]; then
   par "$cc" -c $cflags -o "$out/avant_ssl.o" "$root/avant_ssl.c"
+  par "$cc" -c $cflags -o "$out/avant_crypto.o" "$root/avant_crypto.c"
 fi
 
 # PCRE2, vendored at the pin in third_party/pcre2/PIN: the 8-bit

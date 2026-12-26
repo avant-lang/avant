@@ -331,16 +331,16 @@ fn test_coverage(c: Checks) {
     fproj = "${scratch()}/coverage-${stamp}-fproj"
     _ = fs.make_dir("${fproj}/tests")
     _ = fs.write("${fproj}/avant.toml", "[package]\nname = \"fproj\"\nversion = \"0.1.0\"\n\n[coverage]\ninclude = [\".\"]\nexclude = [\"tests\"]\n")
-    _ = fs.write("${fproj}/impl.av", "pub struct MyErr: Error {\n  pub msg: String\n  pub fn message: String { self.msg }\n}\n\npub fn double(x: Int): Int {\n  x + x\n}\n")
-    _ = fs.write("${fproj}/facade.av", "// Re-export facade only\npub import impl {\n  MyErr,\n  double,\n}\n")
-    _ = fs.write("${fproj}/tests/test_f.av", "import facade { MyErr, double }\nimport std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check_eq(double(21), 42, \"double\")\n  t.check_eq((MyErr { msg: \"ok\" }).message(), \"ok\", \"err\")\n  t.finish()\n}\n")
+    _ = fs.write("${fproj}/impl.av", "pub struct MyErr: Error {\n  pub msg: String\n  pub fn message: String { self.msg }\n}\n\npub enum Shape {\n  circle(Int)\n  square(Int)\n}\n\npub fn double(x: Int): Int {\n  x + x\n}\n\npub fn union_len(v: String | Int): Int {\n  switch v {\n    case s: String { s.size }\n    case n: Int { n }\n  }\n}\n\npub fn opt_len(v: String?): Int {\n  switch v {\n    case s: String { s.size }\n    case nil { 0 }\n  }\n}\n\npub fn shape_val(s: Shape): Int {\n  switch s {\n    case circle(r) { r }\n    case square(w) { w }\n  }\n}\n")
+    _ = fs.write("${fproj}/facade.av", "// Re-export facade only\npub import impl {\n  MyErr,\n  Shape,\n  double,\n  union_len,\n  opt_len,\n  shape_val,\n}\n")
+    _ = fs.write("${fproj}/tests/test_f.av", "import facade { MyErr, Shape, double, union_len, opt_len, shape_val }\nimport std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check_eq(double(21), 42, \"double\")\n  t.check_eq((MyErr { msg: \"ok\" }).message(), \"ok\", \"err\")\n  t.check_eq(union_len(\"abc\"), 3, \"union string\")\n  t.check_eq(union_len(7), 7, \"union int\")\n  t.check_eq(opt_len(\"hi\"), 2, \"opt string\")\n  t.check_eq(opt_len(nil), 0, \"opt nil\")\n  t.check_eq(shape_val(Shape.circle(5)), 5, \"adt circle\")\n  t.check_eq(shape_val(Shape.square(9)), 9, \"adt square\")\n  t.finish()\n}\n")
     flog = "${scratch()}/coverage-${stamp}-fcov.log"
     fsh = "${scratch()}/coverage-${stamp}-fcov.sh"
     _ = fs.write(fsh, "#!/bin/sh\ncd ${fproj}\nexport AVANT_ROOT='${repo}'\n${abs_compiler} test --coverage > ${flog} 2>&1\n")
     chmod_x(fsh)
     _ = process.run("/bin/sh", [fsh])
     if fout = fs.read(flog) {
-      c.expect(fout.contains("All files") && fout.contains("|   100 |     - |   100 |   100 |"), "facade-only file and Error struct reach 100% Stmts/Funcs/Lines: ${fout}")
+      c.expect(fout.contains("All files") && fout.contains("|   100 |   100 |   100 |   100 |"), "facade-only file, Error struct, and exhaustive union switch reach 100% across all metrics: ${fout}")
       c.expect(fout.contains("facade.av") && !fout.contains("|     0 |"), "facade-only file shows - rather than 0%: ${fout}")
     } else {
       c.expect(false, "facade coverage log readable")
