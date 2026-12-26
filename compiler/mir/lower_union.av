@@ -464,16 +464,27 @@ pub fn (lw: MirLower) lower_union_switch(e: Expr, cv: MOperand, uty: Ty, rty: In
       entry[k4] = arms[entry_arm[k4]]
     }
   }
-  other = if e.has_else || lw.lw_cov.on { b.block() } else { -1 }
+  exhaustive = entry_arm.size > 0
+  for ea in entry_arm {
+    if ea < 0 {
+      exhaustive = false
+      break
+    }
+  }
+  need_other = e.has_else || (lw.lw_cov.on && !exhaustive)
+  other = if need_other { b.block() } else { -1 }
   join = b.block()
   // The default: the else, or (without one) the last arm's member.
   dflt = other
   dmember = -1
-  if !e.has_else && !lw.lw_cov.on {
+  if !need_other && e.cases.size > 0 {
     last = e.cases[e.cases.size - 1].labels
     if last.size > 0 {
-      dmember = last[last.size - 1].int_val
-      dflt = entry[dmember]
+      cand = last[last.size - 1].int_val
+      if cand >= 0 && cand < entry.size {
+        dmember = cand
+        dflt = entry[dmember]
+      }
     }
   }
   if dflt < 0 {
@@ -545,7 +556,7 @@ pub fn (lw: MirLower) lower_union_switch(e: Expr, cv: MOperand, uty: Ty, rty: In
     lw.restore_scoped(save)
     lw.lw_cl.box_ready = ready
   }
-  if e.has_else || lw.lw_cov.on {
+  if need_other {
     b.at(other)
     lw.cov_branch(e.loc)
     lw.lower_arm(e.else_body, dest, e)
@@ -672,15 +683,26 @@ pub fn (lw: MirLower) lower_adt_switch(e: Expr, cv: MOperand, aty: Ty, rty: Int)
       entry[k4] = arms[entry_arm[k4]]
     }
   }
-  other = if e.has_else || lw.lw_cov.on { b.block() } else { -1 }
+  exhaustive = entry_arm.size > 0
+  for ea in entry_arm {
+    if ea < 0 {
+      exhaustive = false
+      break
+    }
+  }
+  need_other = e.has_else || (lw.lw_cov.on && !exhaustive)
+  other = if need_other { b.block() } else { -1 }
   join = b.block()
   dflt = other
   dmember = -1
-  if !e.has_else && !lw.lw_cov.on {
+  if !need_other && e.cases.size > 0 {
     last = e.cases[e.cases.size - 1].labels
     if last.size > 0 {
-      dmember = last[last.size - 1].int_val
-      dflt = entry[dmember]
+      cand = last[last.size - 1].int_val
+      if cand >= 0 && cand < entry.size {
+        dmember = cand
+        dflt = entry[dmember]
+      }
     }
   }
   if dflt < 0 {
@@ -751,7 +773,7 @@ pub fn (lw: MirLower) lower_adt_switch(e: Expr, cv: MOperand, aty: Ty, rty: Int)
     lw.restore_scoped(save)
     lw.lw_cl.box_ready = ready
   }
-  if e.has_else || lw.lw_cov.on {
+  if need_other {
     b.at(other)
     lw.cov_branch(e.loc)
     lw.lower_arm(e.else_body, dest, e)
