@@ -974,7 +974,7 @@ def rebuild(pdir, unit, patch, quiet=False):
                 linked.append(d)
 
     def mp(x):
-        return rt + x[len(tr):] if x == tr or x.startswith(tr + "/") else x
+        return x.replace(tr, rt) if tr in x else x
     dirty = {os.path.join(tr, unit)}
     written = set()
     blog = os.path.join(pdir, "build.log")
