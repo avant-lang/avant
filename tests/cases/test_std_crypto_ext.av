@@ -114,6 +114,8 @@ fn main: Int {
 
     t.check(switch crypto.aes_256_cbc_encrypt("short".bytes, iv, pt) { case crypto.CryptoError { true } else { false } }, "cbc bad key")
     t.check(switch crypto.aes_256_cbc_encrypt(key, "short".bytes, pt) { case crypto.CryptoError { true } else { false } }, "cbc bad iv")
+    t.check(switch crypto.aes_256_cbc_decrypt("short".bytes, iv, ct) { case crypto.CryptoError { true } else { false } }, "cbc dec bad key")
+    t.check(switch crypto.aes_256_cbc_decrypt(key, "short".bytes, ct) { case crypto.CryptoError { true } else { false } }, "cbc dec bad iv")
     t.check(switch crypto.aes_256_cbc_decrypt(key, iv, "".bytes) { case crypto.CryptoError { true } else { false } }, "cbc empty ct")
     t.check(switch crypto.aes_256_cbc_decrypt(key, iv, "12345".bytes) { case crypto.CryptoError { true } else { false } }, "cbc unaligned ct")
     bad_ct = hex_bytes("00000000000000000000000000000000")
@@ -156,6 +158,8 @@ fn main: Int {
     t.check(switch crypto.aes_256_gcm_decrypt(key, nonce, "short".bytes, aad) { case crypto.CryptoError { true } else { false } }, "gcm short ct rejected")
     t.check(switch crypto.aes_256_gcm_encrypt("short".bytes, nonce, pt) { case crypto.CryptoError { true } else { false } }, "gcm bad key")
     t.check(switch crypto.aes_256_gcm_encrypt(key, "short".bytes, pt) { case crypto.CryptoError { true } else { false } }, "gcm bad nonce")
+    t.check(switch crypto.aes_256_gcm_decrypt("short".bytes, nonce, ct) { case crypto.CryptoError { true } else { false } }, "gcm dec bad key")
+    t.check(switch crypto.aes_256_gcm_decrypt(key, "short".bytes, ct) { case crypto.CryptoError { true } else { false } }, "gcm dec bad nonce")
     nil
   })
 
@@ -176,6 +180,16 @@ fn main: Int {
     spki_extra.push_bytes(spki)
     spki_extra.push_byte(0x00)
     t.check(!crypto.ecdsa_p256_verify_spki(spki_extra.to_bytes(), "sample".bytes, sig), "trailing SPKI byte rejected")
+
+    // Non-canonical BER SPKI (long-form 0x81 0x59 length instead of 0x59) must be rejected
+    ber_spki = Buf.new(spki.size + 1)
+    ber_spki.push_byte(0x30)
+    ber_spki.push_byte(0x81)
+    ber_spki.push_byte(spki[1])
+    for i in 2..spki.size {
+      ber_spki.push_byte(spki[i])
+    }
+    t.check(!crypto.ecdsa_p256_verify_spki(ber_spki.to_bytes(), "sample".bytes, sig), "non-canonical BER SPKI rejected")
 
     sig_extra = Buf.new(sig.size + 1)
     sig_extra.push_bytes(sig)
@@ -209,6 +223,10 @@ fn main: Int {
     t.check(crypto.bcrypt_verify("correct-horse-battery-staple", h), "bcrypt verify match")
     t.check(!crypto.bcrypt_verify("wrong-password", h), "bcrypt verify mismatch")
     t.check(!crypto.bcrypt_verify("correct-horse-battery-staple", "not-a-hash"), "bcrypt malformed hash")
+    t.check(!crypto.bcrypt_verify("a", "$2x$06$m0CrhHm10qJ3lXRY.5zDGO3rS2KdeeWLuGmsfGlMfOxih58VYVfxe"), "bcrypt unsupported $2x$ rejected")
+    t.check(!crypto.bcrypt_verify("a", "$2b$03$m0CrhHm10qJ3lXRY.5zDGO3rS2KdeeWLuGmsfGlMfOxih58VYVfxe"), "bcrypt cost 03 rejected")
+    t.check(!crypto.bcrypt_verify("a", "$2b$32$m0CrhHm10qJ3lXRY.5zDGO3rS2KdeeWLuGmsfGlMfOxih58VYVfxe"), "bcrypt cost 32 rejected")
+    t.check(!crypto.bcrypt_verify("a", "$2b$06$!@#$%^&*()!@#$%^&*()!@3rS2KdeeWLuGmsfGlMfOxih58VYVfxe"), "bcrypt bad base64 salt rejected")
 
     t.check(switch crypto.bcrypt_hash("pw", cost: 3) { case crypto.CryptoError { true } else { false } }, "bcrypt cost < 4")
     t.check(switch crypto.bcrypt_hash("pw", cost: 32) { case crypto.CryptoError { true } else { false } }, "bcrypt cost > 31")
@@ -345,6 +363,9 @@ fn main: Int {
 
     half = tls.connect("127.0.0.1", port, ca_file: "${dir}/ca.pem", client_cert: "${dir}/cli.pem")
     t.check(switch half { case tls.TlsError { true } else { false } }, "half-specified client_cert rejected")
+
+    bad_ca = tls.listen(0, "${dir}/srv.pem", "${dir}/srv.key", host: "127.0.0.1", client_ca: "${dir}/nonexistent.pem")
+    t.check(switch bad_ca { case tls.TlsError { true } else { false } }, "invalid client_ca file rejected")
     nil
   })
 

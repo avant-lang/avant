@@ -503,7 +503,7 @@ int32_t avant_ssl_starttls_ex(void *conn_ptr, const char *host, int32_t insecure
 }
 
 int32_t avant_ssl_starttls(void *conn_ptr, const char *host, int32_t insecure, const char *ca_file) {
-  return avant_ssl_starttls_ex(conn_ptr, host, insecure, ca_file, "", "");
+  return avant_ssl_starttls_ex(conn_ptr, host, insecure, ca_file, NULL, NULL);
 }
 
 void *avant_ssl_listen_ex(const char *host, int32_t port, const char *cert_path, const char *key_path,
@@ -620,7 +620,7 @@ void *avant_ssl_listen_ex(const char *host, int32_t port, const char *cert_path,
 }
 
 void *avant_ssl_listen(const char *host, int32_t port, const char *cert_path, const char *key_path) {
-  return avant_ssl_listen_ex(host, port, cert_path, key_path, "");
+  return avant_ssl_listen_ex(host, port, cert_path, key_path, NULL);
 }
 
 int32_t avant_ssl_listener_port(void *listener_ptr) {

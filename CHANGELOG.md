@@ -1,5 +1,21 @@
 # Avant Language changelog
 
+## 0.87.0 - 2026-12-26
+
+### Added
+
+* **Extended cryptography (`std.digest`, `std.crypto`, `runtime/avant_crypto.c`, `runtime/avant_digest.c`):**
+  * `digest.sha1` / `digest.sha1_hex` and `crypto.hmac_sha1` / `crypto.hmac_sha1_hex` with runtime-dispatched x86-64 SHA-NI acceleration (2,245.6 MB/s on 1 MiB SHA-1, 4.72M ops/s on 8-byte HMAC-SHA1) and portable scalar fallback (`AVANT_DIGEST_PORTABLE=1`).
+  * `crypto.aes_256_cbc_encrypt` / `aes_256_cbc_decrypt` and `crypto.aes_256_gcm_encrypt` / `aes_256_gcm_decrypt` backed by OpenSSL 3 EVP (pre-fetched ciphers, per-thread `EVP_CIPHER_CTX` pooling with LIFO `atexit` cleanup, zero-copy `AVANT_GC_SCOPE` output, and `explicit_bzero` secret wiping).
+  * `crypto.ecdsa_p256_verify_spki` enforcing P-256 (`prime256v1`) and strict canonical DER round-trip verification on both SPKI public keys and ECDSA signatures.
+  * `crypto.bcrypt_hash` / `crypto.bcrypt_verify` (`$2a$`, `$2b$`, `$2y$`, OpenBSD `crypt_blowfish` L1-resident layout, 72-byte / NUL truncation, constant-time verification, GC-safe native execution).
+* **mTLS client certificates & server client-CA enforcement (`std.tls`, `runtime/avant_ssl.c`):** optional `client_cert:` / `client_key:` on `tls.connect` and `Conn.starttls`, optional `client_ca:` on `tls.listen` (populating `SSL_CTX_set_client_CA_list` and enforcing `SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT`), plus a non-blocking PEM password callback.
+* **System hostname (`std.net`, `runtime/avant_net.c`):** added `net.hostname()` wrapping POSIX `gethostname` with `"localhost"` fallback.
+
+### Changed
+
+* Linker flag emission (`compiler/pipeline.av`): `std.crypto` links `avant_crypto.o` and `-lcrypto` on demand; `-lssl` is always emitted before `-lcrypto` and deduplicated.
+
 ## 0.86.1 - 2026-12-25
 
 ### Fixed

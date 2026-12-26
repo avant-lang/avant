@@ -431,6 +431,16 @@ uint8_t avant_crypto_ecdsa_p256_verify_spki(const char *pub_der, const char *msg
     ERR_clear_error();
     return 0;
   }
+  /* Reject non-canonical BER encodings of the SubjectPublicKeyInfo key. */
+  unsigned char *pk_reenc = NULL;
+  int pk_reenc_len = i2d_PUBKEY(pkey, &pk_reenc);
+  if (pk_reenc_len != (int)pk_len || !pk_reenc || memcmp(pk_reenc, pk_bytes, pk_len) != 0) {
+    OPENSSL_free(pk_reenc);
+    EVP_PKEY_free(pkey);
+    ERR_clear_error();
+    return 0;
+  }
+  OPENSSL_free(pk_reenc);
   /* Reject non-canonical BER or trailing bytes in the ECDSA signature. */
   const unsigned char *sp = sig_bytes;
   ECDSA_SIG *ecsig = d2i_ECDSA_SIG(NULL, &sp, (long)sig_len);
