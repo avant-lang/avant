@@ -349,6 +349,39 @@ else
   fail compile-http "exit status $?"
 fi
 
+if [ -f "$inst/runtime/build/avant_crypto.o" ] && [ -f "$inst/runtime/build/avant_ssl.o" ]; then
+  if [ -f /usr/include/openssl/ssl.h ] || [ "${SMOKE_REQUIRE_TLS:-0}" = 1 ]; then
+    src crypto_tls.av <<'EOF'
+import std.crypto
+import std.digest
+import std.net
+import std.tls
+
+fn main {
+  puts(digest.sha1_hex("abc".bytes))
+  puts(crypto.hmac_sha1_hex("key".bytes, "The quick brown fox jumps over the lazy dog".bytes))
+  k = "01234567890123456789012345678901".bytes
+  n = "012345678901".bytes
+  if ct = crypto.aes_256_gcm_encrypt(k, n, "ok".bytes) {
+    if pt = crypto.aes_256_gcm_decrypt(k, n, ct) {
+      puts(String.from_utf8(pt) ?? "")
+    }
+  }
+  puts(net.hostname().size > 0)
+  _ = tls.connect("127.0.0.1", 1, timeout_ms: 1)
+  puts("tls-linked")
+}
+EOF
+    expect std-crypto-tls "a9993e364706816aba3e25717850c26c9cd0d89d
+de7c9b85b8b78aa6bc8a7a36f70a90701c9db4d9
+ok
+true
+tls-linked" "$avant" run crypto_tls.av
+  else
+    echo "skip std-crypto-tls (no OpenSSL dev headers on this host)"
+  fi
+fi
+
 mkdir -p "$work/proj/tests"
 src avant.toml <<'EOF'
 [package]

@@ -455,9 +455,15 @@ int32_t avant_ssl_starttls_ex(void *conn_ptr, const char *host, int32_t insecure
     return -1;
   }
   if (host && host[0]) {
-    struct in_addr v4;
-    struct in6_addr v6;
-    int is_ip = (inet_pton(AF_INET, host, &v4) == 1) || (inet_pton(AF_INET6, host, &v6) == 1);
+    /* Use OpenSSL's a2i_IPADDRESS instead of glibc inet_pton so fortified builds
+     * on newer glibc do not emit __inet_pton_chk@GLIBC_2.41 into avant_ssl.o. */
+    ASN1_OCTET_STRING *ip = a2i_IPADDRESS(host);
+    int is_ip = ip != NULL;
+    if (ip) {
+      ASN1_OCTET_STRING_free(ip);
+    } else {
+      ERR_clear_error();
+    }
     if (!is_ip) {
       if (SSL_set_tlsext_host_name(ssl, host) != 1) {
         set_err_openssl("SSL_set_tlsext_host_name failed");

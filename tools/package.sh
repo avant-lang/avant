@@ -141,6 +141,17 @@ import std.regex
 import std.zlib
 import std.base64
 import std.http
+import std.digest
+import std.net
+import std.sqlite
+EOF_AV
+if [ -f "$dir/runtime/build/avant_crypto.o" ] && [ -f "$dir/runtime/build/avant_ssl.o" ]; then
+  cat >> "$floor_dir/all.av" <<'EOF_AV'
+import std.crypto
+import std.tls
+EOF_AV
+fi
+cat >> "$floor_dir/all.av" <<'EOF_AV'
 
 fn main {
   if doc = json.Json.parse("{\"n\": 1}") {
@@ -157,6 +168,11 @@ fn main {
     puts(back.size)
   }
   puts("a".bytes.to_base64())
+  puts(digest.sha1_hex("a".bytes))
+  puts(net.hostname().size)
+  if db = sqlite.open(":memory:") {
+    _ = db.close()
+  }
   if server = http.listen(0) {
     server.close()
   }
@@ -164,6 +180,19 @@ fn main {
     1
   }
   puts(h.join() ?? -1)
+EOF_AV
+if [ -f "$dir/runtime/build/avant_crypto.o" ] && [ -f "$dir/runtime/build/avant_ssl.o" ]; then
+  cat >> "$floor_dir/all.av" <<'EOF_AV'
+  puts(crypto.hmac_sha1_hex("k".bytes, "v".bytes))
+  if ct = crypto.aes_256_gcm_encrypt("01234567890123456789012345678901".bytes, "012345678901".bytes, "hi".bytes) {
+    puts(ct.size)
+  }
+  if net.hostname().size == 0 {
+    _ = tls.connect("127.0.0.1", 1, timeout_ms: 1)
+  }
+EOF_AV
+fi
+cat >> "$floor_dir/all.av" <<'EOF_AV'
 }
 EOF_AV
 ( cd "$floor_dir" && env -i HOME="$floor_dir" PATH=/usr/bin:/bin TMPDIR="$floor_dir" \
