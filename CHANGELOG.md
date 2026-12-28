@@ -1,5 +1,12 @@
 # Avant Language changelog
 
+## 0.87.1 - 2026-12-28
+
+### Fixed
+
+* **Ubuntu 24.04 / glibc <= 2.38 portability for `std.tls` (`runtime/avant_ssl.c`):** replaced `inet_pton()` with OpenSSL's `a2i_IPADDRESS()` so fortified release builds on newer glibc do not emit `__inet_pton_chk@GLIBC_2.41` into `avant_ssl.o`.
+* **Release glibc-floor & smoke-test coverage (`tools/package.sh`, `tools/smoke.sh`):** added `std.tls`, `std.crypto`, `std.digest`, `std.net`, and `std.sqlite` to the release glibc-floor & ISA check program (`tools/package.sh`) and added a `std.tls` + `std.crypto` smoke check (`tools/smoke.sh`) so on-demand runtime objects are always link-tested against the `GLIBC_<=2.38` floor and on `ubuntu-24.04` before publishing.
+
 ## 0.87.0 - 2026-12-26
 
 ### Added
