@@ -2212,43 +2212,6 @@ pub fn decode_component(text: String): String {
   httpc.avant_http_decode_component(text)
 }
 
-// A URL component percent-encoded per RFC 3986 section 2.3: unreserved
-// bytes (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`) stay as they are and
-// every other byte becomes uppercase `%XX`. Inverse of `decode_component`.
-pub fn encode_component(text: String): String {
-  n = text.size
-  i = 0
-  while i < n {
-    b = text[i]
-    unreserved = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 126
-    if !unreserved {
-      break
-    }
-    i += 1
-  }
-  if i == n {
-    return text
-  }
-  hex = "0123456789ABCDEF"
-  out = Buf.new(n + 16)
-  if i > 0 {
-    out.push_str(text[0..i])
-  }
-  while i < n {
-    b = text[i]
-    unreserved = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 126
-    if unreserved {
-      out.push_byte(b)
-    } else {
-      out.push_byte(37)
-      out.push_byte(hex[(b >> 4) & 15])
-      out.push_byte(hex[b & 15])
-    }
-    i += 1
-  }
-  out.to_s()
-}
-
 // `headers` on every client call: a Hash of names to values, sent in
 // its order (a header that must repeat is one line with a comma list,
 // RFC 9110 5.3; `request` also takes an Array(Header) for a line that
@@ -2355,4 +2318,41 @@ fn request_lines(method: String, url: String, body: String | Bytes, headers: Arr
     cur_url = next_url
   }
   HttpError.new("too many redirects")
+}
+
+// A URL component percent-encoded per RFC 3986 section 2.3: unreserved
+// bytes (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`) stay as they are and
+// every other byte becomes uppercase `%XX`. Inverse of `decode_component`.
+pub fn encode_component(text: String): String {
+  n = text.size
+  i = 0
+  while i < n {
+    b = text[i]
+    unreserved = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 126
+    if !unreserved {
+      break
+    }
+    i += 1
+  }
+  if i == n {
+    return text
+  }
+  hex = "0123456789ABCDEF"
+  out = Buf.new(n + 16)
+  if i > 0 {
+    out.push_str(text[0..i])
+  }
+  while i < n {
+    b = text[i]
+    unreserved = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 126
+    if unreserved {
+      out.push_byte(b)
+    } else {
+      out.push_byte(37)
+      out.push_byte(hex[(b >> 4) & 15])
+      out.push_byte(hex[b & 15])
+    }
+    i += 1
+  }
+  out.to_s()
 }

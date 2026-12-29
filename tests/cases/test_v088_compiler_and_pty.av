@@ -1,0 +1,137 @@
+import std.fs
+import std.process
+import std.testing
+
+const embedded_bin = embed_bytes("../fixtures/embed/sample.bin")
+
+fn compiler_bin: String {
+  if c = process.env("AVANT_COMPILER") {
+    if c.size > 0 {
+      return c
+    }
+  }
+  "bin/avant-c-llvm"
+}
+
+fn check_compile_fails(t: testing.Test, label: String, src: String, needle: String) {
+  tmp = fs.temp_file("avant-embed-err-") else err {
+    t.fail("${label}: temp_file failed: ${err}")
+    return
+  }
+  src_path = "${tmp}.av"
+  _ = fs.delete(tmp)
+  _ = fs.write(src_path, src)
+  defer { _ = fs.delete(src_path) }
+  out_bin = "${tmp}.bin"
+  defer { _ = fs.delete(out_bin) }
+  res = process.output(compiler_bin(), ["compile", src_path, out_bin]) else err {
+    t.fail("${label}: failed to invoke compiler: ${err}")
+    return
+  }
+  t.check(res.status != 0, "${label}: expected compile error, got exit 0")
+  combined = "${res.stdout}\n${res.stderr}"
+  t.check(combined.contains(needle), "${label}: expected '${needle}' in:\n${combined}")
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  // ---- 1. Float64.round_even() across --cpu=baseline, v2, v3 ----
+  if tmp = fs.temp_file("avant-re-") {
+    src_path = "${tmp}.av"
+    _ = fs.delete(tmp)
+    _ = fs.write(src_path, "fn main: Int {\n  a = 2.5.round_even()\n  b = 3.5.round_even()\n  if a == 2.0 && b == 4.0 { return 0 }\n  1\n}\n")
+    defer { _ = fs.delete(src_path) }
+    for lvl in ["baseline", "v2", "v3"] {
+      out_bin = "${tmp}.${lvl}"
+      defer { _ = fs.delete(out_bin) }
+      cres = process.output(compiler_bin(), ["compile", src_path, out_bin, "--cpu=${lvl}"]) else err {
+        t.fail("round_even --cpu=${lvl} compile invoke failed: ${err}")
+        continue
+      }
+      t.check_eq(cres.status, 0, "round_even compiles under --cpu=${lvl}: ${cres.stderr}")
+      if cres.status == 0 {
+        rres = process.run(out_bin, []) else err {
+          t.fail("round_even --cpu=${lvl} run failed: ${err}")
+          continue
+        }
+        t.check_eq(rres, 0, "round_even runs cleanly under --cpu=${lvl}")
+      }
+    }
+  }
+
+  // ---- 2. std.io.read_password() (pipe, PTY, SIGINT, SIG_IGN SIGHUP, >64B) ----
+  if tmp = fs.temp_file("avant-pw-") {
+    src_path = "${tmp}.av"
+    out_bin = "${tmp}.bin"
+    _ = fs.delete(tmp)
+    pw_src = "import std.io\nfn main: Int {\n  res = io.read_password(\"Prompt: \")\n  switch res {\n    case s: String { puts(\"GOT:\" + s) }\n    case nil { puts(\"EOF\") }\n    case IoError {\n      puts(\"ERR\")\n      return 1\n    }\n  }\n  0\n}\n"
+    _ = fs.write(src_path, pw_src)
+    defer { _ = fs.delete(src_path) }
+    defer { _ = fs.delete(out_bin) }
+    cres = process.output(compiler_bin(), ["compile", src_path, out_bin]) else err {
+      t.fail("read_password helper compile invoke failed: ${err}")
+      return t.finish()
+    }
+    t.check_eq(cres.status, 0, "read_password helper compiled: ${cres.stderr}")
+    if cres.status == 0 {
+      r1 = process.output(out_bin, [], input: "s3cr3t!\n") else _ { panic("run r1") }
+      t.check_eq(r1.status, 0, "read_password pipe status")
+      t.check_eq(r1.stdout, "GOT:s3cr3t!\n", "read_password pipe value")
+      t.check_eq(r1.stderr, "", "read_password pipe suppresses prompt")
+
+      r2 = process.output(out_bin, [], input: "crlf-pw\r\n") else _ { panic("run r2") }
+      t.check_eq(r2.stdout, "GOT:crlf-pw\n", "read_password strips crlf")
+
+      r3 = process.output(out_bin, [], input: "") else _ { panic("run r3") }
+      t.check_eq(r3.stdout, "EOF\n", "read_password EOF returns nil")
+
+      wait_prompt = "def wait_prompt(f):\n  buf = b''\n  while not buf.endswith(b'Prompt: '):\n    assert select.select([f], [], [], 5.0)[0], f'timeout waiting for prompt: {buf!r}'\n    ch = os.read(f.fileno(), 1)\n    assert ch, f'eof waiting for prompt: {buf!r}'\n    buf += ch\n  return buf\n"
+
+      py_script = "import os, pty, select, subprocess\n${wait_prompt}m, s = pty.openpty()\np = subprocess.Popen([\"${out_bin}\"], stdin=s, stdout=subprocess.PIPE, stderr=subprocess.PIPE)\nos.close(s)\np0 = wait_prompt(p.stderr)\nos.write(m, b\"tty-secret\\n\")\nout, err = p.communicate(timeout=5)\nos.close(m)\nassert p.returncode == 0, p.returncode\nassert out == b\"GOT:tty-secret\\n\", out\nassert p0 + err == b\"Prompt: \\n\", p0 + err\n"
+      r4 = process.output("python3", ["-c", py_script]) else _ { panic("run pty") }
+      t.check_eq(r4.status, 0, "read_password real PTY test: ${r4.stderr}")
+
+      py_sig = "import os, pty, select, signal, subprocess, termios\n${wait_prompt}m, s = pty.openpty()\np = subprocess.Popen([\"${out_bin}\"], stdin=s, stdout=subprocess.PIPE, stderr=subprocess.PIPE)\nos.close(s)\nwait_prompt(p.stderr)\nassert (termios.tcgetattr(m)[3] & termios.ECHO) == 0, 'ECHO was not disabled'\np.send_signal(signal.SIGINT)\np.wait(timeout=5)\nattrs = termios.tcgetattr(m)\nos.close(m)\nassert (attrs[3] & termios.ECHO) != 0, 'ECHO was not restored after SIGINT'\n"
+      r5 = process.output("python3", ["-c", py_sig]) else _ { panic("run pty sigint") }
+      t.check_eq(r5.status, 0, "read_password SIGINT restores PTY ECHO: ${r5.stderr}")
+
+      py_ign = "import os, pty, select, signal, subprocess\n${wait_prompt}m, s = pty.openpty()\np = subprocess.Popen([\"${out_bin}\"], stdin=s, stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))\nos.close(s)\nwait_prompt(p.stderr)\np.send_signal(signal.SIGHUP)\nos.write(m, b\"after-hup\\n\")\nout, err = p.communicate(timeout=5)\nos.close(m)\nassert p.returncode == 0, p.returncode\nassert out == b\"GOT:after-hup\\n\", out\n"
+      r7 = process.output("python3", ["-c", py_ign]) else _ { panic("run pty sighup ign") }
+      t.check_eq(r7.status, 0, "read_password preserves SIG_IGN SIGHUP: ${r7.stderr}")
+
+      long_pw = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      r6 = process.output(out_bin, [], input: "${long_pw}\n") else _ { panic("run long pw") }
+      t.check_eq(r6.stdout, "GOT:${long_pw}\n", "read_password long input > 64 bytes")
+    }
+  }
+
+  // ---- 3. Compile-time embed_bytes / embed_string diagnostics & IR ----
+  check_compile_fails(t, "embed_bytes wrong arity", "fn main: Int {\n  _ = embed_bytes()\n  0\n}\n", "takes one String literal path")
+  check_compile_fails(t, "embed_string non-literal", "fn main: Int {\n  p = \"foo.txt\"\n  _ = embed_string(p)\n  0\n}\n", "requires a String literal path")
+  check_compile_fails(t, "embed_bytes empty path", "fn main: Int {\n  _ = embed_bytes(\"\")\n  0\n}\n", "path cannot be empty")
+  check_compile_fails(t, "embed_bytes nul path", "fn main: Int {\n  _ = embed_bytes(\"a\\0b\")\n  0\n}\n", "cannot contain a NUL byte")
+  check_compile_fails(t, "embed_bytes missing file", "fn main: Int {\n  _ = embed_bytes(\"no_such_file_xyz_999.bin\")\n  0\n}\n", "cannot read")
+  if bad_bin = fs.temp_file("avant-bad-utf8-") {
+    _ = fs.write_bytes(bad_bin, embedded_bin)
+    defer { _ = fs.delete(bad_bin) }
+    check_compile_fails(t, "embed_string invalid utf8", "fn main: Int {\n  _ = embed_string(\"${bad_bin}\")\n  0\n}\n", "not valid UTF-8")
+  }
+  check_compile_fails(t, "embed_bytes /dev/zero", "fn main: Int {\n  _ = embed_bytes(\"/dev/zero\")\n  0\n}\n", "not a regular file")
+  check_compile_fails(t, "embed_string /dev/null", "fn main: Int {\n  _ = embed_string(\"/dev/null\")\n  0\n}\n", "not a regular file")
+
+  if ll_tmp = fs.temp_file("avant-embed-ll-") {
+    ll_out = "${ll_tmp}.ll"
+    _ = fs.delete(ll_tmp)
+    defer { _ = fs.delete(ll_out) }
+    ll_res = process.output(compiler_bin(), ["__emit-ll", "tests/cases/test_std_v088_primitives.av", ll_out]) else _ { panic("emit-ll") }
+    t.check_eq(ll_res.status, 0, "__emit-ll succeeds on embed_bytes")
+    if ll_txt = fs.read(ll_out) {
+      t.check(ll_txt.contains("\\00\\01\\7F\\80\\FF\\00A\\00"), "embed_bytes emits single constant with embedded NUL bytes")
+    } else _ {
+      t.fail("could not read emitted .ll")
+    }
+  }
+
+  t.finish()
+}
