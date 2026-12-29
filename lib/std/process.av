@@ -21,6 +21,10 @@ lib process_sys {
   fun avant_sys_cwd: String?
   fun avant_sys_pid: Int
   fun avant_sys_env_unset(name: String): Int
+  fun avant_sys_spawn_stdout(path: String, args: Array(String)): Int
+  fun avant_sys_child_pid(handle: Int): Int
+  fun avant_sys_child_read_line(handle: Int): String?
+  fun avant_sys_child_wait(handle: Int): Int
 }
 
 // The program's name, then its arguments.
@@ -112,6 +116,64 @@ pub fn output_into(path: String, args: Array(String), out: Buf, err: Buf, input:
     return ProcessError.new(path, e2, 0, "")
   }
   st
+}
+
+// A running child process whose stdout is read line by line via a pipe.
+// Always call `wait` (or use `scoped`) so the child is reaped cleanly.
+pub class Child {
+  pub path: String
+  pub pid: Int
+  handle: Int
+
+  fn initialize(self.path, self.pid, self.handle) {
+  }
+
+  // The next line from the child's stdout without its newline (nor a \r
+  // before it); nil at EOF.
+  pub fn read_line: String | IoError | Nil {
+    if handle == 0 {
+      return nil
+    }
+    if line = process_sys.avant_sys_child_read_line(handle) {
+      return line
+    }
+    e = process_sys.avant_sys_more_errno()
+    if e != 0 {
+      return IoError.new("read", path, e)
+    }
+    nil
+  }
+
+  // Closes the stdout pipe if still open and waits for the child to exit.
+  // Returns its exit status, or ProcessError if killed by a signal or wait failed.
+  pub fn wait: Int | ProcessError {
+    if handle == 0 {
+      return 0
+    }
+    h = handle
+    self.handle = 0
+    st = process_sys.avant_sys_child_wait(h)
+    if st < 0 {
+      return failure(path, st)
+    }
+    st
+  }
+
+  // Runs body with this child and always waits for it to exit afterward.
+  pub fn scoped(body: fn(Child)): Int | ProcessError {
+    body(self)
+    wait()
+  }
+}
+
+// Starts the program with its stdout connected to a pipe for streaming
+// line-by-line reads; stdin and stderr are inherited from this process.
+pub fn start(path: String, args: Array(String)): Child | ProcessError {
+  h = process_sys.avant_sys_spawn_stdout(path, args)
+  if h == 0 {
+    return ProcessError.new(path, process_sys.avant_sys_more_errno(), 0, "")
+  }
+  Child.new(path, process_sys.avant_sys_child_pid(h), h)
 }
 
 // Why a captured run failed: a signal, or a start (or an output too large

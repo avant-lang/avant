@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -40,6 +41,8 @@ void avant_io_wait_child(int32_t pid);
 int avant_io_start_claim(sigset_t *old);
 void avant_io_start_child(const sigset_t *old);
 void avant_io_start_done(int32_t pid, const sigset_t *old);
+int32_t avant_io_wait_detach(void);
+void avant_io_wait_release(int32_t slot);
 
 static _Thread_local int32_t g_sys_errno;
 static _Thread_local int32_t g_sys_signal;
@@ -193,7 +196,8 @@ void avant_sys_close(avant_int handle) {
 /* ---- File-system basics (dir_exists, dir_make, file_delete, file_size,
  * dir_walk). Each sets avant_sys_more_errno(). */
 
-/* 1: exists and is a directory; 2: exists and is not a directory;
+/* 1: exists and is a directory; 3: exists and is a regular file;
+ * 2: exists and is neither directory nor regular file (FIFO/device/socket);
  * 0: does not exist (ENOENT/ENOTDIR); -1: stat failed (g_sys_errno set). */
 avant_int avant_sys_is_dir(const char *path) {
   struct stat st;
@@ -213,7 +217,10 @@ avant_int avant_sys_is_dir(const char *path) {
     g_sys_errno = e;
     return -1;
   }
-  return S_ISDIR(st.st_mode) ? 1 : 2;
+  if (S_ISDIR(st.st_mode)) {
+    return 1;
+  }
+  return S_ISREG(st.st_mode) ? 3 : 2;
 }
 
 /* The directory and its missing parents, mode 0777 under the umask; a
@@ -1165,5 +1172,436 @@ char *avant_sys_temp_file(const char *prefix) {
   close(fd);
   g_sys_errno = 0;
   return avant_io_dup(tmpl, strlen(tmpl));
+}
+
+/* ---- Streaming child process (process.spawn) ----------------------------
+ *
+ * Launches a child process with its stdout connected to a pipe and returns
+ * an opaque handle (AvantChild *) for streaming reads via read_line and
+ * reaping via wait. Zero on failure (g_sys_errno set). */
+typedef struct {
+  pid_t pid;
+  FILE *out;
+  int32_t wait_slot;
+} AvantChild;
+
+/* gc-lint: holds nothing (path and args are read before fork; C memory only). */
+avant_int avant_sys_spawn_stdout(const char *path, void *args) {
+  char **argv;
+  pid_t pid;
+  int32_t wait_slot = -1;
+  int fds[2] = {-1, -1};
+  int out_p[2] = {-1, -1};
+  int32_t msg[2];
+  ssize_t got = 0;
+  sigset_t start_mask;
+  g_sys_errno = 0;
+  g_sys_signal = 0;
+  if (sys_has_nul(path)) {
+    g_sys_errno = EINVAL;
+    return 0;
+  }
+  argv = avant_io_build_argv(path ? path : "", args);
+  if (!argv) {
+    int e = errno;
+    g_sys_errno = e ? e : ENOMEM;
+    return 0;
+  }
+  if (pipe2(fds, O_CLOEXEC) != 0 || pipe2(out_p, O_CLOEXEC) != 0) {
+    int e = errno;
+    if (fds[0] >= 0) {
+      close(fds[0]);
+      close(fds[1]);
+    }
+    if (out_p[0] >= 0) {
+      close(out_p[0]);
+      close(out_p[1]);
+    }
+    avant_io_free_argv(argv);
+    g_sys_errno = e;
+    return 0;
+  }
+  fflush(stdout);
+  fflush(stderr);
+  avant_gc_lock(&avant_env_mu);
+  if (avant_io_start_claim(&start_mask)) {
+    pid = fork();
+    if (pid == 0) {
+      avant_io_start_child(&start_mask);
+    } else {
+      avant_io_start_done(pid, &start_mask);
+      if (pid > 0) {
+        wait_slot = avant_io_wait_detach();
+      }
+    }
+  } else {
+    pid = -1;
+    errno = ECANCELED;
+  }
+  if (pid != 0) {
+    int e = errno;
+    pthread_mutex_unlock(&avant_env_mu);
+    errno = e;
+  }
+  if (pid < 0) {
+    g_sys_errno = errno;
+    close(fds[0]);
+    close(fds[1]);
+    close(out_p[0]);
+    close(out_p[1]);
+    avant_io_free_argv(argv);
+    return 0;
+  }
+  if (pid == 0) {
+    close(fds[0]);
+    close(out_p[0]);
+    int *keep[2] = {&out_p[1], &fds[1]};
+    for (int ki = 0; ki < 2; ki++) {
+      if (*keep[ki] >= 0 && *keep[ki] <= STDERR_FILENO) {
+        int nf = fcntl(*keep[ki], F_DUPFD_CLOEXEC, 3);
+        if (nf < 0) {
+          avant_io_child_fail(fds[1], 2);
+        }
+        close(*keep[ki]);
+        *keep[ki] = nf;
+      }
+    }
+    child_move(out_p[1], STDOUT_FILENO, fds[1]);
+    if (out_p[1] != STDOUT_FILENO) {
+      close(out_p[1]);
+    }
+    execvp(argv[0], argv);
+    avant_io_child_fail(fds[1], 1);
+  }
+  close(fds[1]);
+  close(out_p[1]);
+  avant_io_free_argv(argv);
+  avant_task_run_give();
+  avant_gc_native_begin();
+  for (;;) {
+    got = read(fds[0], msg, sizeof msg);
+    if (got < 0 && errno == EINTR) {
+      continue;
+    }
+    break;
+  }
+  close(fds[0]);
+  if (got == (ssize_t)sizeof msg) {
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+    }
+    avant_io_wait_release(wait_slot);
+    avant_gc_native_end();
+    avant_task_run_take();
+    close(out_p[0]);
+    g_sys_errno = msg[1];
+    return 0;
+  }
+  avant_gc_native_end();
+  avant_task_run_take();
+  FILE *f = fdopen(out_p[0], "rb");
+  if (!f) {
+    int e = errno;
+    int st = 0;
+    close(out_p[0]);
+    (void)kill(pid, SIGKILL);
+    avant_task_run_give();
+    avant_gc_native_begin();
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+    }
+    avant_io_wait_release(wait_slot);
+    avant_gc_native_end();
+    avant_task_run_take();
+    g_sys_errno = e;
+    return 0;
+  }
+  AvantChild *c = (AvantChild *)malloc(sizeof(AvantChild));
+  if (!c) {
+    int st = 0;
+    fclose(f);
+    (void)kill(pid, SIGKILL);
+    avant_task_run_give();
+    avant_gc_native_begin();
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+    }
+    avant_io_wait_release(wait_slot);
+    avant_gc_native_end();
+    avant_task_run_take();
+    g_sys_errno = ENOMEM;
+    return 0;
+  }
+  c->pid = pid;
+  c->out = f;
+  c->wait_slot = wait_slot;
+  g_sys_errno = 0;
+  return (avant_int)(intptr_t)c;
+}
+
+avant_int avant_sys_child_pid(avant_int handle) {
+  if (handle == 0) {
+    return 0;
+  }
+  AvantChild *c = (AvantChild *)(intptr_t)handle;
+  return (avant_int)c->pid;
+}
+
+/* gc-lint: holds nothing (delegates to avant_sys_read_line). */
+char *avant_sys_child_read_line(avant_int handle) {
+  if (handle == 0) {
+    g_sys_errno = EBADF;
+    return NULL;
+  }
+  AvantChild *c = (AvantChild *)(intptr_t)handle;
+  if (!c->out) {
+    g_sys_errno = 0;
+    return NULL;
+  }
+  return avant_sys_read_line((avant_int)(intptr_t)c->out);
+}
+
+avant_int avant_sys_child_wait(avant_int handle) {
+  if (handle == 0) {
+    g_sys_errno = EBADF;
+    return -1;
+  }
+  AvantChild *c = (AvantChild *)(intptr_t)handle;
+  pid_t pid = c->pid;
+  int32_t wait_slot = c->wait_slot;
+  if (c->out) {
+    fclose(c->out);
+    c->out = NULL;
+  }
+  free(c);
+  int st = 0;
+  int err = 0;
+  avant_task_run_give();
+  avant_gc_native_begin();
+  while (waitpid(pid, &st, 0) < 0) {
+    if (errno == EINTR) {
+      continue;
+    }
+    err = errno;
+    break;
+  }
+  avant_io_wait_release(wait_slot);
+  avant_gc_native_end();
+  avant_task_run_take();
+  if (err != 0) {
+    g_sys_errno = err;
+    g_sys_signal = 0;
+    return -1;
+  }
+  if (WIFSIGNALED(st)) {
+    g_sys_errno = 0;
+    g_sys_signal = WTERMSIG(st);
+    return -2;
+  }
+  g_sys_errno = 0;
+  g_sys_signal = 0;
+  return WIFEXITED(st) ? (avant_int)WEXITSTATUS(st) : 0;
+}
+
+/* ---- Interactive password read (std.io.read_password) -------------------
+ *
+ * Serializes TTY password reads, verifies ECHO is disabled before reading
+ * (returning IoError instead of echoing plaintext on failure), installs
+ * temporary signal handlers to restore terminal attributes on Ctrl+C /
+ * SIGTERM / SIGHUP / SIGQUIT, and reads directly from STDIN_FILENO into a
+ * local wiped buffer so plaintext never enters stdin's FILE buffer. */
+static pthread_mutex_t g_pw_mu = PTHREAD_MUTEX_INITIALIZER;
+static volatile sig_atomic_t g_pw_sig = 0;
+
+static void pw_on_signal(int sig) {
+  g_pw_sig = sig;
+}
+
+static void sys_wipe_buf(char *p, size_t n) {
+  if (p && n > 0) {
+    volatile char *vp = (volatile char *)p;
+    for (size_t i = 0; i < n; i++) {
+      vp[i] = 0;
+    }
+  }
+}
+
+static int pw_tcgetattr(int fd, struct termios *t) {
+  while (tcgetattr(fd, t) != 0) {
+    if (errno == EINTR) {
+      continue;
+    }
+    return -1;
+  }
+  return 0;
+}
+
+static int pw_tcsetattr(int fd, const struct termios *t) {
+  while (tcsetattr(fd, TCSANOW, t) != 0) {
+    if (errno == EINTR) {
+      continue;
+    }
+    return -1;
+  }
+  return 0;
+}
+
+/* gc-lint: holds nothing (prompt copied before native read; returns avant_io_dup copy). */
+char *avant_sys_read_password(const char *prompt) {
+  char *pcopy = NULL;
+  size_t pn = 0;
+  if (prompt) {
+    const char *pp = avant_str_bytes(prompt, &pn);
+    if (pp && pn > 0) {
+      pcopy = (char *)malloc(pn);
+      if (!pcopy) {
+        g_sys_errno = ENOMEM;
+        return NULL;
+      }
+      memcpy(pcopy, pp, pn);
+    }
+  }
+  avant_gc_lock(&g_pw_mu);
+  int tty = isatty(STDIN_FILENO);
+  struct termios old_t;
+  struct sigaction old_sa[4];
+  int sig_installed[4] = {0, 0, 0, 0};
+  static const int pw_sigs[4] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT};
+  int echo_disabled = 0;
+  int err = 0;
+  int eof = 0;
+  char *buf = NULL;
+  size_t len = 0;
+  size_t cap = 0;
+  int caught_sig = 0;
+
+  if (tty) {
+    if (pw_tcgetattr(STDIN_FILENO, &old_t) != 0) {
+      err = errno ? errno : EIO;
+      goto done;
+    }
+    g_pw_sig = 0;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = pw_on_signal;
+    sigemptyset(&sa.sa_mask);
+    for (int i = 0; i < 4; i++) {
+      if (sigaction(pw_sigs[i], NULL, &old_sa[i]) == 0 && old_sa[i].sa_handler != SIG_IGN) {
+        if (sigaction(pw_sigs[i], &sa, NULL) == 0) {
+          sig_installed[i] = 1;
+        }
+      }
+    }
+    struct termios noecho = old_t;
+    noecho.c_lflag &= ~(tcflag_t)ECHO;
+    if (pw_tcsetattr(STDIN_FILENO, &noecho) != 0) {
+      err = errno ? errno : EIO;
+      goto done;
+    }
+    struct termios actual;
+    if (pw_tcgetattr(STDIN_FILENO, &actual) != 0 || (actual.c_lflag & ECHO) != 0) {
+      err = errno ? errno : EIO;
+      (void)pw_tcsetattr(STDIN_FILENO, &old_t);
+      goto done;
+    }
+    echo_disabled = 1;
+    if (pcopy && pn > 0) {
+      (void)fwrite(pcopy, 1, pn, stderr);
+      fflush(stderr);
+    }
+  }
+
+  avant_task_run_give();
+  avant_gc_native_begin();
+  for (;;) {
+    if (tty && g_pw_sig != 0) {
+      err = EINTR;
+      break;
+    }
+    char ch = 0;
+    ssize_t got = read(STDIN_FILENO, &ch, 1);
+    if (got < 0) {
+      if (errno == EINTR) {
+        if (tty && g_pw_sig != 0) {
+          err = EINTR;
+          break;
+        }
+        continue;
+      }
+      err = errno ? errno : EIO;
+      break;
+    }
+    if (got == 0) {
+      if (len == 0) {
+        eof = 1;
+      }
+      break;
+    }
+    if (ch == '\n') {
+      break;
+    }
+    if (len >= (size_t)AVANT_SIZE_MAX) {
+      err = EFBIG;
+      break;
+    }
+    if (len + 1 > cap) {
+      size_t ncap = cap ? cap * 2 : 64;
+      if (ncap > (size_t)AVANT_SIZE_MAX) {
+        ncap = (size_t)AVANT_SIZE_MAX;
+      }
+      char *nbuf = (char *)malloc(ncap);
+      if (!nbuf) {
+        err = ENOMEM;
+        break;
+      }
+      if (buf) {
+        memcpy(nbuf, buf, len);
+        sys_wipe_buf(buf, cap);
+        free(buf);
+      }
+      buf = nbuf;
+      cap = ncap;
+    }
+    buf[len++] = ch;
+  }
+  avant_gc_native_end();
+  avant_task_run_take();
+
+done:
+  if (echo_disabled) {
+    (void)pw_tcsetattr(STDIN_FILENO, &old_t);
+    (void)fputc('\n', stderr);
+    fflush(stderr);
+  }
+  for (int i = 0; i < 4; i++) {
+    if (sig_installed[i]) {
+      (void)sigaction(pw_sigs[i], &old_sa[i], NULL);
+    }
+  }
+  if (tty) {
+    caught_sig = (int)g_pw_sig;
+  }
+  pthread_mutex_unlock(&g_pw_mu);
+  free(pcopy);
+
+  if (caught_sig != 0) {
+    sys_wipe_buf(buf, cap);
+    free(buf);
+    raise(caught_sig);
+    g_sys_errno = EINTR;
+    return NULL;
+  }
+  if (err != 0 || eof) {
+    sys_wipe_buf(buf, cap);
+    free(buf);
+    g_sys_errno = err;
+    return NULL;
+  }
+  if (len > 0 && buf[len - 1] == '\r') {
+    len -= 1;
+  }
+  g_sys_errno = 0;
+  char *out = avant_io_dup(buf ? buf : "", len);
+  sys_wipe_buf(buf, cap);
+  free(buf);
+  return out;
 }
 

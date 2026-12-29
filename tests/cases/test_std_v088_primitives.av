@@ -1,0 +1,338 @@
+import std.fs
+import std.http
+import std.io
+import std.process
+import std.testing
+
+const embedded_txt = embed_string("../fixtures/embed/sample.txt")
+const embedded_bin = embed_bytes("../fixtures/embed/sample.bin")
+
+fn compiler_bin: String {
+  if c = process.env("AVANT_COMPILER") {
+    if c.size > 0 {
+      return c
+    }
+  }
+  "bin/avant-c-llvm"
+}
+
+fn check_compile_fails(t: testing.Test, label: String, src: String, needle: String) {
+  tmp = fs.temp_file("avant-embed-err-") else err {
+    t.fail("${label}: temp_file failed: ${err}")
+    return
+  }
+  src_path = "${tmp}.av"
+  _ = fs.delete(tmp)
+  _ = fs.write(src_path, src)
+  defer { _ = fs.delete(src_path) }
+  out_bin = "${tmp}.bin"
+  defer { _ = fs.delete(out_bin) }
+  res = process.output(compiler_bin(), ["compile", src_path, out_bin]) else err {
+    t.fail("${label}: failed to invoke compiler: ${err}")
+    return
+  }
+  t.check(res.status != 0, "${label}: expected compile error, got exit 0")
+  combined = "${res.stdout}\n${res.stderr}"
+  t.check(combined.contains(needle), "${label}: expected '${needle}' in:\n${combined}")
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  // ---- 1. Float64.round_even() ----
+  t.check_eq(0.5.round_even(), 0.0, "round_even(0.5) -> 0.0")
+  t.check_eq(1.5.round_even(), 2.0, "round_even(1.5) -> 2.0")
+  t.check_eq(2.5.round_even(), 2.0, "round_even(2.5) -> 2.0")
+  t.check_eq(3.5.round_even(), 4.0, "round_even(3.5) -> 4.0")
+  t.check_eq((-0.5).round_even(), 0.0, "round_even(-0.5) -> -0.0")
+  t.check_eq((-0.5).round_even().to_bits(), (-0.0).to_bits(), "round_even(-0.5) preserves -0.0 sign bit")
+  t.check_eq((-1.5).round_even(), -2.0, "round_even(-1.5) -> -2.0")
+  t.check_eq((-2.5).round_even(), -2.0, "round_even(-2.5) -> -2.0")
+  t.check_eq((-3.5).round_even(), -4.0, "round_even(-3.5) -> -4.0")
+  t.check_eq(0.4.round_even(), 0.0, "round_even(0.4)")
+  t.check_eq(0.6.round_even(), 1.0, "round_even(0.6)")
+  t.check_eq((-0.4).round_even(), 0.0, "round_even(-0.4)")
+  t.check_eq((-0.6).round_even(), -1.0, "round_even(-0.6)")
+  t.check_eq(2.49.round_even(), 2.0, "round_even(2.49)")
+  t.check_eq(2.51.round_even(), 3.0, "round_even(2.51)")
+  t.check_eq(0.0.round_even(), 0.0, "round_even(0.0)")
+  t.check_eq((-22.90685 * 10000.0).round_even() / 10000.0, -22.9068, "round_even banker tie -22.90685")
+  inf = 1.0 / 0.0
+  t.check_eq(inf.round_even(), inf, "round_even(+inf)")
+  t.check_eq((-inf).round_even(), -inf, "round_even(-inf)")
+  nan = 0.0 / 0.0
+  t.check(nan.round_even() != nan.round_even(), "round_even(NaN) is NaN")
+
+  // Verify round_even compiles and runs across --cpu=baseline, v2, v3
+  if tmp = fs.temp_file("avant-re-") {
+    src_path = "${tmp}.av"
+    _ = fs.delete(tmp)
+    _ = fs.write(src_path, "fn main: Int {\n  a = 2.5.round_even()\n  b = 3.5.round_even()\n  if a == 2.0 && b == 4.0 { return 0 }\n  1\n}\n")
+    defer { _ = fs.delete(src_path) }
+    for lvl in ["baseline", "v2", "v3"] {
+      out_bin = "${tmp}.${lvl}"
+      defer { _ = fs.delete(out_bin) }
+      cres = process.output(compiler_bin(), ["compile", src_path, out_bin, "--cpu=${lvl}"]) else err {
+        t.fail("round_even --cpu=${lvl} compile invoke failed: ${err}")
+        continue
+      }
+      t.check_eq(cres.status, 0, "round_even compiles under --cpu=${lvl}: ${cres.stderr}")
+      if cres.status == 0 {
+        rres = process.run(out_bin, []) else err {
+          t.fail("round_even --cpu=${lvl} run failed: ${err}")
+          continue
+        }
+        t.check_eq(rres, 0, "round_even runs cleanly under --cpu=${lvl}")
+      }
+    }
+  }
+
+  // ---- 2. std.http.encode_component() ----
+  t.check_eq(http.encode_component(""), "", "encode_component empty")
+  unres = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~"
+  t.check_eq(http.encode_component(unres), unres, "encode_component all unreserved fast-path")
+  t.check_eq(http.encode_component("hello world"), "hello%20world", "encode_component space with prefix")
+  t.check_eq(http.encode_component(" leading"), "%20leading", "encode_component leading reserved")
+  t.check_eq(http.encode_component("a/b?c=1&d=2#f+g%h"), "a%2Fb%3Fc%3D1%26d%3D2%23f%2Bg%25h", "encode_component reserved chars")
+  t.check_eq(http.encode_component("café"), "caf%C3%A9", "encode_component utf8")
+  t.check_eq(http.encode_component("a\0b\r\n"), "a%00b%0D%0A", "encode_component nul and crlf")
+  // Boundary bytes around unreserved ranges: 0x2C, 0x2F, 0x3A, 0x40, 0x5B, 0x5E, 0x60, 0x7B, 0x7D, 0x7F
+  t.check_eq(http.encode_component(",/:@[\\]^`{}|"), "%2C%2F%3A%40%5B%5C%5D%5E%60%7B%7D%7C", "encode_component ASCII boundaries")
+  for sample in ["", unres, "hello world", "café + 100%", "a/b?x=1&y=2#z", "São Paulo - SP"] {
+    t.check_eq(http.decode_component(http.encode_component(sample)), sample, "encode/decode roundtrip: ${sample}")
+  }
+
+  // ---- 3. std.process.start() + Child ----
+  if child = process.start("/bin/sh", ["-c", "printf 'one\\ntwo\\r\\nthree'"]) {
+    t.check_eq(child.path, "/bin/sh", "child.path")
+    t.check(child.pid > 0, "child.pid > 0")
+    l1 = child.read_line() else _ { "" }
+    l2 = child.read_line() else _ { "" }
+    l3 = child.read_line() else _ { "" }
+    l4 = child.read_line()
+    t.check_eq(l1 ?? "", "one", "child line 1")
+    t.check_eq(l2 ?? "", "two", "child line 2 strips crlf")
+    t.check_eq(l3 ?? "", "three", "child line 3 without trailing newline")
+    l4_is_nil = switch l4 {
+      case nil { true }
+      else { false }
+    }
+    t.check(l4_is_nil, "child EOF is nil")
+    st = child.wait() else _ { -1 }
+    t.check_eq(st, 0, "child exit 0")
+    // Post-wait guards (handle == 0)
+    post_wait_nil = switch child.read_line() {
+      case nil { true }
+      else { false }
+    }
+    t.check(post_wait_nil, "child read_line after wait is nil")
+    st2 = child.wait() else _ { -1 }
+    t.check_eq(st2, 0, "child second wait is 0")
+  } else err {
+    t.fail("process.start basic failed: ${err}")
+  }
+
+  // Non-zero exit status via scoped()
+  if child2 = process.start("/bin/sh", ["-c", "echo alpha; echo beta; exit 7"]) {
+    seen: Array(String) = []
+    st = child2.scoped((c) {
+      while true {
+        line = c.read_line() else _ { break }
+        if s = line {
+          seen.push(s)
+        } else {
+          break
+        }
+      }
+    }) else _ { -1 }
+    t.check_eq(st, 7, "child.scoped returns exit status 7")
+    t.check_eq(seen.size, 2, "child.scoped read 2 lines")
+    t.check_eq(seen[0], "alpha", "child.scoped line 0")
+    t.check_eq(seen[1], "beta", "child.scoped line 1")
+  } else err {
+    t.fail("process.start scoped failed: ${err}")
+  }
+
+  // Early close before EOF (child should be reaped cleanly)
+  if child3 = process.start("/bin/sh", ["-c", "echo first; echo second; echo third"]) {
+    first = child3.read_line() else _ { "" }
+    t.check_eq(first ?? "", "first", "early-close read first line")
+    _ = child3.wait()
+  } else err {
+    t.fail("process.start early-close failed: ${err}")
+  }
+
+  // Signal-killed child -> ProcessError with signal 15
+  if child4 = process.start("/bin/sh", ["-c", "kill -TERM $$"]) {
+    res = child4.wait()
+    switch res {
+      case Int { t.fail("expected ProcessError for SIGTERM child, got ${res}") }
+      case err: ProcessError { t.check_eq(err.signal, 15, "signal-killed child reports SIGTERM (15)") }
+    }
+  } else err {
+    t.fail("process.start signal test failed: ${err}")
+  }
+
+  // Missing executable -> ProcessError
+  res_missing = process.start("/nonexistent/avant_no_such_bin_xyz", [])
+  switch res_missing {
+    case c: process.Child {
+      _ = c.wait()
+      t.fail("expected ProcessError for missing binary")
+    }
+    case err: ProcessError {
+      t.check(err.errno != 0, "missing binary sets errno")
+    }
+  }
+
+  // NUL byte in path -> ProcessError(EINVAL)
+  res_nul = process.start("/bin/sh\0bad", [])
+  switch res_nul {
+    case c: process.Child {
+      _ = c.wait()
+      t.fail("expected ProcessError for NUL path")
+    }
+    case err: ProcessError {
+      t.check(err.errno != 0, "NUL path sets errno")
+    }
+  }
+
+  // H1 regression: two concurrent Child handles on the same thread must not
+  // collide on t_wait_slot and must reap cleanly in any order.
+  if ca = process.start("/bin/sh", ["-c", "echo a1; echo a2"]) {
+    if cb = process.start("/bin/sh", ["-c", "echo b1; echo b2"]) {
+      a1 = ca.read_line() else _ { "" }
+      b1 = cb.read_line() else _ { "" }
+      a2 = ca.read_line() else _ { "" }
+      b2 = cb.read_line() else _ { "" }
+      stb = cb.wait() else _ { -1 }
+      sta = ca.wait() else _ { -1 }
+      t.check_eq(a1 ?? "", "a1", "concurrent child A line 1")
+      t.check_eq(b1 ?? "", "b1", "concurrent child B line 1")
+      t.check_eq(a2 ?? "", "a2", "concurrent child A line 2")
+      t.check_eq(b2 ?? "", "b2", "concurrent child B line 2")
+      t.check_eq(stb, 0, "concurrent child B wait")
+      t.check_eq(sta, 0, "concurrent child A wait")
+    } else err {
+      _ = ca.wait()
+      t.fail("concurrent child B start failed: ${err}")
+    }
+  } else err {
+    t.fail("concurrent child A start failed: ${err}")
+  }
+
+  // ---- 4. std.io.read_password() ----
+  if tmp = fs.temp_file("avant-pw-") {
+    src_path = "${tmp}.av"
+    out_bin = "${tmp}.bin"
+    _ = fs.delete(tmp)
+    pw_src = "import std.io\nfn main: Int {\n  res = io.read_password(\"Prompt: \")\n  switch res {\n    case s: String { puts(\"GOT:\" + s) }\n    case nil { puts(\"EOF\") }\n    case IoError {\n      puts(\"ERR\")\n      return 1\n    }\n  }\n  0\n}\n"
+    _ = fs.write(src_path, pw_src)
+    defer { _ = fs.delete(src_path) }
+    defer { _ = fs.delete(out_bin) }
+    cres = process.output(compiler_bin(), ["compile", src_path, out_bin]) else err {
+      t.fail("read_password helper compile invoke failed: ${err}")
+      return t.finish()
+    }
+    t.check_eq(cres.status, 0, "read_password helper compiled: ${cres.stderr}")
+    if cres.status == 0 {
+      // Piped input with \n (prompt must NOT be printed on non-TTY)
+      r1 = process.output(out_bin, [], input: "s3cr3t!\n") else _ { panic("run r1") }
+      t.check_eq(r1.status, 0, "read_password pipe status")
+      t.check_eq(r1.stdout, "GOT:s3cr3t!\n", "read_password pipe value")
+      t.check_eq(r1.stderr, "", "read_password pipe suppresses prompt")
+
+      // Piped input with \r\n
+      r2 = process.output(out_bin, [], input: "crlf-pw\r\n") else _ { panic("run r2") }
+      t.check_eq(r2.stdout, "GOT:crlf-pw\n", "read_password strips crlf")
+
+      // Empty piped input -> EOF (nil)
+      r3 = process.output(out_bin, [], input: "") else _ { panic("run r3") }
+      t.check_eq(r3.stdout, "EOF\n", "read_password EOF returns nil")
+
+      // Real PTY test via python3 (verifies TTY no-echo + prompt on stderr)
+      py_script = "import os, pty, select, subprocess, time\nm, s = pty.openpty()\np = subprocess.Popen([\"${out_bin}\"], stdin=s, stdout=subprocess.PIPE, stderr=subprocess.PIPE)\nos.close(s)\ntime.sleep(0.05)\nos.write(m, b\"tty-secret\\n\")\nout, err = p.communicate(timeout=5)\nos.close(m)\nassert p.returncode == 0, p.returncode\nassert out == b\"GOT:tty-secret\\n\", out\nassert err == b\"Prompt: \\n\", err\n"
+      r4 = process.output("python3", ["-c", py_script]) else _ { panic("run pty") }
+      t.check_eq(r4.status, 0, "read_password real PTY test: ${r4.stderr}")
+
+      // H2/M4 regression: SIGINT during PTY read_password must restore ECHO
+      py_sig = "import os, pty, signal, subprocess, termios, time\nm, s = pty.openpty()\np = subprocess.Popen([\"${out_bin}\"], stdin=s, stdout=subprocess.PIPE, stderr=subprocess.PIPE)\nos.close(s)\ntime.sleep(0.08)\np.send_signal(signal.SIGINT)\np.wait(timeout=5)\nattrs = termios.tcgetattr(m)\nos.close(m)\nassert (attrs[3] & termios.ECHO) != 0, 'ECHO was not restored after SIGINT'\n"
+      r5 = process.output("python3", ["-c", py_sig]) else _ { panic("run pty sigint") }
+      t.check_eq(r5.status, 0, "read_password SIGINT restores PTY ECHO: ${r5.stderr}")
+
+      // Round 2 L1 regression: ignored SIGHUP (nohup) must not abort TTY read_password
+      py_ign = "import os, pty, signal, subprocess, time\nm, s = pty.openpty()\np = subprocess.Popen([\"${out_bin}\"], stdin=s, stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))\nos.close(s)\ntime.sleep(0.08)\np.send_signal(signal.SIGHUP)\ntime.sleep(0.04)\nos.write(m, b\"after-hup\\n\")\nout, err = p.communicate(timeout=5)\nos.close(m)\nassert p.returncode == 0, p.returncode\nassert out == b\"GOT:after-hup\\n\", out\n"
+      r7 = process.output("python3", ["-c", py_ign]) else _ { panic("run pty sighup ign") }
+      t.check_eq(r7.status, 0, "read_password preserves SIG_IGN SIGHUP: ${r7.stderr}")
+
+      // M4 regression: long password (> 64 bytes) exercises buffer growth & wipe
+      long_pw = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      r6 = process.output(out_bin, [], input: "${long_pw}\n") else _ { panic("run long pw") }
+      t.check_eq(r6.stdout, "GOT:${long_pw}\n", "read_password long input > 64 bytes")
+    }
+  }
+
+  // ---- 5. Compile-time embed_string & embed_bytes ----
+  t.check_eq(embedded_txt, "olá, café!\nline2", "const embed_string matches UTF-8 fixture")
+  inline_txt = embed_string("../fixtures/embed/sample.txt")
+  t.check_eq(inline_txt, "olá, café!\nline2", "inline embed_string matches UTF-8 fixture")
+
+  t.check_eq(embedded_bin.size, 7, "const embed_bytes size")
+  t.check_eq(embedded_bin[0], 0, "embed_bytes[0] NUL")
+  t.check_eq(embedded_bin[1], 1, "embed_bytes[1]")
+  t.check_eq(embedded_bin[2], 127, "embed_bytes[2]")
+  t.check_eq(embedded_bin[3], 128, "embed_bytes[3] non-UTF8")
+  t.check_eq(embedded_bin[4], 255, "embed_bytes[4] 0xFF")
+  t.check_eq(embedded_bin[5], 0, "embed_bytes[5] second NUL")
+  t.check_eq(embedded_bin[6], 65, "embed_bytes[6] 'A'")
+
+  inline_bin = embed_bytes("../fixtures/embed/sample.bin")
+  t.check(inline_bin == embedded_bin, "inline embed_bytes equals const embed_bytes")
+
+  // Compile-time error checks for embed_bytes / embed_string
+  check_compile_fails(t, "embed_bytes wrong arity", "fn main: Int {\n  _ = embed_bytes()\n  0\n}\n", "takes one String literal path")
+  check_compile_fails(t, "embed_string non-literal", "fn main: Int {\n  p = \"foo.txt\"\n  _ = embed_string(p)\n  0\n}\n", "requires a String literal path")
+  check_compile_fails(t, "embed_bytes empty path", "fn main: Int {\n  _ = embed_bytes(\"\")\n  0\n}\n", "path cannot be empty")
+  check_compile_fails(t, "embed_bytes nul path", "fn main: Int {\n  _ = embed_bytes(\"a\\0b\")\n  0\n}\n", "cannot contain a NUL byte")
+  check_compile_fails(t, "embed_bytes missing file", "fn main: Int {\n  _ = embed_bytes(\"no_such_file_xyz_999.bin\")\n  0\n}\n", "cannot read")
+  if bad_bin = fs.temp_file("avant-bad-utf8-") {
+    _ = fs.write_bytes(bad_bin, embedded_bin)
+    defer { _ = fs.delete(bad_bin) }
+    check_compile_fails(t, "embed_string invalid utf8", "fn main: Int {\n  _ = embed_string(\"${bad_bin}\")\n  0\n}\n", "not valid UTF-8")
+  }
+
+  // M5 regression: embed_bytes/embed_string must reject non-regular files (/dev/zero, /dev/null)
+  check_compile_fails(t, "embed_bytes /dev/zero", "fn main: Int {\n  _ = embed_bytes(\"/dev/zero\")\n  0\n}\n", "not a regular file")
+  check_compile_fails(t, "embed_string /dev/null", "fn main: Int {\n  _ = embed_string(\"/dev/null\")\n  0\n}\n", "not a regular file")
+
+  // fs.is_file / fs.try_is_file checks
+  t.check(fs.is_file("tests/fixtures/embed/sample.bin"), "fs.is_file true for regular file")
+  t.check(!fs.is_file("tests/fixtures/embed"), "fs.is_file false for directory")
+  t.check(!fs.is_file("/dev/null"), "fs.is_file false for /dev/null")
+  t.check(!fs.is_file("/nonexistent_avant_is_file_xyz"), "fs.is_file false for missing")
+  tif1 = fs.try_is_file("tests/fixtures/embed/sample.bin") else _ { false }
+  tif2 = fs.try_is_file("/dev/null") else _ { true }
+  t.check_eq(tif1, true, "fs.try_is_file true for regular file")
+  t.check_eq(tif2, false, "fs.try_is_file false for /dev/null")
+  try_nul_err = switch fs.try_is_file("bad\0path") {
+    case IoError { true }
+    else { false }
+  }
+  t.check(try_nul_err, "fs.try_is_file returns IoError on NUL path")
+
+  // H3 regression: embed_bytes with NUL bytes emits a direct .rodata constant (no avant_str_concat/from_byte)
+  if ll_tmp = fs.temp_file("avant-embed-ll-") {
+    ll_out = "${ll_tmp}.ll"
+    _ = fs.delete(ll_tmp)
+    defer { _ = fs.delete(ll_out) }
+    ll_res = process.output(compiler_bin(), ["__emit-ll", "tests/cases/test_std_v088_primitives.av", ll_out]) else _ { panic("emit-ll") }
+    t.check_eq(ll_res.status, 0, "__emit-ll succeeds on embed_bytes")
+    if ll_txt = fs.read(ll_out) {
+      t.check(ll_txt.contains("\\00\\01\\7F\\80\\FF\\00A\\00"), "embed_bytes emits single constant with embedded NUL bytes")
+    } else _ {
+      t.fail("could not read emitted .ll")
+    }
+  }
+
+  t.finish()
+}

@@ -9360,6 +9360,51 @@ pub class Checker {
       }
       return t_string()
     }
+    if expr.callee == "embed_bytes" || expr.callee == "embed_string" {
+      is_str = expr.callee == "embed_string"
+      ret_ty = if is_str { t_string() } else { t_bytes() }
+      if expr.args.size != 1 {
+        fail(expr.loc, "${expr.callee} takes one String literal path")
+        return ret_ty
+      }
+      arg0 = expr.args[0]
+      if arg0.kind != ex_string {
+        _ = check_expr_as(arg0, t_string())
+        fail(arg0.loc, "${expr.callee} requires a String literal path")
+        return ret_ty
+      }
+      arg0.ty = t_string()
+      rel = arg0.value_str
+      if rel.size == 0 {
+        fail(arg0.loc, "${expr.callee} path cannot be empty")
+        return ret_ty
+      }
+      for bi in 0..rel.size {
+        if rel[bi] == 0 {
+          fail(arg0.loc, "${expr.callee} path cannot contain a NUL byte")
+          return ret_ty
+        }
+      }
+      full_path = embed_resolve_path(expr.loc.path, rel)
+      if source_exists(full_path) && !source_is_regular_file(full_path) {
+        fail(expr.loc, "${expr.callee}: \"${rel}\" is not a regular file")
+        return ret_ty
+      }
+      res = source_read_bytes(full_path)
+      switch res {
+        case raw: Bytes {
+          if is_str && !embed_is_valid_utf8(raw) {
+            fail(expr.loc, "embed_string: \"${rel}\" is not valid UTF-8 (use embed_bytes for binary files)")
+            return ret_ty
+          }
+          expr.value_str = raw.to_s()
+        }
+        case err: IoError {
+          fail(expr.loc, "${expr.callee}: cannot read \"${rel}\" (${err})")
+        }
+      }
+      return ret_ty
+    }
     if expr.callee == "#str_slice" {
       // Written only by a for loop over a String's fields
       // (checker/places.av for_fields): the String, start and stop.
@@ -13418,4 +13463,75 @@ pub fn lead_spelling(lead: Int): String {
     return "-"
   }
   "["
+}
+
+fn embed_resolve_path(src_path: String, rel: String): String {
+  if rel.starts_with("/") {
+    return rel
+  }
+  slash = -1
+  for i in 0..src_path.size {
+    if src_path[i] == 47 {
+      slash = i
+    }
+  }
+  if slash < 0 {
+    return rel
+  }
+  if slash == 0 {
+    return "/${rel}"
+  }
+  "${src_path[0..slash]}/${rel}"
+}
+
+fn embed_is_valid_utf8(raw: Bytes): Bool {
+  n = raw.size
+  i = 0
+  while i < n {
+    b0 = raw[i]
+    if b0 < 128 {
+      i += 1
+    } else if b0 >= 194 && b0 <= 223 {
+      if i + 1 >= n || (raw[i + 1] & 192) != 128 {
+        return false
+      }
+      i += 2
+    } else if b0 >= 224 && b0 <= 239 {
+      if i + 2 >= n {
+        return false
+      }
+      b1 = raw[i + 1]
+      b2 = raw[i + 2]
+      if (b1 & 192) != 128 || (b2 & 192) != 128 {
+        return false
+      }
+      if b0 == 224 && b1 < 160 {
+        return false
+      }
+      if b0 == 237 && b1 >= 160 {
+        return false
+      }
+      i += 3
+    } else if b0 >= 240 && b0 <= 244 {
+      if i + 3 >= n {
+        return false
+      }
+      b1 = raw[i + 1]
+      b2 = raw[i + 2]
+      b3 = raw[i + 3]
+      if (b1 & 192) != 128 || (b2 & 192) != 128 || (b3 & 192) != 128 {
+        return false
+      }
+      if b0 == 240 && b1 < 144 {
+        return false
+      }
+      if b0 == 244 && b1 >= 144 {
+        return false
+      }
+      i += 4
+    } else {
+      return false
+    }
+  }
+  true
 }

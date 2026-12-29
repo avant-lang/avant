@@ -5,6 +5,11 @@ lib avant_io_rt {
   fun avant_flush_stderr
 }
 
+lib io_sys {
+  fun avant_sys_read_password(prompt: String): String?
+  fun avant_sys_more_errno: Int
+}
+
 // Flushes stdout immediately (useful for line-delimited IPC over pipes).
 pub fn flush_stdout {
   avant_io_rt.avant_flush_stdout()
@@ -13,4 +18,18 @@ pub fn flush_stdout {
 // Flushes stderr immediately.
 pub fn flush_stderr {
   avant_io_rt.avant_flush_stderr()
+}
+
+// Reads a line from standard input with terminal echo disabled when stdin
+// is a TTY (printing `prompt` to stderr first if non-empty), or a plain
+// line when stdin is a pipe/file. Returns nil at EOF or IoError on failure.
+pub fn read_password(prompt: String = ""): String | IoError | Nil {
+  if line = io_sys.avant_sys_read_password(prompt) {
+    return line
+  }
+  e = io_sys.avant_sys_more_errno()
+  if e != 0 {
+    return IoError.new("read", "stdin", e)
+  }
+  nil
 }
