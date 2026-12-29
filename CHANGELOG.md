@@ -1,5 +1,16 @@
 # Avant Language changelog
 
+## 0.88.0 - 2026-12-29
+
+### Added
+
+* **`Float64.round_even()` (`compiler/type.av`, `compiler/mir/`, `compiler/llvm/emit.av`):** IEEE-754 half-to-even (banker's) rounding lowered directly to `@llvm.roundeven.f64` (SSE4.1 `roundsd` on `--cpu=v2+`, C23 `libm` `roundeven` on `--cpu=baseline`).
+* **`std.http.encode_component(text)` (`lib/std/http.av`):** RFC 3986 §2.3 percent-encoder with a zero-allocation unreserved fast path, symmetric with `http.decode_component`.
+* **Streaming child processes (`std.process`, `runtime/avant_sys.c`, `runtime/avant_io.c`):** added `process.start(path, args)` and `process.Child` (`path`, `pid`, `read_line`, `wait`, `scoped`) with detached per-child `g_waits[]` slots so concurrent children do not collide on `t_wait_slot`.
+* **Interactive password input (`std.io`, `runtime/avant_sys.c`):** added `io.read_password(prompt = "")` with mutex-serialized TTY `ECHO` disabling and verification, `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGQUIT` terminal restoration (preserving `SIG_IGN`), direct `STDIN_FILENO` reads into wiped buffers, and plain-line piped stdin support.
+* **Regular-file predicates (`std.fs`, `runtime/avant_sys.c`):** added `fs.is_file(path)` and `fs.try_is_file(path)` by extending `avant_sys_is_dir` (`S_ISREG` → `3`).
+* **Compile-time file embedding (`compiler/checker.av`, `compiler/mir/lower_str.av`, `compiler/source.av`):** added `embed_bytes("path")` and `embed_string("path")`, resolving regular files relative to the calling source file at check time, validating RFC 3629 UTF-8 for `embed_string`, rejecting non-regular files (e.g. `/dev/zero`, FIFOs), and lowering directly to zero-allocation `.rodata` constants.
+
 ## 0.87.1 - 2026-12-28
 
 ### Fixed
