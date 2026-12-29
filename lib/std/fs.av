@@ -138,6 +138,21 @@ pub fn try_is_dir(path: String): Bool | IoError {
   r == 1
 }
 
+// Whether path names a regular file (false when missing, a directory, a
+// device/FIFO/socket, or when stat fails; use try_is_file to surface stat errors).
+pub fn is_file(path: String): Bool {
+  fs_sys.avant_sys_is_dir(path) == 3
+}
+
+// Whether path names a regular file, or IoError when stat fails.
+pub fn try_is_file(path: String): Bool | IoError {
+  r = fs_sys.avant_sys_is_dir(path)
+  if r < 0 {
+    return IoError.new("stat", path, fs_sys.avant_sys_more_errno())
+  }
+  r == 3
+}
+
 // The size in bytes.
 pub fn size(path: String): Int | IoError {
   n = fs_sys.avant_sys_size(path)

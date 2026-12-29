@@ -1254,7 +1254,10 @@ fn ll_math_intrinsic(ts: MTypes, n: String, sig: Int): String {
     }
     return ""
   }
-  if n == "sqrt" || n == "fabs" || n == "floor" || n == "ceil" || n == "trunc" || n == "round" || n == "exp" || n == "sin" || n == "cos" || n == "tan" || n == "log" || n == "log2" || n == "log10" {
+  // roundeven lowers to SSE4.1 roundsd on --cpu=v2+ and C23 libm roundeven on
+  // --cpu=baseline (present in glibc >= 2.32; Avant's documented floor in
+  // CONTRIBUTING.md is glibc 2.38).
+  if n == "sqrt" || n == "fabs" || n == "floor" || n == "ceil" || n == "trunc" || n == "round" || n == "roundeven" || n == "exp" || n == "sin" || n == "cos" || n == "tan" || n == "log" || n == "log2" || n == "log10" {
     return "llvm.${n}.f64"
   }
   ""

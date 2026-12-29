@@ -2998,6 +2998,22 @@ void avant_io_wait_child(int32_t pid) {
   }
 }
 
+/* Detaches this thread's claimed wait slot for a non-blocking Child handle
+ * so concurrent process.start() calls on the same thread do not overwrite
+ * t_wait_slot and wait() can release the slot from any worker thread. */
+int32_t avant_io_wait_detach(void) {
+  int32_t slot = t_wait_slot;
+  t_wait_slot = -1;
+  return slot;
+}
+
+/* Releases a detached wait slot after waitpid() has reaped the child. */
+void avant_io_wait_release(int32_t slot) {
+  if (slot >= 0 && slot < WAIT_MAX) {
+    __atomic_store_n(&g_waits[slot], 0, __ATOMIC_SEQ_CST);
+  }
+}
+
 #if defined(__x86_64__)
 #include <cpuid.h>
 #endif

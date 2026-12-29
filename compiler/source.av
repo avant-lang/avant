@@ -17,6 +17,7 @@ pub class Source {
 // ProcessError's fields cannot be told apart yet without a type switch.
 lib sys_shim {
   fun avant_fs_run(path: String, args: Array(String)): Int
+  fun avant_sys_is_dir(path: String): Int
 }
 
 // The exit status; 128 + n for signal n; 127 when it could not start.
@@ -29,6 +30,18 @@ pub fn source_read(path: String): Source? {
     return Source.new(path, text)
   }
   nil
+}
+
+pub fn source_read_bytes(path: String): Bytes | IoError {
+  fs.read_bytes(path)
+}
+
+pub fn source_is_regular_file(path: String): Bool {
+  sys_shim.avant_sys_is_dir(path) == 3
+}
+
+pub fn source_exists(path: String): Bool {
+  fs.exists(path)
 }
 
 pub fn str_lt(a: String, b: String): Bool {

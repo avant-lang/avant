@@ -1469,7 +1469,7 @@ Float arithmetic follows IEEE 754 and never traps: `1.0 / 0.0` is `inf`. Every o
 | Method | Result |
 | --- | --- |
 | `x.abs()`, `x.sqrt()`, `x.exp()` | absolute value, square root, e to the power `x` |
-| `x.floor()`, `x.ceil()`, `x.trunc()`, `x.round()` | rounded down, up, toward zero, to the nearest (a half away from zero: `2.5.round()` is `3.0`) |
+| `x.floor()`, `x.ceil()`, `x.trunc()`, `x.round()`, `x.round_even()` | rounded down, up, toward zero, to nearest half-away-from-zero (`2.5.round()` is `3.0`), and IEEE-754 half-to-even (`2.5.round_even()` is `2.0`, `3.5.round_even()` is `4.0`) |
 | `x.pow(y)` | `x` to the power `y` |
 | `x.ln()`, `x.log2()`, `x.log10()` | the logarithm in base e, 2, 10 (`0.0.ln()` is `-inf`, a negative's is `nan`) |
 | `x.sin()`, `x.cos()`, `x.tan()` | in radians |
@@ -1620,6 +1620,8 @@ A string knows its length (`size` is a read, never a scan), and a long slice sha
 | `xs.join(sep)` | the strings of an `Array(String)` with `sep` between them |
 | `a += b` | `a = a + b`: a new string (to build a long text piece by piece, a [`Buf`](#bytes-and-buf) copies less) |
 | `chr(b)` | a one-byte string; `b` must be in `0..255` |
+| `embed_bytes("path")` | embeds a regular file at compile time (resolved relative to the calling source file) as a zero-allocation `Bytes` constant |
+| `embed_string("path")` | embeds a regular UTF-8 file at compile time (validated as UTF-8, resolved relative to the calling source file) as a zero-allocation `String` constant |
 | `repeat_byte(b, n)` | `n` copies of the byte `b` |
 | `String.from_utf8(bytes)` | `String?`: `nil` when the bytes are not valid UTF-8 |
 | `s.is_utf8()` | whether the string's bytes are valid UTF-8 |
@@ -4636,6 +4638,7 @@ With an empty input it prints 0. `read_line() ?? ""` reads one answer, the end a
 | `fs.rename(from, to)` | `from`, `to` | `Void \| IoError`: nothing when it moved | an `IoError` naming `from` | a file at `to` is replaced |
 | `fs.exists(path)` | `path` | `Bool`: a file or a directory is there | — | |
 | `fs.is_dir(path)` | `path` | `Bool`: a directory is there | — | |
+| `fs.is_file(path)`, `fs.try_is_file(path)` | `path` | `Bool` / `Bool \| IoError`: a regular file is there | `IoError` on `try_is_file` | `false` for directories, devices, FIFOs, and sockets |
 | `fs.list(path)` | `path` | `Array(String) \| IoError`: the names, sorted, without `.` and `..` | an `IoError` | |
 | `fs.walk(path)` | `path` | `Array(String) \| IoError`: every name below it, as a path relative to it | an `IoError` | `fs.walk` lists a directory before what it holds and the names of each directory sorted; a link to a directory is listed and not followed |
 | `fs.make_dir(path)` | `path` | `Void \| IoError`: nothing when the directory and its missing parents are made | an `IoError` | one that is there already is fine |
@@ -4727,6 +4730,7 @@ An `IoError` has `op` (`"read"`, `"write"`, `"list"`, `"open"`, `"stat"`, `"dele
 | `process.run(program, args)` | `program`, `args` | `Int \| ProcessError`: its exit status | a `ProcessError` (below) | runs the program and waits; the child shares the program's stdin, stdout and stderr |
 | `process.output(program, args, input)` | `program`, `args`, `input: String` (`""` when left out) | `process.Output \| ProcessError`: its `status`, `stdout` and `stderr` | a `ProcessError` | runs the program with `input` on its stdin, then end of input, waits, and reads its stdout and stderr as they come, so it never stalls (a child that stops reading early is not an error) |
 | `process.output_into(program, args, out, err, input)` | `program`, `args`, `out: Buf`, `err: Buf`, `input` (`""` when left out) | `Int \| ProcessError`: its exit status | a `ProcessError` | `process.output` into the caller's buffers: the child's stdout is appended to `out` and its stderr to `err`, so a loop that runs many programs reuses two `Buf`s instead of making two strings each time |
+| `process.start(program, args)` | `program`, `args` | `process.Child \| ProcessError` | a `ProcessError` | starts the child with stdout piped for streaming line-by-line reads (`child.read_line()`, `child.wait()`, `child.scoped((c) { ... })`) |
 
 ```avant
 import std.process
@@ -4812,7 +4816,7 @@ Each module is imported on its own and links only its own C library: a program t
 | [`std.base64`](#stdbase64) | `Bytes.to_base64`, `Bytes.from_base64`, and the URL-safe `to_base64_url`, `from_base64_url` | pure-Avant AVX2/SSSE3 Base64 codec |
 | `std.hex` | `hex.encode(b)`, `hex.encode_upper(b)`, `hex.decode(s)` (`Bytes \| HexError`) | pure Avant hexadecimal codec |
 | `std.float_fmt` | `float_fmt.format(v)`, `float_fmt.format_into(dst, v)` | pure Avant shortest-roundtrip `Float64` formatter (Zmij algorithm) |
-| `std.io` | `io.flush_stdout()`, `io.flush_stderr()` | standard stream flushing (for piped/line-delimited IPC) |
+| `std.io` | `io.flush_stdout()`, `io.flush_stderr()`, `io.read_password(prompt = "")` | standard stream flushing and TTY no-echo password reading (plain line on piped stdin) |
 | `std.ffi` | `ffi.with_c_argv(args, (argv) { ... })`, `ffi.CArgv` (`count`, `ptrs`, `lens`), `ffi.with_buf_bytes(buf, (ptr, len) { ... })`, `ffi.Handle` (`create`, `with_ptr`, `is_closed`, `close`, `begin_close`, `finish_close`), `ffi.c_str_len`, `ffi.c_str_eq`, `ffi.c_str_eq_n`, `ffi.c_str_starts_with` | GC-safe scoped C argv projection, zero-copy pinned `Buf` byte-pointer passing, thread-safe refcounted opaque C handles for `const class` wrappers, and zero-allocation C string views |
 | [`std.net`](#stdnet) | `TcpConn`, `TcpListener`, `UnixConn`, `UnixListener`, `hostname` | blocking TCP and Unix sockets, zero OpenSSL |
 | [`std.path`](#stdpath) | `join`, `join_all`, `dirname`, `basename`, `ext`, `clean`, `is_abs` | pure Avant POSIX path helpers |
@@ -5073,6 +5077,7 @@ fn main {
 | `get(name)`, `has(name)`, `get_all(name)`, `count`, `name_at(i)`, `value_at(i)` | `name: String`, `i: Int` | `String?`, `Bool`, `Array(String)`, `Int`, `String?`, `String?` | — | **headers**, on `req.headers()` and `resp.headers()`: a response's are those received, or for one built in code those it will send (its `Content-Type` first; `Content-Length` and `Connection` are the server's); `for name, value in req.headers() { ... }` walks a `Headers` value in wire order, duplicates included |
 | `req.param(name)`, `req.params()`, `http.Params.parse(text)` | `name`, `text: String` | `String?`, a `Params` | — | **query parameters**, decoded as a form is (`+` a space, `%XX` a byte, a `%` without two hex digits kept, bytes that are not UTF-8 read as U+FFFD, one for each maximal subpart of an invalid sequence, as the WHATWG decoder reads them); names exact, order and repeats kept. A `Params` has `get`, `has`, `get_all`, `count`, `name_at`, `value_at` as headers do; `http.Params.parse(req.body_text() ?? "")` reads a form body |
 | `http.decode_component(text)` | `text: String` | `String` | — | a path segment percent-decoded (`+` stays `+`), for a router |
+| `http.encode_component(text)` | `text: String` | `String` | — | RFC 3986 percent-encoding of a URL component (unreserved bytes `A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~` kept; inverse of `decode_component`) |
 | `http.Request.build(method, target, headers = [], body = "".bytes, peer = "")` | `method`, `target: String` (a path with an optional `?query`), `headers: Array(Header)`, `body: Bytes`, `peer: String` | a `Request`, as a handler would get it | a header that `.header` would refuse traps | **a request in memory**, for tests that call a handler or a framework's router with it (`peer` sets `req.peer()`) |
 | `serve` | — | — | — | runs until `close` |
 | `close` | — | — | — | stops the server and lets `serve` return, at the latest at the shutdown deadline (below). An unclosed server keeps its socket until the process exits (no automatic finalizer) |
