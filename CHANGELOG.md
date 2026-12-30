@@ -1,5 +1,21 @@
 # Avant Language changelog
 
+## 0.89.0 - 2026-12-30
+
+### Added
+
+* **Mutation testing annotations & project policy (`compiler/test_cmd.av`, `compiler/manifest.av`):**
+  * Added operator-scoped source annotations `// mutate:equivalent(<from> -> <to>): <reason>` (still executed and rejected if killed by tests) and `// mutate:ignore(<from> -> <to>): <reason>` (skipped and tracked separately), supporting stacked comments directly above a statement as well as trailing inline comments.
+  * Added stale-annotation detection, malformed/blanket-annotation rejection, `--mutate-strict` (audits raw unadjusted score), `--mutate-max-ignored N`, and `[mutate]` project defaults (`min`, `max_ignored`, `filter`) in `avant.toml`.
+* **Inline `else` guards in call arguments (`compiler/parser.av`):** `else e { ... }` and `else _ { ... }` (both diverging and fallback-value forms) are now accepted directly inside function/method call argument lists (`foo(bar() else _ { return })`).
+* **Actionable `pkg-config` diagnostics (`compiler/pipeline.av`):** when `[c] pkg = [...]` fails to resolve a package, the compiler now prints a hint pointing developers to install the corresponding system development package or set `PKG_CONFIG_PATH`.
+
+### Fixed
+
+* **Orphaned child/mutant processes on abrupt parent termination (`runtime/avant_io.c`):** set Linux `PR_SET_PDEATHSIG(SIGKILL)` with a `getppid()` race check in spawned test/mutant job children and ensured `out_fail()` tears down active child jobs before `_exit(1)`, preventing infinite-loop mutants from surviving at 100% CPU when `avant test --mutate` is killed or hits `EPIPE`.
+* **Accurate executable-line LCOV for unimported files (`compiler/cov_report.av`):** replaced the raw non-blank line heuristic for unimported `.av` files with an AST walk over function entries and non-synthetic statements so `DA:<line>,0` entries match LLVM-instrumented executable lines without flagging closing braces `}`, struct/type definitions, or multi-line signatures.
+* **Debug-build stack usage on deeply nested calls (`compiler/checker.av`, `compiler/checker/facts.av`, `compiler/checker/lambda.av`):** extracted `check_embed_call` and `check_buf_new_call` out of `check_call_parts`, added a fast-path guard to `dispatch_deferred_q`, and converted `cap_collect_assigned_expr` to an iterative worklist so 990-level nested call trees compile cleanly within the default 8 MiB main-thread stack under `--debug`.
+
 ## 0.88.0 - 2026-12-29
 
 ### Added

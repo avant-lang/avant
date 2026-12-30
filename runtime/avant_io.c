@@ -15,6 +15,9 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -1374,9 +1377,18 @@ avant_int avant_job_start_env(const char *path, void *args, void *env, const cha
     __atomic_store_n(&g_njobs, g_njobs + 1, __ATOMIC_SEQ_CST);
     t_job_starting = 1;
     if (!__atomic_load_n(&g_stopping, __ATOMIC_SEQ_CST)) {
+      pid_t parent_pid = getpid();
       pid = fork();
       if (pid == 0) {
         start_child(&mask);
+#ifdef __linux__
+        (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() != parent_pid) {
+          _exit(128 + SIGKILL);
+        }
+#else
+        (void)parent_pid;
+#endif
         child_exec(path, argv, envs, out_path, NULL, 1, 1, -1);
       }
     }
@@ -2434,6 +2446,7 @@ __attribute__((noreturn)) static void out_fail(const char *stream, int e, int at
   __atomic_store_n(&g_out_failed, 1, __ATOMIC_RELAXED);
   fprintf(stderr, "avant runtime: cannot write to %s: %s\n", stream, e ? strerror(e) : "an earlier write was lost");
   if (at_exit) {
+    tmp_stop_children();
     _exit(1);
   }
   exit(1);

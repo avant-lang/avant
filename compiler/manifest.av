@@ -24,6 +24,10 @@ pub class PkgManifest {
   pub cov_include: Array(String) = []
   pub cov_exclude: Array(String) = []
   pub cov_err: String = ""
+  pub mutate_min: Int = -1
+  pub mutate_max_ignored: Int = -1
+  pub mutate_filter: String = ""
+  pub mutate_err: String = ""
   // [c]: the C this package carries or links. `sources` are compiled
   // (with `include` and `flags`) when the root project chooses "source"
   // for this package; `system` names the libraries linked instead of
@@ -385,6 +389,65 @@ pub fn pkg_apply_test(m: PkgManifest, key: String, val: String, path: String, li
   true
 }
 
+fn pkg_note_mutate(m: PkgManifest, msg: String) {
+  if m.mutate_err.size == 0 {
+    m.mutate_err = msg
+  }
+}
+
+fn pkg_parse_nonneg_int(val: String): Int {
+  s = val.strip()
+  if s.size == 0 {
+    return -1
+  }
+  n = 0
+  for i in 0..s.size {
+    b = s[i]
+    if b < 48 || b > 57 {
+      return -1
+    }
+    d = b - 48
+    if n > (9223372036854775807 - d) / 10 {
+      return -1
+    }
+    n = n * 10 + d
+  }
+  n
+}
+
+pub fn pkg_apply_mutate(m: PkgManifest, key: String, val: String, path: String, line_no: Int): Bool {
+  k = key.strip()
+  if k == "min" {
+    n = pkg_parse_nonneg_int(val)
+    if n < 0 || n > 100 {
+      pkg_note_mutate(m, "${path}:${line_no}: [mutate] min needs an integer 0..100")
+      return true
+    }
+    m.mutate_min = n
+    return true
+  }
+  if k == "max_ignored" {
+    n = pkg_parse_nonneg_int(val)
+    if n < 0 {
+      pkg_note_mutate(m, "${path}:${line_no}: [mutate] max_ignored needs a non-negative integer")
+      return true
+    }
+    m.mutate_max_ignored = n
+    return true
+  }
+  if k == "filter" {
+    list = pkg_string_list(val)
+    if list.ok {
+      m.mutate_filter = list.items.join(":")
+    } else {
+      pkg_note_mutate(m, "${path}:${line_no}: [mutate] filter needs a string or list of strings")
+    }
+    return true
+  }
+  pkg_note_mutate(m, "${path}:${line_no}: unknown [mutate] key ${k} (want min, max_ignored, or filter)")
+  true
+}
+
 pub fn pkg_apply_coverage(m: PkgManifest, key: String, val: String, path: String, line_no: Int): Bool {
   k = key.strip()
   if k == "include" || k == "exclude" {
@@ -724,6 +787,11 @@ pub fn pkg_parse_manifest(text: String, path: String): PkgManifest {
         dep_idx = -1
         continue
       }
+      if inner == "mutate" {
+        section = "mutate"
+        dep_idx = -1
+        continue
+      }
       if inner == "c" {
         section = "c"
         dep_idx = -1
@@ -734,7 +802,7 @@ pub fn pkg_parse_manifest(text: String, path: String): PkgManifest {
         dep_idx = -1
         continue
       }
-      m.err = "${path}:${line_no}: unknown section [${inner}] (want [package], [dependencies], [test], [coverage], [c], or [link])"
+      m.err = "${path}:${line_no}: unknown section [${inner}] (want [package], [dependencies], [test], [coverage], [mutate], [c], or [link])"
       return m
     }
     eq = pkg_find_eq(line)
@@ -820,6 +888,12 @@ pub fn pkg_parse_manifest(text: String, path: String): PkgManifest {
     }
     if section == "coverage" {
       if !pkg_apply_coverage(m, key, val, path, line_no) {
+        return m
+      }
+      continue
+    }
+    if section == "mutate" {
+      if !pkg_apply_mutate(m, key, val, path, line_no) {
         return m
       }
       continue

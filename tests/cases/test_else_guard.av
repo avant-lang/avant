@@ -101,6 +101,8 @@ fn cases: Array(RCase) {
   xs.push(accepted("guard-fallback-if-return", pre + "fn h(s: String, fatal: Bool): String {\n  n = f(s) else e {\n    if fatal {\n      return \"fatal:\${e.message}\"\n    } else {\n      0\n    }\n  }\n  \"n=\${n}\"\n}\nfn main {\n  puts(h(\"5\", false))\n  puts(h(\"no\", false))\n  puts(h(\"no\", true))\n}\n", "n=5\nn=0\nfatal:bad\n"))
   xs.push(refused("guard-fallback-if-bad-return", pre + "fn h(s: String, fatal: Bool): String {\n  n = f(s) else e {\n    if fatal {\n      return 42\n    } else {\n      0\n    }\n  }\n  \"n=\${n}\"\n}\nfn main {\n  puts(h(\"no\", true))\n}\n", "return type is Int, expected String", "23:7"))
   xs.push(accepted("guard-fallback-switch-nil", pre + "fn pick(s: String): Int? | Bad {\n  if s == \"\" {\n    return nil\n  }\n  f(s)\n}\nfn main {\n  opt = pick(\"no\") else e {\n    switch e.message {\n      case \"bad\" { nil }\n      else { 9 }\n    }\n  }\n  puts(opt ?? -1)\n}\n", "-1\n"))
+  xs.push(accepted("guard-call-arg-diverging", pre + "fn add2(a: Int, b: Int = 0): Int {\n  a + b\n}\nfn run_one(s: String): Int {\n  add2(f(s) else _ { return -1 }, b: 10)\n}\nfn main {\n  puts(run_one(\"5\"))\n  puts(run_one(\"bad\"))\n}\n", "15\n-1\n"))
+  xs.push(accepted("guard-call-arg-fallback", pre + "fn add2(a: Int, b: Int): Int {\n  a + b\n}\nfn main {\n  puts(add2(f(\"4\") else e { e.message.size }, f(\"bad\") else e { e.message.size }))\n}\n", "7\n"))
   xs
 }
 
