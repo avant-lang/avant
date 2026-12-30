@@ -225,6 +225,17 @@ fn main: Int {
     }
     t.check_eq(out_ch.status, 0, "inline mutate:ignore after single-quoted quote literal works: ${out_ch.stdout}${out_ch.stderr}")
     t.check(out_ch.stdout.contains("ignored"), "inline annotation after '\"' matched and ignored: ${out_ch.stdout}")
+
+    // Relative TMPDIR (as used by CI instruments) must still resolve inline mutate annotations
+    rel_tmp = "rel_tmp_mut"
+    _ = fs.make_dir("${dir}/${rel_tmp}")
+    out_rel = process.output("sh", ["-c", "cd \"${dir}\" && TMPDIR=\"${rel_tmp}\" \"${compiler}\" test --mutate"]) else e {
+      t.check(false, "relative TMPDIR mutate test failed: ${e.message()}")
+      return nil
+    }
+    t.check_eq(out_rel.status, 0, "relative TMPDIR resolves mutate annotations: ${out_rel.stdout}${out_rel.stderr}")
+    t.check(out_rel.stdout.contains("ignored"), "relative TMPDIR matched mutate:ignore: ${out_rel.stdout}")
+    _ = fs.remove_dir_all("${dir}/${rel_tmp}")
     nil
   })
 

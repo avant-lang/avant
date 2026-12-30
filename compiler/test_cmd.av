@@ -2089,6 +2089,42 @@ fn parse_one_mutate_ann(comment_body: String, display_file: String, ln: Int, err
   MutateAnn.new(display_file, ln, 0, kind, op, reason)
 }
 
+fn resolve_mutate_source(raw_file: String, cwd: String, root: String): String {
+  if fs.exists(raw_file) {
+    return raw_file
+  }
+  if raw_file.starts_with("/") {
+    return raw_file
+  }
+  // When TMPDIR is relative (e.g. `ci-out/checked/tmp/...`), compiler source
+  // paths in mutants.tsv may carry a leading prefix that matches a suffix of
+  // `cwd` or `root`. Strip that overlapping prefix to locate the file.
+  bases: Array(String) = [cwd]
+  if root.size > 0 && root != cwd {
+    bases.push(root)
+  }
+  for base in bases {
+    direct = abs_join(base, raw_file)
+    if fs.exists(direct) {
+      return direct
+    }
+    i = 0
+    while i < base.size {
+      if base[i] == 47 && i + 1 < base.size {
+        suf = base[i + 1..]
+        if raw_file.starts_with("${suf}/") {
+          cand = abs_join(base, raw_file[suf.size + 1..])
+          if fs.exists(cand) {
+            return cand
+          }
+        }
+      }
+      i += 1
+    }
+  }
+  raw_file
+}
+
 fn parse_file_mutate_anns(abs_path: String, display_file: String, errs: Array(String)): Array(MutateAnn) {
   out: Array(MutateAnn) = []
   text = read_text(abs_path)
@@ -2263,7 +2299,8 @@ fn run_mutate_suite(
       }
       if !mutate_strict {
         if !anns_by_file.has(raw_file) {
-          anns_by_file[raw_file] = parse_file_mutate_anns(raw_file, mfile, ann_errs)
+          src_path = resolve_mutate_source(raw_file, cwd, root)
+          anns_by_file[raw_file] = parse_file_mutate_anns(src_path, mfile, ann_errs)
         }
         if file_anns = anns_by_file.get(raw_file) {
           for ann in file_anns {
