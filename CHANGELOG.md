@@ -1,5 +1,32 @@
 # Avant Language changelog
 
+## 0.89.0 - 2026-12-30
+
+### Added
+
+* **Mutation testing annotations & project policy (`compiler/test_cmd.av`, `compiler/manifest.av`):**
+  * Added operator-scoped source annotations `// mutate:equivalent(<from> -> <to>): <reason>` (still executed and rejected if killed by tests) and `// mutate:ignore(<from> -> <to>): <reason>` (skipped and tracked separately), supporting stacked comments directly above a statement as well as trailing inline comments.
+  * Added stale-annotation detection, malformed/blanket-annotation rejection, `--mutate-strict` (audits raw unadjusted score), `--mutate-max-ignored N`, and `[mutate]` project defaults (`min`, `max_ignored`, `filter`) in `avant.toml`.
+* **Inline `else` guards in call arguments (`compiler/parser.av`):** `else e { ... }` and `else _ { ... }` (both diverging and fallback-value forms) are now accepted directly inside function/method call argument lists (`foo(bar() else _ { return })`).
+* **Actionable `pkg-config` diagnostics (`compiler/pipeline.av`):** when `[c] pkg = [...]` fails to resolve a package, the compiler now prints a hint pointing developers to install the corresponding system development package or set `PKG_CONFIG_PATH`.
+
+### Fixed
+
+* **Orphaned child/mutant processes on abrupt parent termination (`runtime/avant_io.c`):** set Linux `PR_SET_PDEATHSIG(SIGKILL)` with a `getppid()` race check in spawned test/mutant job children and ensured `out_fail()` tears down active child jobs before `_exit(1)`, preventing infinite-loop mutants from surviving at 100% CPU when `avant test --mutate` is killed or hits `EPIPE`.
+* **Accurate executable-line LCOV for unimported files (`compiler/cov_report.av`):** replaced the raw non-blank line heuristic for unimported `.av` files with an AST walk over function entries and non-synthetic statements so `DA:<line>,0` entries match LLVM-instrumented executable lines without flagging closing braces `}`, struct/type definitions, or multi-line signatures.
+* **Debug-build stack usage on deeply nested calls (`compiler/checker.av`, `compiler/checker/facts.av`, `compiler/checker/lambda.av`):** extracted `check_embed_call` and `check_buf_new_call` out of `check_call_parts`, added a fast-path guard to `dispatch_deferred_q`, and converted `cap_collect_assigned_expr` to an iterative worklist so 990-level nested call trees compile cleanly within the default 8 MiB main-thread stack under `--debug`.
+
+## 0.88.0 - 2026-12-29
+
+### Added
+
+* **`Float64.round_even()` (`compiler/type.av`, `compiler/mir/`, `compiler/llvm/emit.av`):** IEEE-754 half-to-even (banker's) rounding lowered directly to `@llvm.roundeven.f64` (SSE4.1 `roundsd` on `--cpu=v2+`, C23 `libm` `roundeven` on `--cpu=baseline`).
+* **`std.http.encode_component(text)` (`lib/std/http.av`):** RFC 3986 §2.3 percent-encoder with a zero-allocation unreserved fast path, symmetric with `http.decode_component`.
+* **Streaming child processes (`std.process`, `runtime/avant_sys.c`, `runtime/avant_io.c`):** added `process.start(path, args)` and `process.Child` (`path`, `pid`, `read_line`, `wait`, `scoped`) with detached per-child `g_waits[]` slots so concurrent children do not collide on `t_wait_slot`.
+* **Interactive password input (`std.io`, `runtime/avant_sys.c`):** added `io.read_password(prompt = "")` with mutex-serialized TTY `ECHO` disabling and verification, `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGQUIT` terminal restoration (preserving `SIG_IGN`), direct `STDIN_FILENO` reads into wiped buffers, and plain-line piped stdin support.
+* **Regular-file predicates (`std.fs`, `runtime/avant_sys.c`):** added `fs.is_file(path)` and `fs.try_is_file(path)` by extending `avant_sys_is_dir` (`S_ISREG` → `3`).
+* **Compile-time file embedding (`compiler/checker.av`, `compiler/mir/lower_str.av`, `compiler/source.av`):** added `embed_bytes("path")` and `embed_string("path")`, resolving regular files relative to the calling source file at check time, validating RFC 3629 UTF-8 for `embed_string`, rejecting non-regular files (e.g. `/dev/zero`, FIFOs), and lowering directly to zero-allocation `.rodata` constants.
+
 ## 0.87.1 - 2026-12-28
 
 ### Fixed

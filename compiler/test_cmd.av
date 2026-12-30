@@ -1445,10 +1445,15 @@ pub fn driver_test(args: Array(String)) {
   fail_fast = false
   mutate = false
   mutate_all = false
+  mutate_strict = false
   mutate_filter = ""
+  mutate_filter_set = false
   mutate_limit = 0
   mutate_timeout = 10
   mutate_min = 0
+  mutate_min_set = false
+  mutate_max_ignored = -1
+  mutate_max_ignored_set = false
   name_pat = ""
   paths: Array(String) = []
   i = 0
@@ -1577,6 +1582,27 @@ pub fn driver_test(args: Array(String)) {
         i += 1
       }
       mutate_filter = mf
+      mutate_filter_set = true
+    } else if arg == "--mutate-strict" {
+      mutate_strict = true
+      i += 1
+    } else if arg == "--mutate-max-ignored" || arg.starts_with("--mutate-max-ignored=") {
+      mi = ""
+      if arg == "--mutate-max-ignored" {
+        if i + 1 >= args.size {
+          test_fail("--mutate-max-ignored needs a non-negative integer")
+        }
+        mi = args[i + 1]
+        i += 2
+      } else {
+        mi = arg[21..]
+        i += 1
+      }
+      mutate_max_ignored = parse_u(mi)
+      if mutate_max_ignored < 0 {
+        test_fail("--mutate-max-ignored needs a non-negative integer")
+      }
+      mutate_max_ignored_set = true
     } else if arg == "--mutate-limit" || arg.starts_with("--mutate-limit=") {
       ml = ""
       if arg == "--mutate-limit" {
@@ -1625,6 +1651,7 @@ pub fn driver_test(args: Array(String)) {
       if mutate_min < 0 || mutate_min > 100 {
         test_fail("--mutate-min needs a percentage (0..100)")
       }
+      mutate_min_set = true
     } else if arg == "-h" || arg == "--help" {
       diag_puts("avant test [TEST-OPTIONS] [PATH...]")
       diag_puts("--jobs N   test processes at once (default: the CPUs the process may use)")
@@ -1646,6 +1673,8 @@ pub fn driver_test(args: Array(String)) {
       diag_puts("--mutate-limit N   cap mutants tested per test file (0: all)")
       diag_puts("--mutate-timeout S   per-mutant timeout in seconds (default: 10)")
       diag_puts("--mutate-min PCT   exit non-zero if mutation score is below PCT% (0..100)")
+      diag_puts("--mutate-strict   ignore // mutate:equivalent and // mutate:ignore annotations")
+      diag_puts("--mutate-max-ignored N   exit non-zero if ignored mutants exceed N")
       diag_exit(0)
     } else if arg == "--" {
       test_fail("avant test does not take program arguments")
@@ -1683,6 +1712,9 @@ pub fn driver_test(args: Array(String)) {
       if m.cov_err.size > 0 {
         test_fail(m.cov_err)
       }
+      if m.mutate_err.size > 0 {
+        test_fail(m.mutate_err)
+      }
       if m.test_dir.size > 0 && m.test_entry.size > 0 {
         test_fail("${man_path}: [test] dir and entry cannot both be set")
       }
@@ -1692,6 +1724,15 @@ pub fn driver_test(args: Array(String)) {
       first.concat(m.test_first)
       cov_include.concat(m.cov_include)
       cov_exclude.concat(m.cov_exclude)
+      if !mutate_min_set && m.mutate_min >= 0 {
+        mutate_min = m.mutate_min
+      }
+      if !mutate_max_ignored_set && m.mutate_max_ignored >= 0 {
+        mutate_max_ignored = m.mutate_max_ignored
+      }
+      if !mutate_filter_set && m.mutate_filter.size > 0 {
+        mutate_filter = m.mutate_filter
+      }
     }
   }
   anchor = if man_dir.size > 0 { man_dir } else { cwd }
@@ -1845,7 +1886,7 @@ pub fn driver_test(args: Array(String)) {
     argv0 = args0[0]
   }
   if mutate {
-    rc_mut = run_mutate_suite(absolute_tool(argv0), run_order, cwd, anchor, cov_exclude, mutate_all, mutate_filter, mutate_limit, mutate_timeout, mutate_min, jobs)
+    rc_mut = run_mutate_suite(absolute_tool(argv0), run_order, cwd, anchor, cov_exclude, mutate_all, mutate_strict, mutate_filter, mutate_limit, mutate_timeout, mutate_min, mutate_max_ignored, jobs)
     diag_exit(rc_mut)
   }
   host = TestHost.new(argv0, jobs)
@@ -1947,13 +1988,221 @@ pub fn driver_test(args: Array(String)) {
   diag_exit(0)
 }
 
-fn run_mutate_suite(compiler: String, files: Array(FileRun), cwd: String, root: String, cov_exclude: Array(String), mutate_all: Bool, filter: String, limit: Int, timeout_s: Int, min_pct: Int, jobs: Int): Int {
+class MutateAnn {
+  pub file: String
+  pub ann_line: Int
+  pub target_line: Int
+  pub kind: String
+  pub op: String
+  pub reason: String
+  pub matched: Bool = false
+
+  fn initialize(self.file, self.ann_line, self.target_line, self.kind, self.op, self.reason) {
+  }
+}
+
+fn find_line_comment_pos(raw: String): Int {
+  in_str = false
+  in_char = false
+  esc = false
+  i = 0
+  while i < raw.size {
+    b = raw[i]
+    if in_str {
+      if esc {
+        esc = false
+      } else if b == 92 {
+        esc = true
+      } else if b == 34 {
+        in_str = false
+      }
+    } else if in_char {
+      if esc {
+        esc = false
+      } else if b == 92 {
+        esc = true
+      } else if b == 39 {
+        in_char = false
+      }
+    } else {
+      if b == 34 {
+        in_str = true
+      } else if b == 39 {
+        in_char = true
+      } else if b == 47 && i + 1 < raw.size && raw[i + 1] == 47 {
+        return i
+      }
+    }
+    i += 1
+  }
+  -1
+}
+
+fn normalize_mutate_op(raw_op: String): String {
+  if pos = raw_op.index_of("->") {
+    lhs = raw_op[..pos].strip()
+    rhs = raw_op[pos + 2..].strip()
+    if lhs.size > 0 && rhs.size > 0 {
+      return "${lhs} -> ${rhs}"
+    }
+  }
+  ""
+}
+
+fn parse_one_mutate_ann(comment_body: String, display_file: String, ln: Int, errs: Array(String)): MutateAnn? {
+  t = comment_body.strip()
+  kind = ""
+  rest = ""
+  if t.starts_with("mutate:equivalent") {
+    kind = "equivalent"
+    rest = t[17..].strip()
+  } else if t.starts_with("mutate:ignore") {
+    kind = "ignore"
+    rest = t[13..].strip()
+  } else {
+    return nil
+  }
+  if !rest.starts_with("(") {
+    errs.push("${display_file}:${ln}: mutate:${kind} requires operator scope '(<from> -> <to>): <reason>'")
+    return nil
+  }
+  close_p = rest.index_of(")") ?? -1
+  if close_p < 0 {
+    errs.push("${display_file}:${ln}: unterminated '(' in mutate:${kind} annotation")
+    return nil
+  }
+  op = normalize_mutate_op(rest[1..close_p])
+  if op.size == 0 {
+    errs.push("${display_file}:${ln}: mutate:${kind} operator must have the form '<from> -> <to>'")
+    return nil
+  }
+  after = rest[close_p + 1..].strip()
+  if !after.starts_with(":") {
+    errs.push("${display_file}:${ln}: mutate:${kind}(${op}) requires ': <reason>'")
+    return nil
+  }
+  reason = after[1..].strip()
+  if reason.size == 0 {
+    errs.push("${display_file}:${ln}: mutate:${kind}(${op}) requires a non-empty justification reason")
+    return nil
+  }
+  MutateAnn.new(display_file, ln, 0, kind, op, reason)
+}
+
+fn resolve_mutate_source(raw_file: String, cwd: String, root: String): String {
+  if fs.exists(raw_file) {
+    return raw_file
+  }
+  if raw_file.starts_with("/") {
+    return raw_file
+  }
+  // When TMPDIR is relative (e.g. `ci-out/checked/tmp/...`), compiler source
+  // paths in mutants.tsv may carry a leading prefix that matches a suffix of
+  // `cwd` or `root`. Strip that overlapping prefix to locate the file.
+  bases: Array(String) = [cwd]
+  if root.size > 0 && root != cwd {
+    bases.push(root)
+  }
+  for base in bases {
+    direct = abs_join(base, raw_file)
+    if fs.exists(direct) {
+      return direct
+    }
+    i = 0
+    while i < base.size {
+      if base[i] == 47 && i + 1 < base.size {
+        suf = base[i + 1..]
+        if raw_file.starts_with("${suf}/") {
+          cand = abs_join(base, raw_file[suf.size + 1..])
+          if fs.exists(cand) {
+            return cand
+          }
+        }
+      }
+      i += 1
+    }
+  }
+  raw_file
+}
+
+fn parse_file_mutate_anns(abs_path: String, display_file: String, errs: Array(String)): Array(MutateAnn) {
+  out: Array(MutateAnn) = []
+  text = read_text(abs_path)
+  if text.size == 0 {
+    return out
+  }
+  pending: Array(MutateAnn) = []
+  lines = text.split("\n")
+  for idx, raw0 in lines {
+    ln = idx + 1
+    raw = if raw0.size > 0 && raw0[raw0.size - 1] == 13 { raw0[..raw0.size - 1] } else { raw0 }
+    cpos = find_line_comment_pos(raw)
+    code_part = if cpos >= 0 { raw[..cpos].strip() } else { raw.strip() }
+    comment_part = if cpos >= 0 { raw[cpos + 2..].strip() } else { "" }
+    if code_part.size == 0 {
+      if comment_part.size > 0 {
+        if ann = parse_one_mutate_ann(comment_part, display_file, ln, errs) {
+          pending.push(ann)
+        }
+      } else if pending.size > 0 {
+        // Blank line detaches preceding annotations so they report as stale
+        // instead of silently attaching to a later statement.
+        for pa in pending {
+          out.push(pa)
+        }
+        pending = []
+      }
+      continue
+    }
+    // Non-blank code line: attach all stacked pending annotations above it.
+    if pending.size > 0 {
+      for pa in pending {
+        pa.target_line = ln
+        out.push(pa)
+      }
+      pending = []
+    }
+    // Also check for a trailing inline `// mutate:...` comment on this code line.
+    if comment_part.size > 0 {
+      if ann = parse_one_mutate_ann(comment_part, display_file, ln, errs) {
+        ann.target_line = ln
+        out.push(ann)
+      }
+    }
+  }
+  // Any trailing annotations at EOF with no target line stay unmatched (target_line = 0)
+  // so stale-annotation detection reports them.
+  for pa in pending {
+    out.push(pa)
+  }
+  out
+}
+
+fn run_mutate_suite(
+  compiler: String,
+  files: Array(FileRun),
+  cwd: String,
+  root: String,
+  cov_exclude: Array(String),
+  mutate_all: Bool,
+  mutate_strict: Bool,
+  filter: String,
+  limit: Int,
+  timeout_s: Int,
+  min_pct: Int,
+  max_ignored: Int,
+  jobs: Int
+): Int {
   total_mutants = 0
   // Deduplicate mutants across test files by source location + operator so a
   // mutant killed by any test file is counted killed suite-wide and skipped in
   // subsequent test files.
   killed_by_key = Hash(String, Bool).new()
   label_by_key = Hash(String, String).new()
+  ignored_by_key = Hash(String, Bool).new()
+  equiv_by_key = Hash(String, MutateAnn).new()
+  anns_by_file = Hash(String, Array(MutateAnn)).new()
+  ann_errs: Array(String) = []
   seen_keys: Array(String) = []
   baseline_failed = false
 
@@ -2033,8 +2282,10 @@ fn run_mutate_suite(compiler: String, files: Array(FileRun), cwd: String, root: 
         continue
       }
       mid = cols[0]
-      mfile = rel_of(cwd, cols[1])
+      raw_file = cols[1]
+      mfile = rel_of(cwd, raw_file)
       mline = cols[2]
+      mline_i = parse_u(mline)
       mcol = cols[3]
       mfn = cols[4]
       mdesc = cols[5]
@@ -2046,7 +2297,29 @@ fn run_mutate_suite(compiler: String, files: Array(FileRun), cwd: String, root: 
         label_by_key[mkey] = "  ${mfile}:${mline}:${mcol}  ${mfn}  ${mdesc}"
         seen_keys.push(mkey)
       }
+      if !mutate_strict {
+        if !anns_by_file.has(raw_file) {
+          src_path = resolve_mutate_source(raw_file, cwd, root)
+          anns_by_file[raw_file] = parse_file_mutate_anns(src_path, mfile, ann_errs)
+        }
+        if file_anns = anns_by_file.get(raw_file) {
+          for ann in file_anns {
+            if ann.target_line == mline_i && ann.op == mdesc {
+              ann.matched = true
+              if ann.kind == "ignore" {
+                ignored_by_key[mkey] = true
+              } else if ann.kind == "equivalent" {
+                equiv_by_key[mkey] = ann
+              }
+            }
+          }
+        }
+      }
       f_total += 1
+      if ignored_by_key.get(mkey) ?? false {
+        f_skipped += 1
+        continue
+      }
       if killed_by_key.get(mkey) ?? false {
         f_killed += 1
         f_skipped += 1
@@ -2079,7 +2352,7 @@ fn run_mutate_suite(compiler: String, files: Array(FileRun), cwd: String, root: 
     rm_file(map_path)
     fpct = if f_total > 0 { (f_killed * 100) / f_total } else { 100 }
     if f_skipped > 0 {
-      puts("mutate ${fr.rel}: ${f_killed}/${f_total} killed (${fpct}%, ${f_skipped} already killed)")
+      puts("mutate ${fr.rel}: ${f_killed}/${f_total} killed (${fpct}%, ${f_skipped} already killed/ignored)")
     } else {
       puts("mutate ${fr.rel}: ${f_killed}/${f_total} killed (${fpct}%)")
     }
@@ -2090,8 +2363,23 @@ fn run_mutate_suite(compiler: String, files: Array(FileRun), cwd: String, root: 
   }
   total_mutants = seen_keys.size
   total_killed = 0
+  total_equiv = 0
+  total_ignored = 0
   survived_lines: Array(String) = []
+  killed_equiv_errs: Array(String) = []
   for k in seen_keys {
+    if ignored_by_key.get(k) ?? false {
+      total_ignored += 1
+      continue
+    }
+    if ann = equiv_by_key.get(k) {
+      if killed_by_key.get(k) ?? false {
+        killed_equiv_errs.push("${ann.file}:${ann.ann_line}: mutate:equivalent(${ann.op}) was killed by tests (not equivalent)")
+      } else {
+        total_equiv += 1
+      }
+      continue
+    }
     if killed_by_key.get(k) ?? false {
       total_killed += 1
     } else {
@@ -2100,16 +2388,51 @@ fn run_mutate_suite(compiler: String, files: Array(FileRun), cwd: String, root: 
       }
     }
   }
-  pct = if total_mutants > 0 { (total_killed * 100) / total_mutants } else { 100 }
-  puts("Mutation score: ${total_killed}/${total_mutants} killed (${pct}%), ${survived_lines.size} survived")
+  stale_errs: Array(String) = []
+  if !mutate_strict && limit == 0 {
+    for _fp, file_anns in anns_by_file {
+      for ann in file_anns {
+        if !ann.matched {
+          stale_errs.push("${ann.file}:${ann.ann_line}: stale mutate:${ann.kind}(${ann.op}) annotation matched no generated mutant")
+        }
+      }
+    }
+  }
+  denom = total_killed + survived_lines.size
+  pct = if denom > 0 { (total_killed * 100) / denom } else { 100 }
+  if total_equiv > 0 || total_ignored > 0 {
+    puts("Mutation score: ${total_killed}/${denom} killed (${pct}%), ${survived_lines.size} survived, ${total_equiv} equivalent, ${total_ignored} ignored")
+  } else {
+    puts("Mutation score: ${total_killed}/${denom} killed (${pct}%), ${survived_lines.size} survived")
+  }
   if survived_lines.size > 0 {
     puts("Survived mutants:")
     for s in survived_lines {
       puts(s)
     }
   }
+  failed = false
+  for e in ann_errs {
+    diag_puts("error: ${e}")
+    failed = true
+  }
+  for e in stale_errs {
+    diag_puts("error: ${e}")
+    failed = true
+  }
+  for e in killed_equiv_errs {
+    diag_puts("error: ${e}")
+    failed = true
+  }
+  if max_ignored >= 0 && total_ignored > max_ignored {
+    diag_puts("ignored mutants (${total_ignored}) exceed --mutate-max-ignored ${max_ignored}")
+    failed = true
+  }
   if min_pct > 0 && pct < min_pct {
     diag_puts("mutation score ${pct}% is below --mutate-min ${min_pct}%")
+    failed = true
+  }
+  if failed {
     return 1
   }
   0

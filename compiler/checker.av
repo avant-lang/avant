@@ -9361,49 +9361,7 @@ pub class Checker {
       return t_string()
     }
     if expr.callee == "embed_bytes" || expr.callee == "embed_string" {
-      is_str = expr.callee == "embed_string"
-      ret_ty = if is_str { t_string() } else { t_bytes() }
-      if expr.args.size != 1 {
-        fail(expr.loc, "${expr.callee} takes one String literal path")
-        return ret_ty
-      }
-      arg0 = expr.args[0]
-      if arg0.kind != ex_string {
-        _ = check_expr_as(arg0, t_string())
-        fail(arg0.loc, "${expr.callee} requires a String literal path")
-        return ret_ty
-      }
-      arg0.ty = t_string()
-      rel = arg0.value_str
-      if rel.size == 0 {
-        fail(arg0.loc, "${expr.callee} path cannot be empty")
-        return ret_ty
-      }
-      for bi in 0..rel.size {
-        if rel[bi] == 0 {
-          fail(arg0.loc, "${expr.callee} path cannot contain a NUL byte")
-          return ret_ty
-        }
-      }
-      full_path = embed_resolve_path(expr.loc.path, rel)
-      if source_exists(full_path) && !source_is_regular_file(full_path) {
-        fail(expr.loc, "${expr.callee}: \"${rel}\" is not a regular file")
-        return ret_ty
-      }
-      res = source_read_bytes(full_path)
-      switch res {
-        case raw: Bytes {
-          if is_str && !embed_is_valid_utf8(raw) {
-            fail(expr.loc, "embed_string: \"${rel}\" is not valid UTF-8 (use embed_bytes for binary files)")
-            return ret_ty
-          }
-          expr.value_str = raw.to_s()
-        }
-        case err: IoError {
-          fail(expr.loc, "${expr.callee}: cannot read \"${rel}\" (${err})")
-        }
-      }
-      return ret_ty
+      return check_embed_call(expr)
     }
     if expr.callee == "#str_slice" {
       // Written only by a for loop over a String's fields
@@ -9416,31 +9374,7 @@ pub class Checker {
       return t_string()
     }
     if expr.callee == "#buf_new" {
-      if expr.args.size == 0 {
-        return t_buf()
-      }
-      if expr.args.size == 1 {
-        cap = check_expr_as(expr.args[0], t_int())
-        if !cap.is_int() {
-          fail(expr.args[0].loc, "the capacity of Buf.new must be Int, got ${cap.show()}")
-        }
-        return t_buf()
-      }
-      if expr.args.size == 2 {
-        // `Buf.new(n, byte)`: n bytes, each byte.
-        size = check_expr_as(expr.args[0], t_int())
-        self.register_spawn_pending_expr(expr.args[0], "")
-        if !size.is_int() {
-          fail(expr.args[0].loc, "the size of Buf.new(size, byte) must be Int, got ${size.show()}")
-        }
-        byte = check_expr_as(expr.args[1], t_int())
-        if !byte.is_int() {
-          fail(expr.args[1].loc, "the byte of Buf.new(size, byte) must be Int, got ${byte.show()}")
-        }
-        return t_buf()
-      }
-      fail(expr.loc, "Buf.new takes an optional Int capacity, or a size and a byte")
-      return t_buf()
+      return check_buf_new_call(expr)
     }
     expected: Ty? = nil
     if has_want {
@@ -9451,6 +9385,80 @@ pub class Checker {
       fail(expr.loc, "cannot call main directly: main is the program's entry point")
     }
     return res
+  }
+
+  fn check_embed_call(expr: Expr): Ty {
+    is_str = expr.callee == "embed_string"
+    ret_ty = if is_str { t_string() } else { t_bytes() }
+    if expr.args.size != 1 {
+      fail(expr.loc, "${expr.callee} takes one String literal path")
+      return ret_ty
+    }
+    arg0 = expr.args[0]
+    if arg0.kind != ex_string {
+      _ = check_expr_as(arg0, t_string())
+      fail(arg0.loc, "${expr.callee} requires a String literal path")
+      return ret_ty
+    }
+    arg0.ty = t_string()
+    rel = arg0.value_str
+    if rel.size == 0 {
+      fail(arg0.loc, "${expr.callee} path cannot be empty")
+      return ret_ty
+    }
+    for bi in 0..rel.size {
+      if rel[bi] == 0 {
+        fail(arg0.loc, "${expr.callee} path cannot contain a NUL byte")
+        return ret_ty
+      }
+    }
+    full_path = embed_resolve_path(expr.loc.path, rel)
+    if source_exists(full_path) && !source_is_regular_file(full_path) {
+      fail(expr.loc, "${expr.callee}: \"${rel}\" is not a regular file")
+      return ret_ty
+    }
+    res = source_read_bytes(full_path)
+    switch res {
+      case raw: Bytes {
+        if is_str && !embed_is_valid_utf8(raw) {
+          fail(expr.loc, "embed_string: \"${rel}\" is not valid UTF-8 (use embed_bytes for binary files)")
+          return ret_ty
+        }
+        expr.value_str = raw.to_s()
+      }
+      case err: IoError {
+        fail(expr.loc, "${expr.callee}: cannot read \"${rel}\" (${err})")
+      }
+    }
+    ret_ty
+  }
+
+  fn check_buf_new_call(expr: Expr): Ty {
+    if expr.args.size == 0 {
+      return t_buf()
+    }
+    if expr.args.size == 1 {
+      cap = check_expr_as(expr.args[0], t_int())
+      if !cap.is_int() {
+        fail(expr.args[0].loc, "the capacity of Buf.new must be Int, got ${cap.show()}")
+      }
+      return t_buf()
+    }
+    if expr.args.size == 2 {
+      // `Buf.new(n, byte)`: n bytes, each byte.
+      size = check_expr_as(expr.args[0], t_int())
+      self.register_spawn_pending_expr(expr.args[0], "")
+      if !size.is_int() {
+        fail(expr.args[0].loc, "the size of Buf.new(size, byte) must be Int, got ${size.show()}")
+      }
+      byte = check_expr_as(expr.args[1], t_int())
+      if !byte.is_int() {
+        fail(expr.args[1].loc, "the byte of Buf.new(size, byte) must be Int, got ${byte.show()}")
+      }
+      return t_buf()
+    }
+    fail(expr.loc, "Buf.new takes an optional Int capacity, or a size and a byte")
+    t_buf()
   }
 
   pub fn is_root_main(fnn: Function): Bool {

@@ -1045,19 +1045,28 @@ pub fn (checker_self: Checker) dispatch_deferred(expr: Expr, expected: Ty?): Ty?
 }
 
 pub fn (checker_self: Checker) dispatch_deferred_q(expr: Expr, expected: Ty?, qual: String): Ty? {
-  deferred: Array(Int) = []
   any = false
   for arg in expr.args {
     if checker_self.arg_is_deferred(arg) {
-      deferred.push(1)
       any = true
-    } else {
-      deferred.push(0)
+      break
     }
   }
   if !any {
     return nil
   }
+  deferred: Array(Int) = []
+  for arg in expr.args {
+    if checker_self.arg_is_deferred(arg) {
+      deferred.push(1)
+    } else {
+      deferred.push(0)
+    }
+  }
+  checker_self.dispatch_deferred_q_body(expr, expected, qual, deferred)
+}
+
+fn (checker_self: Checker) dispatch_deferred_q_body(expr: Expr, expected: Ty?, qual: String, deferred: Array(Int)): Ty? {
   hits = 0
   for i in 1..checker_self.functions.size {
     sig = checker_self.functions[i]

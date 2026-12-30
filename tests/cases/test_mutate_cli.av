@@ -154,5 +154,109 @@ fn main: Int {
     nil
   })
 
+  t.test("mutate-equivalent-ignore-strict-stale-and-manifest", () {
+    dir = t.temp_dir()
+    _ = fs.make_dir("${dir}/tests")
+    _ = fs.write("${dir}/avant.toml", "[package]\nname = \"mann\"\nversion = \"0.1.0\"\n\n[coverage]\nexclude = [\"tests\"]\n\n[mutate]\nmin = 100\nmax_ignored = 1\n")
+    // clamp_zero has a provably equivalent `< -> <=` mutant (0 returns 0 either way),
+    // and hint_cap has an ignored `+ -> -` mutant; add has a real `+ -> -` mutant.
+    _ = fs.write("${dir}/ops.av", "pub fn clamp_zero(n: Int): Int {\n  // mutate:equivalent(< -> <=): n == 0 returns 0 on both branches\n  if n < 0 { 0 } else { n }\n}\n\npub fn ignored_op(n: Int): Int {\n  // mutate:ignore(+ -> -): intentionally excluded defensive path\n  if n > 1000 { n + 1 } else { n }\n}\n\npub fn add(a: Int, b: Int): Int {\n  a + b\n}\n")
+    _ = fs.write("${dir}/tests/test_ops.av", "import ops\nimport std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check_eq(ops.clamp_zero(-3), 0, \"neg\")\n  t.check_eq(ops.clamp_zero(0), 0, \"zero\")\n  t.check_eq(ops.clamp_zero(4), 4, \"pos\")\n  t.check_eq(ops.ignored_op(5), 5, \"small\")\n  t.check_eq(ops.ignored_op(1000), 1000, \"boundary\")\n  t.check_eq(ops.ignored_op(1001), 1002, \"big\")\n  t.check_eq(ops.add(2, 3), 5, \"add\")\n  t.finish()\n}\n")
+
+    // Default run honors [mutate] min=100, max_ignored=1 -> passes with 100% (1 equivalent, 1 ignored)
+    out = process.output("sh", ["-c", "cd \"${dir}\" && \"${compiler}\" test --mutate"]) else e {
+      t.check(false, "mutate equivalent/ignore run failed: ${e.message()}")
+      return nil
+    }
+    t.check_eq(out.status, 0, "equivalent+ignore passes with [mutate] min=100 max_ignored=1: ${out.stdout}${out.stderr}")
+    t.check(out.stdout.contains("100%"), "reports 100% score: ${out.stdout}")
+    t.check(out.stdout.contains("1 equivalent, 1 ignored"), "reports 1 equivalent, 1 ignored: ${out.stdout}")
+
+    // --mutate-max-ignored 0 fails because 1 mutant is ignored
+    out_mi = process.output("sh", ["-c", "cd \"${dir}\" && \"${compiler}\" test --mutate --mutate-max-ignored 0"]) else e {
+      t.check(false, "--mutate-max-ignored 0 failed: ${e.message()}")
+      return nil
+    }
+    t.check(out_mi.status != 0, "--mutate-max-ignored 0 rejects 1 ignored mutant: ${out_mi.stdout}${out_mi.stderr}")
+
+    // --mutate-strict ignores annotations, so equivalent `< -> <=` survives and fails min=100
+    out_st = process.output("sh", ["-c", "cd \"${dir}\" && \"${compiler}\" test --mutate --mutate-strict"]) else e {
+      t.check(false, "--mutate-strict failed: ${e.message()}")
+      return nil
+    }
+    t.check(out_st.status != 0, "--mutate-strict fails when equivalent mutant survives: ${out_st.stdout}${out_st.stderr}")
+
+    // Killed-equivalent verification: annotating a killed mutant (`+ -> -` in add) must fail
+    _ = fs.write("${dir}/ops.av", "pub fn add(a: Int, b: Int): Int {\n  // mutate:equivalent(+ -> -): falsely marked equivalent\n  a + b\n}\n")
+    _ = fs.write("${dir}/tests/test_ops.av", "import ops\nimport std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check_eq(ops.add(2, 3), 5, \"add\")\n  t.finish()\n}\n")
+    out_ke = process.output("sh", ["-c", "cd \"${dir}\" && \"${compiler}\" test --mutate"]) else e {
+      t.check(false, "killed-equivalent run failed: ${e.message()}")
+      return nil
+    }
+    t.check(out_ke.status != 0, "killed mutate:equivalent must fail: ${out_ke.stdout}${out_ke.stderr}")
+    t.check(out_ke.stderr.contains("not equivalent"), "killed-equivalent error message printed: ${out_ke.stderr}")
+
+    // Stale annotation (including detached above blank line) + blanket annotation without operator scope must fail
+    _ = fs.write("${dir}/ops.av", "pub fn add(a: Int, b: Int): Int {\n  // mutate:equivalent(< -> <=): stale operator\n\n  // mutate:ignore: blanket ignore without operator\n  a + b\n}\n")
+    out_bad = process.output("sh", ["-c", "cd \"${dir}\" && \"${compiler}\" test --mutate"]) else e {
+      t.check(false, "stale/invalid annotation run failed: ${e.message()}")
+      return nil
+    }
+    t.check(out_bad.status != 0, "stale and blanket annotations must fail: ${out_bad.stdout}${out_bad.stderr}")
+    t.check(out_bad.stderr.contains("stale mutate:equivalent"), "reports stale annotation: ${out_bad.stderr}")
+    t.check(out_bad.stderr.contains("requires operator scope"), "reports blanket ignore error: ${out_bad.stderr}")
+
+    // Overflowing [mutate] min in avant.toml must fail cleanly without trapping
+    _ = fs.write("${dir}/avant.toml", "[package]\nname = \"mann\"\nversion = \"0.1.0\"\n\n[mutate]\nmin = 99999999999999999999\n")
+    out_ov = process.output("sh", ["-c", "cd \"${dir}\" && \"${compiler}\" test --mutate"]) else e {
+      t.check(false, "overflow manifest test failed: ${e.message()}")
+      return nil
+    }
+    t.check(out_ov.status != 0, "overflowing [mutate] min rejected cleanly")
+    t.check(out_ov.stderr.contains("[mutate] min needs an integer 0..100"), "reports manifest error without trap: ${out_ov.stderr}")
+
+    // Single-quoted double-quote char literal `'"'` must not hide trailing inline `// mutate:ignore`
+    _ = fs.write("${dir}/avant.toml", "[package]\nname = \"mann\"\nversion = \"0.1.0\"\n\n[coverage]\nexclude = [\"tests\"]\n")
+    _ = fs.write("${dir}/ops.av", "pub fn is_quote(c: Int): Bool {\n  c == '\"' // mutate:ignore(== -> !=): char-literal quote check\n}\n")
+    _ = fs.write("${dir}/tests/test_ops.av", "import ops\nimport std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check(ops.is_quote(34), \"quote\")\n  t.finish()\n}\n")
+    out_ch = process.output("sh", ["-c", "cd \"${dir}\" && \"${compiler}\" test --mutate"]) else e {
+      t.check(false, "char literal inline annotation test failed: ${e.message()}")
+      return nil
+    }
+    t.check_eq(out_ch.status, 0, "inline mutate:ignore after single-quoted quote literal works: ${out_ch.stdout}${out_ch.stderr}")
+    t.check(out_ch.stdout.contains("ignored"), "inline annotation after '\"' matched and ignored: ${out_ch.stdout}")
+
+    // Relative TMPDIR (as used by CI instruments) must still resolve inline mutate annotations
+    rel_tmp = "rel_tmp_mut"
+    _ = fs.make_dir("${dir}/${rel_tmp}")
+    out_rel = process.output("sh", ["-c", "cd \"${dir}\" && TMPDIR=\"${rel_tmp}\" \"${compiler}\" test --mutate"]) else e {
+      t.check(false, "relative TMPDIR mutate test failed: ${e.message()}")
+      return nil
+    }
+    t.check_eq(out_rel.status, 0, "relative TMPDIR resolves mutate annotations: ${out_rel.stdout}${out_rel.stderr}")
+    t.check(out_rel.stdout.contains("ignored"), "relative TMPDIR matched mutate:ignore: ${out_rel.stdout}")
+    _ = fs.remove_dir_all("${dir}/${rel_tmp}")
+    nil
+  })
+
+  t.test("mutate-pdeathsig-kills-infinite-loop-mutant-when-parent-sigkilled", () {
+    dir = t.temp_dir()
+    // `while i < 3 { i += 1 }`: mutating `+ -> -` makes `i` decrease forever (infinite loop).
+    _ = fs.write("${dir}/spin.av", "pub fn count3: Int {\n  i = 0\n  while i < 3 {\n    i = i + 1\n  }\n  i\n}\n")
+    _ = fs.write("${dir}/test_spin.av", "import spin\nimport std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check_eq(spin.count3(), 3, \"count3\")\n  t.finish()\n}\n")
+    // Run under a dedicated TMPDIR, wait until the spinning mutant binary (`bin-`) is
+    // actually running, SIGKILL the parent `avant`, then verify zero orphaned binaries remain.
+    tdir = "${dir}/mtmp"
+    _ = fs.make_dir(tdir)
+    cmd = "TMPDIR=\"${tdir}\" \"${compiler}\" test --mutate --mutate-filter spin.av --mutate-timeout 30 \"${dir}/test_spin.av\" >/dev/null 2>&1 & p=$!; i=0; while [ $i -lt 150 ]; do if ps -eo cmd | grep \"${tdir}/\" | grep '/bin-' | grep -v 'compile' | grep -v grep >/dev/null 2>&1; then break; fi; sleep 0.1; i=$((i+1)); done; kill -9 $p 2>/dev/null || true; wait $p 2>/dev/null || true; sleep 0.2; ps -eo cmd | grep \"${tdir}/\" | grep '/bin-' | grep -v grep | wc -l"
+    out = process.output("sh", ["-c", cmd]) else e {
+      t.check(false, "pdeathsig check failed: ${e.message()}")
+      return nil
+    }
+    t.check_eq(out.stdout.strip(), "0", "no orphaned mutant processes remain after parent SIGKILL: ${out.stdout}")
+    _ = fs.remove_dir_all(tdir)
+    nil
+  })
+
   t.finish()
 }

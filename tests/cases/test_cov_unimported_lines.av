@@ -1,0 +1,88 @@
+import std.testing
+import std.fs
+import std.process
+
+fn parse_lcov_da_lines(lcov: String, sf_suffix: String): Array(Int) {
+  out: Array(Int) = []
+  in_file = false
+  for raw in lcov.split("\n") {
+    line = raw.strip()
+    if line.starts_with("SF:") {
+      in_file = line.ends_with(sf_suffix)
+    } else if line == "end_of_record" {
+      in_file = false
+    } else if in_file && line.starts_with("DA:") {
+      body = line[3..]
+      if comma = body.index_of(",") {
+        if ln = body[..comma].to_i() {
+          out.push(ln)
+        }
+      }
+    }
+  }
+  out
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  compiler = process.env("AVANT_COMPILER") ?? "bin/avant-b"
+
+  t.test("unimported-file-lcov-emits-only-executable-ast-lines", () {
+    dir = t.temp_dir()
+    _ = fs.make_dir("${dir}/src")
+    _ = fs.make_dir("${dir}/tests")
+    _ = fs.write("${dir}/avant.toml", "[package]\nname = \"covtest\"\nversion = \"0.1.0\"\n\n[coverage]\ninclude = [\"src\"]\nexclude = [\"tests\"]\n")
+    // File with structs, fields, multi-line signatures, closing braces `}`, and real functions.
+    lib_src = "pub struct Item {\n  pub a: Int\n  pub b: String\n}\n\npub fn compute(\n  x: Int,\n  y: Int\n): Int {\n  if x > y {\n    return x - y\n  }\n  y - x\n}\n"
+    _ = fs.write("${dir}/src/math.av", lib_src)
+    // Test 1 does NOT import src.math -> exercises unimported-file LCOV emission.
+    _ = fs.write("${dir}/tests/test_empty.av", "import std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check(true, \"ok\")\n  t.finish()\n}\n")
+    // Test 2 DOES import src.math -> gives LLVM-instrumented DA: line set.
+    _ = fs.write("${dir}/tests/test_used.av", "import src.math\nimport std.testing\n\nfn main: Int {\n  t = testing.Test.new()\n  t.check_eq(math.compute(5, 2), 3, \"gt\")\n  t.check_eq(math.compute(2, 5), 3, \"lt\")\n  t.finish()\n}\n")
+
+    r_unimp = process.output("sh", ["-c", "cd \"${dir}\" && \"${compiler}\" test --coverage tests/test_empty.av"]) else e {
+      t.check(false, "unimported coverage failed: ${e.message()}")
+      return nil
+    }
+    t.check_eq(r_unimp.status, 0, "unimported coverage exits 0: ${r_unimp.stdout}${r_unimp.stderr}")
+    lcov_unimp = fs.read("${dir}/coverage/lcov.info") ?? ""
+    unimp_lines = parse_lcov_da_lines(lcov_unimp, "src/math.av")
+    t.check(unimp_lines.size > 0, "unimported file emits executable DA lines")
+
+    // Must NOT include struct declaration (1..4), parameter lines (7..9), or closing braces (12, 14).
+    for non_exec in [1, 2, 3, 4, 7, 8, 9, 12, 14] {
+      t.check(!unimp_lines.has(non_exec), "unimported LCOV must not include non-executable line ${non_exec}")
+    }
+
+    r_imp = process.output("sh", ["-c", "cd \"${dir}\" && \"${compiler}\" test --coverage tests/test_used.av"]) else e {
+      t.check(false, "imported coverage failed: ${e.message()}")
+      return nil
+    }
+    t.check_eq(r_imp.status, 0, "imported coverage exits 0: ${r_imp.stdout}${r_imp.stderr}")
+    lcov_imp = fs.read("${dir}/coverage/lcov.info") ?? ""
+    imp_lines = parse_lcov_da_lines(lcov_imp, "src/math.av")
+    t.check(imp_lines.size > 0, "imported file emits LLVM DA lines")
+
+    // Every DA line emitted for the unimported file must be in the LLVM-instrumented DA set.
+    for ln in unimp_lines {
+      t.check(imp_lines.has(ln), "unimported DA line ${ln} must be in LLVM DA set")
+    }
+    nil
+  })
+
+  t.test("pkg-config-failure-prints-actionable-hint", () {
+    dir = t.temp_dir()
+    _ = fs.write("${dir}/avant.toml", "[package]\nname = \"pkgfail\"\nversion = \"0.1.0\"\n\n[c]\npkg = [\"avant-nonexistent-pkg-xyz-999\"]\n")
+    _ = fs.write("${dir}/main.av", "fn main {\n  puts(\"hi\")\n}\n")
+    out = process.output("sh", ["-c", "cd \"${dir}\" && \"${compiler}\" compile main.av main.bin"]) else e {
+      t.check(false, "compile run failed: ${e.message()}")
+      return nil
+    }
+    t.check(out.status != 0, "missing pkg-config package fails compile")
+    combined = "${out.stdout}${out.stderr}"
+    t.check(combined.contains("PKG_CONFIG_PATH"), "prints actionable PKG_CONFIG_PATH hint: ${combined}")
+    nil
+  })
+
+  t.finish()
+}

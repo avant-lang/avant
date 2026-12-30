@@ -1,4 +1,7 @@
 import source
+import ast
+import lexer
+import parser
 import pipeline
 import loader
 import std.fs
@@ -310,7 +313,7 @@ pub class CovReport {
       return
     }
     if text = fs.read(abs) {
-      lines = cov_code_lines(text)
+      lines = cov_code_lines(abs, text)
       for line in lines {
         add_slot("L", rel, line, "", 0, true)
       }
@@ -680,7 +683,86 @@ fn cov_strip_line_comment(s: String): String {
   s
 }
 
-fn cov_code_lines(text: String): Array(Int) {
+fn cov_record_line(ln: Int, seen: Hash(Int, Bool), out: Array(Int)) {
+  if ln > 0 && !seen.has(ln) {
+    seen[ln] = true
+    out.push(ln)
+  }
+}
+
+fn cov_walk_expr(e: Expr, seen: Hash(Int, Bool), out: Array(Int)) {
+  if l = e.left {
+    cov_walk_expr(l, seen, out)
+  }
+  if r = e.right {
+    cov_walk_expr(r, seen, out)
+  }
+  if o = e.object {
+    cov_walk_expr(o, seen, out)
+  }
+  if c = e.cond {
+    cov_walk_expr(c, seen, out)
+  }
+  if rv = e.receiver {
+    cov_walk_expr(rv, seen, out)
+  }
+  if inn = e.inner {
+    cov_walk_expr(inn, seen, out)
+  }
+  if sz = e.size_expr {
+    cov_walk_expr(sz, seen, out)
+  }
+  if sp = e.splice {
+    cov_walk_expr(sp, seen, out)
+  }
+  for a in e.args {
+    cov_walk_expr(a, seen, out)
+  }
+  for el in e.elems {
+    cov_walk_expr(el, seen, out)
+  }
+  for fe in e.field_exprs {
+    cov_walk_expr(fe, seen, out)
+  }
+  for p in e.parts {
+    if pe = p.expr {
+      cov_walk_expr(pe, seen, out)
+    }
+  }
+  for cs in e.cases {
+    cov_walk_stmts(cs.body, seen, out)
+  }
+  cov_walk_stmts(e.else_body, seen, out)
+  if blk = e.block {
+    cov_walk_stmts(blk.body, seen, out)
+  }
+}
+
+fn cov_walk_stmts(stmts: Array(Stmt), seen: Hash(Int, Bool), out: Array(Int)) {
+  for st in stmts {
+    if !st.synthetic {
+      cov_record_line(st.loc.line(), seen, out)
+    }
+    cov_walk_stmts(st.pre, seen, out)
+    if ex = st.expr {
+      cov_walk_expr(ex, seen, out)
+    }
+    if vl = st.value {
+      cov_walk_expr(vl, seen, out)
+    }
+    if tg = st.target {
+      cov_walk_expr(tg, seen, out)
+    }
+    if cd = st.cond {
+      cov_walk_expr(cd, seen, out)
+    }
+    cov_walk_stmts(st.then_body, seen, out)
+    cov_walk_stmts(st.else_body, seen, out)
+    cov_walk_stmts(st.body, seen, out)
+  }
+}
+
+fn cov_code_lines_fallback(text: String): Array(Int) {
   out: Array(Int) = []
   line = 1
   start = 0
@@ -710,6 +792,49 @@ fn cov_code_lines(text: String): Array(Int) {
       start = i + 1
     }
     i += 1
+  }
+  out
+}
+
+// Executable line numbers of an unimported `.av` source file, derived from the
+// Avant AST (function entries and non-synthetic statements) so LCOV `DA:<line>,0`
+// lines match LLVM-instrumented executable lines rather than closing braces or
+// type/signature declarations.
+fn cov_code_lines(path: String, text: String): Array(Int) {
+  src = Source.new(path, text)
+  lex = Lexer.new(src)
+  tokens = lex.tokenize()
+  if _ = lex.err {
+    return cov_code_lines_fallback(text)
+  }
+  p = Parser.new(src, tokens)
+  prog = p.parse()
+  if _ = p.err {
+    return cov_code_lines_fallback(text)
+  }
+  seen = Hash(Int, Bool).new()
+  out: Array(Int) = []
+  for fnn in program_all_functions(prog) {
+    cov_record_line(fnn.loc.line(), seen, out)
+    cov_walk_stmts(fnn.body, seen, out)
+  }
+  for idef in prog.interfaces {
+    for fnn in idef.methods {
+      if fnn.body.size > 0 {
+        cov_record_line(fnn.loc.line(), seen, out)
+        cov_walk_stmts(fnn.body, seen, out)
+      }
+    }
+  }
+  // Sort ascending (insertion sort over typically small line lists).
+  for a in 1..out.size {
+    v = out[a]
+    b = a
+    while b > 0 && out[b - 1] > v {
+      out[b] = out[b - 1]
+      b -= 1
+    }
+    out[b] = v
   }
   out
 }

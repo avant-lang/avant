@@ -1870,57 +1870,63 @@ pub fn (checker_self: Checker) cap_collect_assigned_stmt(s: Stmt, into: Array(St
 }
 
 pub fn (checker_self: Checker) cap_collect_assigned_expr(e: Expr, into: Array(String)) {
-  if e.kind == ex_unary && e.op == tk_amp {
-    if inner = e.inner, inner.kind == ex_name && !inner.implicit_field && !into.has(inner.ident) {
-      into.push(inner.ident)
+  // Iterative worklist keeps deeply nested call/expression trees (e.g. 990
+  // levels under --debug) well within the 8 MiB main-thread stack budget.
+  work: Array(Expr) = [e]
+  while work.size > 0 {
+    cur = work.pop() ?? break
+    if cur.kind == ex_unary && cur.op == tk_amp {
+      if inner = cur.inner, inner.kind == ex_name && !inner.implicit_field && !into.has(inner.ident) {
+        into.push(inner.ident)
+      }
     }
-  }
-  if b = e.block {
-    for stmt in b.body {
+    if b = cur.block {
+      for stmt in b.body {
+        checker_self.cap_collect_assigned_stmt(stmt, into)
+      }
+    }
+    for cs in cur.cases {
+      for stmt in cs.body {
+        checker_self.cap_collect_assigned_stmt(stmt, into)
+      }
+    }
+    for stmt in cur.else_body {
       checker_self.cap_collect_assigned_stmt(stmt, into)
     }
-  }
-  for cs in e.cases {
-    for stmt in cs.body {
-      checker_self.cap_collect_assigned_stmt(stmt, into)
+    if inner = cur.inner {
+      work.push(inner)
     }
-  }
-  for stmt in e.else_body {
-    checker_self.cap_collect_assigned_stmt(stmt, into)
-  }
-  if inner = e.inner {
-    checker_self.cap_collect_assigned_expr(inner, into)
-  }
-  if l = e.left {
-    checker_self.cap_collect_assigned_expr(l, into)
-  }
-  if r = e.right {
-    checker_self.cap_collect_assigned_expr(r, into)
-  }
-  if obj = e.object {
-    checker_self.cap_collect_assigned_expr(obj, into)
-  }
-  if recv = e.receiver {
-    checker_self.cap_collect_assigned_expr(recv, into)
-  }
-  for arg in e.args {
-    checker_self.cap_collect_assigned_expr(arg, into)
-  }
-  for elem in e.elems {
-    checker_self.cap_collect_assigned_expr(elem, into)
-  }
-  for field_expr in e.field_exprs {
-    checker_self.cap_collect_assigned_expr(field_expr, into)
-  }
-  if sz = e.size_expr {
-    checker_self.cap_collect_assigned_expr(sz, into)
-  }
-  if c = e.cond {
-    checker_self.cap_collect_assigned_expr(c, into)
-  }
-  for part in e.parts {
-    if pe = part.expr {
-      checker_self.cap_collect_assigned_expr(pe, into)
+    if l = cur.left {
+      work.push(l)
+    }
+    if r = cur.right {
+      work.push(r)
+    }
+    if obj = cur.object {
+      work.push(obj)
+    }
+    if recv = cur.receiver {
+      work.push(recv)
+    }
+    for arg in cur.args {
+      work.push(arg)
+    }
+    for elem in cur.elems {
+      work.push(elem)
+    }
+    for field_expr in cur.field_exprs {
+      work.push(field_expr)
+    }
+    if sz = cur.size_expr {
+      work.push(sz)
+    }
+    if c = cur.cond {
+      work.push(c)
+    }
+    for part in cur.parts {
+      if pe = part.expr {
+        work.push(pe)
+      }
     }
   }
 }
